@@ -71,6 +71,21 @@ impl LocalStateSlab {
         self.slabs.shrink_to(2);
     }
 
+    #[inline(always)]
+    pub fn mark(&self) -> (usize, usize) {
+        (self.active_slab, self.slabs[self.active_slab].len())
+    }
+
+    #[inline(always)]
+    pub fn rewind(&mut self, mark: (usize, usize)) {
+        let (slab_idx, len) = mark;
+        for s in &mut self.slabs[slab_idx + 1..] {
+            s.clear();
+        }
+        self.slabs[slab_idx].truncate(len);
+        self.active_slab = slab_idx;
+    }
+
     #[inline]
     pub fn alloc_slice(&mut self, bytes: &[u8]) -> (u32, u32, u32) {
         let len = bytes.len();
@@ -346,6 +361,17 @@ impl ChoiceArena {
     pub fn clear(&mut self) {
         self.steps_meta.clear();
         self.indices.clear();
+    }
+
+    #[inline(always)]
+    pub fn mark(&self) -> (usize, usize) {
+        (self.steps_meta.len(), self.indices.len())
+    }
+
+    #[inline(always)]
+    pub fn rewind(&mut self, mark: (usize, usize)) {
+        self.steps_meta.truncate(mark.0);
+        self.indices.truncate(mark.1);
     }
 
     pub fn push_choices<T: AsRef<[usize]>>(&mut self, choices: &[T]) -> (u32, u8) {

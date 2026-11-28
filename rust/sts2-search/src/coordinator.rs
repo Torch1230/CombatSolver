@@ -69,6 +69,94 @@ use sts2_types::{
     TargetType,
 };
 
+#[cfg(feature = "phase-profile")]
+mod phase_prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub static PASSES: AtomicU64 = AtomicU64::new(0);
+    pub static WAVES: AtomicU64 = AtomicU64::new(0);
+    pub static PARENTS: AtomicU64 = AtomicU64::new(0);
+    pub static TASKS: AtomicU64 = AtomicU64::new(0);
+    pub static CANDS: AtomicU64 = AtomicU64::new(0);
+    pub static ACCEPTED_MID: AtomicU64 = AtomicU64::new(0);
+    pub static TT_PROBE_PRUNED: AtomicU64 = AtomicU64::new(0);
+    pub static TT_COMMIT_PRUNED: AtomicU64 = AtomicU64::new(0);
+    pub static DEFERRED_BATCHES: AtomicU64 = AtomicU64::new(0);
+    pub static DEFERRED_PROBE_JOBS: AtomicU64 = AtomicU64::new(0);
+    pub static ROLLOUT_BATCHES: AtomicU64 = AtomicU64::new(0);
+    pub static ROLLOUT_CANDS: AtomicU64 = AtomicU64::new(0);
+
+    pub static NS_RESET_INIT: AtomicU64 = AtomicU64::new(0);
+    pub static NS_UNPACK_ENUM: AtomicU64 = AtomicU64::new(0);
+    pub static NS_FLATTEN: AtomicU64 = AtomicU64::new(0);
+    pub static NS_EXEC: AtomicU64 = AtomicU64::new(0);
+    pub static NS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+    pub static NS_COMMIT_TT: AtomicU64 = AtomicU64::new(0);
+    pub static NS_COMMIT_NODES: AtomicU64 = AtomicU64::new(0);
+    pub static NS_MID_PRUNE: AtomicU64 = AtomicU64::new(0);
+    pub static NS_MID_COMMIT: AtomicU64 = AtomicU64::new(0);
+    pub static NS_STAND_PAT: AtomicU64 = AtomicU64::new(0);
+    pub static NS_ROLLOUT: AtomicU64 = AtomicU64::new(0);
+    pub static NS_TURN_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn reset() {
+        for a in [
+            &PASSES, &WAVES, &PARENTS, &TASKS, &CANDS, &ACCEPTED_MID, &TT_PROBE_PRUNED,
+            &TT_COMMIT_PRUNED, &DEFERRED_BATCHES, &DEFERRED_PROBE_JOBS, &ROLLOUT_BATCHES,
+            &ROLLOUT_CANDS, &NS_RESET_INIT, &NS_UNPACK_ENUM, &NS_FLATTEN, &NS_EXEC, &NS_DEFERRED,
+            &NS_COMMIT_TT, &NS_COMMIT_NODES, &NS_MID_PRUNE, &NS_MID_COMMIT, &NS_STAND_PAT,
+            &NS_ROLLOUT, &NS_TURN_PRUNE,
+        ] {
+            a.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_ns(slot: &AtomicU64, t0: Instant) {
+        slot.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub fn dump(enc: &str, total_ms: f64, exp: usize, tr: u64, tt_pruned: u64, por: u64, inc: u64) {
+        let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        eprintln!(
+            "[PHASE] enc={} tot={:.1}ms passes={} waves={} par={} tasks={} cands={} acc_mid={} exp={} tr={} tt_tot={} (probe={} commit={}) por={} inc={} def_b={} def_j={} ro_b={} ro_c={} | reset={:.1} unpack_enum={:.1} flat={:.1} exec={:.1} def={:.1} c_tt={:.1} c_nod={:.1} m_prn={:.1} m_cmt={:.1} stpat={:.1} roll={:.1} t_prn={:.1}",
+            enc,
+            total_ms,
+            ld(&PASSES),
+            ld(&WAVES),
+            ld(&PARENTS),
+            ld(&TASKS),
+            ld(&CANDS),
+            ld(&ACCEPTED_MID),
+            exp,
+            tr,
+            tt_pruned,
+            ld(&TT_PROBE_PRUNED),
+            ld(&TT_COMMIT_PRUNED),
+            por,
+            inc,
+            ld(&DEFERRED_BATCHES),
+            ld(&DEFERRED_PROBE_JOBS),
+            ld(&ROLLOUT_BATCHES),
+            ld(&ROLLOUT_CANDS),
+            ms(&NS_RESET_INIT),
+            ms(&NS_UNPACK_ENUM),
+            ms(&NS_FLATTEN),
+            ms(&NS_EXEC),
+            ms(&NS_DEFERRED),
+            ms(&NS_COMMIT_TT),
+            ms(&NS_COMMIT_NODES),
+            ms(&NS_MID_PRUNE),
+            ms(&NS_MID_COMMIT),
+            ms(&NS_STAND_PAT),
+            ms(&NS_ROLLOUT),
+            ms(&NS_TURN_PRUNE),
+        );
+    }
+}
+
 struct SearchAbortSlot {
     tripped: AtomicBool,
     first_error: parking_lot::Mutex<Option<KernelError>>,
@@ -271,25 +359,88 @@ struct ResolvedChoiceCandidate {
     lookahead_victory: bool,
 }
 
+#[derive(Clone, Copy)]
 struct DeferredChoiceBatch {
-    task_idx: usize,
+    worker_idx: u16,
+    max_branches: u16,
+    probe_max_turns_ahead: u8,
+    task_idx: u32,
     parent_rank: u32,
     action_ord: u32,
     parent_id: NodeId,
-    max_branches: usize,
-    probe_max_turns_ahead: usize,
-    probed_pool: Vec<usize>,
-    selected_indices: SmallVec<[usize; 64]>,
-    resolved: Vec<ResolvedChoiceCandidate>,
-    slab: LocalStateSlab,
-    choices: ChoiceArena,
+    resolved_start: u32,
+    resolved_len: u32,
+    pool_start: u32,
+    pool_len: u32,
+    probe_res_start: u32,
+}
+
+#[derive(Default)]
+struct DeferredChoiceArena {
+    batches: Vec<DeferredChoiceBatch>,
+    worker_slabs: Vec<LocalStateSlab>,
+    worker_choices: Vec<ChoiceArena>,
+    worker_resolved: Vec<Vec<ResolvedChoiceCandidate>>,
+    worker_pools: Vec<Vec<usize>>,
     probe_results: Vec<Option<ChoiceProbeResult>>,
+    active_workers: SmallVec<[usize; 16]>,
+}
+
+impl DeferredChoiceArena {
+    fn new(worker_count: usize) -> Self {
+        Self {
+            batches: Vec::new(),
+            worker_slabs: (0..worker_count)
+                .map(|_| LocalStateSlab::new(64 * 1024))
+                .collect(),
+            worker_choices: (0..worker_count).map(|_| ChoiceArena::default()).collect(),
+            worker_resolved: (0..worker_count).map(|_| Vec::new()).collect(),
+            worker_pools: (0..worker_count).map(|_| Vec::new()).collect(),
+            probe_results: Vec::new(),
+            active_workers: SmallVec::new(),
+        }
+    }
+
+    fn ensure_workers(&mut self, worker_count: usize) {
+        while self.worker_slabs.len() < worker_count {
+            self.worker_slabs.push(LocalStateSlab::new(64 * 1024));
+        }
+        while self.worker_choices.len() < worker_count {
+            self.worker_choices.push(ChoiceArena::default());
+        }
+        while self.worker_resolved.len() < worker_count {
+            self.worker_resolved.push(Vec::new());
+        }
+        while self.worker_pools.len() < worker_count {
+            self.worker_pools.push(Vec::new());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.batches.clear();
+        self.probe_results.clear();
+        for &w in &self.active_workers {
+            self.worker_slabs[w].clear();
+            self.worker_choices[w].clear();
+            self.worker_resolved[w].clear();
+            self.worker_pools[w].clear();
+        }
+        self.active_workers.clear();
+    }
+
+    fn trim_for_idle(&mut self) {
+        self.clear();
+        for s in &mut self.worker_slabs {
+            s.trim_for_idle();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct ProbeJob {
-    batch_idx: u32,
-    cand_idx: u32,
+    worker_idx: u16,
+    probe_max_turns_ahead: u8,
+    probe_res_idx: u32,
     state_slab_idx: u32,
     state_off: u32,
     state_len: u32,
@@ -310,6 +461,8 @@ struct WorkerScratch {
     choice_enum_scratch: ChoiceEnumScratch,
     choice_slab: LocalStateSlab,
     choice_staging_choices: ChoiceArena,
+    choice_slab_mark: (usize, usize),
+    choice_arena_mark: (usize, usize),
     staged_choices: ChoiceArena,
     choice_tt_hashes: [StateHash; CHOICE_TT_SIZE],
     choice_tt_epochs: [u32; CHOICE_TT_SIZE],
@@ -317,8 +470,11 @@ struct WorkerScratch {
     marginal_scores: Vec<f64>,
     marginal_order: Vec<usize>,
     probed_sels: Vec<(SmallVec<[usize; 8]>, f64, u64, u64)>,
+    probed_pool_scratch: Vec<usize>,
     deferred_batches: Vec<DeferredChoiceBatch>,
-    deferred_probe_out: Vec<(usize, Option<ChoiceProbeResult>)>,
+    deferred_resolved: Vec<ResolvedChoiceCandidate>,
+    deferred_pools: Vec<usize>,
+    deferred_probe_out: Vec<(u32, Option<ChoiceProbeResult>)>,
     pack_buf: Vec<u8>,
     action_buf: Vec<ActionTask>,
     slab: LocalStateSlab,
@@ -353,8 +509,10 @@ impl WorkerScratch {
                 Vec::with_capacity(16),
             ],
             choice_enum_scratch: ChoiceEnumScratch::default(),
-            choice_slab: LocalStateSlab::default(),
+            choice_slab: LocalStateSlab::new(64 * 1024),
             choice_staging_choices: ChoiceArena::default(),
+            choice_slab_mark: (0, 0),
+            choice_arena_mark: (0, 0),
             staged_choices: ChoiceArena::default(),
             choice_tt_hashes: [StateHash::default(); CHOICE_TT_SIZE],
             choice_tt_epochs: [0u32; CHOICE_TT_SIZE],
@@ -362,7 +520,10 @@ impl WorkerScratch {
             marginal_scores: Vec::with_capacity(64),
             marginal_order: Vec::with_capacity(64),
             probed_sels: Vec::with_capacity(64),
+            probed_pool_scratch: Vec::with_capacity(64),
             deferred_batches: Vec::new(),
+            deferred_resolved: Vec::new(),
+            deferred_pools: Vec::new(),
             deferred_probe_out: Vec::new(),
             state: empty_scratch_state(static_ctx),
             pack_buf: Vec::with_capacity(4096),
@@ -387,11 +548,15 @@ impl WorkerScratch {
         self.staged_choices.clear();
         self.choice_slab.clear();
         self.choice_staging_choices.clear();
+        self.choice_slab_mark = (0, 0);
+        self.choice_arena_mark = (0, 0);
         self.candidates.clear();
         self.cand_shards.clear();
         self.cand_fast_meta.clear();
         self.choice_resolved.clear();
         self.deferred_batches.clear();
+        self.deferred_resolved.clear();
+        self.deferred_pools.clear();
         self.deferred_probe_out.clear();
         self.transitions = 0;
         self.choice_replay_attempts = 0;
@@ -424,14 +589,21 @@ impl WorkerScratch {
 
     #[inline]
     fn begin_choice_tree(&mut self) {
-        self.choice_slab.clear();
-        self.choice_staging_choices.clear();
+        self.choice_slab_mark = self.choice_slab.mark();
+        self.choice_arena_mark = self.choice_staging_choices.mark();
         self.choice_resolved.clear();
         self.choice_tt_epoch = self.choice_tt_epoch.wrapping_add(1);
         if self.choice_tt_epoch == 0 {
             self.choice_tt_epochs.fill(0);
             self.choice_tt_epoch = 1;
         }
+    }
+
+    #[inline(always)]
+    fn rewind_choice_tree(&mut self) {
+        self.choice_slab.rewind(self.choice_slab_mark);
+        self.choice_staging_choices.rewind(self.choice_arena_mark);
+        self.choice_resolved.clear();
     }
 
     #[inline]
@@ -552,7 +724,7 @@ struct PassResources {
     node_arena: NodeArena,
     prune_scratch: PruneScratch,
     flat_tasks: Vec<(usize, ActionTask)>,
-    deferred_batches: Vec<DeferredChoiceBatch>,
+    deferred_batches: DeferredChoiceArena,
     probe_jobs: Vec<ProbeJob>,
     step_arena: MainStateArena,
     prev_worker_slabs: Vec<LocalStateSlab>,
@@ -962,6 +1134,7 @@ impl PassResources {
                 while r.prev_worker_slabs.len() < r.scratches.len() {
                     r.prev_worker_slabs.push(LocalStateSlab::default());
                 }
+                r.deferred_batches.ensure_workers(r.scratches.len());
                 while r.parent_states.len() < worker_count {
                     r.parent_states.push(empty_scratch_state(static_ctx.clone()));
                 }
@@ -1015,6 +1188,7 @@ impl PassResources {
             s.slab.trim_for_idle();
             s.choice_slab.trim_for_idle();
         }
+        self.deferred_batches.trim_for_idle();
         self.tt.clear_and_shrink_idle();
     }
 
@@ -1037,7 +1211,7 @@ impl PassResources {
             node_arena: NodeArena::with_capacity(32_768, 32_768),
             prune_scratch: PruneScratch::default(),
             flat_tasks: Vec::with_capacity(128),
-            deferred_batches: Vec::new(),
+            deferred_batches: DeferredChoiceArena::new(worker_count),
             probe_jobs: Vec::new(),
             step_arena: MainStateArena::default(),
             prev_worker_slabs: (0..worker_count).map(|_| LocalStateSlab::default()).collect(),
@@ -1074,6 +1248,8 @@ impl PassResources {
             s.choice_probe_ws.intent_cache.clear();
             s.fatal_error = None;
             s.deferred_batches.clear();
+            s.deferred_resolved.clear();
+            s.deferred_pools.clear();
             s.deferred_probe_out.clear();
         }
         for rw in &mut self.rollout_workspaces {
@@ -3928,6 +4104,50 @@ struct ChoiceSortKey {
 impl ChoiceSortKey {
     #[inline(always)]
     fn from_candidate(c: &ResolvedChoiceCandidate) -> Self {
+        Self::from_candidate_with_probe(c, None, None)
+    }
+
+    #[inline(always)]
+    fn from_candidate_with_probe(
+        c: &ResolvedChoiceCandidate,
+        probe: Option<&ChoiceProbeResult>,
+        root_baseline: Option<&RootEvalBaseline>,
+    ) -> Self {
+        let (
+            has_lookahead,
+            lookahead_score,
+            lookahead_hp_lost,
+            lookahead_board_investment,
+            lookahead_setup_score,
+            lookahead_victory,
+        ) = if c.has_lookahead {
+            (
+                true,
+                c.lookahead_score,
+                c.lookahead_hp_lost,
+                c.lookahead_board_investment,
+                c.lookahead_setup_score,
+                c.lookahead_victory,
+            )
+        } else if let (Some(p), Some(rb)) = (probe, root_baseline) {
+            (
+                true,
+                encode_choice_probe_rank_score_with_policy(p, rb),
+                p.hp_lost,
+                p.board_investment,
+                p.setup_score,
+                p.is_victory,
+            )
+        } else {
+            (
+                false,
+                c.lookahead_score,
+                c.lookahead_hp_lost,
+                c.lookahead_board_investment,
+                c.lookahead_setup_score,
+                c.lookahead_victory,
+            )
+        };
         let (beam_score, eval_invest, opt_cards, effective_defense) = match c.full_eval.as_ref() {
             Some(f) => (
                 f.beam_rank_score,
@@ -3942,17 +4162,17 @@ impl ChoiceSortKey {
         let static_defeat = c.fast_eval.player_dead() || c.fast_eval.projected_player_hp <= 0;
         Self {
             state_hash: c.state_hash,
-            lookahead_score: c.lookahead_score,
+            lookahead_score,
             beam_score,
-            lookahead_hp_lost: c.lookahead_hp_lost,
+            lookahead_hp_lost,
             cum_hp_lost: c.fast_eval.cumulative_hp_lost,
-            lookahead_invest: (c.lookahead_board_investment as i64) * 16_000
-                + (c.lookahead_setup_score as i64) * 18_000,
+            lookahead_invest: (lookahead_board_investment as i64) * 16_000
+                + (lookahead_setup_score as i64) * 18_000,
             eval_invest,
             opt,
             effective_defense,
-            flags: u8::from(c.lookahead_victory)
-                | (u8::from(c.has_lookahead) << 1)
+            flags: u8::from(lookahead_victory)
+                | (u8::from(has_lookahead) << 1)
                 | (u8::from(static_won) << 2)
                 | (u8::from(static_defeat) << 3),
         }
@@ -4215,12 +4435,42 @@ fn select_choice_indices_from_pool(
     max_branches: usize,
     selected_indices: &mut [usize; TURN_SETUP_CHOICE_RESOLVED_CAPACITY],
 ) -> usize {
+    select_choice_indices_from_pool_with_probes(
+        resolved,
+        choices,
+        probed_pool,
+        None,
+        None,
+        max_branches,
+        selected_indices,
+    )
+}
+
+fn select_choice_indices_from_pool_with_probes(
+    resolved: &[ResolvedChoiceCandidate],
+    choices: &ChoiceArena,
+    probed_pool: &[usize],
+    probes: Option<&[Option<ChoiceProbeResult>]>,
+    root_baseline: Option<&RootEvalBaseline>,
+    max_branches: usize,
+    selected_indices: &mut [usize; TURN_SETUP_CHOICE_RESOLVED_CAPACITY],
+) -> usize {
     let resolved_count = resolved.len();
     let mut keys: [std::mem::MaybeUninit<ChoiceSortKey>; TURN_SETUP_CHOICE_RESOLVED_CAPACITY] =
         [const { std::mem::MaybeUninit::uninit() }; TURN_SETUP_CHOICE_RESOLVED_CAPACITY];
     debug_assert!(resolved_count <= TURN_SETUP_CHOICE_RESOLVED_CAPACITY);
-    for (i, c) in resolved[..resolved_count].iter().enumerate() {
-        keys[i].write(ChoiceSortKey::from_candidate(c));
+    if let (Some(probe_slice), Some(rb)) = (probes, root_baseline) {
+        for (i, c) in resolved[..resolved_count].iter().enumerate() {
+            keys[i].write(ChoiceSortKey::from_candidate_with_probe(
+                c,
+                probe_slice[i].as_ref(),
+                Some(rb),
+            ));
+        }
+    } else {
+        for (i, c) in resolved[..resolved_count].iter().enumerate() {
+            keys[i].write(ChoiceSortKey::from_candidate(c));
+        }
     }
     // SAFETY: `keys[..resolved_count]` was just initialized above.
     let keys = unsafe {
@@ -4236,10 +4486,12 @@ fn select_choice_indices_from_pool(
         selected_indices[..selected_len].sort_unstable_by(|&ia, &ib| {
             let ord = compare_choice_sort_key(&keys[ia], &keys[ib], 0).then_with(|| ia.cmp(&ib));
             #[cfg(debug_assertions)]
-            debug_assert_eq!(
-                compare_choice_sort_key(&keys[ia], &keys[ib], 0),
-                compare_resolved_choice(&resolved[ia], &resolved[ib], 0)
-            );
+            if probes.is_none() {
+                debug_assert_eq!(
+                    compare_choice_sort_key(&keys[ia], &keys[ib], 0),
+                    compare_resolved_choice(&resolved[ia], &resolved[ib], 0)
+                );
+            }
             ord
         });
         return selected_len;
@@ -4256,10 +4508,12 @@ fn select_choice_indices_from_pool(
     sorted_pool.sort_unstable_by(|&ia, &ib| {
         let ord = compare_choice_sort_key(&keys[ia], &keys[ib], 0).then_with(|| ia.cmp(&ib));
         #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            compare_choice_sort_key(&keys[ia], &keys[ib], 0),
-            compare_resolved_choice(&resolved[ia], &resolved[ib], 0)
-        );
+        if probes.is_none() {
+            debug_assert_eq!(
+                compare_choice_sort_key(&keys[ia], &keys[ib], 0),
+                compare_resolved_choice(&resolved[ia], &resolved[ib], 0)
+            );
+        }
         ord
     });
 
@@ -4311,10 +4565,12 @@ fn select_choice_indices_from_pool(
                     if best_i.is_none_or(|bi| {
                         let ord = compare_choice_sort_key(&keys[idx], &keys[bi], criterion);
                         #[cfg(debug_assertions)]
-                        debug_assert_eq!(
-                            ord,
-                            compare_resolved_choice(&resolved[idx], &resolved[bi], criterion)
-                        );
+                        if probes.is_none() {
+                            debug_assert_eq!(
+                                ord,
+                                compare_resolved_choice(&resolved[idx], &resolved[bi], criterion)
+                            );
+                        }
                         ord.then_with(|| idx.cmp(&bi)).is_lt()
                     }) {
                         best_i = Some(idx);
@@ -4466,6 +4722,7 @@ fn commit_resolved_choices(
 ) -> bool {
     let resolved_count = scratch.choice_resolved.len();
     if resolved_count == 0 {
+        scratch.rewind_choice_tree();
         return false;
     }
 
@@ -4497,7 +4754,8 @@ fn commit_resolved_choices(
             || (is_end_turn && !turn_boundary_rollouts_enabled));
     let run_mini_rollout = needs_pruning || run_unpruned_probe;
 
-    let mut probed_pool: Vec<usize> = Vec::new();
+    let mut probed_pool = std::mem::take(&mut scratch.probed_pool_scratch);
+    probed_pool.clear();
 
     if run_mini_rollout {
         let probe_max_turns_ahead = if !needs_pruning {
@@ -4573,23 +4831,28 @@ fn commit_resolved_choices(
                     }
                 }
             }
-            let resolved = std::mem::take(&mut scratch.choice_resolved);
-            let slab = std::mem::take(&mut scratch.choice_slab);
-            let choices = std::mem::take(&mut scratch.choice_staging_choices);
-            let probe_results = vec![None; resolved.len()];
+            let resolved_start = scratch.deferred_resolved.len() as u32;
+            scratch
+                .deferred_resolved
+                .extend_from_slice(&scratch.choice_resolved[..resolved_count]);
+            scratch.choice_resolved.clear();
+            let pool_start = scratch.deferred_pools.len() as u32;
+            let pool_len = probed_pool.len() as u32;
+            scratch.deferred_pools.extend_from_slice(&probed_pool);
+            scratch.probed_pool_scratch = probed_pool;
             scratch.deferred_batches.push(DeferredChoiceBatch {
-                task_idx,
+                worker_idx: 0,
+                max_branches: cap.min(u16::MAX as usize) as u16,
+                probe_max_turns_ahead: probe_max_turns_ahead.min(u8::MAX as usize) as u8,
+                task_idx: task_idx as u32,
                 parent_rank: task.parent_rank,
                 action_ord: task.action_ord,
                 parent_id: task.parent_id,
-                max_branches: cap,
-                probe_max_turns_ahead,
-                probed_pool,
-                selected_indices: SmallVec::new(),
-                resolved,
-                slab,
-                choices,
-                probe_results,
+                resolved_start,
+                resolved_len: resolved_count as u32,
+                pool_start,
+                pool_len,
+                probe_res_start: 0,
             });
             return true;
         }
@@ -4760,7 +5023,8 @@ fn commit_resolved_choices(
         Some(&mut scratch.pack_buf),
         content,
     );
-    scratch.choice_resolved.clear();
+    scratch.probed_pool_scratch = probed_pool;
+    scratch.rewind_choice_tree();
     false
 }
 
@@ -4771,7 +5035,7 @@ fn resolve_deferred_choice_batches_on_pool(
     dop: usize,
     pool: Option<&rayon::ThreadPool>,
     scratches: &mut [WorkerScratch],
-    deferred_batches: &mut Vec<DeferredChoiceBatch>,
+    deferred: &mut DeferredChoiceArena,
     probe_jobs: &mut Vec<ProbeJob>,
     probe_cache: &ChoiceProbeCache,
     static_ctx: &Arc<RootStaticContext>,
@@ -4783,22 +5047,55 @@ fn resolve_deferred_choice_batches_on_pool(
     commit_slices: &[AtomicU64],
     write_commit_slices: bool,
 ) {
-    deferred_batches.clear();
-    for s in scratches.iter_mut() {
-        if !s.deferred_batches.is_empty() {
-            deferred_batches.append(&mut s.deferred_batches);
-        }
-    }
-    if deferred_batches.is_empty() {
+    if !scratches.iter().any(|s| !s.deferred_batches.is_empty()) {
         return;
     }
+    deferred.clear();
+    deferred.ensure_workers(scratches.len());
+    let mut total_probe_res = 0u32;
+    for (w_idx, s) in scratches.iter_mut().enumerate() {
+        if s.deferred_batches.is_empty() {
+            continue;
+        }
+        deferred.active_workers.push(w_idx);
+        std::mem::swap(&mut s.choice_slab, &mut deferred.worker_slabs[w_idx]);
+        std::mem::swap(&mut s.choice_staging_choices, &mut deferred.worker_choices[w_idx]);
+        std::mem::swap(&mut s.deferred_resolved, &mut deferred.worker_resolved[w_idx]);
+        std::mem::swap(&mut s.deferred_pools, &mut deferred.worker_pools[w_idx]);
+        s.choice_slab.clear();
+        s.choice_staging_choices.clear();
+        s.choice_slab_mark = (0, 0);
+        s.choice_arena_mark = (0, 0);
+        s.deferred_resolved.clear();
+        s.deferred_pools.clear();
+        for mut b in s.deferred_batches.drain(..) {
+            b.worker_idx = w_idx as u16;
+            b.probe_res_start = total_probe_res;
+            total_probe_res += b.resolved_len;
+            deferred.batches.push(b);
+        }
+    }
+    if deferred.batches.is_empty() {
+        return;
+    }
+    #[cfg(feature = "phase-profile")]
+    phase_prof::DEFERRED_BATCHES.fetch_add(deferred.batches.len() as u64, Ordering::Relaxed);
+
+    deferred.probe_results.clear();
+    deferred.probe_results.resize(total_probe_res as usize, None);
 
     probe_jobs.clear();
-    for (b_idx, batch) in deferred_batches.iter_mut().enumerate() {
-        for &c_idx in &batch.probed_pool {
-            let c = &batch.resolved[c_idx];
+    for batch in deferred.batches.iter() {
+        let w = batch.worker_idx as usize;
+        let res_slice = &deferred.worker_resolved[w]
+            [batch.resolved_start as usize..(batch.resolved_start + batch.resolved_len) as usize];
+        let pool_slice = &deferred.worker_pools[w]
+            [batch.pool_start as usize..(batch.pool_start + batch.pool_len) as usize];
+        for &c_idx in pool_slice {
+            let c = &res_slice[c_idx];
+            let res_idx = batch.probe_res_start + c_idx as u32;
             if c.is_terminal {
-                batch.probe_results[c_idx] = Some(ChoiceProbeResult {
+                deferred.probe_results[res_idx as usize] = Some(ChoiceProbeResult {
                     score: c.terminal_probe_score,
                     hp_lost: c.fast_eval.cumulative_hp_lost as i32,
                     setup_score: c.full_eval.as_ref().map_or(0, |f| f.setup_score),
@@ -4811,8 +5108,9 @@ fn resolve_deferred_choice_batches_on_pool(
                 });
             } else if !c.has_lookahead && c.state_len > 0 {
                 probe_jobs.push(ProbeJob {
-                    batch_idx: b_idx as u32,
-                    cand_idx: c_idx as u32,
+                    worker_idx: batch.worker_idx,
+                    probe_max_turns_ahead: batch.probe_max_turns_ahead,
+                    probe_res_idx: res_idx,
                     state_slab_idx: c.state_slab_idx,
                     state_off: c.state_off,
                     state_len: c.state_len,
@@ -4826,11 +5124,13 @@ fn resolve_deferred_choice_batches_on_pool(
     }
 
     if !probe_jobs.is_empty() {
+        #[cfg(feature = "phase-profile")]
+        phase_prof::DEFERRED_PROBE_JOBS.fetch_add(probe_jobs.len() as u64, Ordering::Relaxed);
         if let Some(p) = pool.filter(|_| dop > 1 && probe_jobs.len() >= 2 && scratches.len() >= 2)
         {
             let workers = dop.min(probe_jobs.len()).min(scratches.len());
             let jobs_ref = probe_jobs.as_slice();
-            let batches_ref = deferred_batches.as_slice();
+            let slabs_ref = deferred.worker_slabs.as_slice();
             let next_job = AtomicUsize::new(0);
             for scratch in &mut scratches[..workers] {
                 scratch.deferred_probe_out.clear();
@@ -4848,8 +5148,11 @@ fn resolve_deferred_choice_batches_on_pool(
                         break;
                     }
                     let job = jobs_ref[j];
-                    let batch = &batches_ref[job.batch_idx as usize];
-                    let bytes = batch.slab.get(job.state_slab_idx, job.state_off, job.state_len);
+                    let bytes = slabs_ref[job.worker_idx as usize].get(
+                        job.state_slab_idx,
+                        job.state_off,
+                        job.state_len,
+                    );
                     let res = evaluate_choice_probe_packed(
                         &mut scratch.choice_probe_ws,
                         bytes,
@@ -4860,12 +5163,12 @@ fn resolve_deferred_choice_batches_on_pool(
                         root_baseline,
                         profile,
                         eval_mode,
-                        batch.probe_max_turns_ahead,
+                        job.probe_max_turns_ahead as usize,
                         job.opt_cost,
                         job.opt_count,
                         job.action_count,
                     );
-                    scratch.deferred_probe_out.push((j, res));
+                    scratch.deferred_probe_out.push((job.probe_res_idx, res));
                 }
             };
             let worker_fn = &run_probe_worker;
@@ -4876,10 +5179,8 @@ fn resolve_deferred_choice_batches_on_pool(
                 worker_fn(first_scratch);
             });
             for scratch in &mut scratches[..workers] {
-                for (j, res) in scratch.deferred_probe_out.drain(..) {
-                    let job = probe_jobs[j];
-                    deferred_batches[job.batch_idx as usize].probe_results[job.cand_idx as usize] =
-                        res;
+                for (res_idx, res) in scratch.deferred_probe_out.drain(..) {
+                    deferred.probe_results[res_idx as usize] = res;
                 }
             }
         } else {
@@ -4888,8 +5189,11 @@ fn resolve_deferred_choice_batches_on_pool(
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let batch = &deferred_batches[job.batch_idx as usize];
-                let bytes = batch.slab.get(job.state_slab_idx, job.state_off, job.state_len);
+                let bytes = deferred.worker_slabs[job.worker_idx as usize].get(
+                    job.state_slab_idx,
+                    job.state_off,
+                    job.state_len,
+                );
                 let res = evaluate_choice_probe_packed(
                     &mut scratches[0].choice_probe_ws,
                     bytes,
@@ -4900,19 +5204,44 @@ fn resolve_deferred_choice_batches_on_pool(
                     root_baseline,
                     profile,
                     eval_mode,
-                    batch.probe_max_turns_ahead,
+                    job.probe_max_turns_ahead as usize,
                     job.opt_cost,
                     job.opt_count,
                     job.action_count,
                 );
-                deferred_batches[job.batch_idx as usize].probe_results[job.cand_idx as usize] = res;
+                deferred.probe_results[job.probe_res_idx as usize] = res;
             }
         }
     }
 
-    let select_batch = |batch: &mut DeferredChoiceBatch| {
-        for &c_idx in &batch.probed_pool {
-            let c = &mut batch.resolved[c_idx];
+    let select_and_emit_batch = |w_idx: usize,
+                                 batch: &DeferredChoiceBatch,
+                                 scratch: &mut WorkerScratch,
+                                 worker_slabs: &[LocalStateSlab],
+                                 worker_choices: &[ChoiceArena],
+                                 worker_resolved: &[Vec<ResolvedChoiceCandidate>],
+                                 worker_pools: &[Vec<usize>],
+                                 probe_results: &[Option<ChoiceProbeResult>]| {
+        let bw = batch.worker_idx as usize;
+        let res_src = &worker_resolved[bw]
+            [batch.resolved_start as usize..(batch.resolved_start + batch.resolved_len) as usize];
+        let pool_slice = &worker_pools[bw]
+            [batch.pool_start as usize..(batch.pool_start + batch.pool_len) as usize];
+        let probe_slice = &probe_results
+            [batch.probe_res_start as usize..(batch.probe_res_start + batch.resolved_len) as usize];
+        let mut selected_indices = [0usize; TURN_SETUP_CHOICE_RESOLVED_CAPACITY];
+        let selected_len = select_choice_indices_from_pool_with_probes(
+            res_src,
+            &worker_choices[bw],
+            pool_slice,
+            Some(probe_slice),
+            Some(root_baseline),
+            batch.max_branches as usize,
+            &mut selected_indices,
+        );
+        scratch.choice_resolved.clear();
+        for &idx in &selected_indices[..selected_len] {
+            let mut c = res_src[idx];
             if c.has_lookahead {
                 if !c.turn_completed {
                     let encoded = c.lookahead_score;
@@ -4921,9 +5250,7 @@ fn resolve_deferred_choice_batches_on_pool(
                         fe.choice_lookahead_score = Some(encoded);
                     }
                 }
-                continue;
-            }
-            if let Some(probe) = &batch.probe_results[c_idx] {
+            } else if let Some(probe) = &probe_slice[idx] {
                 let encoded = encode_choice_probe_rank_score_with_policy(probe, root_baseline);
                 c.lookahead_score = encoded;
                 c.lookahead_hp_lost = probe.hp_lost;
@@ -4938,70 +5265,73 @@ fn resolve_deferred_choice_batches_on_pool(
                     }
                 }
             }
+            scratch.choice_resolved.push(c);
         }
-        let mut selected_indices = [0usize; TURN_SETUP_CHOICE_RESOLVED_CAPACITY];
-        let selected_len = select_choice_indices_from_pool(
-            &batch.resolved,
-            &batch.choices,
-            &batch.probed_pool,
-            batch.max_branches,
-            &mut selected_indices,
+        let mut emit_indices = [0usize; TURN_SETUP_CHOICE_RESOLVED_CAPACITY];
+        for i in 0..selected_len {
+            emit_indices[i] = i;
+        }
+        let c_start = scratch.candidates.len();
+        emit_selected_choices(
+            batch.parent_id,
+            batch.parent_rank,
+            batch.action_ord,
+            &scratch.choice_resolved,
+            &emit_indices[..selected_len],
+            &worker_slabs[bw],
+            &worker_choices[bw],
+            &mut scratch.slab,
+            &mut scratch.staged_choices,
+            &mut scratch.candidates,
+            &mut scratch.cand_shards,
+            &mut scratch.cand_fast_meta,
+            None,
+            None,
+            None,
+            content,
         );
-        batch.selected_indices.clear();
-        batch
-            .selected_indices
-            .extend_from_slice(&selected_indices[..selected_len]);
+        scratch.choice_resolved.clear();
+        let c_len = scratch.candidates.len() - c_start;
+        if write_commit_slices && c_len > 0 {
+            commit_slices[batch.task_idx as usize].store(
+                pack_parent_slice(w_idx, c_start, c_len),
+                Ordering::Relaxed,
+            );
+        }
     };
 
-    if let Some(p) = pool.filter(|_| dop > 1 && deferred_batches.len() >= 2) {
-        p.install(|| {
-            deferred_batches.par_iter_mut().for_each(select_batch);
-        });
-    } else {
-        for batch in deferred_batches.iter_mut() {
-            select_batch(batch);
-        }
-    }
-
-    if let Some(p) = pool.filter(|_| dop > 1 && deferred_batches.len() >= 2 && scratches.len() >= 2)
+    if let Some(p) =
+        pool.filter(|_| dop > 1 && deferred.batches.len() >= 2 && scratches.len() >= 2)
     {
-        let workers = dop.min(deferred_batches.len()).min(scratches.len());
-        let batches_ref = deferred_batches.as_slice();
+        let workers = dop.min(deferred.batches.len()).min(scratches.len());
+        let batches_ref = deferred.batches.as_slice();
+        let slabs_ref = deferred.worker_slabs.as_slice();
+        let choices_ref = deferred.worker_choices.as_slice();
+        let resolved_ref = deferred.worker_resolved.as_slice();
+        let pools_ref = deferred.worker_pools.as_slice();
+        let probes_ref = deferred.probe_results.as_slice();
+        let chunk = (batches_ref.len() / (workers * 8)).clamp(1, 4);
         let next_batch = AtomicUsize::new(0);
         let (first_scratch, rest_scratches) =
             scratches[..workers].split_first_mut().expect("workers >= 2");
         let run_emit = |w_idx: usize, scratch: &mut WorkerScratch| {
             scratch.wave_dirty = true;
             loop {
-                let b_idx = next_batch.fetch_add(1, Ordering::Relaxed);
-                if b_idx >= batches_ref.len() {
+                let start = next_batch.fetch_add(chunk, Ordering::Relaxed);
+                if start >= batches_ref.len() {
                     break;
                 }
-                let batch = &batches_ref[b_idx];
-                let c_start = scratch.candidates.len();
-                emit_selected_choices(
-                    batch.parent_id,
-                    batch.parent_rank,
-                    batch.action_ord,
-                    &batch.resolved,
-                    &batch.selected_indices,
-                    &batch.slab,
-                    &batch.choices,
-                    &mut scratch.slab,
-                    &mut scratch.staged_choices,
-                    &mut scratch.candidates,
-                    &mut scratch.cand_shards,
-                    &mut scratch.cand_fast_meta,
-                    None,
-                    None,
-                    None,
-                    content,
-                );
-                let c_len = scratch.candidates.len() - c_start;
-                if write_commit_slices && c_len > 0 {
-                    commit_slices[batch.task_idx].store(
-                        pack_parent_slice(w_idx, c_start, c_len),
-                        Ordering::Relaxed,
+                let end = (start + chunk).min(batches_ref.len());
+                for b_idx in start..end {
+                    select_and_emit_batch(
+                        w_idx,
+                        &batches_ref[b_idx],
+                        scratch,
+                        slabs_ref,
+                        choices_ref,
+                        resolved_ref,
+                        pools_ref,
+                        probes_ref,
                     );
                 }
             }
@@ -5016,34 +5346,25 @@ fn resolve_deferred_choice_batches_on_pool(
     } else {
         let scratch = &mut scratches[0];
         scratch.wave_dirty = true;
-        for batch in deferred_batches.iter() {
-            let c_start = scratch.candidates.len();
-            emit_selected_choices(
-                batch.parent_id,
-                batch.parent_rank,
-                batch.action_ord,
-                &batch.resolved,
-                &batch.selected_indices,
-                &batch.slab,
-                &batch.choices,
-                &mut scratch.slab,
-                &mut scratch.staged_choices,
-                &mut scratch.candidates,
-                &mut scratch.cand_shards,
-                &mut scratch.cand_fast_meta,
-                None,
-                None,
-                None,
-                content,
+        let slabs_ref = deferred.worker_slabs.as_slice();
+        let choices_ref = deferred.worker_choices.as_slice();
+        let resolved_ref = deferred.worker_resolved.as_slice();
+        let pools_ref = deferred.worker_pools.as_slice();
+        let probes_ref = deferred.probe_results.as_slice();
+        for batch in deferred.batches.iter() {
+            select_and_emit_batch(
+                0,
+                batch,
+                scratch,
+                slabs_ref,
+                choices_ref,
+                resolved_ref,
+                pools_ref,
+                probes_ref,
             );
-            let c_len = scratch.candidates.len() - c_start;
-            if write_commit_slices && c_len > 0 {
-                commit_slices[batch.task_idx]
-                    .store(pack_parent_slice(0, c_start, c_len), Ordering::Relaxed);
-            }
         }
     }
-    deferred_batches.clear();
+    deferred.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5321,7 +5642,7 @@ fn expand_wave_tasks(
     parent_states: &mut Vec<BattleState>,
     enumerated_tasks: &mut Vec<Vec<ActionTask>>,
     flat_tasks: &mut Vec<(usize, ActionTask)>,
-    deferred_batches: &mut Vec<DeferredChoiceBatch>,
+    deferred_batches: &mut DeferredChoiceArena,
     probe_jobs: &mut Vec<ProbeJob>,
     parent_slices: &mut Vec<AtomicU64>,
 ) -> usize {
@@ -5438,6 +5759,8 @@ fn expand_wave_tasks(
             enumerated_tasks.push(Vec::new());
         }
 
+        #[cfg(feature = "phase-profile")]
+        let _t_ue = Instant::now();
         let (por_sum, trunc_sum) = pool.install(|| {
             parent_states[..batch_len]
                 .par_iter_mut()
@@ -5481,10 +5804,14 @@ fn expand_wave_tasks(
                 })
                 .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
         });
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_UNPACK_ENUM, _t_ue);
         scratches[0].wave_dirty = true;
         scratches[0].por_pruned += por_sum;
         scratches[0].branch_truncations += trunc_sum;
 
+        #[cfg(feature = "phase-profile")]
+        let _t_flat = Instant::now();
         flat_tasks.clear();
         for rel_p in 0..batch_len {
             let tasks_vec = &mut enumerated_tasks[rel_p];
@@ -5493,6 +5820,11 @@ fn expand_wave_tasks(
             }
         }
         let chunk_tasks = flat_tasks.len();
+        #[cfg(feature = "phase-profile")]
+        {
+            phase_prof::add_ns(&phase_prof::NS_FLATTEN, _t_flat);
+            phase_prof::TASKS.fetch_add(chunk_tasks as u64, Ordering::Relaxed);
+        }
         if chunk_tasks == 0 {
             continue;
         }
@@ -5504,6 +5836,8 @@ fn expand_wave_tasks(
             slot.store(0, Ordering::Relaxed);
         }
 
+        #[cfg(feature = "phase-profile")]
+        let _t_exec = Instant::now();
         if chunk_tasks == 1 || scratches.len() < 2 {
             let mut probe_access = ProbeCacheAccess::Shared(probe_cache);
             for (rel_t, &(rel_p, ref task)) in flat_tasks.iter().enumerate() {
@@ -5611,10 +5945,14 @@ fn expand_wave_tasks(
                 worker_fn(0, first_scratch);
             });
         }
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_EXEC, _t_exec);
         global_task_offset = new_total;
     }
 
     if global_task_offset > 0 {
+        #[cfg(feature = "phase-profile")]
+        let _t_def = Instant::now();
         resolve_deferred_choice_batches_on_pool(
             dop,
             Some(pool),
@@ -5631,6 +5969,8 @@ fn expand_wave_tasks(
             &parent_slices[..global_task_offset],
             true,
         );
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_DEFERRED, _t_def);
     }
     global_task_offset
 }
@@ -6602,6 +6942,8 @@ fn commit_wave_candidates(
     parent_slices: &[AtomicU64],
     sort_list: &mut Vec<(usize, usize, (u32, u32, u32))>,
 ) {
+    #[cfg(feature = "phase-profile")]
+    let _tt_before_commit = tt.branches_pruned;
     let mut total_cands = 0usize;
     for wo in scratches.iter() {
         debug_assert_eq!(wo.candidates.len(), wo.cand_shards.len());
@@ -6611,15 +6953,23 @@ fn commit_wave_candidates(
         *choice_replay_attempts += wo.choice_replay_attempts;
         *incumbent_pruned += wo.incumbent_pruned;
         tt.branches_pruned += wo.tt_probe_pruned;
+        #[cfg(feature = "phase-profile")]
+        phase_prof::TT_PROBE_PRUNED.fetch_add(wo.tt_probe_pruned, Ordering::Relaxed);
         *por_pruned += wo.por_pruned;
         *branch_truncations += wo.branch_truncations;
     }
+    #[cfg(feature = "phase-profile")]
+    let _tt_after_probe = tt.branches_pruned;
+    #[cfg(feature = "phase-profile")]
+    phase_prof::CANDS.fetch_add(total_cands as u64, Ordering::Relaxed);
     if let Some(buf) = defer_mid_turn.as_deref_mut() {
         buf.reserve(total_cands);
     } else {
         next_step_candidates.reserve(total_cands);
     }
 
+    #[cfg(feature = "phase-profile")]
+    let _t_commit_start = Instant::now();
     if let Some(pool) = active_pool.filter(|_| dop > 1 && total_cands >= 1024) {
         if parent_slices_valid {
             active_parent_slices.clear();
@@ -6664,6 +7014,10 @@ fn commit_wave_candidates(
                     tt_accepted_epoch[idx as usize] = epoch;
                 }
             }
+            #[cfg(feature = "phase-profile")]
+            phase_prof::add_ns(&phase_prof::NS_COMMIT_TT, _t_commit_start);
+            #[cfg(feature = "phase-profile")]
+            let _t_cnodes = Instant::now();
             #[cfg(debug_assertions)]
             let mut prev_sort_key: Option<(u32, u32, u32)> = None;
             for &(base_sort, w_idx_u16, start_u32, len_u32) in active_parent_slices.iter() {
@@ -6730,6 +7084,8 @@ fn commit_wave_candidates(
                     }
                 }
             }
+            #[cfg(feature = "phase-profile")]
+            phase_prof::add_ns(&phase_prof::NS_COMMIT_NODES, _t_cnodes);
         } else {
             tt_flat_refs.clear();
             tt_flat_refs.reserve(total_cands);
@@ -6863,6 +7219,8 @@ fn commit_wave_candidates(
                 }
             }
         }
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_COMMIT_NODES, _t_commit_start);
     } else {
         sort_list.clear();
         for (w_idx, wo) in scratches.iter().enumerate() {
@@ -6901,6 +7259,14 @@ fn commit_wave_candidates(
                 );
             }
         }
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_COMMIT_NODES, _t_commit_start);
+    }
+    #[cfg(feature = "phase-profile")]
+    {
+        let _ = _tt_before_commit;
+        phase_prof::TT_COMMIT_PRUNED
+            .fetch_add(tt.branches_pruned.saturating_sub(_tt_after_probe), Ordering::Relaxed);
     }
 }
 
@@ -7250,7 +7616,7 @@ fn expand_depth0_turn_setup(
     sensitivity: &CombatOrderSensitivity,
     options: &PassSearchOptions,
     scratches: &mut [WorkerScratch],
-    deferred_batches: &mut Vec<DeferredChoiceBatch>,
+    deferred_batches: &mut DeferredChoiceArena,
     probe_jobs: &mut Vec<ProbeJob>,
     rollout_workspaces: &mut [crate::rollout::RolloutWorkspace],
     rollout_results: &mut Vec<Option<RolloutResult>>,
@@ -7612,7 +7978,7 @@ fn flush_stand_pat_end_turn(
     options: &PassSearchOptions,
     scratches: &mut [WorkerScratch],
     parent_states: &mut [BattleState],
-    deferred_batches: &mut Vec<DeferredChoiceBatch>,
+    deferred_batches: &mut DeferredChoiceArena,
     probe_jobs: &mut Vec<ProbeJob>,
     stand_pat_seen: &mut hashbrown::HashSet<(StateHash, StandPatParentKey), ahash::RandomState>,
     choice_probe_cache: &mut ChoiceProbeCache,
@@ -8061,6 +8427,11 @@ fn run_turn_boundary_rollouts_and_promote(
     }
     let rollout_deadline = (profile.soft_time_budget_ms > 0)
         .then(|| started + Duration::from_millis(profile.soft_time_budget_ms));
+    #[cfg(feature = "phase-profile")]
+    {
+        phase_prof::ROLLOUT_BATCHES.fetch_add(1, Ordering::Relaxed);
+        phase_prof::ROLLOUT_CANDS.fetch_add(shortlist_buf.len() as u64, Ordering::Relaxed);
+    }
     evaluate_turn_boundary_rollouts_into(
         turn_staging_arena,
         arena,
@@ -8557,6 +8928,10 @@ fn run_beam_pass_with_resources_inner(
         || !root_baseline.active_relic_targets.is_empty();
     let has_relic_targets = !root_baseline.active_relic_targets.is_empty();
 
+    #[cfg(feature = "phase-profile")]
+    let _t_reset = Instant::now();
+    #[cfg(feature = "phase-profile")]
+    phase_prof::PASSES.fetch_add(1, Ordering::Relaxed);
     resources.reset_for_pass();
     let PassResources {
         scratches,
@@ -8627,6 +9002,8 @@ fn run_beam_pass_with_resources_inner(
         &mut current_turn_frontier,
         &mut terminal_tracker,
     )?;
+    #[cfg(feature = "phase-profile")]
+    phase_prof::add_ns(&phase_prof::NS_RESET_INIT, _t_reset);
 
     let mut expanded_nodes = 0usize;
     let mut transition_count = 0u64;
@@ -8903,6 +9280,11 @@ fn run_beam_pass_with_resources_inner(
             }
 
             let parent_slice = &active_frontier[..wave_count];
+            #[cfg(feature = "phase-profile")]
+            {
+                phase_prof::WAVES.fetch_add(1, Ordering::Relaxed);
+                phase_prof::PARENTS.fetch_add(wave_count as u64, Ordering::Relaxed);
+            }
             expanded_nodes += wave_count;
             expanded_this_turn += wave_count;
 
@@ -9002,6 +9384,12 @@ fn run_beam_pass_with_resources_inner(
                     frontier_in_worker_slabs = false;
                 }
             } else {
+                #[cfg(feature = "phase-profile")]
+                {
+                    phase_prof::ACCEPTED_MID.fetch_add(accepted_mid_turn.len() as u64, Ordering::Relaxed);
+                }
+                #[cfg(feature = "phase-profile")]
+                let _t_mprn = Instant::now();
                 let effective_mid_turn_width = if turn_layer <= 2
                     && keep_early_beam_width(best_victory.as_ref(), &root_baseline)
                 {
@@ -9031,6 +9419,10 @@ fn run_beam_pass_with_resources_inner(
                     surviving_ords,
                     prune_scratch,
                 );
+                #[cfg(feature = "phase-profile")]
+                phase_prof::add_ns(&phase_prof::NS_MID_PRUNE, _t_mprn);
+                #[cfg(feature = "phase-profile")]
+                let _t_mcmt = Instant::now();
                 if surviving_ords.len() < accepted_mid_turn.len()
                     || accepted_mid_turn.len() > effective_mid_turn_width
                 {
@@ -9087,6 +9479,8 @@ fn run_beam_pass_with_resources_inner(
                     s.slab.clear();
                 }
                 frontier_in_worker_slabs = true;
+                #[cfg(feature = "phase-profile")]
+                phase_prof::add_ns(&phase_prof::NS_MID_COMMIT, _t_mcmt);
             }
 
             if let Some(cb) = progress_cb {
@@ -9127,6 +9521,8 @@ fn run_beam_pass_with_resources_inner(
             && ((next_turn_candidates.len() < effective_turn_boundary_width && !is_time_expired)
                 || emergency_turn0_stand_pat);
         if need_stand_pat {
+            #[cfg(feature = "phase-profile")]
+            let _t_sp = Instant::now();
             let stand_pat_limit = if is_time_expired { 4 } else { 16 };
             flush_stand_pat_end_turn(
                 &active_frontier,
@@ -9182,6 +9578,8 @@ fn run_beam_pass_with_resources_inner(
                 &mut hp_target_reached,
                 &mut termination,
             )?;
+            #[cfg(feature = "phase-profile")]
+            phase_prof::add_ns(&phase_prof::NS_STAND_PAT, _t_sp);
             if hp_target_reached {
                 any_stop_target_reached = true;
             }
@@ -9268,6 +9666,8 @@ fn run_beam_pass_with_resources_inner(
             beam_width
         };
 
+        #[cfg(feature = "phase-profile")]
+        let _t_ro = Instant::now();
         let ran_rollout = run_turn_boundary_rollouts_and_promote(
             started,
             effective_turn_boundary_width,
@@ -9299,6 +9699,8 @@ fn run_beam_pass_with_resources_inner(
             &mut completed,
             &mut terminal_tracker,
         );
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_ROLLOUT, _t_ro);
 
         if hp_target_reached {
             any_stop_target_reached = true;
@@ -9309,6 +9711,8 @@ fn run_beam_pass_with_resources_inner(
             break;
         }
 
+        #[cfg(feature = "phase-profile")]
+        let _t_tprn = Instant::now();
         effective_turn_boundary_width = if turn_layer <= 2
             && keep_early_beam_width(best_victory.as_ref(), &root_baseline)
         {
@@ -9426,6 +9830,8 @@ fn run_beam_pass_with_resources_inner(
         }
         tt.reset_generation();
         stand_pat_seen.clear();
+        #[cfg(feature = "phase-profile")]
+        phase_prof::add_ns(&phase_prof::NS_TURN_PRUNE, _t_tprn);
     }
 
     let was_losslessly_exhausted = !any_lossy_truncation
@@ -12659,6 +13065,8 @@ impl CombatSearchCoordinator {
         cancel: &AtomicBool,
         progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
     ) -> Result<InCombatSolveResponse, KernelError> {
+        #[cfg(feature = "phase-profile")]
+        phase_prof::reset();
         let compacted_opt = prepare_compacted_root(root, content);
         let root = compacted_opt.as_ref().unwrap_or(root);
         let started = Instant::now();
@@ -12849,6 +13257,17 @@ impl CombatSearchCoordinator {
             ));
         }
 
+        #[cfg(feature = "phase-profile")]
+        phase_prof::dump(
+            &root.static_ctx.encounter_id,
+            started.elapsed().as_secs_f64() * 1000.0,
+            total_expanded,
+            total_transitions,
+            total_tt_pruned,
+            total_por_pruned,
+            total_incumbent_pruned
+                + incumbent_table.branches_pruned.load(Ordering::Relaxed) as u64,
+        );
         Ok(build_solve_response(
             selected,
             cert,

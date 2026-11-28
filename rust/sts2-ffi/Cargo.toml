@@ -7,6 +7,9 @@ edition.workspace = true
 name = "sts2_combat_rs"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+phase-profile = ["sts2-search/phase-profile"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

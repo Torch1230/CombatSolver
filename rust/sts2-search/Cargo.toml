@@ -3,6 +3,9 @@ name = "sts2-search"
 version.workspace = true
 edition.workspace = true
 
+[features]
+phase-profile = []
+
 [dependencies]
 ahash.workspace = true
 bumpalo.workspace = true
