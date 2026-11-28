@@ -61,6 +61,19 @@ internal sealed class SolverDisplayNames
         _positioned = positioned;
     }
 
+    internal static SolverDisplayNames CreateEmpty()
+        => new(
+            new Dictionary<(string Id, int Upgrade), string>(),
+            [],
+            new DingyDaggerDisplayNames("DINGY_DAGGER", "DINGY_DAGGER+", "DINGY_DAGGER++"),
+            [],
+            [],
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [],
+            [],
+            positioned: false,
+            english: true);
+
     /// <summary>
     /// Incrementally warms canonical monster and card display names on idle main-thread frames
     /// (e.g. main menu / map) so the first combat never stalls formatting all ~600 cards at once.

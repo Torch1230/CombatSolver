@@ -765,7 +765,7 @@ internal static class HotPlanMaterializer
         }
     }
 
-    private static List<PlanCardChoice> MaterializeChoicesForAction(
+    internal static List<PlanCardChoice> MaterializeChoicesForAction(
         in CombatHotState stateBefore,
         HotColdSidecar? coldBefore,
         HotRules rules,

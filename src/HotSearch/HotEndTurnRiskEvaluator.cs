@@ -104,6 +104,7 @@ internal static class HotEndTurnRiskEvaluator
         int promptIdx = 0;
         int cardInPromptIdx = 0;
         int activeGroupSeq = 0;
+        ChoiceGroupSnapshot? activeGroupSnapshot = null;
 
         for (int guard = 0; guard <= HotLimits.MaxChoicesPerAction; guard++)
         {
@@ -131,6 +132,7 @@ internal static class HotEndTurnRiskEvaluator
                     promptIdx++;
                     cardInPromptIdx = 0;
                     activeGroupSeq = 0;
+                    activeGroupSnapshot = null;
                     usedInPrompt.Clear();
                 }
 
@@ -160,6 +162,7 @@ internal static class HotEndTurnRiskEvaluator
                 promptIdx++;
                 cardInPromptIdx = 0;
                 activeGroupSeq = 0;
+                activeGroupSnapshot = null;
                 usedInPrompt.Clear();
             }
 
@@ -175,6 +178,7 @@ internal static class HotEndTurnRiskEvaluator
                     promptIdx++;
                     cardInPromptIdx = 0;
                     activeGroupSeq = 0;
+                    activeGroupSnapshot = null;
                     usedInPrompt.Clear();
                     continue;
                 }
@@ -194,6 +198,7 @@ internal static class HotEndTurnRiskEvaluator
                 promptIdx++;
                 cardInPromptIdx = 0;
                 activeGroupSeq = 0;
+                activeGroupSnapshot = null;
                 usedInPrompt.Clear();
                 continue;
             }
@@ -215,6 +220,17 @@ internal static class HotEndTurnRiskEvaluator
             }
             else
             {
+                if (activeGroupSnapshot == null || activeGroupSnapshot.GroupSeq != currentGroupSeq)
+                {
+                    activeGroupSnapshot = CaptureGroupSnapshot(
+                        in probeState,
+                        probeCold,
+                        rules,
+                        probeScratch,
+                        pendingKind,
+                        currentGroupSeq);
+                }
+
                 if (!TryResolveChoiceToken(
                         in probeState,
                         probeCold,
@@ -223,6 +239,7 @@ internal static class HotEndTurnRiskEvaluator
                         pendingKind,
                         token,
                         usedInPrompt,
+                        activeGroupSnapshot,
                         out matched))
                 {
                     throw new InvalidOperationException(
@@ -402,13 +419,29 @@ internal static class HotEndTurnRiskEvaluator
         return sb.ToString();
     }
 
+    private readonly record struct InitialPileEntry(
+        ushort CardUid,
+        ushort CardDefId,
+        string CardId,
+        byte UpgradeLevel,
+        string StateKey,
+        bool IsInitialCandidate);
+
+    private sealed class ChoiceGroupSnapshot
+    {
+        public required int GroupSeq { get; init; }
+        public required HotChoiceKind Kind { get; init; }
+        public required HotPileKind Pile { get; init; }
+        public required InitialPileEntry[] Entries { get; init; }
+    }
+
     private readonly record struct MatchedCandidate(
         ushort CardUid,
         ushort CardDefId,
         int SourceOccurrence,
         int OptionOccurrence,
         string StateKey,
-        bool AlreadySelected);
+        bool IsAvailableNow);
 
     internal static bool TryResolveChoiceToken(
         in CombatHotState s,
@@ -419,7 +452,7 @@ internal static class HotEndTurnRiskEvaluator
         out HotChoiceSelection selection)
     {
         HotExecScratch emptyScratch = new();
-        return TryResolveChoiceToken(in s, cold, rules, emptyScratch, kind, token, null, out selection);
+        return TryResolveChoiceToken(in s, cold, rules, emptyScratch, kind, token, null, null, out selection);
     }
 
     internal static bool TryResolveChoiceToken(
@@ -431,16 +464,28 @@ internal static class HotEndTurnRiskEvaluator
         PlanCardToken token,
         IReadOnlySet<ushort>? alreadySelectedUids,
         out HotChoiceSelection selection)
+        => TryResolveChoiceToken(in s, cold, rules, scratch, kind, token, alreadySelectedUids, null, out selection);
+
+    private static bool TryResolveChoiceToken(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch,
+        HotChoiceKind kind,
+        PlanCardToken token,
+        IReadOnlySet<ushort>? alreadySelectedUids,
+        ChoiceGroupSnapshot? groupSnapshot,
+        out HotChoiceSelection selection)
     {
-        HotPileKind? maybePile = kind switch
+        if (MapChoicePile(kind) is not { } pile)
         {
-            HotChoiceKind.HandCard => HotPileKind.Hand,
-            HotChoiceKind.DrawPile => HotPileKind.Draw,
-            HotChoiceKind.DiscardPile => HotPileKind.Discard,
-            HotChoiceKind.ExhaustPile => HotPileKind.Exhaust,
-            _ => null,
-        };
-        if (maybePile is not { } pile)
+            selection = default;
+            return false;
+        }
+
+        ChoiceGroupSnapshot? snapshot = groupSnapshot
+            ?? CaptureGroupSnapshot(in s, cold, rules, scratch, kind, scratch.PendingChoiceGroupSeq);
+        if (snapshot == null || snapshot.Kind != kind || snapshot.Pile != pile)
         {
             selection = default;
             return false;
@@ -457,44 +502,41 @@ internal static class HotEndTurnRiskEvaluator
             ? rules.Cards[sourceDefId].CardId
             : HotCustomCardId.None;
 
-        int start = HotPiles.ZoneStart(in s, pile);
-        int count = HotPiles.ZoneCount(in s, pile);
-        if (filterSource == HotCustomCardId.KiChant && pile == HotPileKind.Draw)
-        {
-            int topLimit = scratch.PendingChoiceMax > 0 ? scratch.PendingChoiceMax : 3;
-            if (count > topLimit)
-                count = topLimit;
-        }
-
         var matches = new List<MatchedCandidate>(4);
         int sourceOcc = 0;
         int optionOcc = 0;
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < snapshot.Entries.Length; i++)
         {
-            ref readonly HotCard card = ref s.Cards[start + i];
-            HotCardDef def = rules.Cards[card.CardDefId];
-            if (!string.Equals(def.Entry, token.CardId, StringComparison.Ordinal)
-                || card.UpgradeLevel != token.UpgradeLevel)
+            InitialPileEntry entry = snapshot.Entries[i];
+            if (!string.Equals(entry.CardId, token.CardId, StringComparison.Ordinal)
+                || entry.UpgradeLevel != token.UpgradeLevel)
             {
                 continue;
             }
 
-            bool isPromptCandidate = (allowedUids.IsEmpty || ContainsUid(allowedUids, card.CardUid))
-                && (excludedUids.IsEmpty || !ContainsUid(excludedUids, card.CardUid))
-                && HotCombatEngine.MatchesChoiceFilter(in s, in card, rules, filterSource);
-
-            if (isPromptCandidate)
+            if (entry.IsInitialCandidate)
             {
-                bool alreadySelected = alreadySelectedUids != null && alreadySelectedUids.Contains(card.CardUid);
-                string key = HotContinuationStamp.FormatChoiceCardKey(in card, cold, rules);
+                bool alreadySelected = alreadySelectedUids != null && alreadySelectedUids.Contains(entry.CardUid);
+                bool availableNow = !alreadySelected
+                    && IsCardCurrentlyEligible(
+                        in s,
+                        rules,
+                        scratch,
+                        pile,
+                        entry.CardUid,
+                        entry.CardId,
+                        entry.UpgradeLevel,
+                        allowedUids,
+                        excludedUids,
+                        filterSource);
                 matches.Add(new MatchedCandidate(
-                    card.CardUid,
-                    card.CardDefId,
+                    entry.CardUid,
+                    entry.CardDefId,
                     sourceOcc,
                     optionOcc,
-                    key,
-                    alreadySelected));
+                    entry.StateKey,
+                    availableNow));
                 optionOcc++;
             }
 
@@ -521,7 +563,9 @@ internal static class HotEndTurnRiskEvaluator
         {
             MatchedCandidate sole = matches[0];
             int soleOccurrence = Math.Max(0, token.OptionOccurrence);
-            if (soleOccurrence == 0 && !sole.AlreadySelected)
+            if (soleOccurrence == 0
+                && (token.SourceOccurrence < 0 || token.SourceOccurrence == sole.SourceOccurrence)
+                && sole.IsAvailableNow)
             {
                 selection = new HotChoiceSelection(kind, sole.CardUid, sole.CardDefId);
                 return true;
@@ -562,7 +606,7 @@ internal static class HotEndTurnRiskEvaluator
         if (rawOccurrence < matches.Count)
         {
             MatchedCandidate rawCand = matches[rawOccurrence];
-            if (!rawCand.AlreadySelected
+            if (rawCand.IsAvailableNow
                 && string.Equals(rawCand.StateKey, token.StateKey, StringComparison.Ordinal))
             {
                 selection = new HotChoiceSelection(kind, rawCand.CardUid, rawCand.CardDefId);
@@ -575,7 +619,7 @@ internal static class HotEndTurnRiskEvaluator
             if (m == rawOccurrence)
                 continue;
             MatchedCandidate cand = matches[m];
-            if (!cand.AlreadySelected
+            if (cand.IsAvailableNow
                 && string.Equals(cand.StateKey, token.StateKey, StringComparison.Ordinal))
             {
                 selection = new HotChoiceSelection(kind, cand.CardUid, cand.CardDefId);
@@ -585,6 +629,118 @@ internal static class HotEndTurnRiskEvaluator
 
         selection = default;
         return false;
+    }
+
+    private static HotPileKind? MapChoicePile(HotChoiceKind kind)
+        => kind switch
+        {
+            HotChoiceKind.HandCard => HotPileKind.Hand,
+            HotChoiceKind.DrawPile => HotPileKind.Draw,
+            HotChoiceKind.DiscardPile => HotPileKind.Discard,
+            HotChoiceKind.ExhaustPile => HotPileKind.Exhaust,
+            _ => null,
+        };
+
+    private static ChoiceGroupSnapshot? CaptureGroupSnapshot(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch,
+        HotChoiceKind kind,
+        int groupSeq)
+    {
+        if (MapChoicePile(kind) is not { } pile)
+            return null;
+
+        ReadOnlySpan<ushort> allowedUids = scratch.NeedsChoice
+            ? HotCombatEngine.GetPendingFilteredChoiceUids()
+            : ReadOnlySpan<ushort>.Empty;
+        ReadOnlySpan<ushort> excludedUids = scratch.NeedsChoice
+            ? HotCombatEngine.GetPendingExcludedChoiceUids()
+            : ReadOnlySpan<ushort>.Empty;
+        ushort sourceDefId = scratch.PendingChoiceSourceCardDefId;
+        HotCustomCardId filterSource = sourceDefId > 0 && sourceDefId < rules.Cards.Length
+            ? rules.Cards[sourceDefId].CardId
+            : HotCustomCardId.None;
+
+        int start = HotPiles.ZoneStart(in s, pile);
+        int count = HotPiles.ZoneCount(in s, pile);
+        if (filterSource == HotCustomCardId.KiChant && pile == HotPileKind.Draw)
+        {
+            int topLimit = scratch.PendingChoiceMax > 0 ? scratch.PendingChoiceMax : 3;
+            if (count > topLimit)
+                count = topLimit;
+        }
+
+        var entries = new InitialPileEntry[count];
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly HotCard card = ref s.Cards[start + i];
+            string entryId = card.CardDefId < rules.Cards.Length
+                ? rules.Cards[card.CardDefId].Entry
+                : string.Empty;
+            bool isPromptCandidate = (allowedUids.IsEmpty || ContainsUid(allowedUids, card.CardUid))
+                && (excludedUids.IsEmpty || !ContainsUid(excludedUids, card.CardUid))
+                && HotCombatEngine.MatchesChoiceFilter(in s, in card, rules, filterSource);
+            string key = isPromptCandidate
+                ? HotContinuationStamp.FormatChoiceCardKey(in card, cold, rules)
+                : string.Empty;
+            entries[i] = new InitialPileEntry(
+                card.CardUid,
+                card.CardDefId,
+                entryId,
+                card.UpgradeLevel,
+                key,
+                isPromptCandidate);
+        }
+
+        return new ChoiceGroupSnapshot
+        {
+            GroupSeq = groupSeq,
+            Kind = kind,
+            Pile = pile,
+            Entries = entries,
+        };
+    }
+
+    private static bool IsCardCurrentlyEligible(
+        in CombatHotState s,
+        HotRules rules,
+        HotExecScratch scratch,
+        HotPileKind pile,
+        ushort cardUid,
+        string expectedCardId,
+        byte expectedUpgradeLevel,
+        ReadOnlySpan<ushort> allowedUids,
+        ReadOnlySpan<ushort> excludedUids,
+        HotCustomCardId filterSource)
+    {
+        int start = HotPiles.ZoneStart(in s, pile);
+        int count = HotPiles.ZoneCount(in s, pile);
+        if (filterSource == HotCustomCardId.KiChant && pile == HotPileKind.Draw)
+        {
+            int topLimit = scratch.PendingChoiceMax > 0 ? scratch.PendingChoiceMax : 3;
+            if (count > topLimit)
+                count = topLimit;
+        }
+
+        int liveIdx = HotCombatEngine.FindCardIndexByUid(in s, pile, cardUid);
+        if (liveIdx < start || liveIdx >= start + count)
+            return false;
+
+        ref readonly HotCard liveCard = ref s.Cards[liveIdx];
+        string liveCardId = liveCard.CardDefId < rules.Cards.Length
+            ? rules.Cards[liveCard.CardDefId].Entry
+            : string.Empty;
+        if (!string.Equals(liveCardId, expectedCardId, StringComparison.Ordinal)
+            || liveCard.UpgradeLevel != expectedUpgradeLevel)
+        {
+            return false;
+        }
+
+        return (allowedUids.IsEmpty || ContainsUid(allowedUids, cardUid))
+            && (excludedUids.IsEmpty || !ContainsUid(excludedUids, cardUid))
+            && HotCombatEngine.MatchesChoiceFilter(in s, in liveCard, rules, filterSource);
     }
 
     private static bool TryMatchConsistentOccurrence(
@@ -605,7 +761,7 @@ internal static class HotEndTurnRiskEvaluator
         int optIdx = -1;
         for (int i = 0; i < matches.Count; i++)
         {
-            if (matches[i].AlreadySelected)
+            if (!matches[i].IsAvailableNow)
                 continue;
             if (hasSrc && matches[i].SourceOccurrence == sourceOccurrence)
                 srcIdx = i;

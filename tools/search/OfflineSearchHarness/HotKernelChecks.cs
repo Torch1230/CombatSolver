@@ -545,6 +545,209 @@ internal static class HotKernelChecks
         }
         Check(badSecondThrew,
             "Mismatched SourceId empty selection on the second Purity choice group must throw InvalidOperationException.");
+
+        // 7. Production HotPlanMaterializer round-trips across multi-group & single-group identical/distinct Strike copies.
+        SolverDisplayNames emptyNames = SolverDisplayNames.CreateEmpty();
+        VerifyProductionMaterializedEndTurnPlan(
+            in replayPurityState,
+            cold,
+            rules,
+            emptyNames,
+            [
+                new HotChoiceSelection(HotChoiceKind.HandCard, 41, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 42, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 43, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 44, 2),
+            ],
+            [41, 42, 43, 44],
+            "Replayable Purity + 4 distinct Strikes");
+
+        CombatHotState replayIdenticalState = replayPurityState;
+        replayIdenticalState.Cards[1].BaseReplayCount = 0;
+        replayIdenticalState.Cards[2].BaseReplayCount = 0;
+        replayIdenticalState.Cards[3].BaseReplayCount = 0;
+        replayIdenticalState.Cards[4].BaseReplayCount = 0;
+        VerifyProductionMaterializedEndTurnPlan(
+            in replayIdenticalState,
+            cold,
+            rules,
+            emptyNames,
+            [
+                new HotChoiceSelection(HotChoiceKind.HandCard, 41, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 42, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 43, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 44, 2),
+            ],
+            [41, 42, 43, 44],
+            "Replayable Purity + 4 identical Strikes");
+
+        CombatHotState singleDistinctState = root;
+        singleDistinctState.HandCount = 4;
+        singleDistinctState.Cards[3] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 43,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 3,
+        };
+        VerifyProductionMaterializedEndTurnPlan(
+            in singleDistinctState,
+            cold,
+            rules,
+            emptyNames,
+            [
+                new HotChoiceSelection(HotChoiceKind.HandCard, 41, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 42, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 43, 2),
+            ],
+            [41, 42, 43],
+            "Single Purity + 3 distinct Strikes");
+
+        CombatHotState singleIdenticalState = singleDistinctState;
+        singleIdenticalState.Cards[1].BaseReplayCount = 0;
+        singleIdenticalState.Cards[2].BaseReplayCount = 0;
+        singleIdenticalState.Cards[3].BaseReplayCount = 0;
+        VerifyProductionMaterializedEndTurnPlan(
+            in singleIdenticalState,
+            cold,
+            rules,
+            emptyNames,
+            [
+                new HotChoiceSelection(HotChoiceKind.HandCard, 41, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 42, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 43, 2),
+            ],
+            [41, 42, 43],
+            "Single Purity + 3 identical Strikes");
+
+        // 8. Same-group duplicate UID pick and contradictory second occurrence must throw.
+        string threeSharedKey = HotContinuationStamp.FormatChoiceCardKey(in singleIdenticalState.Cards[1], cold, rules);
+        CombatHotState dupPickState = singleIdenticalState;
+        HotColdSidecar? dupPickCold = cold;
+        bool dupPickThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref dupPickState,
+                ref dupPickCold,
+                rules,
+                [
+                    new PlanCardChoice(
+                        PlanChoiceEffect.Exhaust,
+                        PileType.Hand,
+                        [
+                            new PlanCardToken("STRIKE_SILENT", 0, threeSharedKey, 0, 0, "Strike"),
+                            new PlanCardToken("STRIKE_SILENT", 0, threeSharedKey, 0, 0, "Strike"),
+                        ],
+                        SourceId: "PURITY",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            dupPickThrew = true;
+        }
+        Check(dupPickThrew,
+            "Duplicate same-UID occurrence pair within a MultiPick group must throw InvalidOperationException.");
+
+        CombatHotState contradictoryPickState = singleIdenticalState;
+        HotColdSidecar? contradictoryPickCold = cold;
+        bool contradictoryPickThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref contradictoryPickState,
+                ref contradictoryPickCold,
+                rules,
+                [
+                    new PlanCardChoice(
+                        PlanChoiceEffect.Exhaust,
+                        PileType.Hand,
+                        [
+                            new PlanCardToken("STRIKE_SILENT", 0, threeSharedKey, 0, 0, "Strike"),
+                            new PlanCardToken("STRIKE_SILENT", 0, threeSharedKey, 0, 1, "Strike"),
+                        ],
+                        SourceId: "PURITY",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            contradictoryPickThrew = true;
+        }
+        Check(contradictoryPickThrew,
+            "Contradictory (0,1) second occurrence within a MultiPick group must throw InvalidOperationException.");
+    }
+
+    private static void VerifyProductionMaterializedEndTurnPlan(
+        in CombatHotState initialState,
+        HotColdSidecar? cold,
+        HotRules rules,
+        SolverDisplayNames emptyNames,
+        HotChoiceSelection[] rawSelections,
+        ushort[] expectedExhaustedUids,
+        string caseLabel)
+    {
+        CombatHotState kernelState = initialState;
+        HotColdSidecar? kernelCold = cold;
+        HotExecScratch kernelScratch = new();
+        int hpLostBefore = kernelState.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost];
+        try
+        {
+            HotStepResult kernelRes = HotCombatEngine.StepEndTurnBeforePlayerStart(
+                ref kernelState,
+                ref kernelCold,
+                rules,
+                kernelScratch,
+                rawSelections);
+            Check(kernelRes.Executed && !kernelRes.NeedsChoice,
+                $"{caseLabel}: expected direct kernel execution without remaining choices.");
+        }
+        finally
+        {
+            HotCombatEngine.ClearPendingChoiceUidFilters();
+        }
+
+        int kernelHpLost = Math.Max(0, kernelState.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost] - hpLostBefore);
+        int kernelHpAfter = kernelState.Player.CurrentHp;
+        Check(kernelState.ExhaustCount == expectedExhaustedUids.Length,
+            $"{caseLabel}: expected kernel ExhaustCount={expectedExhaustedUids.Length}, got {kernelState.ExhaustCount}.");
+        for (int i = 0; i < expectedExhaustedUids.Length; i++)
+        {
+            ushort uid = expectedExhaustedUids[i];
+            Check(HotCombatEngine.FindCardIndexByUid(in kernelState, HotPileKind.Exhaust, uid) >= 0,
+                $"{caseLabel}: kernel did not exhaust UID {uid}.");
+        }
+
+        List<PlanCardChoice> materializedPlan = HotPlanMaterializer.MaterializeChoicesForAction(
+            in initialState,
+            cold,
+            rules,
+            emptyNames,
+            HotAction.EndTurn(),
+            rawSelections,
+            timingOverride: null);
+        HotCombatEngine.ClearPendingChoiceUidFilters();
+
+        CombatHotState evalState = initialState;
+        HotColdSidecar? evalCold = cold;
+        LiveEndTurnRiskProjection proj = HotEndTurnRiskEvaluator.EvaluateHotState(
+            ref evalState,
+            ref evalCold,
+            rules,
+            materializedPlan);
+
+        Check(proj.HpLost == kernelHpLost && proj.HpAfter == kernelHpAfter && !proj.PlayerDead,
+            $"{caseLabel}: risk projection {proj} differed from kernel HpLost={kernelHpLost}, HpAfter={kernelHpAfter}.");
+        Check(evalState.ExhaustCount == expectedExhaustedUids.Length,
+            $"{caseLabel}: expected risk ExhaustCount={expectedExhaustedUids.Length}, got {evalState.ExhaustCount}.");
+        for (int i = 0; i < expectedExhaustedUids.Length; i++)
+        {
+            ushort uid = expectedExhaustedUids[i];
+            Check(HotCombatEngine.FindCardIndexByUid(in evalState, HotPileKind.Exhaust, uid) >= 0,
+                $"{caseLabel}: HotEndTurnRiskEvaluator did not exhaust UID {uid}.");
+        }
     }
 
     private static HotRules BuildStateKeyFallbackTestRules()
