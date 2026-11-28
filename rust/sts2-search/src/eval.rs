@@ -2316,6 +2316,7 @@ pub struct RootEvalBaseline {
     pub paid_entropic_brew_slot_mask: u16,
     pub has_any_heal_or_unknown_generation: bool,
     pub active_relic_targets: Vec<RelicCounterTarget>,
+    pub has_meat_on_the_bone_target: bool,
     pub ignore_long_term_rewards: bool,
     pub effective_growth_budgets: GrowthCounters,
     pub growth_opportunity_targets: GrowthOpportunityTargets,
@@ -2379,6 +2380,7 @@ impl Default for RootEvalBaseline {
             paid_entropic_brew_slot_mask: 0,
             has_any_heal_or_unknown_generation: false,
             active_relic_targets: Vec::new(),
+            has_meat_on_the_bone_target: false,
             ignore_long_term_rewards: false,
             effective_growth_budgets: GrowthCounters::default(),
             growth_opportunity_targets: GrowthOpportunityTargets::default(),
@@ -2711,6 +2713,9 @@ impl RootEvalBaseline {
             policy.relic_strategy_enabled,
             &policy.relic_counter_rules,
         );
+        let has_meat_on_the_bone_target = active_relic_targets
+            .iter()
+            .any(|t| t.id == RelicCounterId::MeatOnTheBone);
         let growth_opportunity_targets = GrowthOpportunityTargets::capture(state, content);
         let effective_has_growth_targets =
             !policy.ignore_long_term_rewards && growth_opportunity_targets.has_targets;
@@ -2813,6 +2818,7 @@ impl RootEvalBaseline {
             paid_entropic_brew_slot_mask,
             has_any_heal_or_unknown_generation,
             active_relic_targets,
+            has_meat_on_the_bone_target,
             ignore_long_term_rewards: policy.ignore_long_term_rewards,
             effective_growth_budgets,
             growth_opportunity_targets,

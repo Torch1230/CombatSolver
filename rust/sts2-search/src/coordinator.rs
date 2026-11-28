@@ -39,9 +39,10 @@ use crate::portfolio::{
     SolverSearchProfile,
 };
 use crate::pruning::{
-    compute_effective_net_hp_loss_centi, compute_tactical_signature, BeamRetentionPolicy,
-    ClosureCertificate, ExtendedPruneEntry, FrozenIncumbentBound, PrimaryIncumbentBucket,
-    PrimaryIncumbentTable, PrimarySearchIncumbent, PruneKey, PruneScratch, PruneSource,
+    compute_effective_net_hp_loss_centi, compute_potion_bucket, compute_tactical_signature,
+    BeamRetentionPolicy, ClosureCertificate, ExtendedPruneEntry, FrozenIncumbentBound,
+    PrimaryIncumbentBucket, PrimaryIncumbentTable, PrimarySearchIncumbent, PruneKey, PruneScratch,
+    PruneSource,
 };
 use crate::rollout::{
     encode_choice_probe_rank_score, evaluate_choice_probe_in_place,
@@ -101,6 +102,7 @@ mod phase_prof {
     pub static NS_TURN_PRUNE: AtomicU64 = AtomicU64::new(0);
 
     pub fn reset() {
+        crate::pruning::prune_prof::reset();
         for a in [
             &PASSES, &WAVES, &PARENTS, &TASKS, &CANDS, &ACCEPTED_MID, &TT_PROBE_PRUNED,
             &TT_COMMIT_PRUNED, &DEFERRED_BATCHES, &DEFERRED_PROBE_JOBS, &ROLLOUT_BATCHES,
@@ -154,6 +156,7 @@ mod phase_prof {
             ms(&NS_ROLLOUT),
             ms(&NS_TURN_PRUNE),
         );
+        eprintln!("[PRUNE] enc={} {}", enc, crate::pruning::prune_prof::summary_string());
     }
 }
 
@@ -640,13 +643,41 @@ fn unpack_parent_slice(raw: u64) -> (usize, usize, usize) {
     (w_idx, start, len)
 }
 
+#[inline(always)]
+fn pack_potion_buckets(
+    potion_count: u8,
+    explicit_potion_count: u8,
+    optional_paid_potion_count: u8,
+    forced_used_mask: u64,
+    root: &RootEvalBaseline,
+) -> u8 {
+    let b0 = compute_potion_bucket(
+        potion_count,
+        explicit_potion_count,
+        optional_paid_potion_count,
+        forced_used_mask,
+        root,
+        false,
+    ) as u8;
+    let b1 = compute_potion_bucket(
+        potion_count,
+        explicit_potion_count,
+        optional_paid_potion_count,
+        forced_used_mask,
+        root,
+        true,
+    ) as u8;
+    b0 | (b1 << 2)
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct WorkerCandFastMeta {
     flags: u8, // bit 0 = is_terminal, bit 1 = turn_completed
     potion_count: u8,
     explicit_potion_count: u8,
-    _pad: [u8; 5],
+    buckets: u8, // bits 0..2 = normal potion bucket, bits 2..4 = explicit-split potion bucket
+    _pad: [u8; 4],
     beam_score: f64,
 }
 
@@ -655,7 +686,8 @@ const _: () = assert!(std::mem::size_of::<WorkerCandFastMeta>() == 16);
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct AcceptedMidTurn {
-    w_idx: u16,
+    w_idx: u8,
+    buckets: u8,
     potion_count: u8,
     explicit_potion_count: u8,
     c_idx: u32,
@@ -909,22 +941,114 @@ impl PruneSource for WorkerCandidateSource<'_> {
         )
     }
 
-    #[inline]
-    fn build_extended_prune_entry(
+    #[inline(always)]
+    fn potion_bucket(
         &self,
         id: NodeId,
-        k: &PruneKey,
+        _root: &RootEvalBaseline,
+        force_explicit_nonzero_bucket: bool,
+    ) -> usize {
+        let acc = &self.accepted[id.0 as usize];
+        let b = ((acc.buckets >> if force_explicit_nonzero_bucket { 2 } else { 0 }) & 3) as usize;
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            b,
+            compute_potion_bucket(
+                self.potion_count(id),
+                self.explicit_potion_count(id),
+                self.optional_paid_potion_count(id),
+                self.forced_used_mask(id),
+                _root,
+                force_explicit_nonzero_bucket,
+            )
+        );
+        b
+    }
+
+    #[inline]
+    fn build_full_prune_entry(
+        &self,
+        id: NodeId,
         root: &RootEvalBaseline,
-        _use_rollout_scores: bool,
-    ) -> ExtendedPruneEntry {
+        use_rollout_scores: bool,
+    ) -> (ExtendedPruneEntry, StateHash) {
         let acc = &self.accepted[id.0 as usize];
         let cand = &self.scratches[acc.w_idx as usize].candidates[acc.c_idx as usize];
         let f = &cand.fast_eval;
         let rare = cand.rare_eval.unwrap_or_default();
-        let has_meat = root
-            .active_relic_targets
-            .iter()
-            .any(|t| t.id == RelicCounterId::MeatOnTheBone);
+        let potion_cost = cand
+            .potion_strategic_cost
+            .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let (
+            primary,
+            aux_score,
+            eff_def,
+            board_investment,
+            setup_score,
+            optionality_score,
+            max_dark_evoke,
+            total_poison_and_doom,
+            has_rollout_score,
+            has_choice_lookahead,
+            cached_sig,
+        ) = if let Some(ref full) = cand.full_eval {
+            let has_ro = full.rollout_score.is_some();
+            let has_cla = full.has_choice_lookahead;
+            let stored_aux = if let Some(rs) = full.rollout_score {
+                rs
+            } else {
+                full.choice_lookahead_score.unwrap_or(0.0)
+            };
+            let primary = if use_rollout_scores && has_ro {
+                0.35 * full.beam_rank_score + 0.65 * stored_aux
+            } else {
+                full.beam_rank_score
+            };
+            let aux = if has_ro || has_cla {
+                stored_aux
+            } else {
+                f64::NEG_INFINITY
+            };
+            let bi = full.board_investment.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let ss = full.setup_score.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let oc = full.optionality_cards.clamp(i16::MIN as i32, i16::MAX as i32);
+            (
+                primary,
+                aux,
+                full.effective_defense,
+                bi,
+                ss,
+                (f.energy as i32).max(0) + (f.stars as i32).max(0) + oc,
+                full.max_dark_evoke,
+                full.total_poison_and_doom,
+                has_ro,
+                has_cla,
+                full.tactical_sig,
+            )
+        } else {
+            (
+                cand.base_score,
+                f64::NEG_INFINITY,
+                f.player_block as i32,
+                0,
+                0,
+                (f.energy as i32).max(0) + (f.stars as i32).max(0),
+                0,
+                0,
+                false,
+                false,
+                0,
+            )
+        };
+        let best_hp = f.player_hp.max(f.projected_player_hp) as i32;
+        let rem_enemies = ((f.alive_enemy_count as u16) + (f.reviving_enemy_count as u16))
+            .min(u8::MAX as u16) as u8;
+        let has_meat = root.has_meat_on_the_bone_target
+            || (!root.active_relic_targets.is_empty()
+                && root
+                    .active_relic_targets
+                    .iter()
+                    .any(|t| t.id == RelicCounterId::MeatOnTheBone));
         let won = f.won();
         let eff_net_loss_centi = compute_effective_net_hp_loss_centi(
             root,
@@ -939,18 +1063,6 @@ impl PruneSource for WorkerCandidateSource<'_> {
             f.feed_count,
             won,
         );
-        let eff_def = cand
-            .full_eval
-            .as_ref()
-            .map_or(f.player_block as i32, |full| full.effective_defense);
-        let max_dark_evoke = cand
-            .full_eval
-            .as_ref()
-            .map_or(0, |full| full.max_dark_evoke);
-        let total_poison_and_doom = cand
-            .full_eval
-            .as_ref()
-            .map_or(0, |full| full.total_poison_and_doom);
         let has_pure_growth = !root.ignore_long_term_rewards && root.effective_has_growth_targets;
         let has_relic = !root.active_relic_targets.is_empty();
         let preserve_theft = root.theft_policy == SolverTheftPolicy::PreserveResources;
@@ -968,12 +1080,8 @@ impl PruneSource for WorkerCandidateSource<'_> {
         let potion_count = cand.potion_count.min(u8::MAX as u16) as u8;
         let optional_paid_potion_count =
             cand.optional_paid_potion_count.min(u8::MAX as u16) as u8;
-        let sig = cand
-            .full_eval
-            .as_ref()
-            .map_or(0, |full| full.tactical_sig);
-        let tactical_sig = if sig != 0 {
-            sig
+        let tactical_sig = if cached_sig != 0 {
+            cached_sig
         } else {
             compute_tactical_signature(
                 turn_i16,
@@ -985,14 +1093,14 @@ impl PruneSource for WorkerCandidateSource<'_> {
                 f.energy,
                 f.cumulative_hp_lost as i32,
                 f.recovered_hp as i32,
-                k.best_hp as i32,
+                best_hp,
                 f.enemy_hp,
                 max_hp_delta,
                 eff_def,
-                k.optionality_score,
+                optionality_score,
                 f.playable_hand_count,
-                k.setup_score as i32,
-                k.board_investment as i32,
+                setup_score as i32,
+                board_investment as i32,
                 max_dark_evoke,
                 total_poison_and_doom,
                 has_pure_growth,
@@ -1010,44 +1118,59 @@ impl PruneSource for WorkerCandidateSource<'_> {
                 forfeits_gold,
             )
         };
-        ExtendedPruneEntry {
-            effective_net_hp_loss_centi: eff_net_loss_centi,
-            tactical_sig,
-            node_id: id,
-            primary: k.primary,
-            aux_score: k.aux_score,
-            forced_used_mask: cand.forced_used_mask,
-            relic_satisfied_mask: rare.relic_eval.satisfied_mask,
-            best_hp: k.best_hp as i32,
-            effective_defense: eff_def,
-            enemy_hp: f.enemy_hp,
-            rem_enemies: k.rem_enemies as i32,
-            board_investment: k.board_investment as i32,
-            setup_score: k.setup_score as i32,
-            max_dark_evoke,
-            total_poison_and_doom,
-            optionality_score: k.optionality_score,
-            strategy_goal_hp_credit: f.strategy_goal_hp_credit as i32,
-            relic_distance: rare.relic_eval.distance,
-            relic_hp_credit: rare.relic_eval.hp_credit,
-            relic_healing_hp_credit: rare.relic_eval.healing_hp_credit,
-            relic_satisfied_priority: rare.relic_eval.satisfied_priority,
-            growth_hp_credit,
-            growth_reward_count,
-            used_potion_slot_mask: cand.used_potion_slot_mask,
-            potion_cost: k.potion_cost,
-            strategic_hp_credit: f.strategic_hp_credit,
-            energy: f.energy,
-            outstanding_stolen: f.outstanding_stolen,
-            playable_hand_count: f.playable_hand_count,
-            optional_paid_potion_count,
-            explicit_potion_count: k.explicit_potion_count,
-            death_save_use_count: f.death_save_use_count,
-            strategy_goal_count: f.strategy_goal_count,
-            forfeits_gold,
-            has_rollout_score: k.has_rollout_score(),
-            has_choice_lookahead: k.has_choice_lookahead(),
-        }
+        (
+            ExtendedPruneEntry {
+                effective_net_hp_loss_centi: eff_net_loss_centi,
+                tactical_sig,
+                node_id: id,
+                primary,
+                aux_score,
+                forced_used_mask: cand.forced_used_mask,
+                relic_satisfied_mask: rare.relic_eval.satisfied_mask,
+                best_hp,
+                effective_defense: eff_def,
+                enemy_hp: f.enemy_hp,
+                rem_enemies,
+                board_investment,
+                setup_score,
+                max_dark_evoke,
+                total_poison_and_doom,
+                optionality_score,
+                strategy_goal_hp_credit: f.strategy_goal_hp_credit as i32,
+                relic_distance: rare.relic_eval.distance,
+                relic_hp_credit: rare.relic_eval.hp_credit,
+                relic_healing_hp_credit: rare.relic_eval.healing_hp_credit,
+                relic_satisfied_priority: rare.relic_eval.satisfied_priority,
+                growth_hp_credit,
+                growth_reward_count,
+                used_potion_slot_mask: cand.used_potion_slot_mask,
+                potion_cost,
+                strategic_hp_credit: f.strategic_hp_credit,
+                energy: f.energy,
+                outstanding_stolen: f.outstanding_stolen,
+                cumulative_hp_lost: f.cumulative_hp_lost,
+                playable_hand_count: f.playable_hand_count,
+                optional_paid_potion_count,
+                explicit_potion_count: acc.explicit_potion_count,
+                death_save_use_count: f.death_save_use_count,
+                strategy_goal_count: f.strategy_goal_count,
+                forfeits_gold,
+                has_rollout_score,
+                has_choice_lookahead,
+            },
+            cand.state_hash,
+        )
+    }
+
+    #[inline]
+    fn build_extended_prune_entry(
+        &self,
+        id: NodeId,
+        _k: &PruneKey,
+        root: &RootEvalBaseline,
+        use_rollout_scores: bool,
+    ) -> ExtendedPruneEntry {
+        self.build_full_prune_entry(id, root, use_rollout_scores).0
     }
 }
 
@@ -2997,11 +3120,21 @@ fn finalize_candidate(
     } else {
         s.state_hash.shard_index() as u16
     });
+    let potion_count_u8 = s.potion_count.min(u8::MAX as u16) as u8;
+    let explicit_potion_count_u8 = s.explicit_potion_count.min(u8::MAX as u16) as u8;
+    let opt_paid_u8 = s.optional_paid_potion_count.min(u8::MAX as u16) as u8;
     scratch.cand_fast_meta.push(WorkerCandFastMeta {
         flags: u8::from(s.is_terminal) | (u8::from(s.turn_completed) << 1),
-        potion_count: s.potion_count.min(u8::MAX as u16) as u8,
-        explicit_potion_count: s.explicit_potion_count.min(u8::MAX as u16) as u8,
-        _pad: [0; 5],
+        potion_count: potion_count_u8,
+        explicit_potion_count: explicit_potion_count_u8,
+        buckets: pack_potion_buckets(
+            potion_count_u8,
+            explicit_potion_count_u8,
+            opt_paid_u8,
+            s.forced_used_mask,
+            root_baseline,
+        ),
+        _pad: [0; 4],
         beam_score: fast_beam_score,
     });
     scratch.candidates.push(WorkerCandidate {
@@ -4607,6 +4740,7 @@ fn emit_selected_choices(
     paused_base: Option<&BattleState>,
     mut replay_state: Option<&mut BattleState>,
     mut pack_buf: Option<&mut Vec<u8>>,
+    root_baseline: &RootEvalBaseline,
     content: &dyn ContentDispatcher,
 ) {
     for (choice_ord, &idx) in selected.iter().enumerate() {
@@ -4660,11 +4794,21 @@ fn emit_selected_choices(
             .full_eval
             .as_ref()
             .map_or(cand.base_score, |f| f.beam_rank_score);
+        let potion_count_u8 = cand.potion_count.min(u8::MAX as u16) as u8;
+        let explicit_potion_count_u8 = cand.explicit_potion_count.min(u8::MAX as u16) as u8;
+        let opt_paid_u8 = cand.optional_paid_potion_count.min(u8::MAX as u16) as u8;
         dst_fast_meta.push(WorkerCandFastMeta {
             flags: u8::from(cand.is_terminal) | (u8::from(cand.turn_completed) << 1),
-            potion_count: cand.potion_count.min(u8::MAX as u16) as u8,
-            explicit_potion_count: cand.explicit_potion_count.min(u8::MAX as u16) as u8,
-            _pad: [0; 5],
+            potion_count: potion_count_u8,
+            explicit_potion_count: explicit_potion_count_u8,
+            buckets: pack_potion_buckets(
+                potion_count_u8,
+                explicit_potion_count_u8,
+                opt_paid_u8,
+                cand.forced_used_mask,
+                root_baseline,
+            ),
+            _pad: [0; 4],
             beam_score: fast_beam_score,
         });
         dst_candidates.push(WorkerCandidate {
@@ -5021,6 +5165,7 @@ fn commit_resolved_choices(
         Some(&scratch.choice_paused_states[0]),
         Some(&mut scratch.state),
         Some(&mut scratch.pack_buf),
+        root_baseline,
         content,
     );
     scratch.probed_pool_scratch = probed_pool;
@@ -5288,6 +5433,7 @@ fn resolve_deferred_choice_batches_on_pool(
             None,
             None,
             None,
+            root_baseline,
             content,
         );
         scratch.choice_resolved.clear();
@@ -6867,10 +7013,20 @@ fn commit_one_accepted(
                 .full_eval
                 .as_ref()
                 .map_or(cand.base_score, |f| f.beam_rank_score);
+            let potion_count_u8 = cand.potion_count.min(u8::MAX as u16) as u8;
+            let explicit_potion_count_u8 = cand.explicit_potion_count.min(u8::MAX as u16) as u8;
+            let opt_paid_u8 = cand.optional_paid_potion_count.min(u8::MAX as u16) as u8;
             buf.push(AcceptedMidTurn {
-                w_idx: w_idx as u16,
-                potion_count: cand.potion_count.min(u8::MAX as u16) as u8,
-                explicit_potion_count: cand.explicit_potion_count.min(u8::MAX as u16) as u8,
+                w_idx: w_idx as u8,
+                buckets: pack_potion_buckets(
+                    potion_count_u8,
+                    explicit_potion_count_u8,
+                    opt_paid_u8,
+                    cand.forced_used_mask,
+                    root_baseline,
+                ),
+                potion_count: potion_count_u8,
+                explicit_potion_count: explicit_potion_count_u8,
                 c_idx: c_idx as u32,
                 beam_score,
             });
@@ -7047,7 +7203,8 @@ fn commit_wave_candidates(
                         if fmeta.flags == 0 {
                             if let Some(buf) = defer_mid_turn.as_deref_mut() {
                                 buf.push(AcceptedMidTurn {
-                                    w_idx: w_idx as u16,
+                                    w_idx: w_idx as u8,
+                                    buckets: fmeta.buckets,
                                     potion_count: fmeta.potion_count,
                                     explicit_potion_count: fmeta.explicit_potion_count,
                                     c_idx: c_idx as u32,
@@ -7183,7 +7340,8 @@ fn commit_wave_candidates(
                     if fmeta.flags == 0 {
                         if let Some(buf) = defer_mid_turn.as_deref_mut() {
                             buf.push(AcceptedMidTurn {
-                                w_idx: w_idx as u16,
+                                w_idx: w_idx as u8,
+                                buckets: fmeta.buckets,
                                 potion_count: fmeta.potion_count,
                                 explicit_potion_count: fmeta.explicit_potion_count,
                                 c_idx: c_idx as u32,
