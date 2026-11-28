@@ -2340,6 +2340,11 @@ pub struct RootEvalBaseline {
     pub root_potion_slot_count: u8,
     pub root_regen_stacks: i32,
     pub has_root_potion_metadata: bool,
+    pub eval_carryover_relic_mask: u8,
+    pub initial_relic_count: usize,
+    pub initial_card_count: usize,
+    pub has_anger_or_sovereign_blade_at_root: bool,
+    pub has_self_dmg_status_at_root: bool,
 }
 
 impl Default for RootEvalBaseline {
@@ -2404,6 +2409,11 @@ impl Default for RootEvalBaseline {
             root_potion_slot_count: 0,
             root_regen_stacks: 0,
             has_root_potion_metadata: false,
+            eval_carryover_relic_mask: 0,
+            initial_relic_count: 0,
+            initial_card_count: 0,
+            has_anger_or_sovereign_blade_at_root: false,
+            has_self_dmg_status_at_root: false,
         }
     }
 }
@@ -2599,6 +2609,7 @@ impl RootEvalBaseline {
         let mut has_sozu = false;
         let mut has_white_beast_statue = false;
         let mut has_on_potion_used_relic = false;
+        let mut eval_carryover_relic_mask = 0u8;
         for r in &state.player.relics {
             if r.is_melted {
                 continue;
@@ -2610,13 +2621,34 @@ impl RootEvalBaseline {
                 RelicId::Sozu => has_sozu = true,
                 RelicId::WhiteBeastStatue => has_white_beast_statue = true,
                 RelicId::ReptileTrinket | RelicId::BeltBuckle => has_on_potion_used_relic = true,
+                RelicId::ArtOfWar => eval_carryover_relic_mask |= 1 << 0,
+                RelicId::Pocketwatch => eval_carryover_relic_mask |= 1 << 1,
+                RelicId::PaelsLegion => eval_carryover_relic_mask |= 1 << 2,
+                RelicId::PaelsEye => eval_carryover_relic_mask |= 1 << 3,
+                RelicId::RunicPyramid => eval_carryover_relic_mask |= 1 << 4,
                 _ => {}
             }
         }
-        let has_alchemize_in_deck = state
-            .cards
-            .iter()
-            .any(|c| !c.removed_from_state && c.id == CardId::Alchemize);
+        let initial_relic_count = state.player.relics.len();
+        let initial_card_count = state.cards.len();
+        let mut has_alchemize_in_deck = false;
+        let mut has_anger_or_sovereign_blade_at_root = false;
+        let mut has_self_dmg_status_at_root = false;
+        for c in &state.cards {
+            if c.removed_from_state {
+                continue;
+            }
+            match c.id {
+                CardId::Alchemize => has_alchemize_in_deck = true,
+                CardId::Anger | CardId::SovereignBlade => {
+                    has_anger_or_sovereign_blade_at_root = true;
+                }
+                CardId::Burn | CardId::Decay | CardId::Beckon => {
+                    has_self_dmg_status_at_root = true;
+                }
+                _ => {}
+            }
+        }
         let belt_full_at_root = !state.player.potion_slots.is_empty()
             && state.player.potion_slots.iter().all(|s| s.is_some());
         let empty_root_potion_slots = state
@@ -2842,6 +2874,11 @@ impl RootEvalBaseline {
             root_potion_slot_count,
             root_regen_stacks,
             has_root_potion_metadata: true,
+            eval_carryover_relic_mask,
+            initial_relic_count,
+            initial_card_count,
+            has_anger_or_sovereign_blade_at_root,
+            has_self_dmg_status_at_root,
         };
         let (_fast, full, _) =
             evaluate_fast_and_full_fused(state, content, &baseline, 0, 0, None, None);
@@ -3752,44 +3789,56 @@ fn eval_player_pre_enemy_state(
     let mut self_unblocked_incoming = 0i32;
     let intangible = p_acc.player_intangible > 0;
 
-    for &ch in &state.player.hand {
-        if let Some(card) = state.card(ch) {
-            match card.id {
-                CardId::Burn => {
-                    let dmg = if card.upgrade_level > 0 { 4 } else { 2 };
-                    apply_self_end_turn_hit(
-                        dmg,
-                        true,
-                        intangible,
-                        &mut remaining_block,
-                        &mut remaining_buffer,
-                        &mut self_incoming_damage,
-                        &mut self_unblocked_incoming,
-                    );
+    if root.has_self_dmg_status_at_root
+        || state.cards.len() != root.initial_card_count
+        || root.initial_card_count == 0
+    {
+        for &ch in &state.player.hand {
+            if let Some(card) = state.card(ch) {
+                match card.id {
+                    CardId::Burn => {
+                        let dmg = if card.upgrade_level > 0 { 4 } else { 2 };
+                        apply_self_end_turn_hit(
+                            dmg,
+                            true,
+                            intangible,
+                            &mut remaining_block,
+                            &mut remaining_buffer,
+                            &mut self_incoming_damage,
+                            &mut self_unblocked_incoming,
+                        );
+                    }
+                    CardId::Decay => {
+                        apply_self_end_turn_hit(
+                            2,
+                            true,
+                            intangible,
+                            &mut remaining_block,
+                            &mut remaining_buffer,
+                            &mut self_incoming_damage,
+                            &mut self_unblocked_incoming,
+                        );
+                    }
+                    CardId::Beckon => {
+                        apply_self_end_turn_hit(
+                            6,
+                            false,
+                            intangible,
+                            &mut remaining_block,
+                            &mut remaining_buffer,
+                            &mut self_incoming_damage,
+                            &mut self_unblocked_incoming,
+                        );
+                    }
+                    _ => {}
                 }
-                CardId::Decay => {
-                    apply_self_end_turn_hit(
-                        2,
-                        true,
-                        intangible,
-                        &mut remaining_block,
-                        &mut remaining_buffer,
-                        &mut self_incoming_damage,
-                        &mut self_unblocked_incoming,
-                    );
-                }
-                CardId::Beckon => {
-                    apply_self_end_turn_hit(
-                        6,
-                        false,
-                        intangible,
-                        &mut remaining_block,
-                        &mut remaining_buffer,
-                        &mut self_incoming_damage,
-                        &mut self_unblocked_incoming,
-                    );
-                }
-                _ => {}
+            }
+        }
+    } else {
+        #[cfg(debug_assertions)]
+        for &ch in &state.player.hand {
+            if let Some(card) = state.card(ch) {
+                debug_assert!(!matches!(card.id, CardId::Burn | CardId::Decay | CardId::Beckon));
             }
         }
     }
@@ -4275,7 +4324,7 @@ const fn splitmix64(mut x: u64) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_build_fast_summary(
+fn eval_build_fast_summary<const COMPUTE_PLAYABLE_HAND: bool>(
     state: &BattleState,
     content: &dyn ContentDispatcher,
     root: &RootEvalBaseline,
@@ -4334,14 +4383,17 @@ fn eval_build_fast_summary(
         (state.player.hand.len() + state.player.draw.len() + state.player.discard.len()) as i32;
     let live_deck_clutter = eval_live_deck_clutter(state, content, live_deck_size);
 
-    let card_metas = state.hook_cache.cached_tables.map(|t| t.card_metas);
-    let has_player_corruption = state.player_creature().is_some_and(|pc| {
-        pc.powers
-            .iter()
-            .any(|p| p.id == PowerId::CorruptionPower && p.amount > 0)
-    });
-    let playable_hand_count =
-        count_playable_hand_cards(state, content, card_metas, has_player_corruption);
+    let playable_hand_count = if COMPUTE_PLAYABLE_HAND {
+        let card_metas = state.hook_cache.cached_tables.map(|t| t.card_metas);
+        let has_player_corruption = state.player_creature().is_some_and(|pc| {
+            pc.powers
+                .iter()
+                .any(|p| p.id == PowerId::CorruptionPower && p.amount > 0)
+        });
+        count_playable_hand_cards(state, content, card_metas, has_player_corruption)
+    } else {
+        0
+    };
 
     let recovered_hp = (player_hp - root.initial_player_hp
         + (cumulative_hp_lost - root.initial_cumulative_hp_lost))
@@ -4555,7 +4607,7 @@ pub fn evaluate_fast(
         &mut dummy_full,
     );
 
-    eval_build_fast_summary(
+    eval_build_fast_summary::<true>(
         state,
         content,
         root,
@@ -5196,54 +5248,61 @@ fn eval_finalize_full_details(
     let mut paels_legion_ready = false;
     let mut paels_eye_triggered = false;
     let mut has_runic_pyramid = false;
-    for r in &state.player.relics {
-        if r.is_melted {
-            continue;
-        }
-        match r.id {
-            RelicId::ArtOfWar if state.current_side == CombatSide::Player => {
-                let atk_played = matches!(
-                    r.private_fields.get("ArtOfWar._attackPlayedThisTurn"),
-                    Some(FieldValue::Bool(true))
-                );
-                if !atk_played && state.player.counters.attack_cards_played_this_turn == 0 {
-                    p_acc.next_turn_energy += 1;
+    if root.eval_carryover_relic_mask != 0
+        || state.player.relics.len() != root.initial_relic_count
+        || root.initial_card_count == 0
+    {
+        for r in &state.player.relics {
+            if r.is_melted {
+                continue;
+            }
+            match r.id {
+                RelicId::ArtOfWar if state.current_side == CombatSide::Player => {
+                    let atk_played = matches!(
+                        r.private_fields.get("ArtOfWar._attackPlayedThisTurn"),
+                        Some(FieldValue::Bool(true))
+                    );
+                    if !atk_played && state.player.counters.attack_cards_played_this_turn == 0 {
+                        p_acc.next_turn_energy += 1;
+                    }
                 }
-            }
-            RelicId::Pocketwatch if state.current_side == CombatSide::Player => {
-                let played_field = match r.private_fields.get("Pocketwatch._cardsPlayedThisTurn") {
-                    Some(FieldValue::Int(x)) => *x,
-                    _ => 0,
-                };
-                if played_field <= 3 && state.player.counters.card_plays_started_this_turn <= 3 {
-                    p_acc.next_turn_draw += 3;
+                RelicId::Pocketwatch if state.current_side == CombatSide::Player => {
+                    let played_field =
+                        match r.private_fields.get("Pocketwatch._cardsPlayedThisTurn") {
+                            Some(FieldValue::Int(x)) => *x,
+                            _ => 0,
+                        };
+                    if played_field <= 3 && state.player.counters.card_plays_started_this_turn <= 3
+                    {
+                        p_acc.next_turn_draw += 3;
+                    }
                 }
-            }
-            RelicId::PaelsLegion => {
-                let cooldown = match r.private_fields.get("PaelsLegion._cooldown") {
-                    Some(FieldValue::Int(x)) => *x,
-                    _ => 0,
-                };
-                let ordinal_active = r
-                    .private_fields
-                    .get("PaelsLegion._affectedCardPlayOrdinal")
-                    .is_some();
-                if e_acc.enemy_attack_damage == 0 && cooldown <= 0 && !ordinal_active {
-                    paels_legion_ready = true;
+                RelicId::PaelsLegion => {
+                    let cooldown = match r.private_fields.get("PaelsLegion._cooldown") {
+                        Some(FieldValue::Int(x)) => *x,
+                        _ => 0,
+                    };
+                    let ordinal_active = r
+                        .private_fields
+                        .get("PaelsLegion._affectedCardPlayOrdinal")
+                        .is_some();
+                    if e_acc.enemy_attack_damage == 0 && cooldown <= 0 && !ordinal_active {
+                        paels_legion_ready = true;
+                    }
                 }
-            }
-            RelicId::PaelsEye => {
-                if matches!(
-                    r.private_fields.get("PaelsEye._usedThisCombat"),
-                    Some(FieldValue::Bool(true))
-                ) {
-                    paels_eye_triggered = true;
+                RelicId::PaelsEye => {
+                    if matches!(
+                        r.private_fields.get("PaelsEye._usedThisCombat"),
+                        Some(FieldValue::Bool(true))
+                    ) {
+                        paels_eye_triggered = true;
+                    }
                 }
+                RelicId::RunicPyramid => {
+                    has_runic_pyramid = true;
+                }
+                _ => {}
             }
-            RelicId::RunicPyramid => {
-                has_runic_pyramid = true;
-            }
-            _ => {}
         }
     }
 
@@ -5473,54 +5532,71 @@ fn eval_finalize_full_details(
     }
 
     let mut max_undrawn_setup_weight = 0i32;
-    for pile in [&state.player.draw[..], &state.player.discard[..]] {
-        for &ch in pile {
-            let Some(card) = state.card(ch) else {
-                continue;
-            };
-            if card.id == CardId::Anger
-                && (card.clone_of_handle.is_some()
-                    || card.temp_flags.contains(CardTempFlags::IS_DUPE))
-            {
-                anger_copies_generated += 1;
-            }
-            let meta_opt = match card_metas.and_then(|cm| cm.get(card.id as usize)) {
-                Some(m) => Some(m),
-                None => content.card_meta(card.id).ok(),
-            };
-            let Some(meta) = meta_opt else {
-                continue;
-            };
-            if matches!(meta.card_type, CardType::Status | CardType::Curse) {
-                continue;
-            }
-            if track_ongoing_growth {
-                if let Some(gb) = tracked_fatal_growth_budget(card.id, root) {
-                    active_growth_deck_budget =
-                        Some(active_growth_deck_budget.map_or(gb, |cur| cur.max(gb)));
+    let scan_draw_discard = root.has_anger_or_sovereign_blade_at_root
+        || state.cards.len() != root.initial_card_count
+        || root.initial_card_count == 0
+        || track_ongoing_growth
+        || (p_acc.player_retain_hand > 0 && has_nightmare_in_hand);
+    if scan_draw_discard {
+        for pile in [&state.player.draw[..], &state.player.discard[..]] {
+            for &ch in pile {
+                let Some(card) = state.card(ch) else {
+                    continue;
+                };
+                if card.id == CardId::Anger
+                    && (card.clone_of_handle.is_some()
+                        || card.temp_flags.contains(CardTempFlags::IS_DUPE))
+                {
+                    anger_copies_generated += 1;
+                }
+                let meta_opt = match card_metas.and_then(|cm| cm.get(card.id as usize)) {
+                    Some(m) => Some(m),
+                    None => content.card_meta(card.id).ok(),
+                };
+                let Some(meta) = meta_opt else {
+                    continue;
+                };
+                if matches!(meta.card_type, CardType::Status | CardType::Curse) {
+                    continue;
+                }
+                if track_ongoing_growth {
+                    if let Some(gb) = tracked_fatal_growth_budget(card.id, root) {
+                        active_growth_deck_budget =
+                            Some(active_growth_deck_budget.map_or(gb, |cur| cur.max(gb)));
+                    }
+                }
+                if card.id == CardId::SovereignBlade {
+                    let blade_dmg = read_sovereign_blade_damage(state, card);
+                    let forged_delta = (blade_dmg - 10).max(0);
+                    total_forged_delta += forged_delta;
+                    if forged_delta > 0 {
+                        let b = (i64::from(forged_delta) * 3_000 * blade_synergy_mult) / 100;
+                        forged_blade_bonus_std += b;
+                        forged_blade_bonus_surv += b;
+                    }
+                }
+                if p_acc.player_retain_hand > 0 && has_nightmare_in_hand {
+                    let prof = card_rollout_profiles.and_then(|t| t.get(card.id as usize));
+                    let mut cand_w = prof.map_or(0, |pr| i32::from(pr.setup_weight));
+                    if meta.card_type == CardType::Power && cand_w < 18 {
+                        cand_w = 18;
+                    }
+                    if card.upgrade_level > 0 && cand_w > 0 {
+                        cand_w += 5;
+                    }
+                    if cand_w > max_undrawn_setup_weight {
+                        max_undrawn_setup_weight = cand_w;
+                    }
                 }
             }
-            if card.id == CardId::SovereignBlade {
-                let blade_dmg = read_sovereign_blade_damage(state, card);
-                let forged_delta = (blade_dmg - 10).max(0);
-                total_forged_delta += forged_delta;
-                if forged_delta > 0 {
-                    let b = (i64::from(forged_delta) * 3_000 * blade_synergy_mult) / 100;
-                    forged_blade_bonus_std += b;
-                    forged_blade_bonus_surv += b;
-                }
-            }
-            if p_acc.player_retain_hand > 0 && has_nightmare_in_hand {
-                let prof = card_rollout_profiles.and_then(|t| t.get(card.id as usize));
-                let mut cand_w = prof.map_or(0, |pr| i32::from(pr.setup_weight));
-                if meta.card_type == CardType::Power && cand_w < 18 {
-                    cand_w = 18;
-                }
-                if card.upgrade_level > 0 && cand_w > 0 {
-                    cand_w += 5;
-                }
-                if cand_w > max_undrawn_setup_weight {
-                    max_undrawn_setup_weight = cand_w;
+        }
+    } else {
+        #[cfg(debug_assertions)]
+        for pile in [&state.player.draw[..], &state.player.discard[..]] {
+            for &ch in pile {
+                if let Some(card) = state.card(ch) {
+                    debug_assert_ne!(card.id, CardId::Anger);
+                    debug_assert_ne!(card.id, CardId::SovereignBlade);
                 }
             }
         }
@@ -6080,7 +6156,7 @@ pub fn evaluate_fast_and_full_fused(
         &mut e_acc,
     );
 
-    let fast = eval_build_fast_summary(
+    let mut fast = eval_build_fast_summary::<false>(
         state,
         content,
         root,
@@ -6102,6 +6178,7 @@ pub fn evaluate_fast_and_full_fused(
         pre,
         e_acc,
     );
+    fast.playable_hand_count = full.playable_card_count.clamp(0, u8::MAX as i32) as u8;
     let rare = if fast.growth_rewards.is_zero() && fast.relic_eval.target_mask == 0 {
         None
     } else {

@@ -2726,8 +2726,6 @@ fn prepare_staged_candidate(
         }
     }
 
-    let fast_eval = evaluate_fast(&scratch.state, content, root_baseline, None);
-
     let (
         explicit_delta,
         optional_paid_count_delta,
@@ -2786,6 +2784,20 @@ fn prepare_staged_candidate(
         .iter()
         .filter(|s| s.is_some())
         .count() as i32;
+    let empty_potion_slots_raw = scratch
+        .state
+        .player
+        .potion_slots
+        .iter()
+        .take(16)
+        .filter(|s| s.is_none())
+        .count() as i32;
+    let alchemize_count_raw = scratch
+        .state
+        .semantic_history
+        .growth_rewards
+        .alchemize
+        .clamp(0, 255);
     let total_consumed = (i32::from(task.parent_filled_potions) - after_filled).max(0);
     let auto_delta = (total_consumed - i32::from(explicit_delta)).max(0) as u16;
 
@@ -2806,78 +2818,179 @@ fn prepare_staged_candidate(
     let turn_completed = matches!(task.spec, ActionSpec::EndTurn)
         || final_extra_end
         || turn > task.parent_turn;
-    let is_terminal = !scratch.state.is_in_progress
-        || fast_eval.won
-        || fast_eval.player_dead
-        || fast_eval.is_event_defeat
-        || turn - root_baseline.start_turn_number >= policy.max_turns;
 
     let net_potion_cost_centi = PotionUsePolicy::compute_net_potion_opportunity_cost_centi(
         optional_paid_potion_cost,
         optional_paid_potion_count as i32,
-        fast_eval.alchemize_count as i32,
-        fast_eval.empty_potion_slots as i32,
+        alchemize_count_raw,
+        empty_potion_slots_raw,
         root_baseline,
     );
 
-    if !is_terminal
-        && policy.accelerations.enable_closure_pruning
-        && frozen_incumbent.is_pruned(
-            cert,
-            root_baseline,
-            fast_eval.player_hp,
-            fast_eval.player_max_hp,
-            fast_eval.death_save_hp_restored,
-            fast_eval.death_save_use_count,
-            fast_eval.feed_count,
-            fast_eval.won,
-            fast_eval.player_dead,
-            turn,
-            fast_eval.cumulative_hp_lost,
-            potion_count as usize,
-            optional_paid_potion_count as usize,
-            explicit_potion_count as usize,
-            net_potion_cost_centi,
-            policy.theft_policy == SolverTheftPolicy::PreserveResources,
-        )
-    {
-        scratch.incumbent_pruned += 1;
-        return None;
-    }
+    let pc = scratch.state.player_creature();
+    let pc_dead = pc.is_none_or(|c| c.is_dead());
+    let all_enemies_dead_raw = scratch
+        .state
+        .enemy_handles
+        .iter()
+        .all(|&eh| scratch.state.creature(eh).is_none_or(|c| !c.is_alive()));
+    let likely_terminal = !scratch.state.is_in_progress
+        || scratch.state.won
+        || scratch.state.battleworn_dummy_timed_out
+        || pc_dead
+        || all_enemies_dead_raw
+        || turn - root_baseline.start_turn_number >= policy.max_turns;
 
-    let state_hash = hash_canonical_key(&scratch.state);
-    if check_local_choice_tt && !scratch.try_insert_local_choice_tt(state_hash) {
-        return None;
-    }
-    if !is_terminal {
+    let (fast_eval, is_terminal, state_hash, full_eval) = if !likely_terminal {
+        if policy.accelerations.enable_closure_pruning
+            && (frozen_incumbent.has_certified_zero_potion_bound
+                || frozen_incumbent.has_certified_overall_bound)
+        {
+            let p_hp = pc.map_or(scratch.state.player.current_hp, |c| c.current_hp);
+            let p_max_hp = pc.map_or(scratch.state.player.max_hp, |c| c.max_hp);
+            let cum_hp_lost = pc.map_or(scratch.state.player.cumulative_hp_lost, |c| {
+                c.cumulative_hp_lost
+            });
+            let ds_use = i32::from(scratch.state.player.death_save_use_count);
+            let ds_hp = scratch
+                .state
+                .player
+                .death_save_relic_hp_restored
+                .saturating_add(scratch.state.player.death_save_potion_hp_restored);
+            let feed_cnt = scratch
+                .state
+                .semantic_history
+                .growth_rewards
+                .feed
+                .clamp(0, u8::MAX as i32) as u8;
+            if frozen_incumbent.is_pruned(
+                cert,
+                root_baseline,
+                p_hp,
+                p_max_hp,
+                ds_hp,
+                ds_use,
+                feed_cnt,
+                false,
+                false,
+                turn,
+                cum_hp_lost,
+                potion_count as usize,
+                optional_paid_potion_count as usize,
+                explicit_potion_count as usize,
+                net_potion_cost_centi,
+                policy.theft_policy == SolverTheftPolicy::PreserveResources,
+            ) {
+                scratch.incumbent_pruned += 1;
+                return None;
+            }
+        }
+        let state_hash = hash_canonical_key(&scratch.state);
+        if check_local_choice_tt && !scratch.try_insert_local_choice_tt(state_hash) {
+            return None;
+        }
         tt.prefetch(state_hash);
-    }
-    let full_eval = if !is_terminal {
-        let mut full = evaluate_full_details_cached(
+        let (fast_eval, mut full, _) = evaluate_fast_and_full_fused(
             &scratch.state,
             content,
-            &fast_eval,
             root_baseline,
+            action_count,
+            potion_count.min(u8::MAX as u16) as u8,
+            None,
             Some(&mut scratch.eval_intent_cache),
         );
-        full.beam_rank_score = compute_beam_rank_score_with_centi(
-            &fast_eval,
-            &full,
-            root_baseline,
-            profile.base_score_only,
-            profile.boss_tempo_hp_pricing,
-            profile.beam_weight_perturbation,
-            eval_mode,
-            net_potion_cost_centi,
-            action_count,
-        );
-        if inherit_lookahead && !turn_completed && task.parent_has_choice_lookahead {
-            full.has_choice_lookahead = true;
-            full.choice_lookahead_score = task.parent_choice_lookahead_score;
-        }
-        Some(full)
+        let is_terminal = !scratch.state.is_in_progress
+            || fast_eval.won
+            || fast_eval.player_dead
+            || fast_eval.is_event_defeat
+            || turn - root_baseline.start_turn_number >= policy.max_turns;
+        let full_eval = if !is_terminal {
+            full.beam_rank_score = compute_beam_rank_score_with_centi(
+                &fast_eval,
+                &full,
+                root_baseline,
+                profile.base_score_only,
+                profile.boss_tempo_hp_pricing,
+                profile.beam_weight_perturbation,
+                eval_mode,
+                net_potion_cost_centi,
+                action_count,
+            );
+            if inherit_lookahead && !turn_completed && task.parent_has_choice_lookahead {
+                full.has_choice_lookahead = true;
+                full.choice_lookahead_score = task.parent_choice_lookahead_score;
+            }
+            Some(full)
+        } else {
+            None
+        };
+        (fast_eval, is_terminal, state_hash, full_eval)
     } else {
-        None
+        let fast_eval = evaluate_fast(&scratch.state, content, root_baseline, None);
+        let is_terminal = !scratch.state.is_in_progress
+            || fast_eval.won
+            || fast_eval.player_dead
+            || fast_eval.is_event_defeat
+            || turn - root_baseline.start_turn_number >= policy.max_turns;
+        if !is_terminal
+            && policy.accelerations.enable_closure_pruning
+            && frozen_incumbent.is_pruned(
+                cert,
+                root_baseline,
+                fast_eval.player_hp,
+                fast_eval.player_max_hp,
+                fast_eval.death_save_hp_restored,
+                fast_eval.death_save_use_count,
+                fast_eval.feed_count,
+                fast_eval.won,
+                fast_eval.player_dead,
+                turn,
+                fast_eval.cumulative_hp_lost,
+                potion_count as usize,
+                optional_paid_potion_count as usize,
+                explicit_potion_count as usize,
+                net_potion_cost_centi,
+                policy.theft_policy == SolverTheftPolicy::PreserveResources,
+            )
+        {
+            scratch.incumbent_pruned += 1;
+            return None;
+        }
+        let state_hash = hash_canonical_key(&scratch.state);
+        if check_local_choice_tt && !scratch.try_insert_local_choice_tt(state_hash) {
+            return None;
+        }
+        if !is_terminal {
+            tt.prefetch(state_hash);
+        }
+        let full_eval = if !is_terminal {
+            let mut full = evaluate_full_details_cached(
+                &scratch.state,
+                content,
+                &fast_eval,
+                root_baseline,
+                Some(&mut scratch.eval_intent_cache),
+            );
+            full.beam_rank_score = compute_beam_rank_score_with_centi(
+                &fast_eval,
+                &full,
+                root_baseline,
+                profile.base_score_only,
+                profile.boss_tempo_hp_pricing,
+                profile.beam_weight_perturbation,
+                eval_mode,
+                net_potion_cost_centi,
+                action_count,
+            );
+            if inherit_lookahead && !turn_completed && task.parent_has_choice_lookahead {
+                full.has_choice_lookahead = true;
+                full.choice_lookahead_score = task.parent_choice_lookahead_score;
+            }
+            Some(full)
+        } else {
+            None
+        };
+        (fast_eval, is_terminal, state_hash, full_eval)
     };
 
     let terminal_rank_score = if is_terminal {
@@ -7441,8 +7554,23 @@ fn commit_wave_candidates(
             let _t_cnodes = Instant::now();
             for (sort_idx, &(w_idx, c_idx)) in tt_flat_refs.iter().enumerate() {
                 let wo = &scratches[w_idx];
-                let cand = &wo.candidates[c_idx];
-                if cand.is_terminal || flags_slice[sort_idx].load(Ordering::Relaxed) != 0 {
+                let fmeta = wo.cand_fast_meta[c_idx];
+                let is_terminal = (fmeta.flags & 1) != 0;
+                if is_terminal || flags_slice[sort_idx].load(Ordering::Relaxed) != 0 {
+                    if fmeta.flags == 0 {
+                        if let Some(buf) = defer_mid_turn.as_deref_mut() {
+                            buf.push(AcceptedMidTurn {
+                                w_idx: w_idx as u8,
+                                buckets: fmeta.buckets,
+                                potion_count: fmeta.potion_count,
+                                explicit_potion_count: fmeta.explicit_potion_count,
+                                c_idx: c_idx as u32,
+                                beam_score: fmeta.beam_score,
+                            });
+                            continue;
+                        }
+                    }
+                    let cand = &wo.candidates[c_idx];
                     commit_one_accepted(
                         w_idx,
                         c_idx,
