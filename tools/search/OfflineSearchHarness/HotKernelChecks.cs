@@ -394,6 +394,57 @@ internal static class HotKernelChecks
                 new PlanCardToken("STRIKE_SILENT", 0, sharedKey, -1, -1, "Strike"),
                 out _),
             "Missing occurrences among identical duplicates must return false.");
+
+        // 5. Same pile & timing with wrong prompt SourceId must throw on both token and empty selection.
+        CombatHotState wrongSourceState = root;
+        HotColdSidecar? wrongSourceCold = cold;
+        bool wrongSourceTokenThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref wrongSourceState,
+                ref wrongSourceCold,
+                rules,
+                [
+                    new PlanCardChoice(
+                        PlanChoiceEffect.Exhaust,
+                        PileType.Hand,
+                        [tokenFor42],
+                        SourceId: "STRIKE_SILENT",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            wrongSourceTokenThrew = true;
+        }
+        Check(wrongSourceTokenThrew,
+            "Wrong prompt SourceId with valid StateKey token must throw InvalidOperationException.");
+
+        CombatHotState wrongSourceEmptyState = root;
+        HotColdSidecar? wrongSourceEmptyCold = cold;
+        bool wrongSourceEmptyThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref wrongSourceEmptyState,
+                ref wrongSourceEmptyCold,
+                rules,
+                [
+                    new PlanCardChoice(
+                        PlanChoiceEffect.Exhaust,
+                        PileType.Hand,
+                        [],
+                        SourceId: "STRIKE_SILENT",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            wrongSourceEmptyThrew = true;
+        }
+        Check(wrongSourceEmptyThrew,
+            "Wrong prompt SourceId with empty card selection must throw InvalidOperationException.");
     }
 
     private static HotRules BuildStateKeyFallbackTestRules()

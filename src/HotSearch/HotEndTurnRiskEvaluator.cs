@@ -156,7 +156,7 @@ internal static class HotEndTurnRiskEvaluator
                     throw new InvalidOperationException(
                         $"结束回合必选提示 '{currentPrompt.SourceId}' 收到了空选牌。");
                 }
-                ValidatePromptCompatibility(in probeState, probeScratch.PendingChoiceKind, currentPrompt);
+                ValidatePromptCompatibility(in probeState, rules, probeScratch, probeScratch.PendingChoiceKind, currentPrompt);
                 selections.Add(new HotChoiceSelection(HotChoiceKind.None, 0, 0));
                 promptIdx++;
                 cardInPromptIdx = 0;
@@ -178,7 +178,7 @@ internal static class HotEndTurnRiskEvaluator
                     $"结束回合选牌提示 '{currentPrompt.SourceId}' 候选数量不足。");
             }
 
-            ValidatePromptCompatibility(in probeState, probeScratch.PendingChoiceKind, currentPrompt);
+            ValidatePromptCompatibility(in probeState, rules, probeScratch, probeScratch.PendingChoiceKind, currentPrompt);
             PlanCardToken token = currentPrompt.Cards[cardInPromptIdx];
             HotChoiceKind pendingKind = probeScratch.PendingChoiceKind;
             HotChoiceSelection matched;
@@ -227,6 +227,8 @@ internal static class HotEndTurnRiskEvaluator
 
     private static void ValidatePromptCompatibility(
         in CombatHotState probeState,
+        HotRules rules,
+        HotExecScratch probeScratch,
         HotChoiceKind pendingKind,
         PlanCardChoice currentPrompt)
     {
@@ -252,6 +254,86 @@ internal static class HotEndTurnRiskEvaluator
             throw new InvalidOperationException(
                 $"结束回合选牌牌堆不匹配：期望 '{expectedPile}'，实际 '{currentPrompt.SourcePile}'。");
         }
+
+        string actualSource = NormalizeChoiceSourceEntry(currentPrompt.SourceId);
+        ushort sourceCardDefId = probeScratch.PendingChoiceSourceCardDefId;
+        if (sourceCardDefId > 0 && sourceCardDefId < rules.Cards.Length)
+        {
+            string expectedSource = rules.Cards[sourceCardDefId].Entry;
+            if (string.IsNullOrEmpty(actualSource)
+                || !string.Equals(actualSource, expectedSource, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"结束回合选牌来源不匹配：期望 '{expectedSource}'，实际 '{currentPrompt.SourceId}'。");
+            }
+            return;
+        }
+
+        if (probeState.CurrentSide == HotCombatSide.Enemy
+            && pendingKind == HotChoiceKind.GeneratedCard
+            && HasLivingMonster(in probeState, rules, HotMonsterId.KnowledgeDemon))
+        {
+            if (!string.IsNullOrEmpty(actualSource)
+                && !string.Equals(actualSource, "KNOWLEDGE_DEMON", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"结束回合敌方选牌来源不匹配：期望 'KNOWLEDGE_DEMON'，实际 '{currentPrompt.SourceId}'。");
+            }
+            return;
+        }
+
+        if (probeState.CurrentSide == HotCombatSide.Player
+            && pendingKind == HotChoiceKind.DrawPile
+            && HotCombatEngine.GetPowerAmountById(in probeState, rules, ownerSlot: 0, HotPowerId.StratagemPower) > 0)
+        {
+            ushort stratDefId = rules.GetPowerDefId(HotPowerId.StratagemPower);
+            string stratEntry = stratDefId > 0 && stratDefId < rules.Powers.Length
+                ? rules.Powers[stratDefId].Entry
+                : "STRATAGEM_POWER";
+            if (!string.IsNullOrEmpty(actualSource)
+                && !string.Equals(actualSource, stratEntry, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"结束回合牌库选牌来源不匹配：期望 '{stratEntry}'，实际 '{currentPrompt.SourceId}'。");
+            }
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(actualSource) && rules.CardDefIdByEntry.ContainsKey(actualSource))
+        {
+            throw new InvalidOperationException(
+                $"结束回合非卡牌选牌不能匹配卡牌来源 '{currentPrompt.SourceId}'。");
+        }
+    }
+
+    private static string NormalizeChoiceSourceEntry(string? sourceId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId))
+            return string.Empty;
+        string trimmed = sourceId.Trim();
+        int dot = trimmed.LastIndexOf('.');
+        return dot >= 0 && dot + 1 < trimmed.Length ? trimmed[(dot + 1)..] : trimmed;
+    }
+
+    private static bool HasLivingMonster(
+        in CombatHotState state,
+        HotRules rules,
+        HotMonsterId monsterId)
+    {
+        for (int i = 0; i < state.RosterCount; i++)
+        {
+            byte eSlot = state.ActiveEnemyRoster[i];
+            ref readonly HotEnemy enemy = ref state.Enemies[eSlot];
+            if ((enemy.Vital.Flags & HotCreatureFlags.Alive) == 0)
+                continue;
+            if (enemy.MonsterDefId > 0
+                && enemy.MonsterDefId < rules.Monsters.Length
+                && rules.Monsters[enemy.MonsterDefId].MonsterId == monsterId)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static HotChoiceSelection ResolveGeneratedChoiceToken(HotRules rules, PlanCardToken token)
