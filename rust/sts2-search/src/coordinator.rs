@@ -2651,6 +2651,7 @@ fn prepare_staged_candidate(
     inherit_lookahead: bool,
     use_choice_slab: bool,
     defer_pack: bool,
+    defer_mid_turn_pack: bool,
     content: &dyn ContentDispatcher,
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
@@ -3034,21 +3035,22 @@ fn prepare_staged_candidate(
         return None;
     }
 
-    let (state_slab_idx, state_off, state_len) = if is_terminal || defer_pack {
-        (0, 0, 0)
-    } else {
-        let est = pack_state_est_size(&scratch.state);
-        let state_ref = &scratch.state;
-        if use_choice_slab {
-            scratch
-                .choice_slab
-                .alloc_with(est, |buf| pack_state_append(state_ref, buf))
+    let (state_slab_idx, state_off, state_len) =
+        if is_terminal || defer_pack || (defer_mid_turn_pack && !turn_completed) {
+            (0, 0, 0)
         } else {
-            scratch
-                .slab
-                .alloc_with(est, |buf| pack_state_append(state_ref, buf))
-        }
-    };
+            let est = pack_state_est_size(&scratch.state);
+            let state_ref = &scratch.state;
+            if use_choice_slab {
+                scratch
+                    .choice_slab
+                    .alloc_with(est, |buf| pack_state_append(state_ref, buf))
+            } else {
+                scratch
+                    .slab
+                    .alloc_with(est, |buf| pack_state_append(state_ref, buf))
+            }
+        };
 
     Some(StagedCandidateFields {
         has_extra_end_turn: final_extra_end,
@@ -3225,6 +3227,7 @@ fn finalize_candidate(
     has_extra_end_turn: bool,
     choices: &[SmallVec<[usize; 8]>],
     choice_ord: u32,
+    defer_mid_turn_pack: bool,
     content: &dyn ContentDispatcher,
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
@@ -3244,6 +3247,7 @@ fn finalize_candidate(
         choices.is_empty(),
         false,
         false,
+        defer_mid_turn_pack,
         content,
         root_baseline,
         policy,
@@ -3379,6 +3383,7 @@ fn stage_resolved_choice(
         false,
         true,
         defer_pack,
+        false,
         content,
         root_baseline,
         policy,
@@ -3645,6 +3650,7 @@ fn screen_high_branching_multi_pick(
     resolved_cap: usize,
     max_choice_depth: usize,
     defer_choice_probes: bool,
+    defer_mid_turn_pack: bool,
     static_ctx: &Arc<RootStaticContext>,
     content: &dyn ContentDispatcher,
     root_baseline: &RootEvalBaseline,
@@ -3806,6 +3812,7 @@ fn screen_high_branching_multi_pick(
                             resolved_cap,
                             max_choice_depth,
                             defer_choice_probes,
+                            defer_mid_turn_pack,
                             static_ctx,
                             content,
                             root_baseline,
@@ -4078,6 +4085,7 @@ fn resolve_choices_recursive(
     resolved_cap: usize,
     max_choice_depth: usize,
     defer_choice_probes: bool,
+    defer_mid_turn_pack: bool,
     static_ctx: &Arc<RootStaticContext>,
     content: &dyn ContentDispatcher,
     root_baseline: &RootEvalBaseline,
@@ -4130,6 +4138,7 @@ fn resolve_choices_recursive(
             resolved_cap,
             max_choice_depth,
             defer_choice_probes,
+            defer_mid_turn_pack,
             static_ctx,
             content,
             root_baseline,
@@ -4196,7 +4205,16 @@ fn resolve_choices_recursive(
             break;
         }
         let est_total_options = scratch.choice_resolved.len() + (num_options - opt_idx);
-        let defer_pack = if defer_choice_probes && est_total_options >= 2 {
+        let can_defer_unprobed_mid_turn = defer_mid_turn_pack
+            && !is_turn_setup
+            && !is_delayed_or_end_turn
+            && est_total_options <= max_branches;
+        let defer_pack = if can_defer_unprobed_mid_turn {
+            true
+        } else if defer_choice_probes
+            && est_total_options >= 2
+            && est_total_options <= max_branches * 2
+        {
             false
         } else if is_turn_setup
             || (is_expensive_hook_resume && est_total_options <= max_branches * 2)
@@ -4274,6 +4292,7 @@ fn resolve_choices_recursive(
                         resolved_cap,
                         max_choice_depth,
                         defer_choice_probes,
+                        defer_mid_turn_pack,
                         static_ctx,
                         content,
                         root_baseline,
@@ -4895,12 +4914,15 @@ fn emit_selected_choices(
     paused_base: Option<&BattleState>,
     mut replay_state: Option<&mut BattleState>,
     _pack_buf: Option<&mut Vec<u8>>,
+    defer_mid_turn_pack: bool,
     root_baseline: &RootEvalBaseline,
     content: &dyn ContentDispatcher,
 ) {
     for (choice_ord, &idx) in selected.iter().enumerate() {
         let cand = resolved[idx];
-        let (state_slab_idx, state_off, state_len) = if cand.is_terminal {
+        let (state_slab_idx, state_off, state_len) = if cand.is_terminal
+            || (defer_mid_turn_pack && !cand.turn_completed && cand.state_len == 0)
+        {
             (0, 0, 0)
         } else if cand.state_len > 0 {
             let bytes = src_slab.get(cand.state_slab_idx, cand.state_off, cand.state_len);
@@ -5003,6 +5025,7 @@ fn commit_resolved_choices(
     task: &ActionTask,
     task_idx: usize,
     defer_large_choice_probes: bool,
+    defer_mid_turn_pack: bool,
     turn_boundary_rollouts_enabled: bool,
     first_pile: PileType,
     is_end_turn: bool,
@@ -5319,6 +5342,7 @@ fn commit_resolved_choices(
         Some(&scratch.choice_paused_states[0]),
         Some(&mut scratch.state),
         Some(&mut scratch.pack_buf),
+        defer_mid_turn_pack,
         root_baseline,
         content,
     );
@@ -5578,6 +5602,7 @@ fn resolve_deferred_choice_batches_on_pool(
             None,
             None,
             None,
+            false,
             root_baseline,
             content,
         );
@@ -5656,6 +5681,7 @@ fn execute_action_from_parent(
     task: &ActionTask,
     task_idx: usize,
     defer_large_choice_probes: bool,
+    defer_mid_turn_pack: bool,
     turn_boundary_rollouts_enabled: bool,
     static_ctx: &Arc<RootStaticContext>,
     content: &dyn ContentDispatcher,
@@ -5735,6 +5761,7 @@ fn execute_action_from_parent(
             resolved_cap,
             max_choice_depth,
             defer_large_choice_probes,
+            false,
             static_ctx,
             content,
             root_baseline,
@@ -5756,6 +5783,7 @@ fn execute_action_from_parent(
             task,
             task_idx,
             defer_large_choice_probes,
+            false,
             turn_boundary_rollouts_enabled,
             first_pile,
             false,
@@ -5819,6 +5847,7 @@ fn execute_action_from_parent(
                 false,
                 &[],
                 0,
+                defer_mid_turn_pack,
                 content,
                 root_baseline,
                 policy,
@@ -5861,6 +5890,7 @@ fn execute_action_from_parent(
                 resolved_cap,
                 max_choice_depth,
                 defer_large_choice_probes,
+                defer_mid_turn_pack,
                 static_ctx,
                 content,
                 root_baseline,
@@ -5882,6 +5912,7 @@ fn execute_action_from_parent(
                 task,
                 task_idx,
                 defer_large_choice_probes,
+                defer_mid_turn_pack,
                 turn_boundary_rollouts_enabled,
                 first_pile,
                 is_end_turn,
@@ -5916,6 +5947,7 @@ fn expand_wave_tasks(
     probe_cache: &mut ChoiceProbeCache,
     sensitivity: &CombatOrderSensitivity,
     allow_paid_optional_potions: bool,
+    defer_mid_turn_pack: bool,
     turn_boundary_rollouts_enabled: bool,
     eval_mode: EvalMode,
     cancel: &AtomicBool,
@@ -5989,6 +6021,7 @@ fn expand_wave_tasks(
                     task,
                     0,
                     false,
+                    defer_mid_turn_pack,
                     turn_boundary_rollouts_enabled,
                     static_ctx,
                     content,
@@ -6110,6 +6143,7 @@ fn expand_wave_tasks(
                         task,
                         0,
                         true,
+                        defer_mid_turn_pack,
                         turn_boundary_rollouts_enabled,
                         static_ctx,
                         content,
@@ -6295,6 +6329,7 @@ fn expand_wave_tasks(
                 task,
                 task_idx,
                 true,
+                defer_mid_turn_pack,
                 turn_boundary_rollouts_enabled,
                 static_ctx,
                 content,
@@ -6346,6 +6381,7 @@ fn expand_wave_tasks(
                     task,
                     task_idx,
                     true,
+                    defer_mid_turn_pack,
                     turn_boundary_rollouts_enabled,
                     static_ctx,
                     content,
@@ -8162,6 +8198,7 @@ fn expand_depth0_turn_setup(
             &setup_task,
             0,
             true,
+            false,
             turn_boundary_rollouts_enabled,
             &start_state.static_ctx,
             content,
@@ -8183,6 +8220,7 @@ fn expand_depth0_turn_setup(
             start_state,
             &setup_task,
             0,
+            false,
             false,
             turn_boundary_rollouts_enabled,
             &start_state.static_ctx,
@@ -8552,6 +8590,7 @@ fn flush_stand_pat_end_turn(
                     &task,
                     rank,
                     true,
+                    false,
                     turn_boundary_rollouts_enabled,
                     static_ctx,
                     content,
@@ -8625,6 +8664,7 @@ fn flush_stand_pat_end_turn(
                 &task,
                 rank,
                 false,
+                false,
                 turn_boundary_rollouts_enabled,
                 static_ctx,
                 content,
@@ -8696,6 +8736,181 @@ fn flush_stand_pat_end_turn(
         *termination = "HpTarget";
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct DeferredRepackItem {
+    parent_id: NodeId,
+    surv_k: u32,
+    action: CompactAction,
+    has_extra_end_turn: bool,
+    choices_len: u8,
+    choices_offset: u32,
+    #[cfg(debug_assertions)]
+    expected_hash: StateHash,
+}
+
+#[inline]
+fn replay_and_pack_one_survivor(
+    parent_state: &BattleState,
+    scratch: &mut WorkerScratch,
+    w_idx: usize,
+    item: &DeferredRepackItem,
+    repack_choices: &ChoiceArena,
+    content: &dyn ContentDispatcher,
+) -> PackedHandle {
+    clone_battle_state_into(parent_state, &mut scratch.state);
+    let mut empty_q: SmallVec<[Vec<usize>; 2]> = SmallVec::new();
+    match item.action.kind() {
+        Some(CompactActionKind::PlayCard {
+            card_handle,
+            target_handle,
+        }) => {
+            let _ = CombatEngine::play_card_prechecked(
+                &mut scratch.state,
+                content,
+                CardHandle(card_handle),
+                target_handle.map(CreatureHandle),
+                &mut empty_q,
+            );
+        }
+        Some(CompactActionKind::UsePotion {
+            potion_slot,
+            target_handle,
+            ..
+        }) => {
+            let _ = CombatEngine::use_potion(
+                &mut scratch.state,
+                content,
+                potion_slot as usize,
+                target_handle.map(CreatureHandle),
+                &mut empty_q,
+            );
+        }
+        Some(CompactActionKind::EndTurn) => {
+            let _ = CombatEngine::end_player_turn(&mut scratch.state, content);
+        }
+        _ => unreachable!("unexpected action kind in deferred mid-turn repack"),
+    }
+    if item.choices_len > 0 {
+        let mut sel_buf: SmallVec<[usize; 16]> = SmallVec::new();
+        for step_idx in 0..(item.choices_len as usize) {
+            repack_choices.copy_step_indices(item.choices_offset, step_idx, &mut sel_buf);
+            let _ = CombatEngine::resume_choice(&mut scratch.state, content, &sel_buf);
+        }
+    }
+    if item.has_extra_end_turn {
+        let _ = CombatEngine::end_player_turn(&mut scratch.state, content);
+    }
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        hash_canonical_key(&scratch.state),
+        item.expected_hash,
+        "deferred mid-turn survivor replay state_hash diverged"
+    );
+    let est = pack_state_est_size(&scratch.state);
+    let state_ref = &scratch.state;
+    let (si, so, sl) = scratch
+        .slab
+        .alloc_with(est, |buf| pack_state_append(state_ref, buf));
+    debug_assert!(w_idx < 65536 && si < 65536);
+    PackedHandle {
+        slab: ((w_idx as u32) << 16) | (si & 0xFFFF),
+        offset: so,
+        len: sl,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repack_deferred_mid_turn_survivors(
+    items: &mut Vec<DeferredRepackItem>,
+    repack_choices: &ChoiceArena,
+    repacked_handles: &mut [PackedHandle],
+    arena: &NodeArena,
+    parent_source: ParentStateSource<'_>,
+    static_ctx: &Arc<RootStaticContext>,
+    content: &(dyn ContentDispatcher + Sync),
+    dop: usize,
+    pool: Option<&SpinPool>,
+    scratches: &mut [WorkerScratch],
+    parent_states: &mut Vec<BattleState>,
+) {
+    let total = items.len();
+    if total == 0 {
+        return;
+    }
+    items.sort_unstable_by_key(|it| (it.parent_id.0, it.surv_k));
+    if dop <= 1 || pool.is_none() || total < 8 {
+        if parent_states.is_empty() {
+            parent_states.push(empty_scratch_state(static_ctx.clone()));
+        }
+        scratches[0].wave_dirty = true;
+        let scratch = &mut scratches[0];
+        let parent_state = &mut parent_states[0];
+        let mut last_pid: Option<NodeId> = None;
+        for item in items.iter() {
+            if last_pid != Some(item.parent_id) {
+                let pbytes = parent_source.get(arena.get(item.parent_id).state_handle);
+                // SAFETY: `pbytes` originated from `pack_state` in this process.
+                let ok = unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_ok();
+                debug_assert!(ok, "deferred mid-turn parent unpack failed");
+                last_pid = Some(item.parent_id);
+            }
+            let h = replay_and_pack_one_survivor(
+                parent_state,
+                scratch,
+                0,
+                item,
+                repack_choices,
+                content,
+            );
+            repacked_handles[item.surv_k as usize] = h;
+        }
+        return;
+    }
+
+    let pool = pool.unwrap();
+    let active = dop.min(total).min(scratches.len());
+    while parent_states.len() < active {
+        parent_states.push(empty_scratch_state(static_ctx.clone()));
+    }
+    let items_slice = items.as_slice();
+    let scratches_base = scratches.as_mut_ptr() as usize;
+    let parents_base = parent_states.as_mut_ptr() as usize;
+    let handles_base = repacked_handles.as_mut_ptr() as usize;
+    pool.dispatch_indexed(active, |w_idx| {
+        let start = (w_idx * total) / active;
+        let end = ((w_idx + 1) * total) / active;
+        if start >= end {
+            return;
+        }
+        // SAFETY: `w_idx` in `0..active` accesses disjoint `scratches[w_idx]` and `parent_states[w_idx]`.
+        let scratch = unsafe { &mut *(scratches_base as *mut WorkerScratch).add(w_idx) };
+        let parent_state = unsafe { &mut *(parents_base as *mut BattleState).add(w_idx) };
+        scratch.wave_dirty = true;
+        let mut last_pid: Option<NodeId> = None;
+        for item in &items_slice[start..end] {
+            if last_pid != Some(item.parent_id) {
+                let pbytes = parent_source.get(arena.get(item.parent_id).state_handle);
+                // SAFETY: `pbytes` originated from `pack_state` in this process.
+                let ok = unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_ok();
+                debug_assert!(ok, "deferred mid-turn parent unpack failed");
+                last_pid = Some(item.parent_id);
+            }
+            let h = replay_and_pack_one_survivor(
+                parent_state,
+                scratch,
+                w_idx,
+                item,
+                repack_choices,
+                content,
+            );
+            // SAFETY: Each item has a unique `surv_k` in `0..repacked_handles.len()`.
+            unsafe {
+                *(handles_base as *mut PackedHandle).add(item.surv_k as usize) = h;
+            }
+        }
+    });
 }
 
 #[cold]
@@ -9433,6 +9648,9 @@ fn run_beam_pass_with_resources_inner(
     let mut turn_setup_ended_turn: Vec<NodeId> = Vec::new();
     let mut shortlist_buf: Vec<NodeId> = Vec::new();
     let mut sp_mid_unused: Vec<NodeId> = Vec::new();
+    let mut repack_items: Vec<DeferredRepackItem> = Vec::with_capacity(profile.beam_width);
+    let mut repack_choices = ChoiceArena::default();
+    let mut repacked_handles: Vec<PackedHandle> = Vec::with_capacity(profile.beam_width);
 
     let check_theft = policy.theft_policy == SolverTheftPolicy::PreserveResources;
     let mut has_victory = false;
@@ -9649,6 +9867,7 @@ fn run_beam_pass_with_resources_inner(
         let mut aborted_limit = false;
         let mut hp_target_reached = false;
         let mut frontier_in_worker_slabs = false;
+        let mut prev_wave_heavy_prune = false;
 
         for _action_depth in 0..=MAX_ACTIONS_PER_TURN {
             if active_frontier.is_empty() {
@@ -9700,6 +9919,15 @@ fn run_beam_pass_with_resources_inner(
             expanded_this_turn += wave_count;
 
             let frozen_incumbent = *incumbent;
+            let effective_mid_turn_width = if turn_layer <= 2
+                && keep_early_beam_width(best_victory.as_ref(), &root_baseline)
+            {
+                early_mid_turn_width
+            } else {
+                beam_width
+            };
+            let defer_mid_turn_pack = parent_slice.len() >= (effective_mid_turn_width * 3 / 4).max(64)
+                && (prev_wave_heavy_prune || parent_slice.len() >= 160);
             let parent_source = if frontier_in_worker_slabs {
                 ParentStateSource::WorkerSlabs(prev_worker_slabs.as_slice())
             } else {
@@ -9722,6 +9950,7 @@ fn run_beam_pass_with_resources_inner(
                 choice_probe_cache,
                 &sensitivity,
                 options.allow_paid_optional_potions,
+                defer_mid_turn_pack,
                 turn_boundary_rollouts_enabled,
                 options.eval_mode,
                 cancel,
@@ -9786,6 +10015,8 @@ fn run_beam_pass_with_resources_inner(
                 break;
             }
 
+            prev_wave_heavy_prune =
+                accepted_mid_turn.len() >= effective_mid_turn_width.saturating_mul(4);
             if accepted_mid_turn.is_empty() {
                 active_frontier.clear();
                 if frontier_in_worker_slabs {
@@ -9844,6 +10075,59 @@ fn run_beam_pass_with_resources_inner(
                 surviving_commit_order.extend(0..surviving_ords.len());
                 surviving_commit_order.sort_unstable_by_key(|&k| surviving_ords[k].0);
                 let surv_len = surviving_commit_order.len();
+                repack_items.clear();
+                if defer_mid_turn_pack {
+                    repack_choices.clear();
+                    for k in 0..surv_len {
+                        let ord = surviving_ords[k].0 as usize;
+                        let acc = accepted_mid_turn[ord];
+                        let wo = &scratches[acc.w_idx as usize];
+                        let cand = &wo.candidates[acc.c_idx as usize];
+                        if cand.state_len == 0 {
+                            let (rc_off, rc_len) = if cand.choices_len > 0 {
+                                repack_choices.extend_from_arena_slice(
+                                    &wo.staged_choices,
+                                    cand.choices_offset,
+                                    cand.choices_len,
+                                )
+                            } else {
+                                (0, 0)
+                            };
+                            repack_items.push(DeferredRepackItem {
+                                parent_id: cand.parent_id,
+                                surv_k: k as u32,
+                                action: cand.action,
+                                has_extra_end_turn: cand.has_extra_end_turn,
+                                choices_len: rc_len,
+                                choices_offset: rc_off,
+                                #[cfg(debug_assertions)]
+                                expected_hash: cand.state_hash,
+                            });
+                        }
+                    }
+                    if !repack_items.is_empty() {
+                        repacked_handles.clear();
+                        repacked_handles.resize(surv_len, PackedHandle::default());
+                        let repack_parent_source = if frontier_in_worker_slabs {
+                            ParentStateSource::WorkerSlabs(prev_worker_slabs.as_slice())
+                        } else {
+                            ParentStateSource::Main(step_arena)
+                        };
+                        repack_deferred_mid_turn_survivors(
+                            &mut repack_items,
+                            &repack_choices,
+                            &mut repacked_handles,
+                            arena,
+                            repack_parent_source,
+                            &root.static_ctx,
+                            content,
+                            dop,
+                            active_pool,
+                            scratches,
+                            parent_states,
+                        );
+                    }
+                }
                 for pos in 0..surv_len {
                     #[cfg(target_arch = "x86_64")]
                     if surv_len >= 16 && pos + 2 < surv_len {
@@ -9864,13 +10148,18 @@ fn run_beam_pass_with_resources_inner(
                     let (w_idx, c_idx) = (acc.w_idx as usize, acc.c_idx as usize);
                     let wo = &scratches[w_idx];
                     let cand = &wo.candidates[c_idx];
-                    debug_assert!(w_idx < 65536 && cand.state_slab_idx < 65536);
-                    packed_state_bytes_total += u64::from(cand.state_len);
-                    let state_handle = PackedHandle {
-                        slab: ((w_idx as u32) << 16) | (cand.state_slab_idx & 0xFFFF),
-                        offset: cand.state_off,
-                        len: cand.state_len,
+                    let state_handle = if cand.state_len > 0 {
+                        debug_assert!(w_idx < 65536 && cand.state_slab_idx < 65536);
+                        PackedHandle {
+                            slab: ((w_idx as u32) << 16) | (cand.state_slab_idx & 0xFFFF),
+                            offset: cand.state_off,
+                            len: cand.state_len,
+                        }
+                    } else {
+                        repacked_handles[k]
                     };
+                    debug_assert!(state_handle.len > 0, "mid-turn survivor missing packed state");
+                    packed_state_bytes_total += u64::from(state_handle.len);
                     let (choices_offset, choices_len) = arena.choices.extend_from_arena_slice(
                         &wo.staged_choices,
                         cand.choices_offset,
@@ -10441,6 +10730,7 @@ fn run_novelty_pass(
                     0,
                     false,
                     false,
+                    false,
                     &root.static_ctx,
                     content,
                     &root_baseline,
@@ -10948,6 +11238,7 @@ fn run_boss_tempo_depth_first(
                     &parent_state,
                     task,
                     0,
+                    false,
                     false,
                     false,
                     &root.static_ctx,
