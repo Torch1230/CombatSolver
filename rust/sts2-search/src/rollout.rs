@@ -6091,22 +6091,73 @@ fn is_brightest_flame_blocked(
 }
 
 #[inline]
+fn try_single_card_fast_pick(
+    state: &BattleState,
+    content: &dyn ContentDispatcher,
+    root_baseline: &RootEvalBaseline,
+    handle: CardHandle,
+    card_id: CardId,
+    energy_cost: i32,
+    is_retained: bool,
+    profile: &CardRolloutProfile,
+    brightest_flame_limit: Option<i32>,
+) -> Option<(CardHandle, Option<CreatureHandle>)> {
+    if energy_cost >= 1_000_000
+        || !can_use_single_card_shortcut(
+            state,
+            root_baseline,
+            card_id,
+            is_retained,
+            profile,
+            brightest_flame_limit,
+        )
+    {
+        return None;
+    }
+    let eff_target = match card_id {
+        CardId::Shiv | CardId::SovereignBlade | CardId::MadScience => content
+            .card_resolved_target_type(state, handle)
+            .unwrap_or(profile.target_type),
+        _ => profile.target_type,
+    };
+    match eff_target {
+        TargetType::AnyEnemy => {
+            let mut sole_enemy: Option<CreatureHandle> = None;
+            let mut living = 0usize;
+            for &eh in &state.enemy_handles {
+                if state.creature(eh).is_some_and(|c| c.is_alive()) {
+                    sole_enemy = Some(eh);
+                    living += 1;
+                    if living > 1 {
+                        break;
+                    }
+                }
+            }
+            (living == 1).then_some((handle, sole_enemy))
+        }
+        TargetType::AnyAlly => None,
+        TargetType::AnyPlayer => state
+            .player_creature()
+            .is_some_and(|c| c.is_alive())
+            .then_some((handle, Some(state.player.creature_handle))),
+        _ => Some((handle, None)),
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn select_best_defensive_tempo_move_fast(
+fn select_best_pilot_move_fast<const IS_SETUP: bool>(
     state: &mut BattleState,
     content: &dyn ContentDispatcher,
     root_baseline: &RootEvalBaseline,
     brightest_flame_limit: Option<i32>,
     intent_cache: &mut IntentHitsCache,
+    playable_buf: &mut Vec<PlayableRolloutCard>,
     hand_buf: &mut Vec<CardHandle>,
     seen_keys: &mut Vec<RolloutDedupKey>,
 ) -> Option<(Option<(CardHandle, Option<CreatureHandle>)>, Option<(i32, bool)>)> {
     if state.player.hand.is_empty() || !state.is_in_progress {
         return Some((None, None));
-    }
-    if root_baseline.effective_has_growth_targets || !root_baseline.active_relic_targets.is_empty()
-    {
-        return None;
     }
     if !state.hook_cache.masks_are_valid() {
         let _ = state.ensure_hook_cache(content);
@@ -6131,13 +6182,8 @@ fn select_best_defensive_tempo_move_fast(
     hand_buf.clear();
     hand_buf.extend_from_slice(&state.player.hand);
 
-    let mut first_cand: Option<FirstDefensiveCand> = None;
-    let mut has_ctx = false;
-    let mut ctx_buf = std::mem::MaybeUninit::<FastTurnContext>::uninit();
-    let mut pre_buf = std::mem::MaybeUninit::<MoveScorePrecomp>::uninit();
-    let mut best = BestPilotMove::EMPTY;
-    let strat = RolloutStrategyContext::default();
-
+    let has_strategy = root_baseline.effective_has_growth_targets
+        || !root_baseline.active_relic_targets.is_empty();
     let hand_len = hand_buf.len();
     #[cfg(target_arch = "x86_64")]
     if hand_len >= 4 {
@@ -6152,6 +6198,148 @@ fn select_best_defensive_tempo_move_fast(
             }
         }
     }
+
+    if IS_SETUP || has_strategy {
+        playable_buf.clear();
+        let mut profs: [Option<&'static CardRolloutProfile>; 16] = [None; 16];
+        let mut has_non_retained = false;
+        for hi in 0..hand_len {
+            let ch = hand_buf[hi];
+            #[cfg(target_arch = "x86_64")]
+            if hand_len >= 4 && hi + 3 < hand_len {
+                let ahead = unsafe { *hand_buf.get_unchecked(hi + 3) }
+                    .0
+                    .wrapping_sub(1) as usize;
+                if ahead < state.cards.len() {
+                    unsafe {
+                        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                            state.cards.as_ptr().add(ahead).cast::<i8>(),
+                        );
+                    }
+                }
+            }
+            let Some(c) = try_extract_fast_playable_hand_card(
+                state,
+                content,
+                comb,
+                fast_energy_hook,
+                tables,
+                full_profiles,
+                cards_contiguous,
+                player_energy,
+                player_stars,
+                has_hex_power,
+                bound_blocked,
+                ch,
+                &mut seen_fast,
+                &mut seen_fast_len,
+                &mut use_seen_keys,
+                seen_keys,
+            ) else {
+                continue;
+            };
+            if is_brightest_flame_blocked(state, root_baseline, c.card_id, brightest_flame_limit) {
+                continue;
+            }
+            if IS_SETUP
+                && !c.is_retained
+                && !matches!(c.prof.card_type, CardType::Status | CardType::Curse)
+            {
+                has_non_retained = true;
+            }
+            let slot = playable_buf.len();
+            if slot < profs.len() {
+                profs[slot] = Some(c.prof);
+            }
+            playable_buf.push(PlayableRolloutCard {
+                handle: c.handle,
+                card_id: c.card_id,
+                energy_cost: c.energy_cost,
+                star_cost: c.star_cost,
+                upg: c.upg,
+                exhausts: c.exhausts,
+                is_retained: c.is_retained,
+            });
+        }
+        if playable_buf.is_empty() {
+            return Some((None, None));
+        }
+        if !IS_SETUP && playable_buf.len() == 1 {
+            let p = playable_buf[0];
+            if let Some(pick) = try_single_card_fast_pick(
+                state,
+                content,
+                root_baseline,
+                p.handle,
+                p.card_id,
+                p.energy_cost,
+                p.is_retained,
+                profs[0].unwrap(),
+                brightest_flame_limit,
+            ) {
+                return Some((Some(pick), None));
+            }
+        }
+        let mut ctx_buf = std::mem::MaybeUninit::<FastTurnContext>::uninit();
+        let ctx = compute_fast_turn_context_into::<IS_SETUP>(
+            state,
+            content,
+            root_baseline,
+            intent_cache,
+            &mut ctx_buf,
+        );
+        let pre = MoveScorePrecomp::new::<IS_SETUP>(ctx, if IS_SETUP { has_non_retained } else { false });
+        let strat = if has_strategy {
+            build_rollout_strategy_context::<IS_SETUP>(
+                state,
+                content,
+                root_baseline,
+                playable_buf,
+                &[],
+                ctx,
+                pre.lethal_threat,
+            )
+        } else {
+            RolloutStrategyContext::default()
+        };
+        let mut best = BestPilotMove::EMPTY;
+        for (idx, p) in playable_buf.iter().enumerate() {
+            let fallback_profile;
+            let profile: &CardRolloutProfile = if let Some(pr) = profs.get(idx).and_then(|o| *o) {
+                pr
+            } else if full_profiles {
+                unsafe { tables.card_rollout_profiles.get_unchecked(p.card_id as usize) }
+            } else {
+                fallback_profile = content.card_rollout_profile(p.card_id);
+                &fallback_profile
+            };
+            eval_and_update_best_pilot_card::<IS_SETUP>(
+                state,
+                content,
+                root_baseline,
+                ctx,
+                &pre,
+                &strat,
+                p.handle,
+                p.card_id,
+                p.energy_cost.max(0),
+                p.star_cost.max(0),
+                p.upg,
+                p.exhausts,
+                p.is_retained,
+                profile,
+                &mut best,
+            );
+        }
+        return Some((best.to_option(), Some((ctx.unblocked_incoming, ctx.has_retain_hand))));
+    }
+
+    let mut first_cand: Option<FirstDefensiveCand> = None;
+    let mut has_ctx = false;
+    let mut ctx_buf = std::mem::MaybeUninit::<FastTurnContext>::uninit();
+    let mut pre_buf = std::mem::MaybeUninit::<MoveScorePrecomp>::uninit();
+    let mut best = BestPilotMove::EMPTY;
+    let strat = RolloutStrategyContext::default();
 
     for hi in 0..hand_len {
         let ch = hand_buf[hi];
@@ -6247,55 +6435,18 @@ fn select_best_defensive_tempo_move_fast(
     let Some(p) = first_cand else {
         return Some((None, None));
     };
-    if p.energy_cost < 1_000_000 {
-        let profile = p.prof;
-        if can_use_single_card_shortcut(
-            state,
-            root_baseline,
-            p.card_id,
-            p.is_retained,
-            profile,
-            brightest_flame_limit,
-        ) {
-            let eff_target = match p.card_id {
-                CardId::Shiv | CardId::SovereignBlade | CardId::MadScience => content
-                    .card_resolved_target_type(state, p.handle)
-                    .unwrap_or(profile.target_type),
-                _ => profile.target_type,
-            };
-            let fast_pick = match eff_target {
-                TargetType::AnyEnemy => {
-                    let mut sole_enemy: Option<CreatureHandle> = None;
-                    let mut living = 0usize;
-                    for &eh in &state.enemy_handles {
-                        if state.creature(eh).is_some_and(|c| c.is_alive()) {
-                            sole_enemy = Some(eh);
-                            living += 1;
-                            if living > 1 {
-                                break;
-                            }
-                        }
-                    }
-                    if living == 1 {
-                        Some((p.handle, sole_enemy))
-                    } else {
-                        None
-                    }
-                }
-                TargetType::AnyAlly => None,
-                TargetType::AnyPlayer => {
-                    if state.player_creature().is_some_and(|c| c.is_alive()) {
-                        Some((p.handle, Some(state.player.creature_handle)))
-                    } else {
-                        None
-                    }
-                }
-                _ => Some((p.handle, None)),
-            };
-            if let Some(pick) = fast_pick {
-                return Some((Some(pick), None));
-            }
-        }
+    if let Some(pick) = try_single_card_fast_pick(
+        state,
+        content,
+        root_baseline,
+        p.handle,
+        p.card_id,
+        p.energy_cost,
+        p.is_retained,
+        p.prof,
+        brightest_flame_limit,
+    ) {
+        return Some((Some(pick), None));
     }
     init_defensive_ctx_and_eval_first(
         state,
@@ -6503,16 +6654,30 @@ where
             {
                 break;
             }
-            let fast_mv_opt = if pilot == PilotKind::DefensiveTempo && blocked_buf.is_empty() {
-                select_best_defensive_tempo_move_fast(
-                    state,
-                    content,
-                    root_baseline,
-                    brightest_flame_limit,
-                    intent_cache,
-                    hand_buf,
-                    seen_keys,
-                )
+            let fast_mv_opt = if blocked_buf.is_empty() {
+                if pilot == PilotKind::DefensiveTempo {
+                    select_best_pilot_move_fast::<false>(
+                        state,
+                        content,
+                        root_baseline,
+                        brightest_flame_limit,
+                        intent_cache,
+                        playable_buf,
+                        hand_buf,
+                        seen_keys,
+                    )
+                } else {
+                    select_best_pilot_move_fast::<true>(
+                        state,
+                        content,
+                        root_baseline,
+                        brightest_flame_limit,
+                        intent_cache,
+                        playable_buf,
+                        hand_buf,
+                        seen_keys,
+                    )
+                }
             } else {
                 None
             };
@@ -6537,20 +6702,37 @@ where
                                 )
                             });
                         }
-                        let dbg_ctx = compute_fast_turn_context::<false>(
-                            state,
-                            content,
-                            root_baseline,
-                            intent_cache,
-                        );
-                        let dbg_mv = select_best_pilot_move_impl::<false>(
-                            state,
-                            content,
-                            root_baseline,
-                            playable_buf,
-                            blocked_buf,
-                            &dbg_ctx,
-                        );
+                        let dbg_mv = if pilot == PilotKind::DefensiveTempo {
+                            let dbg_ctx = compute_fast_turn_context::<false>(
+                                state,
+                                content,
+                                root_baseline,
+                                intent_cache,
+                            );
+                            select_best_pilot_move_impl::<false>(
+                                state,
+                                content,
+                                root_baseline,
+                                playable_buf,
+                                blocked_buf,
+                                &dbg_ctx,
+                            )
+                        } else {
+                            let dbg_ctx = compute_fast_turn_context::<true>(
+                                state,
+                                content,
+                                root_baseline,
+                                intent_cache,
+                            );
+                            select_best_pilot_move_impl::<true>(
+                                state,
+                                content,
+                                root_baseline,
+                                playable_buf,
+                                blocked_buf,
+                                &dbg_ctx,
+                            )
+                        };
                         debug_assert_eq!(fast_mv, dbg_mv);
                     }
                     let Some(pick) = fast_mv else {

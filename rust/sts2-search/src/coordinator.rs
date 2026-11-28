@@ -8751,15 +8751,13 @@ struct DeferredRepackItem {
 }
 
 #[inline]
-fn replay_and_pack_one_survivor(
-    parent_state: &BattleState,
+fn replay_and_pack_one_survivor_in_place(
     scratch: &mut WorkerScratch,
     w_idx: usize,
     item: &DeferredRepackItem,
     repack_choices: &ChoiceArena,
     content: &dyn ContentDispatcher,
 ) -> PackedHandle {
-    clone_battle_state_into(parent_state, &mut scratch.state);
     let mut empty_q: SmallVec<[Vec<usize>; 2]> = SmallVec::new();
     match item.action.kind() {
         Some(CompactActionKind::PlayCard {
@@ -8821,6 +8819,60 @@ fn replay_and_pack_one_survivor(
     }
 }
 
+#[inline]
+fn repack_parent_group(
+    group: &[DeferredRepackItem],
+    parent_state: &mut BattleState,
+    scratch: &mut WorkerScratch,
+    w_idx: usize,
+    repack_choices: &ChoiceArena,
+    arena: &NodeArena,
+    parent_source: ParentStateSource<'_>,
+    static_ctx: &Arc<RootStaticContext>,
+    content: &dyn ContentDispatcher,
+    handles_base: usize,
+) {
+    let pbytes = parent_source.get(arena.get(group[0].parent_id).state_handle);
+    if group.len() == 1 {
+        // Single surviving child for this parent: unpack directly into `scratch.state` (zero clone).
+        // SAFETY: `pbytes` originated from `pack_state` in this process.
+        let ok = unsafe { unpack_state(pbytes, static_ctx, &mut scratch.state) }.is_ok();
+        debug_assert!(ok, "deferred mid-turn parent unpack failed");
+        let h = replay_and_pack_one_survivor_in_place(
+            scratch,
+            w_idx,
+            &group[0],
+            repack_choices,
+            content,
+        );
+        unsafe {
+            *(handles_base as *mut PackedHandle).add(group[0].surv_k as usize) = h;
+        }
+        return;
+    }
+    // SAFETY: `pbytes` originated from `pack_state` in this process.
+    let ok = unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_ok();
+    debug_assert!(ok, "deferred mid-turn parent unpack failed");
+    let last_idx = group.len() - 1;
+    for (idx, item) in group.iter().enumerate() {
+        if idx == last_idx {
+            std::mem::swap(parent_state, &mut scratch.state);
+        } else {
+            clone_battle_state_into(parent_state, &mut scratch.state);
+        }
+        let h = replay_and_pack_one_survivor_in_place(
+            scratch,
+            w_idx,
+            item,
+            repack_choices,
+            content,
+        );
+        unsafe {
+            *(handles_base as *mut PackedHandle).add(item.surv_k as usize) = h;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repack_deferred_mid_turn_survivors(
     items: &mut Vec<DeferredRepackItem>,
@@ -8840,75 +8892,76 @@ fn repack_deferred_mid_turn_survivors(
         return;
     }
     items.sort_unstable_by_key(|it| (it.parent_id.0, it.surv_k));
-    if dop <= 1 || pool.is_none() || total < 8 {
+    let mut group_bounds: SmallVec<[(u32, u32); 256]> = SmallVec::new();
+    let mut g_start = 0usize;
+    while g_start < total {
+        let pid = items[g_start].parent_id;
+        let mut g_end = g_start + 1;
+        while g_end < total && items[g_end].parent_id == pid {
+            g_end += 1;
+        }
+        group_bounds.push((g_start as u32, g_end as u32));
+        g_start = g_end;
+    }
+    let num_groups = group_bounds.len();
+    let handles_base = repacked_handles.as_mut_ptr() as usize;
+    if dop <= 1 || pool.is_none() || num_groups < 4 {
         if parent_states.is_empty() {
             parent_states.push(empty_scratch_state(static_ctx.clone()));
         }
         scratches[0].wave_dirty = true;
         let scratch = &mut scratches[0];
         let parent_state = &mut parent_states[0];
-        let mut last_pid: Option<NodeId> = None;
-        for item in items.iter() {
-            if last_pid != Some(item.parent_id) {
-                let pbytes = parent_source.get(arena.get(item.parent_id).state_handle);
-                // SAFETY: `pbytes` originated from `pack_state` in this process.
-                let ok = unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_ok();
-                debug_assert!(ok, "deferred mid-turn parent unpack failed");
-                last_pid = Some(item.parent_id);
-            }
-            let h = replay_and_pack_one_survivor(
+        for &(s, e) in group_bounds.iter() {
+            repack_parent_group(
+                &items[s as usize..e as usize],
                 parent_state,
                 scratch,
                 0,
-                item,
                 repack_choices,
+                arena,
+                parent_source,
+                static_ctx,
                 content,
+                handles_base,
             );
-            repacked_handles[item.surv_k as usize] = h;
         }
         return;
     }
 
     let pool = pool.unwrap();
-    let active = dop.min(total).min(scratches.len());
+    let active = dop.min(num_groups).min(scratches.len());
     while parent_states.len() < active {
         parent_states.push(empty_scratch_state(static_ctx.clone()));
     }
     let items_slice = items.as_slice();
+    let groups_slice = group_bounds.as_slice();
+    let next_group = AtomicUsize::new(0);
     let scratches_base = scratches.as_mut_ptr() as usize;
     let parents_base = parent_states.as_mut_ptr() as usize;
-    let handles_base = repacked_handles.as_mut_ptr() as usize;
     pool.dispatch_indexed(active, |w_idx| {
-        let start = (w_idx * total) / active;
-        let end = ((w_idx + 1) * total) / active;
-        if start >= end {
-            return;
-        }
         // SAFETY: `w_idx` in `0..active` accesses disjoint `scratches[w_idx]` and `parent_states[w_idx]`.
         let scratch = unsafe { &mut *(scratches_base as *mut WorkerScratch).add(w_idx) };
         let parent_state = unsafe { &mut *(parents_base as *mut BattleState).add(w_idx) };
         scratch.wave_dirty = true;
-        let mut last_pid: Option<NodeId> = None;
-        for item in &items_slice[start..end] {
-            if last_pid != Some(item.parent_id) {
-                let pbytes = parent_source.get(arena.get(item.parent_id).state_handle);
-                // SAFETY: `pbytes` originated from `pack_state` in this process.
-                let ok = unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_ok();
-                debug_assert!(ok, "deferred mid-turn parent unpack failed");
-                last_pid = Some(item.parent_id);
+        loop {
+            let g_idx = next_group.fetch_add(1, Ordering::Relaxed);
+            if g_idx >= num_groups {
+                break;
             }
-            let h = replay_and_pack_one_survivor(
+            let (s, e) = groups_slice[g_idx];
+            repack_parent_group(
+                &items_slice[s as usize..e as usize],
                 parent_state,
                 scratch,
                 w_idx,
-                item,
                 repack_choices,
+                arena,
+                parent_source,
+                static_ctx,
                 content,
+                handles_base,
             );
-            // SAFETY: Each item has a unique `surv_k` in `0..repacked_handles.len()`.
-            unsafe {
-                *(handles_base as *mut PackedHandle).add(item.surv_k as usize) = h;
-            }
         }
     });
 }

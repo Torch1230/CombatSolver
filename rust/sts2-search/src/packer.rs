@@ -5493,7 +5493,8 @@ fn unpack_state_inner(
             keep_clean |= HOOK_DIRTY_ORBS;
         }
         if keep_clean != 0 {
-            out.hook_cache.dirty_mask = HOOK_DIRTY_ALL & !keep_clean;
+            out.hook_cache.dirty_mask =
+                (HOOK_DIRTY_ALL & !keep_clean) | (prev_dirty & sts2_kernel::state::HOOK_DIRTY_FLAT_ONLY);
         } else {
             out.invalidate_hook_cache();
         }
@@ -8877,5 +8878,18 @@ mod tests {
         let mut slab = crate::arena::LocalStateSlab::new(4096);
         let (si, so, sl) = slab.alloc_with(pack_state_est_size(&s), |b| pack_state_append(&s, b));
         assert_eq!(slab.get(si, so, sl), buf.as_slice());
+
+        // Reusing a state whose `hook_cache.dirty_mask` carries `HOOK_DIRTY_FLAT_ONLY`
+        // must preserve that bit across `unpack_state` when `keep_clean != 0`.
+        let mut reuse = empty_scratch_state(s.static_ctx.clone());
+        let content = sts2_content::Sts2Content;
+        reuse.ensure_hook_cache(&content).unwrap();
+        reuse.hook_cache.dirty_mask = sts2_kernel::state::HOOK_DIRTY_FLAT_ONLY;
+        unsafe { unpack_state(&buf, &s.static_ctx, &mut reuse) }.unwrap();
+        assert_ne!(
+            reuse.hook_cache.dirty_mask & sts2_kernel::state::HOOK_DIRTY_FLAT_ONLY,
+            0,
+            "unpack_state must preserve HOOK_DIRTY_FLAT_ONLY when keeping clean cache sections"
+        );
     }
 }
