@@ -23,36 +23,9 @@ impl fmt::Display for DecError {
 impl std::error::Error for DecError {}
 
 /// Fixed-point 96-bit mantissa decimal matching C# `System.Decimal` semantics.
-#[derive(Clone, Copy, Debug, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 #[repr(transparent)]
 pub struct Dec(pub Decimal);
-
-impl PartialEq for Dec {
-    #[inline(always)]
-    fn eq(&self, other: &Self) -> bool {
-        if self.0.scale() == other.0.scale() {
-            return self.0.mantissa() == other.0.mantissa();
-        }
-        self.0 == other.0
-    }
-}
-
-impl PartialOrd for Dec {
-    #[inline(always)]
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Dec {
-    #[inline(always)]
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        if self.0.scale() == other.0.scale() {
-            return self.0.mantissa().cmp(&other.0.mantissa());
-        }
-        self.0.cmp(&other.0)
-    }
-}
 
 impl Dec {
     pub const ZERO: Self = Self(Decimal::ZERO);
@@ -124,7 +97,7 @@ impl Dec {
     }
 
     /// C# `Math.Round(d, dp, MidpointRounding.ToEven)`.
-    #[inline(always)]
+    #[inline]
     pub fn round_to_even(self, dp: u32) -> Self {
         if self.0.scale() <= dp {
             return self;
@@ -133,7 +106,7 @@ impl Dec {
     }
 
     /// C# `Math.Floor(d)`.
-    #[inline(always)]
+    #[inline]
     pub fn floor(self) -> Self {
         if self.0.scale() == 0 {
             return self;
@@ -142,7 +115,7 @@ impl Dec {
     }
 
     /// C# `Math.Ceiling(d)`.
-    #[inline(always)]
+    #[inline]
     pub fn ceil(self) -> Self {
         if self.0.scale() == 0 {
             return self;
@@ -151,7 +124,7 @@ impl Dec {
     }
 
     /// C# `Math.Truncate(d)` / `decimal.Truncate(d)`.
-    #[inline(always)]
+    #[inline]
     pub fn trunc(self) -> Self {
         if self.0.scale() == 0 {
             return self;
@@ -182,11 +155,13 @@ impl Dec {
 
     #[inline(always)]
     pub fn checked_add(self, rhs: Self) -> Result<Self, DecError> {
-        if self.0.scale() == 0 && rhs.0.scale() == 0 {
-            let res = self.0.mantissa().wrapping_add(rhs.0.mantissa());
-            let abs = res.unsigned_abs();
-            if abs <= u32::MAX as u128 {
-                return Ok(Self(Decimal::from_parts(abs as u32, 0, 0, res < 0, 0)));
+        let sa = self.0.scale();
+        if sa == rhs.0.scale() {
+            if let Some(res) = self.0.mantissa().checked_add(rhs.0.mantissa()) {
+                let abs = res.unsigned_abs();
+                if abs <= u32::MAX as u128 {
+                    return Ok(Self(Decimal::from_parts(abs as u32, 0, 0, res < 0, sa)));
+                }
             }
         }
         self.0.checked_add(rhs.0).map(Self).ok_or(DecError::Overflow)
@@ -194,11 +169,13 @@ impl Dec {
 
     #[inline(always)]
     pub fn checked_sub(self, rhs: Self) -> Result<Self, DecError> {
-        if self.0.scale() == 0 && rhs.0.scale() == 0 {
-            let res = self.0.mantissa().wrapping_sub(rhs.0.mantissa());
-            let abs = res.unsigned_abs();
-            if abs <= u32::MAX as u128 {
-                return Ok(Self(Decimal::from_parts(abs as u32, 0, 0, res < 0, 0)));
+        let sa = self.0.scale();
+        if sa == rhs.0.scale() {
+            if let Some(res) = self.0.mantissa().checked_sub(rhs.0.mantissa()) {
+                let abs = res.unsigned_abs();
+                if abs <= u32::MAX as u128 {
+                    return Ok(Self(Decimal::from_parts(abs as u32, 0, 0, res < 0, sa)));
+                }
             }
         }
         self.0.checked_sub(rhs.0).map(Self).ok_or(DecError::Overflow)
@@ -277,9 +254,7 @@ impl<'de> Deserialize<'de> for Dec {
             }
 
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Dec, E> {
-                Decimal::try_from(v)
-                    .map(Dec)
-                    .map_err(|e| E::custom(e.to_string()))
+                Ok(Dec(Decimal::from(v)))
             }
 
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Dec, E> {
@@ -396,11 +371,15 @@ mod tests {
             Dec::from_i32(i32::MIN),
             Dec::from_i64(i32::MAX as i64 + 1),
             Dec::from_i64(i32::MIN as i64 - 1),
+            Dec::from_i64(i64::MAX),
+            Dec::from_i64(i64::MIN),
         ];
         for scale in 0..=5u32 {
             for m in [
-                0i64, 1, -1, 9, -9, 10, -10, 15, -15, 99, -99, 100, -100, 199, -199, 999, -999,
-                1000, -1000, 9999, -9999, 10_000, -10_000, 123_456, -123_456,
+                0i64, 1, -1, 5, -5, 9, -9, 10, -10, 15, -15, 25, -25, 35, -35, 50, -50, 99, -99,
+                100, -100, 150, -150, 199, -199, 250, -250, 350, -350, 500, -500, 999, -999, 1000,
+                -1000, 5000, -5000, 9999, -9999, 10_000, -10_000, 15_000, -15_000, 25_000, -25_000,
+                123_456, -123_456,
             ] {
                 samples.push(Dec::from_parts(m, scale).unwrap());
             }
@@ -414,6 +393,21 @@ mod tests {
                 a.as_decimal().trunc().to_i32(),
                 "to_i32_trunc mismatch on {a:?}"
             );
+            assert_eq!(
+                a.round_to_even(0).as_decimal(),
+                a.as_decimal()
+                    .round_dp_with_strategy(0, RoundingStrategy::MidpointNearestEven),
+                "round_to_even(0) mismatch on {a:?}"
+            );
+            assert_eq!(
+                a.round_to_even(1).as_decimal(),
+                a.as_decimal()
+                    .round_dp_with_strategy(1, RoundingStrategy::MidpointNearestEven),
+                "round_to_even(1) mismatch on {a:?}"
+            );
+            assert_eq!(a.floor().as_decimal(), a.as_decimal().floor(), "floor mismatch on {a:?}");
+            assert_eq!(a.ceil().as_decimal(), a.as_decimal().ceil(), "ceil mismatch on {a:?}");
+            assert_eq!(a.trunc().as_decimal(), a.as_decimal().trunc(), "trunc mismatch on {a:?}");
             for &b in &samples {
                 assert_eq!(a == b, a.as_decimal() == b.as_decimal(), "eq mismatch {a:?} {b:?}");
                 assert_eq!(
@@ -430,6 +424,16 @@ mod tests {
                     a.min(b).as_decimal(),
                     a.as_decimal().min(b.as_decimal()),
                     "min mismatch {a:?} {b:?}"
+                );
+                assert_eq!(
+                    a.checked_add(b).map(|x| x.as_decimal()).ok(),
+                    a.as_decimal().checked_add(b.as_decimal()),
+                    "checked_add mismatch {a:?} + {b:?}"
+                );
+                assert_eq!(
+                    a.checked_sub(b).map(|x| x.as_decimal()).ok(),
+                    a.as_decimal().checked_sub(b.as_decimal()),
+                    "checked_sub mismatch {a:?} - {b:?}"
                 );
                 assert_eq!(
                     a.checked_mul(b).map(|x| x.as_decimal()).ok(),

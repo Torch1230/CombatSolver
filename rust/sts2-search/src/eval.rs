@@ -3790,7 +3790,7 @@ fn eval_player_pre_enemy_state(
     let intangible = p_acc.player_intangible > 0;
 
     if root.has_self_dmg_status_at_root
-        || state.cards.len() != root.initial_card_count
+        || state.extra_clutter_hint.0
         || root.initial_card_count == 0
     {
         for &ch in &state.player.hand {
@@ -5532,12 +5532,9 @@ fn eval_finalize_full_details(
     }
 
     let mut max_undrawn_setup_weight = 0i32;
-    let scan_draw_discard = root.has_anger_or_sovereign_blade_at_root
-        || state.cards.len() != root.initial_card_count
-        || root.initial_card_count == 0
-        || track_ongoing_growth
-        || (p_acc.player_retain_hand > 0 && has_nightmare_in_hand);
-    if scan_draw_discard {
+    let need_full_draw_discard =
+        track_ongoing_growth || (p_acc.player_retain_hand > 0 && has_nightmare_in_hand);
+    if need_full_draw_discard {
         for pile in [&state.player.draw[..], &state.player.discard[..]] {
             for &ch in pile {
                 let Some(card) = state.card(ch) else {
@@ -5590,6 +5587,59 @@ fn eval_finalize_full_details(
                 }
             }
         }
+    } else if root.has_anger_or_sovereign_blade_at_root || root.initial_card_count == 0 {
+        for pile in [&state.player.draw[..], &state.player.discard[..]] {
+            for &ch in pile {
+                let Some(card) = state.card(ch) else {
+                    continue;
+                };
+                if card.id == CardId::Anger {
+                    if card.clone_of_handle.is_some()
+                        || card.temp_flags.contains(CardTempFlags::IS_DUPE)
+                    {
+                        anger_copies_generated += 1;
+                    }
+                } else if card.id == CardId::SovereignBlade {
+                    let blade_dmg = read_sovereign_blade_damage(state, card);
+                    let forged_delta = (blade_dmg - 10).max(0);
+                    total_forged_delta += forged_delta;
+                    if forged_delta > 0 {
+                        let b = (i64::from(forged_delta) * 3_000 * blade_synergy_mult) / 100;
+                        forged_blade_bonus_std += b;
+                        forged_blade_bonus_surv += b;
+                    }
+                }
+            }
+        }
+    } else if state.cards.len() > root.initial_card_count {
+        for card in &state.cards[root.initial_card_count..] {
+            if card.id == CardId::Anger {
+                if !card.removed_from_state
+                    && matches!(card.pile, PileType::Draw | PileType::Discard)
+                    && (card.clone_of_handle.is_some()
+                        || card.temp_flags.contains(CardTempFlags::IS_DUPE))
+                {
+                    anger_copies_generated += 1;
+                }
+            } else if card.id == CardId::SovereignBlade
+                && !card.removed_from_state
+                && matches!(card.pile, PileType::Draw | PileType::Discard)
+            {
+                let blade_dmg = read_sovereign_blade_damage(state, card);
+                let forged_delta = (blade_dmg - 10).max(0);
+                total_forged_delta += forged_delta;
+                if forged_delta > 0 {
+                    let b = (i64::from(forged_delta) * 3_000 * blade_synergy_mult) / 100;
+                    forged_blade_bonus_std += b;
+                    forged_blade_bonus_surv += b;
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        for card in &state.cards[..root.initial_card_count] {
+            debug_assert_ne!(card.id, CardId::Anger);
+            debug_assert_ne!(card.id, CardId::SovereignBlade);
+        }
     } else {
         #[cfg(debug_assertions)]
         for pile in [&state.player.draw[..], &state.player.discard[..]] {
@@ -5614,6 +5664,9 @@ fn eval_finalize_full_details(
         let Some(card) = state.card(ch) else {
             continue;
         };
+        if card.id == CardId::Shiv {
+            continue;
+        }
         if card.id == CardId::Anger
             && (card.clone_of_handle.is_some() || card.temp_flags.contains(CardTempFlags::IS_DUPE))
         {

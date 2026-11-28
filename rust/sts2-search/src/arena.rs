@@ -114,6 +114,33 @@ impl LocalStateSlab {
     }
 
     #[inline]
+    pub fn alloc_with<F>(&mut self, min_headroom: usize, write_fn: F) -> (u32, u32, u32)
+    where
+        F: FnOnce(&mut Vec<u8>),
+    {
+        let min_guard = (self.slab_size >> 5).clamp(2048, 8192);
+        let need = min_headroom.max(min_guard);
+        while self.active_slab < self.slabs.len() {
+            let cur = &mut self.slabs[self.active_slab];
+            if cur.capacity() - cur.len() >= need {
+                let start = cur.len();
+                write_fn(cur);
+                let len = cur.len() - start;
+                return (self.active_slab as u32, start as u32, len as u32);
+            }
+            self.active_slab += 1;
+        }
+        let alloc_cap = need.max(self.slab_size);
+        let mut new_slab = Vec::with_capacity(alloc_cap);
+        write_fn(&mut new_slab);
+        let len = new_slab.len();
+        let slab = self.slabs.len();
+        self.slabs.push(new_slab);
+        self.active_slab = slab;
+        (slab as u32, 0, len as u32)
+    }
+
+    #[inline]
     pub fn get(&self, slab: u32, offset: u32, len: u32) -> &[u8] {
         let s = &self.slabs[slab as usize];
         let o = offset as usize;

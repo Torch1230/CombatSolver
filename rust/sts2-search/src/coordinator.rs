@@ -26,7 +26,10 @@ use crate::novelty::{
     capture_novelty_facts, BfwsBoundedOpen, BfwsEscapeBudget, BfwsFact, BfwsPackedNovelty,
     NoveltyOpenNode, NoveltyPortfolioBudget, NoveltySearchOptions,
 };
-use crate::packer::{empty_scratch_state, hash_canonical_key, pack_state, unpack_state};
+use crate::packer::{
+    empty_scratch_state, hash_canonical_key, pack_state, pack_state_append, pack_state_est_size,
+    unpack_state,
+};
 use crate::por::{
     card_equiv_key, classify_card_for_por, dedup_and_filter_potions_with_root,
     dedup_playable_hand_cards, enumerate_canonical_choices_with_scratch,
@@ -3034,11 +3037,16 @@ fn prepare_staged_candidate(
     let (state_slab_idx, state_off, state_len) = if is_terminal || defer_pack {
         (0, 0, 0)
     } else {
-        pack_state(&scratch.state, &mut scratch.pack_buf);
+        let est = pack_state_est_size(&scratch.state);
+        let state_ref = &scratch.state;
         if use_choice_slab {
-            scratch.choice_slab.alloc_slice(&scratch.pack_buf)
+            scratch
+                .choice_slab
+                .alloc_with(est, |buf| pack_state_append(state_ref, buf))
         } else {
-            scratch.slab.alloc_slice(&scratch.pack_buf)
+            scratch
+                .slab
+                .alloc_with(est, |buf| pack_state_append(state_ref, buf))
         }
     };
 
@@ -4886,7 +4894,7 @@ fn emit_selected_choices(
     dst_fast_meta: &mut Vec<WorkerCandFastMeta>,
     paused_base: Option<&BattleState>,
     mut replay_state: Option<&mut BattleState>,
-    mut pack_buf: Option<&mut Vec<u8>>,
+    _pack_buf: Option<&mut Vec<u8>>,
     root_baseline: &RootEvalBaseline,
     content: &dyn ContentDispatcher,
 ) {
@@ -4897,11 +4905,7 @@ fn emit_selected_choices(
         } else if cand.state_len > 0 {
             let bytes = src_slab.get(cand.state_slab_idx, cand.state_off, cand.state_len);
             dst_slab.alloc_slice(bytes)
-        } else if let (Some(base), Some(rstate), Some(pbuf)) = (
-            paused_base,
-            replay_state.as_deref_mut(),
-            pack_buf.as_deref_mut(),
-        ) {
+        } else if let (Some(base), Some(rstate)) = (paused_base, replay_state.as_deref_mut()) {
             let ok = replay_deferred_choice_state_from_arena(
                 base,
                 rstate,
@@ -4921,8 +4925,8 @@ fn emit_selected_choices(
                 cand.state_hash,
                 "deferred choice replay state_hash diverged"
             );
-            pack_state(rstate, pbuf);
-            dst_slab.alloc_slice(pbuf)
+            let est = pack_state_est_size(rstate);
+            dst_slab.alloc_with(est, |buf| pack_state_append(rstate, buf))
         } else {
             debug_assert!(false, "missing packed bytes for deferred choice batch");
             continue;
@@ -5113,8 +5117,11 @@ fn commit_resolved_choices(
                         has_extra_end,
                         content,
                     ) {
-                        pack_state(&scratch.state, &mut scratch.pack_buf);
-                        let (si, so, sl) = scratch.choice_slab.alloc_slice(&scratch.pack_buf);
+                        let est = pack_state_est_size(&scratch.state);
+                        let state_ref = &scratch.state;
+                        let (si, so, sl) = scratch
+                            .choice_slab
+                            .alloc_with(est, |buf| pack_state_append(state_ref, buf));
                         let c = &mut scratch.choice_resolved[i];
                         c.state_slab_idx = si;
                         c.state_off = so;

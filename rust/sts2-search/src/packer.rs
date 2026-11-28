@@ -45,11 +45,17 @@ impl Drop for ByteWriter<'_> {
 impl<'a> ByteWriter<'a> {
     #[inline]
     fn new(buf: &'a mut Vec<u8>) -> Self {
+        Self::new_with_reserve(buf, 1024)
+    }
+
+    #[inline]
+    fn new_with_reserve(buf: &'a mut Vec<u8>, min_reserve: usize) -> Self {
         let len = buf.len();
-        if buf.capacity() - len < 1024 {
-            buf.reserve(1024);
+        let want = min_reserve.max(1024);
+        if buf.capacity() - len < want {
+            buf.reserve(want);
         }
-        // SAFETY: `buf.capacity() >= len + 1024`.
+        // SAFETY: `buf.capacity() >= len + want`.
         unsafe {
             let base = buf.as_mut_ptr();
             Self {
@@ -2533,10 +2539,40 @@ fn write_packed_card<const CONTIGUOUS: bool, const CHECK_ROOT_FLOORS: bool>(
     write_card_non_fast(w, card, shape_hdr_fast, use_root_floor, remaining_after);
 }
 
+/// Conservative upper-bound size estimate for `pack_state_append` so direct-to-slab writes
+/// avoid reallocating a nearly-full slab buffer.
+#[inline]
+pub fn pack_state_est_size(state: &BattleState) -> usize {
+    let sctx: &RootStaticContext = &state.static_ctx;
+    let prefix_len = sctx.root_deck_prefix_len;
+    let deck_unchanged = !state.deck_dirty.0 && prefix_len > 0 && state.cards.len() >= prefix_len;
+    let delta_len = sctx.root_combat_delta_len;
+    let combat_cards_delta = deck_unchanged
+        && delta_len > prefix_len
+        && state.cards.len() >= delta_len
+        && state.handle_layout.cards;
+    let card_start = if deck_unchanged { prefix_len } else { 0 };
+    let cards_to_pack_est = if combat_cards_delta {
+        (state.cards.len() - delta_len) + 8
+    } else {
+        state.cards.len() - card_start
+    };
+    1024 + cards_to_pack_est * 16
+        + state.creatures.len() * 128
+        + state.damage_history.len() * 24
+        + state.card_extensions.len() * 64
+        + state.power_extensions.len() * 48
+}
+
 /// Packs the entire mutable `BattleState` into a compact variable-length binary record.
 /// Static run context (`static_ctx`) is shared via `Arc<RootStaticContext>` and not duplicated per node.
 pub fn pack_state(state: &BattleState, out: &mut Vec<u8>) {
     out.clear();
+    pack_state_append(state, out);
+}
+
+/// Appends the packed binary record of `state` to the end of `out` without clearing existing bytes.
+pub fn pack_state_append(state: &BattleState, out: &mut Vec<u8>) {
     let sctx: &RootStaticContext = &state.static_ctx;
     let prefix_len = sctx.root_deck_prefix_len;
     let deck_unchanged =
@@ -2556,8 +2592,7 @@ pub fn pack_state(state: &BattleState, out: &mut Vec<u8>) {
         + cards_to_pack_est * 10
         + state.creatures.len() * 64
         + state.damage_history.len() * 12;
-    out.reserve(est_size);
-    let mut w = ByteWriter::new(out);
+    let mut w = ByteWriter::new_with_reserve(out, est_size);
 
     let seed_matches_root = Arc::ptr_eq(&state.run_rngs.string_seed, &sctx.root_run_rng_string_seed)
         || *state.run_rngs.string_seed == *sctx.root_run_rng_string_seed;
@@ -8829,5 +8864,18 @@ mod tests {
         pack_canonical_key(&s_fm_renum, &mut k_other);
         assert_eq!(k_base, k_other, "pack_canonical_key must remain invariant across consistent handle renumbering");
         assert_eq!(hash_canonical_key(&s_fm), hash_canonical_key(&s_fm_renum), "hash_canonical_key must remain invariant across consistent handle renumbering");
+    }
+
+    #[test]
+    fn direct_slab_pack_matches_pack_state_bytes() {
+        let mut s = empty_scratch_state(dummy_ctx());
+        s.run_rngs = RunRngSet::from_string_seed("SLAB");
+        s.round_number = 2;
+        s.player.turn_number = 2;
+        let mut buf = Vec::new();
+        pack_state(&s, &mut buf);
+        let mut slab = crate::arena::LocalStateSlab::new(4096);
+        let (si, so, sl) = slab.alloc_with(pack_state_est_size(&s), |b| pack_state_append(&s, b));
+        assert_eq!(slab.get(si, so, sl), buf.as_slice());
     }
 }
