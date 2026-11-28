@@ -100,6 +100,7 @@ internal static class HotEndTurnRiskEvaluator
     {
         var selections = new List<HotChoiceSelection>(HotLimits.MaxChoicesPerAction);
         var usedInPrompt = new HashSet<ushort>();
+        var usedAnchorsInPrompt = new HashSet<ushort>();
         HotExecScratch probeScratch = new();
         int promptIdx = 0;
         int cardInPromptIdx = 0;
@@ -134,6 +135,7 @@ internal static class HotEndTurnRiskEvaluator
                     activeGroupSeq = 0;
                     activeGroupSnapshot = null;
                     usedInPrompt.Clear();
+                    usedAnchorsInPrompt.Clear();
                 }
 
                 if (promptIdx < relevantChoices.Count)
@@ -164,6 +166,7 @@ internal static class HotEndTurnRiskEvaluator
                 activeGroupSeq = 0;
                 activeGroupSnapshot = null;
                 usedInPrompt.Clear();
+                usedAnchorsInPrompt.Clear();
             }
 
             if (promptIdx >= relevantChoices.Count)
@@ -180,6 +183,7 @@ internal static class HotEndTurnRiskEvaluator
                     activeGroupSeq = 0;
                     activeGroupSnapshot = null;
                     usedInPrompt.Clear();
+                    usedAnchorsInPrompt.Clear();
                     continue;
                 }
                 throw new InvalidOperationException(
@@ -200,6 +204,7 @@ internal static class HotEndTurnRiskEvaluator
                 activeGroupSeq = 0;
                 activeGroupSnapshot = null;
                 usedInPrompt.Clear();
+                usedAnchorsInPrompt.Clear();
                 continue;
             }
 
@@ -239,8 +244,10 @@ internal static class HotEndTurnRiskEvaluator
                         pendingKind,
                         token,
                         usedInPrompt,
+                        usedAnchorsInPrompt,
                         activeGroupSnapshot,
-                        out matched))
+                        out matched,
+                        out ushort consumedAnchorUid))
                 {
                     throw new InvalidOperationException(
                         $"结束回合复核无法确认选牌 '{token.CardId}+{token.UpgradeLevel}' " +
@@ -248,6 +255,8 @@ internal static class HotEndTurnRiskEvaluator
                 }
                 if (matched.CardUidOrIndex != 0)
                     usedInPrompt.Add(matched.CardUidOrIndex);
+                if (consumedAnchorUid != 0)
+                    usedAnchorsInPrompt.Add(consumedAnchorUid);
             }
 
             selections.Add(matched);
@@ -419,20 +428,21 @@ internal static class HotEndTurnRiskEvaluator
         return sb.ToString();
     }
 
-    private readonly record struct InitialPileEntry(
+    private readonly record struct InitialChoiceCandidate(
         ushort CardUid,
         ushort CardDefId,
         string CardId,
         byte UpgradeLevel,
-        string StateKey,
-        bool IsInitialCandidate);
+        int SourceOccurrence,
+        int OptionOccurrence,
+        string StateKey);
 
     private sealed class ChoiceGroupSnapshot
     {
         public required int GroupSeq { get; init; }
         public required HotChoiceKind Kind { get; init; }
         public required HotPileKind Pile { get; init; }
-        public required InitialPileEntry[] Entries { get; init; }
+        public required InitialChoiceCandidate[] Candidates { get; init; }
     }
 
     private readonly record struct MatchedCandidate(
@@ -452,7 +462,7 @@ internal static class HotEndTurnRiskEvaluator
         out HotChoiceSelection selection)
     {
         HotExecScratch emptyScratch = new();
-        return TryResolveChoiceToken(in s, cold, rules, emptyScratch, kind, token, null, null, out selection);
+        return TryResolveChoiceToken(in s, cold, rules, emptyScratch, kind, token, null, null, null, out selection, out _);
     }
 
     internal static bool TryResolveChoiceToken(
@@ -464,7 +474,7 @@ internal static class HotEndTurnRiskEvaluator
         PlanCardToken token,
         IReadOnlySet<ushort>? alreadySelectedUids,
         out HotChoiceSelection selection)
-        => TryResolveChoiceToken(in s, cold, rules, scratch, kind, token, alreadySelectedUids, null, out selection);
+        => TryResolveChoiceToken(in s, cold, rules, scratch, kind, token, alreadySelectedUids, null, null, out selection, out _);
 
     private static bool TryResolveChoiceToken(
         in CombatHotState s,
@@ -474,9 +484,12 @@ internal static class HotEndTurnRiskEvaluator
         HotChoiceKind kind,
         PlanCardToken token,
         IReadOnlySet<ushort>? alreadySelectedUids,
+        IReadOnlySet<ushort>? alreadyUsedAnchorUids,
         ChoiceGroupSnapshot? groupSnapshot,
-        out HotChoiceSelection selection)
+        out HotChoiceSelection selection,
+        out ushort consumedAnchorUid)
     {
+        consumedAnchorUid = 0;
         if (MapChoicePile(kind) is not { } pile)
         {
             selection = default;
@@ -503,44 +516,35 @@ internal static class HotEndTurnRiskEvaluator
             : HotCustomCardId.None;
 
         var matches = new List<MatchedCandidate>(4);
-        int sourceOcc = 0;
-        int optionOcc = 0;
-
-        for (int i = 0; i < snapshot.Entries.Length; i++)
+        for (int i = 0; i < snapshot.Candidates.Length; i++)
         {
-            InitialPileEntry entry = snapshot.Entries[i];
-            if (!string.Equals(entry.CardId, token.CardId, StringComparison.Ordinal)
-                || entry.UpgradeLevel != token.UpgradeLevel)
+            InitialChoiceCandidate cand = snapshot.Candidates[i];
+            if (!string.Equals(cand.CardId, token.CardId, StringComparison.Ordinal)
+                || cand.UpgradeLevel != token.UpgradeLevel)
             {
                 continue;
             }
 
-            if (entry.IsInitialCandidate)
-            {
-                bool alreadySelected = alreadySelectedUids != null && alreadySelectedUids.Contains(entry.CardUid);
-                bool availableNow = !alreadySelected
-                    && IsCardCurrentlyEligible(
-                        in s,
-                        rules,
-                        scratch,
-                        pile,
-                        entry.CardUid,
-                        entry.CardId,
-                        entry.UpgradeLevel,
-                        allowedUids,
-                        excludedUids,
-                        filterSource);
-                matches.Add(new MatchedCandidate(
-                    entry.CardUid,
-                    entry.CardDefId,
-                    sourceOcc,
-                    optionOcc,
-                    entry.StateKey,
-                    availableNow));
-                optionOcc++;
-            }
-
-            sourceOcc++;
+            bool alreadySelected = alreadySelectedUids != null && alreadySelectedUids.Contains(cand.CardUid);
+            bool availableNow = !alreadySelected
+                && IsCardCurrentlyEligible(
+                    in s,
+                    rules,
+                    scratch,
+                    pile,
+                    cand.CardUid,
+                    cand.CardId,
+                    cand.UpgradeLevel,
+                    allowedUids,
+                    excludedUids,
+                    filterSource);
+            matches.Add(new MatchedCandidate(
+                cand.CardUid,
+                cand.CardDefId,
+                cand.SourceOccurrence,
+                cand.OptionOccurrence,
+                cand.StateKey,
+                availableNow));
         }
 
         if (matches.Count == 0)
@@ -559,14 +563,66 @@ internal static class HotEndTurnRiskEvaluator
             }
         }
 
+        bool hasSrc = token.SourceOccurrence >= 0;
+        bool hasOpt = token.OptionOccurrence >= 0;
+        int srcIdx = -1;
+        int optIdx = -1;
+        for (int i = 0; i < matches.Count; i++)
+        {
+            if (hasSrc && matches[i].SourceOccurrence == token.SourceOccurrence)
+                srcIdx = i;
+            if (hasOpt && matches[i].OptionOccurrence == token.OptionOccurrence)
+                optIdx = i;
+        }
+
+        int anchorIdx;
+        if (hasSrc && hasOpt)
+        {
+            if (srcIdx < 0 || srcIdx != optIdx)
+            {
+                selection = default;
+                return false;
+            }
+            anchorIdx = srcIdx;
+        }
+        else if (hasSrc)
+        {
+            if (srcIdx < 0)
+            {
+                selection = default;
+                return false;
+            }
+            anchorIdx = srcIdx;
+        }
+        else if (hasOpt)
+        {
+            if (optIdx < 0)
+            {
+                selection = default;
+                return false;
+            }
+            anchorIdx = optIdx;
+        }
+        else
+        {
+            anchorIdx = -1;
+        }
+
+        if (anchorIdx >= 0
+            && alreadyUsedAnchorUids != null
+            && alreadyUsedAnchorUids.Contains(matches[anchorIdx].CardUid))
+        {
+            selection = default;
+            return false;
+        }
+
         if (matches.Count == 1)
         {
             MatchedCandidate sole = matches[0];
-            int soleOccurrence = Math.Max(0, token.OptionOccurrence);
-            if (soleOccurrence == 0
-                && (token.SourceOccurrence < 0 || token.SourceOccurrence == sole.SourceOccurrence)
-                && sole.IsAvailableNow)
+            if (sole.IsAvailableNow
+                && (alreadyUsedAnchorUids == null || !alreadyUsedAnchorUids.Contains(sole.CardUid)))
             {
+                consumedAnchorUid = sole.CardUid;
                 selection = new HotChoiceSelection(kind, sole.CardUid, sole.CardDefId);
                 return true;
             }
@@ -587,12 +643,21 @@ internal static class HotEndTurnRiskEvaluator
 
         if (allKeysIdentical)
         {
-            if (!TryMatchConsistentOccurrence(matches, token.SourceOccurrence, token.OptionOccurrence, out MatchedCandidate matchedIdentical))
+            if (anchorIdx < 0 || !matches[anchorIdx].IsAvailableNow)
             {
                 selection = default;
                 return false;
             }
-            selection = new HotChoiceSelection(kind, matchedIdentical.CardUid, matchedIdentical.CardDefId);
+
+            if (!string.IsNullOrEmpty(token.StateKey)
+                && !string.Equals(matches[anchorIdx].StateKey, token.StateKey, StringComparison.Ordinal))
+            {
+                selection = default;
+                return false;
+            }
+
+            consumedAnchorUid = matches[anchorIdx].CardUid;
+            selection = new HotChoiceSelection(kind, matches[anchorIdx].CardUid, matches[anchorIdx].CardDefId);
             return true;
         }
 
@@ -602,29 +667,36 @@ internal static class HotEndTurnRiskEvaluator
             return false;
         }
 
-        int rawOccurrence = Math.Max(0, token.OptionOccurrence);
-        if (rawOccurrence < matches.Count)
+        if (anchorIdx >= 0 && string.Equals(matches[anchorIdx].StateKey, token.StateKey, StringComparison.Ordinal))
         {
-            MatchedCandidate rawCand = matches[rawOccurrence];
-            if (rawCand.IsAvailableNow
-                && string.Equals(rawCand.StateKey, token.StateKey, StringComparison.Ordinal))
+            MatchedCandidate anchored = matches[anchorIdx];
+            if (!anchored.IsAvailableNow)
             {
-                selection = new HotChoiceSelection(kind, rawCand.CardUid, rawCand.CardDefId);
-                return true;
+                selection = default;
+                return false;
+            }
+            consumedAnchorUid = anchored.CardUid;
+            selection = new HotChoiceSelection(kind, anchored.CardUid, anchored.CardDefId);
+            return true;
+        }
+
+        int keyMatchCount = 0;
+        int uniqueMatchIdx = -1;
+        for (int m = 0; m < matches.Count; m++)
+        {
+            if (string.Equals(matches[m].StateKey, token.StateKey, StringComparison.Ordinal))
+            {
+                keyMatchCount++;
+                uniqueMatchIdx = m;
             }
         }
 
-        for (int m = 0; m < matches.Count; m++)
+        if (keyMatchCount == 1 && matches[uniqueMatchIdx].IsAvailableNow)
         {
-            if (m == rawOccurrence)
-                continue;
-            MatchedCandidate cand = matches[m];
-            if (cand.IsAvailableNow
-                && string.Equals(cand.StateKey, token.StateKey, StringComparison.Ordinal))
-            {
-                selection = new HotChoiceSelection(kind, cand.CardUid, cand.CardDefId);
-                return true;
-            }
+            MatchedCandidate relocated = matches[uniqueMatchIdx];
+            consumedAnchorUid = anchorIdx >= 0 ? matches[anchorIdx].CardUid : relocated.CardUid;
+            selection = new HotChoiceSelection(kind, relocated.CardUid, relocated.CardDefId);
+            return true;
         }
 
         selection = default;
@@ -672,26 +744,70 @@ internal static class HotEndTurnRiskEvaluator
                 count = topLimit;
         }
 
-        var entries = new InitialPileEntry[count];
+        Span<int> candidateIndices = count <= HotLimits.MaxCards
+            ? stackalloc int[HotLimits.MaxCards]
+            : new int[count];
+        int candCount = 0;
         for (int i = 0; i < count; i++)
         {
-            ref readonly HotCard card = ref s.Cards[start + i];
-            string entryId = card.CardDefId < rules.Cards.Length
-                ? rules.Cards[card.CardDefId].Entry
-                : string.Empty;
+            int cardIdx = start + i;
+            ref readonly HotCard card = ref s.Cards[cardIdx];
             bool isPromptCandidate = (allowedUids.IsEmpty || ContainsUid(allowedUids, card.CardUid))
                 && (excludedUids.IsEmpty || !ContainsUid(excludedUids, card.CardUid))
                 && HotCombatEngine.MatchesChoiceFilter(in s, in card, rules, filterSource);
-            string key = isPromptCandidate
-                ? HotContinuationStamp.FormatChoiceCardKey(in card, cold, rules)
+            if (isPromptCandidate)
+                candidateIndices[candCount++] = cardIdx;
+        }
+
+        if (pile == HotPileKind.Draw && candCount > 1)
+            HotPlanMaterializer.StableSortDrawCandidates(candidateIndices[..candCount], in s, cold, rules);
+
+        var candidates = new InitialChoiceCandidate[candCount];
+        for (int pos = 0; pos < candCount; pos++)
+        {
+            int cardIdx = candidateIndices[pos];
+            ref readonly HotCard card = ref s.Cards[cardIdx];
+            string entryId = card.CardDefId < rules.Cards.Length
+                ? rules.Cards[card.CardDefId].Entry
                 : string.Empty;
-            entries[i] = new InitialPileEntry(
+
+            int sourceOcc = 0;
+            for (int p = start; p < cardIdx; p++)
+            {
+                ref readonly HotCard prior = ref s.Cards[p];
+                string priorEntry = prior.CardDefId < rules.Cards.Length
+                    ? rules.Cards[prior.CardDefId].Entry
+                    : string.Empty;
+                if (prior.UpgradeLevel == card.UpgradeLevel
+                    && string.Equals(priorEntry, entryId, StringComparison.Ordinal))
+                {
+                    sourceOcc++;
+                }
+            }
+
+            int optionOcc = 0;
+            for (int q = 0; q < pos; q++)
+            {
+                ref readonly HotCard priorCand = ref s.Cards[candidateIndices[q]];
+                string priorEntry = priorCand.CardDefId < rules.Cards.Length
+                    ? rules.Cards[priorCand.CardDefId].Entry
+                    : string.Empty;
+                if (priorCand.UpgradeLevel == card.UpgradeLevel
+                    && string.Equals(priorEntry, entryId, StringComparison.Ordinal))
+                {
+                    optionOcc++;
+                }
+            }
+
+            string key = HotContinuationStamp.FormatChoiceCardKey(in card, cold, rules);
+            candidates[pos] = new InitialChoiceCandidate(
                 card.CardUid,
                 card.CardDefId,
                 entryId,
                 card.UpgradeLevel,
-                key,
-                isPromptCandidate);
+                sourceOcc,
+                optionOcc,
+                key);
         }
 
         return new ChoiceGroupSnapshot
@@ -699,7 +815,7 @@ internal static class HotEndTurnRiskEvaluator
             GroupSeq = groupSeq,
             Kind = kind,
             Pile = pile,
-            Entries = entries,
+            Candidates = candidates,
         };
     }
 
@@ -741,49 +857,6 @@ internal static class HotEndTurnRiskEvaluator
         return (allowedUids.IsEmpty || ContainsUid(allowedUids, cardUid))
             && (excludedUids.IsEmpty || !ContainsUid(excludedUids, cardUid))
             && HotCombatEngine.MatchesChoiceFilter(in s, in liveCard, rules, filterSource);
-    }
-
-    private static bool TryMatchConsistentOccurrence(
-        List<MatchedCandidate> matches,
-        int sourceOccurrence,
-        int optionOccurrence,
-        out MatchedCandidate picked)
-    {
-        bool hasSrc = sourceOccurrence >= 0;
-        bool hasOpt = optionOccurrence >= 0;
-        if (!hasSrc && !hasOpt)
-        {
-            picked = default;
-            return false;
-        }
-
-        int srcIdx = -1;
-        int optIdx = -1;
-        for (int i = 0; i < matches.Count; i++)
-        {
-            if (!matches[i].IsAvailableNow)
-                continue;
-            if (hasSrc && matches[i].SourceOccurrence == sourceOccurrence)
-                srcIdx = i;
-            if (hasOpt && matches[i].OptionOccurrence == optionOccurrence)
-                optIdx = i;
-        }
-
-        int resolvedIdx = (hasSrc, hasOpt) switch
-        {
-            (true, true) => (srcIdx >= 0 && srcIdx == optIdx) ? srcIdx : -1,
-            (true, false) => srcIdx,
-            (false, true) => optIdx,
-            (false, false) => -1,
-        };
-        if (resolvedIdx < 0)
-        {
-            picked = default;
-            return false;
-        }
-
-        picked = matches[resolvedIdx];
-        return true;
     }
 
     private static bool ContainsUid(ReadOnlySpan<ushort> uids, ushort target)

@@ -1987,7 +1987,7 @@ internal static class HotPlanMaterializer
         };
     }
 
-    private static void StableSortDrawCandidates(
+    internal static void StableSortDrawCandidates(
         Span<int> indices,
         in CombatHotState s,
         HotColdSidecar? cold,

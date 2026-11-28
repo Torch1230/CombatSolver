@@ -678,6 +678,275 @@ internal static class HotKernelChecks
         }
         Check(contradictoryPickThrew,
             "Contradictory (0,1) second occurrence within a MultiPick group must throw InvalidOperationException.");
+
+        // 9. DrawPile sorted prompt order vs raw pile order (Simpleton -> SecretWeapon choosing from 3 StrikeSilents).
+        CombatHotState secretWeaponRoot = root;
+        secretWeaponRoot.HandCount = 1;
+        secretWeaponRoot.DrawCount = 3;
+        secretWeaponRoot.Cards[0] = new HotCard
+        {
+            CardDefId = 3,
+            CardUid = 40,
+            BaseEnergyCost = 0,
+            BaseStarCost = -1,
+            BaseReplayCount = 0,
+        };
+        secretWeaponRoot.Cards[1] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 41,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 2,
+        };
+        secretWeaponRoot.Cards[2] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 42,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 0,
+        };
+        secretWeaponRoot.Cards[3] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 43,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 0,
+        };
+
+        VerifySecretWeaponDrawOrderCase(in secretWeaponRoot, cold, rules, emptyNames, pickUid: 43, expectedSrcOcc: 2, expectedOptOcc: 1, [41, 42]);
+        VerifySecretWeaponDrawOrderCase(in secretWeaponRoot, cold, rules, emptyNames, pickUid: 42, expectedSrcOcc: 1, expectedOptOcc: 0, [41, 43]);
+        VerifySecretWeaponDrawOrderCase(in secretWeaponRoot, cold, rules, emptyNames, pickUid: 41, expectedSrcOcc: 0, expectedOptOcc: 2, [42, 43]);
+
+        CombatHotState badDrawOccState = secretWeaponRoot;
+        HotColdSidecar? badDrawOccCold = cold;
+        string keyDraw43 = HotContinuationStamp.FormatChoiceCardKey(in secretWeaponRoot.Cards[3], cold, rules);
+        bool badDrawOccThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref badDrawOccState,
+                ref badDrawOccCold,
+                rules,
+                [
+                    new PlanCardChoice(
+                        PlanChoiceEffect.MoveToHand,
+                        PileType.Draw,
+                        [new PlanCardToken("STRIKE_SILENT", 0, keyDraw43, 1, 1, "Strike")],
+                        SourceId: "SECRET_WEAPON",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            badDrawOccThrew = true;
+        }
+        Check(badDrawOccThrew,
+            "Mismatched SecretWeapon DrawPile (srcOcc=1, optOcc=1) with valid key43 must throw InvalidOperationException.");
+
+        // 10. Mixed-key and all-distinct candidates: production round-trips & strict rejection of duplicate/contradictory tokens.
+        CombatHotState mixedKeyState = singleDistinctState;
+        mixedKeyState.Cards[1].BaseReplayCount = 0;
+        mixedKeyState.Cards[2].BaseReplayCount = 0;
+        mixedKeyState.Cards[3].BaseReplayCount = 2;
+        VerifyProductionMaterializedEndTurnPlan(
+            in mixedKeyState,
+            cold,
+            rules,
+            emptyNames,
+            [
+                new HotChoiceSelection(HotChoiceKind.HandCard, 41, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 42, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 43, 2),
+            ],
+            [41, 42, 43],
+            "Single Purity + 3 mixed-key Strikes [41,42,43]");
+        VerifyProductionMaterializedEndTurnPlan(
+            in mixedKeyState,
+            cold,
+            rules,
+            emptyNames,
+            [
+                new HotChoiceSelection(HotChoiceKind.HandCard, 42, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 43, 2),
+                new HotChoiceSelection(HotChoiceKind.HandCard, 41, 2),
+            ],
+            [41, 42, 43],
+            "Single Purity + 3 mixed-key Strikes [42,43,41]");
+
+        string mixedSharedKey = HotContinuationStamp.FormatChoiceCardKey(in mixedKeyState.Cards[1], cold, rules);
+        VerifyRejectedEndTurnChoices(
+            in mixedKeyState,
+            cold,
+            rules,
+            [
+                new PlanCardChoice(
+                    PlanChoiceEffect.Exhaust,
+                    PileType.Hand,
+                    [
+                        new PlanCardToken("STRIKE_SILENT", 0, mixedSharedKey, 0, 0, "Strike"),
+                        new PlanCardToken("STRIKE_SILENT", 0, mixedSharedKey, 0, 0, "Strike"),
+                    ],
+                    SourceId: "PURITY",
+                    Timing: PlanChoiceTiming.PlayerTurnEnd),
+            ],
+            "Mixed-key duplicate (0,0) token must throw InvalidOperationException.");
+        VerifyRejectedEndTurnChoices(
+            in mixedKeyState,
+            cold,
+            rules,
+            [
+                new PlanCardChoice(
+                    PlanChoiceEffect.Exhaust,
+                    PileType.Hand,
+                    [
+                        new PlanCardToken("STRIKE_SILENT", 0, mixedSharedKey, 0, 0, "Strike"),
+                        new PlanCardToken("STRIKE_SILENT", 0, mixedSharedKey, 0, 1, "Strike"),
+                    ],
+                    SourceId: "PURITY",
+                    Timing: PlanChoiceTiming.PlayerTurnEnd),
+            ],
+            "Mixed-key contradictory (0,1) second token must throw InvalidOperationException.");
+
+        string distinctKey41 = HotContinuationStamp.FormatChoiceCardKey(in singleDistinctState.Cards[1], cold, rules);
+        string distinctKey42 = HotContinuationStamp.FormatChoiceCardKey(in singleDistinctState.Cards[2], cold, rules);
+        VerifyRejectedEndTurnChoices(
+            in singleDistinctState,
+            cold,
+            rules,
+            [
+                new PlanCardChoice(
+                    PlanChoiceEffect.Exhaust,
+                    PileType.Hand,
+                    [
+                        new PlanCardToken("STRIKE_SILENT", 0, distinctKey41, 0, 0, "Strike"),
+                        new PlanCardToken("STRIKE_SILENT", 0, distinctKey42, 0, 1, "Strike"),
+                    ],
+                    SourceId: "PURITY",
+                    Timing: PlanChoiceTiming.PlayerTurnEnd),
+            ],
+            "All-distinct contradictory (0,1) second token with key42 must throw InvalidOperationException.");
+        VerifyRejectedEndTurnChoices(
+            in singleDistinctState,
+            cold,
+            rules,
+            [
+                new PlanCardChoice(
+                    PlanChoiceEffect.Exhaust,
+                    PileType.Hand,
+                    [
+                        new PlanCardToken("STRIKE_SILENT", 0, distinctKey41, 0, 0, "Strike"),
+                        new PlanCardToken("STRIKE_SILENT", 0, distinctKey41, 0, 0, "Strike"),
+                    ],
+                    SourceId: "PURITY",
+                    Timing: PlanChoiceTiming.PlayerTurnEnd),
+            ],
+            "All-distinct duplicate (0,0) key41 token must throw InvalidOperationException.");
+    }
+
+    private static void VerifyRejectedEndTurnChoices(
+        in CombatHotState initialState,
+        HotColdSidecar? cold,
+        HotRules rules,
+        IReadOnlyList<PlanCardChoice> choices,
+        string failureMessage)
+    {
+        CombatHotState probe = initialState;
+        HotColdSidecar? probeCold = cold;
+        bool threw = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(ref probe, ref probeCold, rules, choices);
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+        Check(threw, failureMessage);
+    }
+
+    private static void VerifySecretWeaponDrawOrderCase(
+        in CombatHotState initialState,
+        HotColdSidecar? cold,
+        HotRules rules,
+        SolverDisplayNames emptyNames,
+        ushort pickUid,
+        int expectedSrcOcc,
+        int expectedOptOcc,
+        ushort[] expectedRemainingDrawUids)
+    {
+        HotChoiceSelection[] rawSelections = [new HotChoiceSelection(HotChoiceKind.DrawPile, pickUid, 2)];
+
+        CombatHotState kernelState = initialState;
+        HotColdSidecar? kernelCold = cold;
+        HotExecScratch kernelScratch = new();
+        int hpLostBefore = kernelState.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost];
+        try
+        {
+            HotStepResult res = HotCombatEngine.StepEndTurnBeforePlayerStart(
+                ref kernelState,
+                ref kernelCold,
+                rules,
+                kernelScratch,
+                rawSelections);
+            Check(res.Executed && !res.NeedsChoice,
+                $"SecretWeapon UID {pickUid}: expected kernel completion without remaining choices.");
+        }
+        finally
+        {
+            HotCombatEngine.ClearPendingChoiceUidFilters();
+        }
+
+        int kernelHpLost = Math.Max(0, kernelState.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost] - hpLostBefore);
+        int kernelHpAfter = kernelState.Player.CurrentHp;
+        Check(kernelState.DrawCount == expectedRemainingDrawUids.Length,
+            $"SecretWeapon UID {pickUid}: expected kernel DrawCount={expectedRemainingDrawUids.Length}, got {kernelState.DrawCount}.");
+        for (int i = 0; i < expectedRemainingDrawUids.Length; i++)
+        {
+            ushort remUid = expectedRemainingDrawUids[i];
+            Check(HotCombatEngine.FindCardIndexByUid(in kernelState, HotPileKind.Draw, remUid) >= 0,
+                $"SecretWeapon UID {pickUid}: kernel missing expected remaining draw UID {remUid}.");
+        }
+        Check(HotCombatEngine.FindCardIndexByUid(in kernelState, HotPileKind.Draw, pickUid) < 0,
+            $"SecretWeapon UID {pickUid}: picked UID unexpectedly remained in kernel DrawPile.");
+
+        List<PlanCardChoice> materialized = HotPlanMaterializer.MaterializeChoicesForAction(
+            in initialState,
+            cold,
+            rules,
+            emptyNames,
+            HotAction.EndTurn(),
+            rawSelections,
+            timingOverride: null);
+        HotCombatEngine.ClearPendingChoiceUidFilters();
+        Check(materialized.Count == 1 && materialized[0].Cards.Count == 1,
+            $"SecretWeapon UID {pickUid}: unexpected materialized choice count.");
+        PlanCardToken tok = materialized[0].Cards[0];
+        Check(tok.SourceOccurrence == expectedSrcOcc && tok.OptionOccurrence == expectedOptOcc,
+            $"SecretWeapon UID {pickUid}: expected materialized ({expectedSrcOcc},{expectedOptOcc}), got ({tok.SourceOccurrence},{tok.OptionOccurrence}).");
+
+        CombatHotState evalState = initialState;
+        HotColdSidecar? evalCold = cold;
+        LiveEndTurnRiskProjection proj = HotEndTurnRiskEvaluator.EvaluateHotState(
+            ref evalState,
+            ref evalCold,
+            rules,
+            materialized);
+
+        Check(proj.HpLost == kernelHpLost && proj.HpAfter == kernelHpAfter && !proj.PlayerDead,
+            $"SecretWeapon UID {pickUid}: risk projection {proj} differed from kernel HpLost={kernelHpLost}, HpAfter={kernelHpAfter}.");
+        Check(evalState.DrawCount == expectedRemainingDrawUids.Length,
+            $"SecretWeapon UID {pickUid}: expected risk DrawCount={expectedRemainingDrawUids.Length}, got {evalState.DrawCount}.");
+        for (int i = 0; i < expectedRemainingDrawUids.Length; i++)
+        {
+            ushort remUid = expectedRemainingDrawUids[i];
+            Check(HotCombatEngine.FindCardIndexByUid(in evalState, HotPileKind.Draw, remUid) >= 0,
+                $"SecretWeapon UID {pickUid}: risk evaluator missing expected remaining draw UID {remUid}.");
+        }
+        Check(HotCombatEngine.FindCardIndexByUid(in evalState, HotPileKind.Draw, pickUid) < 0,
+            $"SecretWeapon UID {pickUid}: picked UID remained in risk DrawPile.");
     }
 
     private static void VerifyProductionMaterializedEndTurnPlan(
@@ -855,6 +1124,40 @@ internal static class HotKernelChecks
                 IsAllowedInBlitz = true,
                 IsStrikeTag = true,
             },
+            new()
+            {
+                DefId = 3,
+                CanonicalDefId = 3,
+                CardId = HotCustomCardId.SecretWeapon,
+                CustomCardId = HotCustomCardId.SecretWeapon,
+                Entry = "SECRET_WEAPON",
+                Type = CardType.Skill,
+                Target = TargetType.Self,
+                BaseCost = 0,
+                UpgradedCost = 0,
+                BaseStarCost = -1,
+                BaseKeywords = 0,
+                BaseDamage = 0,
+                UpgradedDamage = 0,
+                BaseBlock = 0,
+                UpgradedBlock = 0,
+                BaseMagic = 0,
+                UpgradedMagic = 0,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = 0,
+                OpStart = 0,
+                OpCount = 0,
+                CalcVarKind = 0,
+                CustomHandlerId = (ushort)HotCustomCardId.SecretWeapon,
+                OrderedVarNames = [],
+                BaseVarValues = [],
+                UpgradedVarValues = [],
+                IsAllowedInBlitz = true,
+            },
         };
 
         var powers = new HotPowerDef[]
@@ -943,6 +1246,7 @@ internal static class HotKernelChecks
         var cardDefById = new ushort[Enum.GetValues<HotCustomCardId>().Max(static v => (int)v) + 1];
         cardDefById[(int)HotCustomCardId.Purity] = 1;
         cardDefById[(int)HotCustomCardId.StrikeSilent] = 2;
+        cardDefById[(int)HotCustomCardId.SecretWeapon] = 3;
 
         var powerDefById = new ushort[Enum.GetValues<HotPowerId>().Max(static v => (int)v) + 1];
         powerDefById[(int)HotPowerId.SimpletonPower] = 1;
@@ -1000,7 +1304,7 @@ internal static class HotKernelChecks
             RootAllyOwnerSlots = [],
             CoverageManifest = new HotCoverageManifest
             {
-                SupportedCardDefs = [true, true, true],
+                SupportedCardDefs = [true, true, true, true],
                 SupportedPowerDefs = [true, true],
                 SupportedRelicDefs = [true],
                 SupportedMonsterDefs = [true, true],
@@ -1011,6 +1315,7 @@ internal static class HotKernelChecks
             {
                 ["PURITY"] = 1,
                 ["STRIKE_SILENT"] = 2,
+                ["SECRET_WEAPON"] = 3,
             },
             PowerDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal)
             {
