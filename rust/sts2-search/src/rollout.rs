@@ -7604,7 +7604,7 @@ pub fn evaluate_turn_boundary_rollouts(
     eval_mode: EvalMode,
     horizon_turns: usize,
     deadline: Option<Instant>,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&crate::spin_pool::SpinPool>,
     cancel: &AtomicBool,
 ) -> Vec<Option<RolloutResult>> {
     let m = shortlist.len();
@@ -7654,7 +7654,7 @@ pub(crate) fn evaluate_turn_boundary_rollouts_with_workspaces(
     eval_mode: EvalMode,
     horizon_turns: usize,
     deadline: Option<Instant>,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&crate::spin_pool::SpinPool>,
     cancel: &AtomicBool,
     workspaces: &mut [RolloutWorkspace],
     rollout_cache: Option<&TurnRolloutCache>,
@@ -7699,7 +7699,7 @@ pub(crate) fn evaluate_turn_boundary_rollouts_into(
     eval_mode: EvalMode,
     horizon_turns: usize,
     deadline: Option<Instant>,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&crate::spin_pool::SpinPool>,
     cancel: &AtomicBool,
     workspaces: &mut [RolloutWorkspace],
     rollout_cache: Option<&TurnRolloutCache>,
@@ -7743,59 +7743,35 @@ pub(crate) fn evaluate_turn_boundary_rollouts_into(
 
     let pool = pool.unwrap();
     let workers = dop.min(m).min(workspaces.len());
-    let batch_size = (m / (workers * 4)).clamp(1, 4);
     out.resize_with(m, || None);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let next_ref = &next_idx;
-    let run_worker = |ws: &mut RolloutWorkspace| loop {
-        if cancel.load(Ordering::Relaxed)
-            || deadline.is_some_and(|d| Instant::now() >= d)
-        {
-            break;
-        }
-        let start = next_ref.fetch_add(batch_size, Ordering::Relaxed);
-        if start >= m {
-            break;
-        }
-        let end = (start + batch_size).min(m);
-        for idx in start..end {
-            if cancel.load(Ordering::Relaxed)
-                || deadline.is_some_and(|d| Instant::now() >= d)
-            {
-                break;
-            }
-            let r = evaluate_single_candidate(
-                ws,
-                shortlist[idx],
-                state_arena,
-                arena,
-                root_ctx,
-                content,
-                root_baseline,
-                policy,
-                profile,
-                eval_mode,
-                horizon_turns,
-                rollout_cache,
-            );
-            ws.results_buf.push((idx, r));
-        }
-    };
-    let worker_fn = &run_worker;
-
-    let (first_ws, rest_ws) = workspaces[..workers]
-        .split_first_mut()
-        .expect("workers >= 2");
-    first_ws.results_buf.clear();
-    for ws in rest_ws.iter_mut() {
+    for ws in workspaces[..workers].iter_mut() {
         ws.results_buf.clear();
     }
-
-    pool.scope(|scope| {
-        for ws in rest_ws.iter_mut() {
-            scope.spawn(move |_| worker_fn(ws));
+    pool.for_each_worker_mut(&mut workspaces[..workers], |_w, ws| loop {
+        if cancel.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
         }
-        worker_fn(first_ws);
+        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+        if idx >= m {
+            break;
+        }
+        let r = evaluate_single_candidate(
+            ws,
+            shortlist[idx],
+            state_arena,
+            arena,
+            root_ctx,
+            content,
+            root_baseline,
+            policy,
+            profile,
+            eval_mode,
+            horizon_turns,
+            rollout_cache,
+        );
+        ws.results_buf.push((idx, r));
     });
 
     for ws in workspaces[..workers].iter_mut() {

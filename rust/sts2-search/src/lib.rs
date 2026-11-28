@@ -10,6 +10,7 @@ pub mod por;
 pub mod portfolio;
 pub mod pruning;
 pub mod rollout;
+pub mod spin_pool;
 pub mod tt;
 
 use boss_tempo::BossTempoSearchOptions;

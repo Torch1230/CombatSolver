@@ -4,6 +4,7 @@ use crate::eval::{
     RootEvalBaseline, SolverPotionPolicy, SolverTheftPolicy, FAST_FLAG_FORFEITS_GOLD,
 };
 use crate::portfolio::BeamWidthPortfolio;
+use crate::spin_pool::SpinPool;
 use hashbrown::HashMap;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -1547,7 +1548,7 @@ impl BeamRetentionPolicy {
         second_rank_band: bool,
         aggressive_power_commitment: bool,
         prefer_potion_buckets: bool,
-        pool: Option<&rayon::ThreadPool>,
+        pool: Option<&SpinPool>,
         out: &mut Vec<NodeId>,
         scratch: &mut PruneScratch,
     ) {
@@ -1609,7 +1610,7 @@ impl BeamRetentionPolicy {
         aggressive_power_commitment: bool,
         prefer_potion_buckets: bool,
         use_rollout_scores: bool,
-        pool: Option<&rayon::ThreadPool>,
+        pool: Option<&SpinPool>,
         out: &mut Vec<NodeId>,
         scratch: &mut PruneScratch,
     ) {
@@ -1679,7 +1680,7 @@ impl BeamRetentionPolicy {
         prefer_potion_buckets: bool,
         is_turn_boundary: bool,
         use_rollout_scores: bool,
-        pool: Option<&rayon::ThreadPool>,
+        pool: Option<&SpinPool>,
         selected: &mut Vec<NodeId>,
         scratch: &mut PruneScratch,
     ) {
@@ -1714,7 +1715,7 @@ impl BeamRetentionPolicy {
         prefer_potion_buckets: bool,
         is_turn_boundary: bool,
         use_rollout_scores: bool,
-        pool: Option<&rayon::ThreadPool>,
+        pool: Option<&SpinPool>,
         selected: &mut Vec<NodeId>,
         scratch: &mut PruneScratch,
     ) {
@@ -1802,54 +1803,38 @@ impl BeamRetentionPolicy {
             .count();
 
         if let Some(pool) = pool.filter(|_| active_buckets >= 2 && candidates.len() >= 128) {
-            let largest_b = (0..4)
-                .filter(|&b| !buckets[b].nodes.is_empty() && bucket_quotas[b] > 0)
-                .max_by_key(|&b| buckets[b].nodes.len())
+            let mut active_list = [0usize; 4];
+            let mut active_len = 0usize;
+            for b in 0..4 {
+                if !buckets[b].nodes.is_empty() && bucket_quotas[b] > 0 {
+                    active_list[active_len] = b;
+                    active_len += 1;
+                }
+            }
+            // Place the largest bucket at slot 0 so the calling thread handles the heaviest bucket.
+            let largest_pos = (0..active_len)
+                .max_by_key(|&k| buckets[active_list[k]].nodes.len())
                 .unwrap_or(0);
-            pool.scope(|scope| {
-                let mut largest_bucket: Option<(usize, &mut BucketPruneScratch)> = None;
-                for (b, bucket) in buckets.iter_mut().enumerate() {
-                    let quota = bucket_quotas[b];
-                    if bucket.nodes.is_empty() || quota == 0 {
-                        continue;
-                    }
-                    if b == largest_b {
-                        largest_bucket = Some((quota, bucket));
-                        continue;
-                    }
-                    scope.spawn(move |_| {
-                        select_from_potion_bucket_scratch(
-                            source,
-                            bucket,
-                            quota,
-                            b,
-                            root,
-                            second_rank_band,
-                            aggressive_power_commitment,
-                            prefer_potion_buckets,
-                            is_turn_boundary,
-                            use_rollout_scores,
-                            allow_death_save_rescue,
-                            Some(pool),
-                        );
-                    });
-                }
-                if let Some((quota, bucket)) = largest_bucket {
-                    select_from_potion_bucket_scratch(
-                        source,
-                        bucket,
-                        quota,
-                        largest_b,
-                        root,
-                        second_rank_band,
-                        aggressive_power_commitment,
-                        prefer_potion_buckets,
-                        is_turn_boundary,
-                        use_rollout_scores,
-                        allow_death_save_rescue,
-                        Some(pool),
-                    );
-                }
+            active_list.swap(0, largest_pos);
+            let buckets_base = buckets.as_mut_ptr() as usize;
+            pool.dispatch_indexed(active_len, |slot| {
+                let b = active_list[slot];
+                // SAFETY: `active_list[0..active_len]` contains distinct bucket indices `0..4`.
+                let bucket = unsafe { &mut *(buckets_base as *mut BucketPruneScratch).add(b) };
+                select_from_potion_bucket_scratch(
+                    source,
+                    bucket,
+                    bucket_quotas[b],
+                    b,
+                    root,
+                    second_rank_band,
+                    aggressive_power_commitment,
+                    prefer_potion_buckets,
+                    is_turn_boundary,
+                    use_rollout_scores,
+                    allow_death_save_rescue,
+                    None,
+                );
             });
         } else {
             for (b, bucket) in buckets.iter_mut().enumerate() {
@@ -3803,7 +3788,7 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
     is_turn_boundary: bool,
     use_rollout_scores: bool,
     allow_death_save_rescue: bool,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
 ) {
     let BucketPruneScratch {
         nodes: bucket_nodes,
@@ -3870,143 +3855,80 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
     let mut any_choice_la = false;
     let mut surv_overflow = false;
     let mut opt_overflow = false;
-    if let Some(pool) = pool.filter(|_| count >= 1024) {
+    if let Some(pool) = pool.filter(|p| p.num_threads() > 1 && count >= 256) {
         #[cfg(feature = "phase-profile")]
         prune_prof::PAR_BUILDS.fetch_add(1, Ordering::Relaxed);
-        let e_uninit = &mut entries.spare_capacity_mut()[..count];
-        let sh_uninit = &mut state_hashes.spare_capacity_mut()[..count];
-        let sig_uninit = &mut node_sigs.spare_capacity_mut()[..count];
-        let sk_uninit = &mut surv_keys.spare_capacity_mut()[..count];
-        let tk_uninit = &mut tempo_keys.spare_capacity_mut()[..count];
-        let ik_uninit = &mut invest_keys.spare_capacity_mut()[..count];
-        let ok_uninit = &mut opt_keys.spare_capacity_mut()[..count];
-        let ord_uninit = &mut order.spare_capacity_mut()[..count];
-        let chunk_len = ((count + 15) / 16).max(64);
+        let workers = pool.num_threads().min((count + 63) / 64).max(1);
+        let e_base = entries.as_mut_ptr() as usize;
+        let sh_base = state_hashes.as_mut_ptr() as usize;
+        let sig_base = node_sigs.as_mut_ptr() as usize;
+        let sk_base = surv_keys.as_mut_ptr() as usize;
+        let tk_base = tempo_keys.as_mut_ptr() as usize;
+        let ik_base = invest_keys.as_mut_ptr() as usize;
+        let ok_base = opt_keys.as_mut_ptr() as usize;
+        let ord_base = order.as_mut_ptr() as usize;
         let flags_bits = std::sync::atomic::AtomicU8::new(0);
         let flags_ref = &flags_bits;
-        let mut chunk_iter = e_uninit
-            .chunks_mut(chunk_len)
-            .zip(sh_uninit.chunks_mut(chunk_len))
-            .zip(sig_uninit.chunks_mut(chunk_len))
-            .zip(sk_uninit.chunks_mut(chunk_len))
-            .zip(tk_uninit.chunks_mut(chunk_len))
-            .zip(ik_uninit.chunks_mut(chunk_len))
-            .zip(ok_uninit.chunks_mut(chunk_len))
-            .zip(ord_uninit.chunks_mut(chunk_len))
-            .zip(bucket_nodes.chunks(chunk_len));
-        let chunk0 = chunk_iter.next();
-        pool.scope(|scope| {
-            let mut offset = chunk0.as_ref().map_or(0, |(_, n)| n.len());
-            for ((((((((e_chunk, sh_chunk), sig_chunk), sk_chunk), tk_chunk), ik_chunk), ok_chunk), ord_chunk), n_chunk) in chunk_iter {
-                let start = offset;
-                offset += e_chunk.len();
-                scope.spawn(move |_| {
-                    let mut local_flags = 0u8;
-                    let mut local_surv_ovf = false;
-                    let mut local_opt_ovf = false;
-                    for j in 0..e_chunk.len() {
-                        let nid = n_chunk[j];
-                        let (ext, sh) = source.build_full_prune_entry(nid, root, use_rollout_scores);
-                        if ext.has_rollout_score {
-                            local_flags |= 1;
-                        }
-                        if ext.has_choice_lookahead {
-                            local_flags |= 2;
-                        }
-                        sk_chunk[j].write(fast_key_survival_128(
-                            &ext,
-                            allow_death_save_rescue,
-                            preserve_theft,
-                            has_any_strategy,
-                            &mut local_surv_ovf,
-                        ));
-                        tk_chunk[j].write(fast_key_tempo_128(
-                            &ext,
-                            allow_death_save_rescue,
-                            preserve_theft,
-                        ));
-                        ik_chunk[j].write(fast_key_board_investment_128(
-                            &ext,
-                            allow_death_save_rescue,
-                            preserve_theft,
-                        ));
-                        ok_chunk[j].write(fast_key_optionality_128(
-                            &ext,
-                            is_turn_boundary,
-                            allow_death_save_rescue,
-                            preserve_theft,
-                            &mut local_opt_ovf,
-                        ));
-                        ord_chunk[j].write((f64_desc_order_key(ext.primary), (start + j) as u32));
-                        sig_chunk[j].write(ext.tactical_sig);
-                        sh_chunk[j].write(sh);
-                        e_chunk[j].write(ext);
-                    }
-                    if local_surv_ovf {
-                        local_flags |= 4;
-                    }
-                    if local_opt_ovf {
-                        local_flags |= 8;
-                    }
-                    if local_flags != 0 {
-                        flags_ref.fetch_or(local_flags, Ordering::Relaxed);
-                    }
-                });
+        let chunk_len = (count + workers - 1) / workers;
+        pool.dispatch_indexed(workers, |w_idx| {
+            let start = w_idx * chunk_len;
+            if start >= count {
+                return;
             }
-            if let Some(((((((((e_chunk, sh_chunk), sig_chunk), sk_chunk), tk_chunk), ik_chunk), ok_chunk), ord_chunk), n_chunk)) = chunk0 {
-                let mut local_flags = 0u8;
-                let mut local_surv_ovf = false;
-                let mut local_opt_ovf = false;
-                for j in 0..e_chunk.len() {
-                    let nid = n_chunk[j];
-                    let (ext, sh) = source.build_full_prune_entry(nid, root, use_rollout_scores);
-                    if ext.has_rollout_score {
-                        local_flags |= 1;
-                    }
-                    if ext.has_choice_lookahead {
-                        local_flags |= 2;
-                    }
-                    sk_chunk[j].write(fast_key_survival_128(
-                        &ext,
-                        allow_death_save_rescue,
-                        preserve_theft,
-                        has_any_strategy,
-                        &mut local_surv_ovf,
-                    ));
-                    tk_chunk[j].write(fast_key_tempo_128(
-                        &ext,
-                        allow_death_save_rescue,
-                        preserve_theft,
-                    ));
-                    ik_chunk[j].write(fast_key_board_investment_128(
-                        &ext,
-                        allow_death_save_rescue,
-                        preserve_theft,
-                    ));
-                    ok_chunk[j].write(fast_key_optionality_128(
-                        &ext,
-                        is_turn_boundary,
-                        allow_death_save_rescue,
-                        preserve_theft,
-                        &mut local_opt_ovf,
-                    ));
-                    ord_chunk[j].write((f64_desc_order_key(ext.primary), j as u32));
-                    sig_chunk[j].write(ext.tactical_sig);
-                    sh_chunk[j].write(sh);
-                    e_chunk[j].write(ext);
+            let end = (start + chunk_len).min(count);
+            let mut local_flags = 0u8;
+            let mut local_surv_ovf = false;
+            let mut local_opt_ovf = false;
+            for i in start..end {
+                let nid = bucket_nodes[i];
+                let (ext, sh) = source.build_full_prune_entry(nid, root, use_rollout_scores);
+                if ext.has_rollout_score {
+                    local_flags |= 1;
                 }
-                if local_surv_ovf {
-                    local_flags |= 4;
+                if ext.has_choice_lookahead {
+                    local_flags |= 2;
                 }
-                if local_opt_ovf {
-                    local_flags |= 8;
+                let sk = fast_key_survival_128(
+                    &ext,
+                    allow_death_save_rescue,
+                    preserve_theft,
+                    has_any_strategy,
+                    &mut local_surv_ovf,
+                );
+                let tk = fast_key_tempo_128(&ext, allow_death_save_rescue, preserve_theft);
+                let ik =
+                    fast_key_board_investment_128(&ext, allow_death_save_rescue, preserve_theft);
+                let ok = fast_key_optionality_128(
+                    &ext,
+                    is_turn_boundary,
+                    allow_death_save_rescue,
+                    preserve_theft,
+                    &mut local_opt_ovf,
+                );
+                let ord_val = (f64_desc_order_key(ext.primary), i as u32);
+                // SAFETY: `start..end` is disjoint per `w_idx` and within reserved capacity `count`.
+                unsafe {
+                    (sk_base as *mut u128).add(i).write(sk);
+                    (tk_base as *mut u128).add(i).write(tk);
+                    (ik_base as *mut u128).add(i).write(ik);
+                    (ok_base as *mut u128).add(i).write(ok);
+                    (ord_base as *mut (u64, u32)).add(i).write(ord_val);
+                    (sig_base as *mut u64).add(i).write(ext.tactical_sig);
+                    (sh_base as *mut crate::hash::StateHash).add(i).write(sh);
+                    (e_base as *mut ExtendedPruneEntry).add(i).write(ext);
                 }
-                if local_flags != 0 {
-                    flags_ref.fetch_or(local_flags, Ordering::Relaxed);
-                }
+            }
+            if local_surv_ovf {
+                local_flags |= 4;
+            }
+            if local_opt_ovf {
+                local_flags |= 8;
+            }
+            if local_flags != 0 {
+                flags_ref.fetch_or(local_flags, Ordering::Relaxed);
             }
         });
-        // SAFETY: Disjoint chunks initialized all `0..count` elements inside `pool.scope`.
+        // SAFETY: Disjoint chunks initialized all `0..count` elements inside `pool.dispatch_indexed`.
         unsafe {
             entries.set_len(count);
             state_hashes.set_len(count);

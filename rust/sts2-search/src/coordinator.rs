@@ -50,9 +50,9 @@ use crate::rollout::{
     evaluate_turn_boundary_rollouts_into, resolve_card_instance_base_damage, ChoiceProbeCache,
     ChoiceProbeResult, ChoiceProbeWorkspace, ProbeCacheAccess, RolloutResult, TurnRolloutCache,
 };
+use crate::spin_pool::SpinPool;
 use crate::tt::{ShardedParetoTT, TranspositionLabel, TT_SHARD_COUNT};
 use crate::{InCombatSolveResponse, PlannedAction, SearchPolicy, SearchProgress, SearchStatistics};
-use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
@@ -1174,7 +1174,8 @@ impl PruneSource for WorkerCandidateSource<'_> {
     }
 }
 
-static SEARCH_THREAD_POOLS: [OnceLock<rayon::ThreadPool>; 17] = [const { OnceLock::new() }; 17];
+static SEARCH_SPIN_POOLS: [parking_lot::Mutex<Vec<SpinPool>>; 17] =
+    [const { parking_lot::Mutex::new(Vec::new()) }; 17];
 static PASS_RESOURCE_POOL: parking_lot::Mutex<Vec<PassResources>> =
     parking_lot::Mutex::new(Vec::new());
 static EMPTY_STATIC_CTX: OnceLock<Arc<RootStaticContext>> = OnceLock::new();
@@ -1183,17 +1184,45 @@ fn empty_static_ctx() -> &'static Arc<RootStaticContext> {
     EMPTY_STATIC_CTX.get_or_init(|| Arc::new(RootStaticContext::default()))
 }
 
-fn shared_search_pool(dop: usize) -> Option<&'static rayon::ThreadPool> {
+struct PooledSpinPool {
+    dop: usize,
+    pool: Option<SpinPool>,
+}
+
+impl Deref for PooledSpinPool {
+    type Target = SpinPool;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.pool.as_ref().expect("SpinPool already returned")
+    }
+}
+
+impl Drop for PooledSpinPool {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let mut slot = SEARCH_SPIN_POOLS[self.dop].lock();
+            if slot.len() < 4 {
+                slot.push(pool);
+            }
+        }
+    }
+}
+
+fn acquire_search_pool(dop: usize) -> Option<PooledSpinPool> {
     if dop <= 1 {
         return None;
     }
     let idx = dop.min(16);
-    Some(SEARCH_THREAD_POOLS[idx].get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(idx)
-            .build()
-            .expect("failed to build search thread pool")
-    }))
+    let pool = {
+        let mut slot = SEARCH_SPIN_POOLS[idx].lock();
+        slot.pop()
+    }
+    .unwrap_or_else(|| SpinPool::new(idx));
+    Some(PooledSpinPool {
+        dop: idx,
+        pool: Some(pool),
+    })
 }
 
 #[inline]
@@ -1312,6 +1341,11 @@ impl PassResources {
             s.choice_slab.trim_for_idle();
         }
         self.deferred_batches.trim_for_idle();
+        let keep_parents = self.scratches.len().max(1);
+        if self.parent_states.len() > keep_parents {
+            self.parent_states.truncate(keep_parents);
+            self.parent_states.shrink_to(keep_parents);
+        }
         self.tt.clear_and_shrink_idle();
     }
 
@@ -5178,7 +5212,7 @@ fn commit_resolved_choices(
 #[allow(clippy::too_many_arguments)]
 fn resolve_deferred_choice_batches_on_pool(
     dop: usize,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     scratches: &mut [WorkerScratch],
     deferred: &mut DeferredChoiceArena,
     probe_jobs: &mut Vec<ProbeJob>,
@@ -5280,9 +5314,7 @@ fn resolve_deferred_choice_batches_on_pool(
             for scratch in &mut scratches[..workers] {
                 scratch.deferred_probe_out.clear();
             }
-            let (first_scratch, rest_scratches) =
-                scratches[..workers].split_first_mut().expect("workers >= 2");
-            let run_probe_worker = |scratch: &mut WorkerScratch| {
+            p.for_each_worker_mut(&mut scratches[..workers], |_w, scratch| {
                 let mut probe_access = ProbeCacheAccess::Shared(probe_cache);
                 loop {
                     if cancel.load(Ordering::Relaxed) {
@@ -5315,13 +5347,6 @@ fn resolve_deferred_choice_batches_on_pool(
                     );
                     scratch.deferred_probe_out.push((job.probe_res_idx, res));
                 }
-            };
-            let worker_fn = &run_probe_worker;
-            p.scope(|scope| {
-                for scratch in rest_scratches.iter_mut() {
-                    scope.spawn(move |_| worker_fn(scratch));
-                }
-                worker_fn(first_scratch);
             });
             for scratch in &mut scratches[..workers] {
                 for (res_idx, res) in scratch.deferred_probe_out.drain(..) {
@@ -5458,9 +5483,7 @@ fn resolve_deferred_choice_batches_on_pool(
         let probes_ref = deferred.probe_results.as_slice();
         let chunk = (batches_ref.len() / (workers * 8)).clamp(1, 4);
         let next_batch = AtomicUsize::new(0);
-        let (first_scratch, rest_scratches) =
-            scratches[..workers].split_first_mut().expect("workers >= 2");
-        let run_emit = |w_idx: usize, scratch: &mut WorkerScratch| {
+        p.for_each_worker_mut(&mut scratches[..workers], |w_idx, scratch| {
             scratch.wave_dirty = true;
             loop {
                 let start = next_batch.fetch_add(chunk, Ordering::Relaxed);
@@ -5481,13 +5504,6 @@ fn resolve_deferred_choice_batches_on_pool(
                     );
                 }
             }
-        };
-        let emit_ref = &run_emit;
-        p.scope(|scope| {
-            for (i, scratch) in rest_scratches.iter_mut().enumerate() {
-                scope.spawn(move |_| emit_ref(i + 1, scratch));
-            }
-            emit_ref(0, first_scratch);
         });
     } else {
         let scratch = &mut scratches[0];
@@ -5766,7 +5782,7 @@ fn execute_action_from_parent(
 fn expand_wave_tasks(
     parent_slice: &[NodeId],
     dop: usize,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     static_ctx: &Arc<RootStaticContext>,
     arena: &NodeArena,
     parent_source: ParentStateSource<'_>,
@@ -5791,14 +5807,14 @@ fn expand_wave_tasks(
     deferred_batches: &mut DeferredChoiceArena,
     probe_jobs: &mut Vec<ProbeJob>,
     parent_slices: &mut Vec<AtomicU64>,
-) -> usize {
+) -> (usize, bool) {
     for s in scratches.iter_mut() {
         if s.wave_dirty {
             s.reset_for_wave();
         }
     }
     if parent_slice.is_empty() {
-        return 0;
+        return (0, true);
     }
 
     if dop <= 1 || pool.is_none() {
@@ -5883,120 +5899,330 @@ fn expand_wave_tasks(
             );
             scratch.action_buf = local_tasks;
         }
-        return parent_slice.len();
+        return (parent_slice.len(), true);
     }
 
     let pool = pool.unwrap();
     debug_assert!(scratches.len() >= dop);
-    const PARENT_UNPACK_BATCH: usize = 512;
     let total_parents = parent_slice.len();
-    let mut global_task_offset = 0usize;
 
-    for chunk_start in (0..total_parents).step_by(PARENT_UNPACK_BATCH) {
-        if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
-            break;
-        }
-        let chunk_end = (chunk_start + PARENT_UNPACK_BATCH).min(total_parents);
-        let batch_len = chunk_end - chunk_start;
-        while parent_states.len() < batch_len {
+    // Fused parent-granularity expansion: eliminates unpack barrier, task flattening, and
+    // cross-core parent cache misses whenever there are enough parents to saturate all workers.
+    if total_parents >= dop * 2 {
+        let active = dop.min(total_parents).min(scratches.len());
+        while parent_states.len() < active {
             parent_states.push(empty_scratch_state(static_ctx.clone()));
         }
-        while enumerated_tasks.len() < batch_len {
-            enumerated_tasks.push(Vec::new());
+        if parent_slices.len() < total_parents {
+            parent_slices.resize_with(total_parents, || AtomicU64::new(0));
         }
-
-        #[cfg(feature = "phase-profile")]
-        let _t_ue = Instant::now();
-        let (por_sum, trunc_sum) = pool.install(|| {
-            parent_states[..batch_len]
-                .par_iter_mut()
-                .zip(enumerated_tasks[..batch_len].par_iter_mut())
-                .enumerate()
-                .map(|(rel_p, (pstate, tasks_vec))| {
-                    tasks_vec.clear();
-                    if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
-                        return (0u64, 0u64);
-                    }
-                    let parent_rank = chunk_start + rel_p;
-                    let pid = parent_slice[parent_rank];
-                    let pnode = arena.get(pid);
-                    let p_has_la = pnode.has_choice_lookahead();
-                    let p_la_score = pnode.choice_lookahead_score();
-                    let pbytes = parent_source.get(pnode.state_handle);
-                    // SAFETY: `pbytes` was committed from `pack_state` output in this process.
-                    if unsafe { unpack_state(pbytes, static_ctx, pstate) }.is_err() {
-                        return (0u64, 0u64);
-                    }
-                    let mut local_por = 0u64;
-                    let mut local_trunc = 0u64;
-                    enumerate_parent_tasks(
-                        parent_rank as u32,
-                        pid,
-                        pnode,
-                        p_has_la,
-                        p_la_score,
-                        pstate,
-                        content,
-                        policy,
-                        profile,
-                        sensitivity,
-                        root_baseline,
-                        allow_paid_optional_potions,
-                        tasks_vec,
-                        &mut local_por,
-                        &mut local_trunc,
-                    );
-                    (local_por, local_trunc)
-                })
-                .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
-        });
-        #[cfg(feature = "phase-profile")]
-        phase_prof::add_ns(&phase_prof::NS_UNPACK_ENUM, _t_ue);
-        scratches[0].wave_dirty = true;
-        scratches[0].por_pruned += por_sum;
-        scratches[0].branch_truncations += trunc_sum;
-
-        #[cfg(feature = "phase-profile")]
-        let _t_flat = Instant::now();
-        flat_tasks.clear();
-        for rel_p in 0..batch_len {
-            let tasks_vec = &mut enumerated_tasks[rel_p];
-            for t in tasks_vec.drain(..) {
-                flat_tasks.push((rel_p, t));
-            }
-        }
-        let chunk_tasks = flat_tasks.len();
-        #[cfg(feature = "phase-profile")]
-        {
-            phase_prof::add_ns(&phase_prof::NS_FLATTEN, _t_flat);
-            phase_prof::TASKS.fetch_add(chunk_tasks as u64, Ordering::Relaxed);
-        }
-        if chunk_tasks == 0 {
-            continue;
-        }
-        let new_total = global_task_offset + chunk_tasks;
-        if parent_slices.len() < new_total {
-            parent_slices.resize_with(new_total, || AtomicU64::new(0));
-        }
-        for slot in &parent_slices[global_task_offset..new_total] {
+        for slot in &parent_slices[..total_parents] {
             slot.store(0, Ordering::Relaxed);
         }
 
         #[cfg(feature = "phase-profile")]
         let _t_exec = Instant::now();
-        if chunk_tasks == 1 || scratches.len() < 2 {
-            let mut probe_access = ProbeCacheAccess::Shared(probe_cache);
-            for (rel_t, &(rel_p, ref task)) in flat_tasks.iter().enumerate() {
+        let next_parent = AtomicUsize::new(0);
+        let any_deferred = AtomicBool::new(false);
+        #[cfg(feature = "phase-profile")]
+        let total_tasks_counter = std::sync::atomic::AtomicU64::new(0);
+        let scratches_base = scratches.as_mut_ptr() as usize;
+        let parents_base = parent_states.as_mut_ptr() as usize;
+        let slices_ref = &parent_slices[..total_parents];
+        let probe_cache_ref: &ChoiceProbeCache = &*probe_cache;
+        pool.dispatch_indexed(active, |w_idx| {
+            // SAFETY: Each `w_idx` in `0..active` accesses disjoint `scratches[w_idx]` and `parent_states[w_idx]`.
+            let scratch = unsafe { &mut *(scratches_base as *mut WorkerScratch).add(w_idx) };
+            let parent_state = unsafe { &mut *(parents_base as *mut BattleState).add(w_idx) };
+            scratch.wave_dirty = true;
+            let mut probe_access = ProbeCacheAccess::Shared(probe_cache_ref);
+            let mut local_tasks = std::mem::take(&mut scratch.action_buf);
+            #[cfg(feature = "phase-profile")]
+            let mut local_task_count = 0u64;
+            loop {
                 if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
                     break;
                 }
-                let task_idx = global_task_offset + rel_t;
-                let scratch = &mut scratches[0];
-                scratch.wave_dirty = true;
+                let parent_rank = next_parent.fetch_add(1, Ordering::Relaxed);
+                if parent_rank >= total_parents {
+                    break;
+                }
+                let pid = parent_slice[parent_rank];
+                let pnode = arena.get(pid);
+                let p_has_la = pnode.has_choice_lookahead();
+                let p_la_score = pnode.choice_lookahead_score();
+                let pbytes = parent_source.get(pnode.state_handle);
+                // SAFETY: `pbytes` was committed from `pack_state` output in this process.
+                if unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_err() {
+                    continue;
+                }
+                local_tasks.clear();
+                enumerate_parent_tasks(
+                    parent_rank as u32,
+                    pid,
+                    pnode,
+                    p_has_la,
+                    p_la_score,
+                    parent_state,
+                    content,
+                    policy,
+                    profile,
+                    sensitivity,
+                    root_baseline,
+                    allow_paid_optional_potions,
+                    &mut local_tasks,
+                    &mut scratch.por_pruned,
+                    &mut scratch.branch_truncations,
+                );
+                #[cfg(feature = "phase-profile")]
+                {
+                    local_task_count += local_tasks.len() as u64;
+                }
+                let c_start = scratch.candidates.len();
+                let mut parent_deferred = false;
+                for task in &local_tasks {
+                    if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
+                        break;
+                    }
+                    let deferred = execute_action_from_parent(
+                        scratch,
+                        parent_state,
+                        task,
+                        0,
+                        true,
+                        turn_boundary_rollouts_enabled,
+                        static_ctx,
+                        content,
+                        root_baseline,
+                        policy,
+                        profile,
+                        cert,
+                        frozen_incumbent,
+                        tt,
+                        &mut probe_access,
+                        sensitivity,
+                        allow_paid_optional_potions,
+                        eval_mode,
+                    );
+                    if let Some(err) = scratch.fatal_error.take() {
+                        abort.record_error(err);
+                        break;
+                    }
+                    if deferred {
+                        parent_deferred = true;
+                    }
+                }
+                if parent_deferred {
+                    any_deferred.store(true, Ordering::Relaxed);
+                } else {
+                    let c_len = scratch.candidates.len() - c_start;
+                    if c_len > 0 {
+                        slices_ref[parent_rank].store(
+                            pack_parent_slice(w_idx, c_start, c_len),
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            }
+            scratch.action_buf = local_tasks;
+            #[cfg(feature = "phase-profile")]
+            if local_task_count > 0 {
+                total_tasks_counter.fetch_add(local_task_count, Ordering::Relaxed);
+            }
+        });
+        #[cfg(feature = "phase-profile")]
+        {
+            phase_prof::add_ns(&phase_prof::NS_EXEC, _t_exec);
+            phase_prof::TASKS.fetch_add(total_tasks_counter.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+
+        let has_deferred = any_deferred.load(Ordering::Relaxed);
+        if has_deferred {
+            #[cfg(feature = "phase-profile")]
+            let _t_def = Instant::now();
+            resolve_deferred_choice_batches_on_pool(
+                dop,
+                Some(pool),
+                scratches,
+                deferred_batches,
+                probe_jobs,
+                probe_cache,
+                static_ctx,
+                content,
+                root_baseline,
+                profile,
+                eval_mode,
+                cancel,
+                &[],
+                false,
+            );
+            #[cfg(feature = "phase-profile")]
+            phase_prof::add_ns(&phase_prof::NS_DEFERRED, _t_def);
+        }
+        return (total_parents, !has_deferred);
+    }
+
+    // Small-wave task-level parallelism (`total_parents < dop * 2`, at most 31 parents).
+    while parent_states.len() < total_parents {
+        parent_states.push(empty_scratch_state(static_ctx.clone()));
+    }
+    while enumerated_tasks.len() < total_parents {
+        enumerated_tasks.push(Vec::new());
+    }
+
+    #[cfg(feature = "phase-profile")]
+    let _t_ue = Instant::now();
+    let por_sum = std::sync::atomic::AtomicU64::new(0);
+    let trunc_sum = std::sync::atomic::AtomicU64::new(0);
+    let parents_base = parent_states.as_mut_ptr() as usize;
+    let tasks_base = enumerated_tasks.as_mut_ptr() as usize;
+    let next_u = AtomicUsize::new(0);
+    let active_u = dop.min(total_parents);
+    pool.dispatch_indexed(active_u, |_| {
+        let mut local_por = 0u64;
+        let mut local_trunc = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
+                break;
+            }
+            let rel_p = next_u.fetch_add(1, Ordering::Relaxed);
+            if rel_p >= total_parents {
+                break;
+            }
+            // SAFETY: `next_u.fetch_add(1)` hands out unique indices `0..total_parents`.
+            let pstate = unsafe { &mut *(parents_base as *mut BattleState).add(rel_p) };
+            let tasks_vec = unsafe { &mut *(tasks_base as *mut Vec<ActionTask>).add(rel_p) };
+            tasks_vec.clear();
+            let pid = parent_slice[rel_p];
+            let pnode = arena.get(pid);
+            let p_has_la = pnode.has_choice_lookahead();
+            let p_la_score = pnode.choice_lookahead_score();
+            let pbytes = parent_source.get(pnode.state_handle);
+            // SAFETY: `pbytes` was committed from `pack_state` output in this process.
+            if unsafe { unpack_state(pbytes, static_ctx, pstate) }.is_err() {
+                continue;
+            }
+            enumerate_parent_tasks(
+                rel_p as u32,
+                pid,
+                pnode,
+                p_has_la,
+                p_la_score,
+                pstate,
+                content,
+                policy,
+                profile,
+                sensitivity,
+                root_baseline,
+                allow_paid_optional_potions,
+                tasks_vec,
+                &mut local_por,
+                &mut local_trunc,
+            );
+        }
+        if local_por > 0 {
+            por_sum.fetch_add(local_por, Ordering::Relaxed);
+        }
+        if local_trunc > 0 {
+            trunc_sum.fetch_add(local_trunc, Ordering::Relaxed);
+        }
+    });
+    #[cfg(feature = "phase-profile")]
+    phase_prof::add_ns(&phase_prof::NS_UNPACK_ENUM, _t_ue);
+    scratches[0].wave_dirty = true;
+    scratches[0].por_pruned += por_sum.load(Ordering::Relaxed);
+    scratches[0].branch_truncations += trunc_sum.load(Ordering::Relaxed);
+
+    #[cfg(feature = "phase-profile")]
+    let _t_flat = Instant::now();
+    flat_tasks.clear();
+    for rel_p in 0..total_parents {
+        let tasks_vec = &mut enumerated_tasks[rel_p];
+        for t in tasks_vec.drain(..) {
+            flat_tasks.push((rel_p, t));
+        }
+    }
+    let chunk_tasks = flat_tasks.len();
+    #[cfg(feature = "phase-profile")]
+    {
+        phase_prof::add_ns(&phase_prof::NS_FLATTEN, _t_flat);
+        phase_prof::TASKS.fetch_add(chunk_tasks as u64, Ordering::Relaxed);
+    }
+    if chunk_tasks == 0 {
+        return (0, true);
+    }
+    if parent_slices.len() < chunk_tasks {
+        parent_slices.resize_with(chunk_tasks, || AtomicU64::new(0));
+    }
+    for slot in &parent_slices[..chunk_tasks] {
+        slot.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "phase-profile")]
+    let _t_exec = Instant::now();
+    if chunk_tasks == 1 || scratches.len() < 2 {
+        let mut probe_access = ProbeCacheAccess::Shared(probe_cache);
+        for (task_idx, &(rel_p, ref task)) in flat_tasks.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
+                break;
+            }
+            let scratch = &mut scratches[0];
+            scratch.wave_dirty = true;
+            let c_start = scratch.candidates.len();
+            let deferred = execute_action_from_parent(
+                scratch,
+                &parent_states[rel_p],
+                task,
+                task_idx,
+                true,
+                turn_boundary_rollouts_enabled,
+                static_ctx,
+                content,
+                root_baseline,
+                policy,
+                profile,
+                cert,
+                frozen_incumbent,
+                tt,
+                &mut probe_access,
+                sensitivity,
+                allow_paid_optional_potions,
+                eval_mode,
+            );
+            if let Some(err) = scratch.fatal_error.take() {
+                abort.record_error(err);
+                break;
+            } else if !deferred {
+                let c_len = scratch.candidates.len() - c_start;
+                if c_len > 0 {
+                    parent_slices[task_idx]
+                        .store(pack_parent_slice(0, c_start, c_len), Ordering::Relaxed);
+                }
+            }
+        }
+    } else {
+        let active = dop.min(chunk_tasks).min(scratches.len());
+        let next_task = AtomicUsize::new(0);
+        let tasks_ref: &[(usize, ActionTask)] = flat_tasks.as_slice();
+        let parents_ref = &parent_states[..total_parents];
+        let slices_ref = &parent_slices[..chunk_tasks];
+        let probe_cache_ref: &ChoiceProbeCache = &*probe_cache;
+        pool.for_each_worker_mut(&mut scratches[..active], |w_idx, scratch| {
+            scratch.wave_dirty = true;
+            let mut probe_access = ProbeCacheAccess::Shared(probe_cache_ref);
+            loop {
+                if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
+                    break;
+                }
+                let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
+                if task_idx >= chunk_tasks {
+                    break;
+                }
+                let (rel_p, ref task) = tasks_ref[task_idx];
                 let c_start = scratch.candidates.len();
                 let deferred = execute_action_from_parent(
                     scratch,
-                    &parent_states[rel_p],
+                    &parents_ref[rel_p],
                     task,
                     task_idx,
                     true,
@@ -6017,108 +6243,41 @@ fn expand_wave_tasks(
                 if let Some(err) = scratch.fatal_error.take() {
                     abort.record_error(err);
                     break;
-                } else if !deferred {
+                }
+                if !deferred {
                     let c_len = scratch.candidates.len() - c_start;
                     if c_len > 0 {
-                        parent_slices[task_idx]
-                            .store(pack_parent_slice(0, c_start, c_len), Ordering::Relaxed);
+                        slices_ref[task_idx]
+                            .store(pack_parent_slice(w_idx, c_start, c_len), Ordering::Relaxed);
                     }
                 }
             }
-        } else {
-            let active = dop.min(chunk_tasks).min(scratches.len());
-            let next_task = AtomicUsize::new(0);
-            let tasks_ref: &[(usize, ActionTask)] = flat_tasks.as_slice();
-            let parents_ref = &parent_states[..batch_len];
-            let slices_ref = &parent_slices[..new_total];
-            let probe_cache_ref: &ChoiceProbeCache = &*probe_cache;
-            let (first_scratch, rest_scratches) =
-                scratches[..active].split_first_mut().expect("active >= 2");
-            let run_task_worker = |w_idx: usize, scratch: &mut WorkerScratch| {
-                scratch.wave_dirty = true;
-                let mut probe_access = ProbeCacheAccess::Shared(probe_cache_ref);
-                loop {
-                    if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
-                        break;
-                    }
-                    let rel_t = next_task.fetch_add(1, Ordering::Relaxed);
-                    if rel_t >= chunk_tasks {
-                        break;
-                    }
-                    let task_idx = global_task_offset + rel_t;
-                    let (rel_p, ref task) = tasks_ref[rel_t];
-                    let c_start = scratch.candidates.len();
-                    let deferred = execute_action_from_parent(
-                        scratch,
-                        &parents_ref[rel_p],
-                        task,
-                        task_idx,
-                        true,
-                        turn_boundary_rollouts_enabled,
-                        static_ctx,
-                        content,
-                        root_baseline,
-                        policy,
-                        profile,
-                        cert,
-                        frozen_incumbent,
-                        tt,
-                        &mut probe_access,
-                        sensitivity,
-                        allow_paid_optional_potions,
-                        eval_mode,
-                    );
-                    if let Some(err) = scratch.fatal_error.take() {
-                        abort.record_error(err);
-                        break;
-                    }
-                    if !deferred {
-                        let c_len = scratch.candidates.len() - c_start;
-                        if c_len > 0 {
-                            slices_ref[task_idx].store(
-                                pack_parent_slice(w_idx, c_start, c_len),
-                                Ordering::Relaxed,
-                            );
-                        }
-                    }
-                }
-            };
-            let worker_fn = &run_task_worker;
-            pool.scope(|scope| {
-                for (i, scratch) in rest_scratches.iter_mut().enumerate() {
-                    scope.spawn(move |_| worker_fn(i + 1, scratch));
-                }
-                worker_fn(0, first_scratch);
-            });
-        }
-        #[cfg(feature = "phase-profile")]
-        phase_prof::add_ns(&phase_prof::NS_EXEC, _t_exec);
-        global_task_offset = new_total;
+        });
     }
+    #[cfg(feature = "phase-profile")]
+    phase_prof::add_ns(&phase_prof::NS_EXEC, _t_exec);
 
-    if global_task_offset > 0 {
-        #[cfg(feature = "phase-profile")]
-        let _t_def = Instant::now();
-        resolve_deferred_choice_batches_on_pool(
-            dop,
-            Some(pool),
-            scratches,
-            deferred_batches,
-            probe_jobs,
-            probe_cache,
-            static_ctx,
-            content,
-            root_baseline,
-            profile,
-            eval_mode,
-            cancel,
-            &parent_slices[..global_task_offset],
-            true,
-        );
-        #[cfg(feature = "phase-profile")]
-        phase_prof::add_ns(&phase_prof::NS_DEFERRED, _t_def);
-    }
-    global_task_offset
+    #[cfg(feature = "phase-profile")]
+    let _t_def = Instant::now();
+    resolve_deferred_choice_batches_on_pool(
+        dop,
+        Some(pool),
+        scratches,
+        deferred_batches,
+        probe_jobs,
+        probe_cache,
+        static_ctx,
+        content,
+        root_baseline,
+        profile,
+        eval_mode,
+        cancel,
+        &parent_slices[..chunk_tasks],
+        true,
+    );
+    #[cfg(feature = "phase-profile")]
+    phase_prof::add_ns(&phase_prof::NS_DEFERRED, _t_def);
+    (chunk_tasks, true)
 }
 
 fn replay_fixed_prefix(
@@ -7071,7 +7230,7 @@ fn commit_wave_candidates(
     check_theft: bool,
     options: &PassSearchOptions,
     dop: usize,
-    active_pool: Option<&rayon::ThreadPool>,
+    active_pool: Option<&SpinPool>,
     active_parent_slices: &mut Vec<(u32, u16, u32, u32)>,
     tt_group_accepted: &mut [Vec<u32>; 16],
     tt_accepted_epoch: &mut Vec<u8>,
@@ -7126,7 +7285,7 @@ fn commit_wave_candidates(
 
     #[cfg(feature = "phase-profile")]
     let _t_commit_start = Instant::now();
-    if let Some(pool) = active_pool.filter(|_| dop > 1 && total_cands >= 1024) {
+    if let Some(pool) = active_pool.filter(|_| dop > 1 && total_cands >= 384) {
         if parent_slices_valid {
             active_parent_slices.clear();
             let mut base_sort = 0u32;
@@ -7145,17 +7304,16 @@ fn commit_wave_candidates(
                 base_sort += len as u32;
             }
             let scratches_ref: &[WorkerScratch] = &*scratches;
-            pool.install(|| {
-                tt.insert_grouped_parallel_from_slices(
-                    active_parent_slices,
-                    tt_group_accepted,
-                    |w| scratches_ref[w].cand_shards.as_slice(),
-                    |w, c| {
-                        let cand = &scratches_ref[w].candidates[c];
-                        (cand.state_hash, cand.label)
-                    },
-                );
-            });
+            tt.insert_grouped_parallel_from_slices_on_pool(
+                active_parent_slices,
+                tt_group_accepted,
+                pool,
+                |w| scratches_ref[w].cand_shards.as_slice(),
+                |w, c| {
+                    let cand = &scratches_ref[w].candidates[c];
+                    (cand.state_hash, cand.label)
+                },
+            );
             *tt_cur_epoch = tt_cur_epoch.wrapping_add(1);
             if *tt_cur_epoch == 0 {
                 tt_accepted_epoch.fill(0);
@@ -7272,9 +7430,15 @@ fn commit_wave_candidates(
                 tt_accepted_flags.resize_with(tt_flat_refs.len(), || AtomicU8::new(0));
             }
             let flags_slice = &tt_accepted_flags[..tt_flat_refs.len()];
-            pool.install(|| {
-                tt.insert_sharded_batch_atomic_flags(tt_shard_buckets, true, flags_slice);
-            });
+            tt.insert_sharded_batch_atomic_flags_on_pool(
+                tt_shard_buckets,
+                Some(pool),
+                flags_slice,
+            );
+            #[cfg(feature = "phase-profile")]
+            phase_prof::add_ns(&phase_prof::NS_COMMIT_TT, _t_commit_start);
+            #[cfg(feature = "phase-profile")]
+            let _t_cnodes = Instant::now();
             for (sort_idx, &(w_idx, c_idx)) in tt_flat_refs.iter().enumerate() {
                 let wo = &scratches[w_idx];
                 let cand = &wo.candidates[c_idx];
@@ -7305,6 +7469,8 @@ fn commit_wave_candidates(
                     );
                 }
             }
+            #[cfg(feature = "phase-profile")]
+            phase_prof::add_ns(&phase_prof::NS_COMMIT_NODES, _t_cnodes);
         }
     } else if parent_slices_valid {
         #[cfg(debug_assertions)]
@@ -7761,7 +7927,7 @@ fn expand_depth0_turn_setup(
     beam_width: usize,
     check_theft: bool,
     dop: usize,
-    active_pool: Option<&rayon::ThreadPool>,
+    active_pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     content: &(dyn ContentDispatcher + Sync),
@@ -8121,7 +8287,7 @@ fn flush_stand_pat_end_turn(
     frontier_in_worker_slabs: bool,
     check_theft: bool,
     dop: usize,
-    active_pool: Option<&rayon::ThreadPool>,
+    active_pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     static_ctx: &Arc<RootStaticContext>,
@@ -8213,74 +8379,69 @@ fn flush_stand_pat_end_turn(
         let tt_ref: &ShardedParetoTT = &*tt;
         let probe_cache_ref: &ChoiceProbeCache = &*choice_probe_cache;
         let slices_ref = &parent_slices[..sp_slice.len()];
-        pool.scope(|scope| {
-            for (w_idx, (scratch, parent_state)) in scratches
-                .iter_mut()
-                .zip(parent_states.iter_mut())
-                .take(workers)
-                .enumerate()
-            {
-                let next_ref = &next_idx;
-                scope.spawn(move |_| {
-                    scratch.wave_dirty = true;
-                    let mut probe_access = ProbeCacheAccess::Shared(probe_cache_ref);
-                    loop {
-                        if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
-                            break;
-                        }
-                        let rank = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if rank >= sp_slice.len() {
-                            break;
-                        }
-                        let nid = sp_slice[rank];
-                        let pnode = arena_ref.get(nid);
-                        let pbytes = sp_parent_source.get(pnode.state_handle);
-                        // SAFETY: `pbytes` was committed from `pack_state` output in this process.
-                        if unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_err() {
-                            continue;
-                        }
-                        let filled = parent_state
-                            .player
-                            .potion_slots
-                            .iter()
-                            .filter(|s| s.is_some())
-                            .count()
-                            .min(u8::MAX as usize) as u8;
-                        let task = make_stand_pat_task(rank as u32, nid, pnode, filled, 0);
-                        let c_start = scratch.candidates.len();
-                        let deferred = execute_action_from_parent(
-                            scratch,
-                            parent_state,
-                            &task,
-                            rank,
-                            true,
-                            turn_boundary_rollouts_enabled,
-                            static_ctx,
-                            content,
-                            root_baseline,
-                            policy,
-                            profile,
-                            cert,
-                            &frozen_incumbent,
-                            tt_ref,
-                            &mut probe_access,
-                            sensitivity,
-                            options.allow_paid_optional_potions,
-                            options.eval_mode,
-                        );
-                        if let Some(err) = scratch.fatal_error.take() {
-                            abort.record_error(err);
-                            break;
-                        }
-                        if !deferred {
-                            let c_len = scratch.candidates.len() - c_start;
-                            if c_len > 0 {
-                                slices_ref[rank]
-                                    .store(pack_parent_slice(w_idx, c_start, c_len), Ordering::Relaxed);
-                            }
-                        }
+        let scratches_base = scratches.as_mut_ptr() as usize;
+        let parents_base = parent_states.as_mut_ptr() as usize;
+        pool.dispatch_indexed(workers, |w_idx| {
+            // SAFETY: Each `w_idx` in `0..workers` accesses disjoint `scratches[w_idx]` and `parent_states[w_idx]`.
+            let scratch = unsafe { &mut *(scratches_base as *mut WorkerScratch).add(w_idx) };
+            let parent_state = unsafe { &mut *(parents_base as *mut BattleState).add(w_idx) };
+            scratch.wave_dirty = true;
+            let mut probe_access = ProbeCacheAccess::Shared(probe_cache_ref);
+            loop {
+                if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
+                    break;
+                }
+                let rank = next_idx.fetch_add(1, Ordering::Relaxed);
+                if rank >= sp_slice.len() {
+                    break;
+                }
+                let nid = sp_slice[rank];
+                let pnode = arena_ref.get(nid);
+                let pbytes = sp_parent_source.get(pnode.state_handle);
+                // SAFETY: `pbytes` was committed from `pack_state` output in this process.
+                if unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_err() {
+                    continue;
+                }
+                let filled = parent_state
+                    .player
+                    .potion_slots
+                    .iter()
+                    .filter(|s| s.is_some())
+                    .count()
+                    .min(u8::MAX as usize) as u8;
+                let task = make_stand_pat_task(rank as u32, nid, pnode, filled, 0);
+                let c_start = scratch.candidates.len();
+                let deferred = execute_action_from_parent(
+                    scratch,
+                    parent_state,
+                    &task,
+                    rank,
+                    true,
+                    turn_boundary_rollouts_enabled,
+                    static_ctx,
+                    content,
+                    root_baseline,
+                    policy,
+                    profile,
+                    cert,
+                    &frozen_incumbent,
+                    tt_ref,
+                    &mut probe_access,
+                    sensitivity,
+                    options.allow_paid_optional_potions,
+                    options.eval_mode,
+                );
+                if let Some(err) = scratch.fatal_error.take() {
+                    abort.record_error(err);
+                    break;
+                }
+                if !deferred {
+                    let c_len = scratch.candidates.len() - c_start;
+                    if c_len > 0 {
+                        slices_ref[rank]
+                            .store(pack_parent_slice(w_idx, c_start, c_len), Ordering::Relaxed);
                     }
-                });
+                }
             }
         });
         if !abort.is_tripped() {
@@ -8502,7 +8663,7 @@ fn run_turn_boundary_rollouts_and_promote(
     next_turn_number: i32,
     is_elite_or_boss: bool,
     check_theft: bool,
-    active_pool: Option<&rayon::ThreadPool>,
+    active_pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     static_ctx: &Arc<RootStaticContext>,
     content: &(dyn ContentDispatcher + Sync),
@@ -8925,7 +9086,7 @@ fn run_beam_pass(
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
     incumbent: &mut FrozenIncumbentBound,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -8969,7 +9130,7 @@ fn run_beam_pass_with_resources(
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
     incumbent: &mut FrozenIncumbentBound,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -8988,65 +9149,22 @@ fn run_beam_pass_with_resources(
         options.min_zero_potion_reserve_percent;
     resources.prune_scratch.turn_layer = 0;
 
-    let dop = policy
-        .max_degree_of_parallelism
-        .clamp(1, crate::eval::weights::MAXIMUM_SEARCH_MAX_DEGREE_OF_PARALLELISM);
-    let res = if dop > 1 {
-        if let Some(p) = pool {
-            p.install(|| {
-                run_beam_pass_with_resources_inner(
-                    root,
-                    content,
-                    policy,
-                    profile,
-                    cert,
-                    incumbent_table,
-                    incumbent,
-                    pool,
-                    cancel,
-                    abort,
-                    progress_cb,
-                    options,
-                    fixed_prefix,
-                    resources,
-                )
-            })
-        } else {
-            run_beam_pass_with_resources_inner(
-                root,
-                content,
-                policy,
-                profile,
-                cert,
-                incumbent_table,
-                incumbent,
-                pool,
-                cancel,
-                abort,
-                progress_cb,
-                options,
-                fixed_prefix,
-                resources,
-            )
-        }
-    } else {
-        run_beam_pass_with_resources_inner(
-            root,
-            content,
-            policy,
-            profile,
-            cert,
-            incumbent_table,
-            incumbent,
-            pool,
-            cancel,
-            abort,
-            progress_cb,
-            options,
-            fixed_prefix,
-            resources,
-        )
-    };
+    let res = run_beam_pass_with_resources_inner(
+        root,
+        content,
+        policy,
+        profile,
+        cert,
+        incumbent_table,
+        incumbent,
+        pool,
+        cancel,
+        abort,
+        progress_cb,
+        options,
+        fixed_prefix,
+        resources,
+    );
     resources.prune_scratch.allow_death_save_rescue = prev_allow_death_save_rescue;
     resources.prune_scratch.relax_zero_potion_reserve = prev_relax_zero_potion_reserve;
     resources.prune_scratch.min_zero_potion_reserve_percent =
@@ -9064,7 +9182,7 @@ fn run_beam_pass_with_resources_inner(
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
     incumbent: &mut FrozenIncumbentBound,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -9452,7 +9570,7 @@ fn run_beam_pass_with_resources_inner(
             } else {
                 ParentStateSource::Main(step_arena)
             };
-            let commit_slice_count = expand_wave_tasks(
+            let (commit_slice_count, parent_slices_valid) = expand_wave_tasks(
                 parent_slice,
                 dop,
                 active_pool,
@@ -9522,7 +9640,7 @@ fn run_beam_pass_with_resources_inner(
                 &mut best_victory,
                 &mut hp_target_reached,
                 commit_slice_count,
-                true,
+                parent_slices_valid,
                 parent_slices,
                 sort_list,
             );
@@ -11362,7 +11480,7 @@ fn run_adaptive_stage(
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
     shared_incumbent: &mut FrozenIncumbentBound,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -11925,7 +12043,7 @@ fn solve_adaptive_stages(
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -12336,7 +12454,7 @@ fn solve_beam_portfolio_orchestration(
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -12545,7 +12663,7 @@ fn solve_beam_or_portfolio(
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -12734,7 +12852,7 @@ fn run_novelty_mode(
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool_ref: Option<&rayon::ThreadPool>,
+    pool_ref: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -12838,7 +12956,7 @@ fn run_adaptive_novelty_mode(
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool_ref: Option<&rayon::ThreadPool>,
+    pool_ref: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
@@ -12929,7 +13047,7 @@ fn run_early_turn_exploration_pass(
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool_ref: Option<&rayon::ThreadPool>,
+    pool_ref: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     started: Instant,
@@ -13056,7 +13174,7 @@ fn run_boss_tempo_post_pass(
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
     incumbent_table: &PrimaryIncumbentTable,
-    pool_ref: Option<&rayon::ThreadPool>,
+    pool_ref: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     total_expanded: &mut usize,
@@ -13234,7 +13352,8 @@ impl CombatSearchCoordinator {
         let dop = policy
             .max_degree_of_parallelism
             .clamp(1, crate::eval::weights::MAXIMUM_SEARCH_MAX_DEGREE_OF_PARALLELISM);
-        let pool_ref = shared_search_pool(dop);
+        let pooled_pool = acquire_search_pool(dop);
+        let pool_ref = pooled_pool.as_deref();
         let worker_count = if dop > 1 && pool_ref.is_some() {
             dop
         } else {

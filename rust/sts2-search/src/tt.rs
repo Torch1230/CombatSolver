@@ -1,7 +1,8 @@
 use crate::hash::StateHash;
+use crate::spin_pool::SpinPool;
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub const TT_SHARD_COUNT: usize = 256;
 const INITIAL_SHARD_SLOTS: usize = 256;
@@ -549,6 +550,155 @@ impl ShardedParetoTT {
                 items.clear();
             }
         }
+    }
+
+    pub fn insert_sharded_batch_atomic_flags_on_pool(
+        &mut self,
+        shard_buckets: &mut [Vec<(usize, StateHash, TranspositionLabel)>],
+        pool: Option<&SpinPool>,
+        accepted_flags: &[AtomicU8],
+    ) {
+        let Some(pool) = pool.filter(|p| p.num_threads() > 1) else {
+            self.insert_sharded_batch_atomic_flags(shard_buckets, false, accepted_flags);
+            return;
+        };
+        let generation = self.generation;
+        let cap = self.entry_limit_per_shard;
+        for f in accepted_flags {
+            f.store(0, Ordering::Relaxed);
+        }
+        let n_shards = self.shards.len().min(shard_buckets.len());
+        let shards_base = self.shards.as_mut_ptr() as usize;
+        let buckets_base = shard_buckets.as_mut_ptr() as usize;
+        let next_group = AtomicUsize::new(0);
+        let pruned_total = AtomicU64::new(0);
+        let groups = (n_shards + 15) / 16;
+        let workers = pool.num_threads().min(groups);
+        pool.dispatch_indexed(workers, |_| {
+            let mut local_pruned = 0u64;
+            loop {
+                let g = next_group.fetch_add(1, Ordering::Relaxed);
+                if g >= groups {
+                    break;
+                }
+                let s_start = g * 16;
+                let s_end = (s_start + 16).min(n_shards);
+                for s_idx in s_start..s_end {
+                    // SAFETY: Each `g` owns a disjoint slice `s_start..s_end` of `shards` and `shard_buckets`.
+                    let shard = unsafe { &mut *(shards_base as *mut TtShard).add(s_idx) };
+                    let items = unsafe {
+                        &mut *(buckets_base as *mut Vec<(usize, StateHash, TranspositionLabel)>)
+                            .add(s_idx)
+                    };
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let len = items.len();
+                    for (idx, &(sort_idx, hash, label)) in items.iter().enumerate() {
+                        if idx + 4 < len {
+                            shard.prefetch(items[idx + 4].1);
+                        }
+                        if shard.try_insert(generation, cap, hash, label) {
+                            accepted_flags[sort_idx].store(1, Ordering::Relaxed);
+                        } else {
+                            local_pruned += 1;
+                        }
+                    }
+                    items.clear();
+                }
+            }
+            if local_pruned > 0 {
+                pruned_total.fetch_add(local_pruned, Ordering::Relaxed);
+            }
+        });
+        self.branches_pruned += pruned_total.load(Ordering::Relaxed);
+    }
+
+    /// Deterministically deduplicates and inserts worker-slice candidates across 16 shard groups
+    /// using `SpinPool` without Rayon scheduling overhead.
+    pub fn insert_grouped_parallel_from_slices_on_pool<'a, FS, FHL>(
+        &mut self,
+        active_slices: &[(u32, u16, u32, u32)],
+        group_accepted: &mut [Vec<u32>; 16],
+        pool: &SpinPool,
+        get_shards: FS,
+        get_hash_label: FHL,
+    ) where
+        FS: Fn(usize) -> &'a [u16] + Sync,
+        FHL: Fn(usize, usize) -> (StateHash, TranspositionLabel) + Sync,
+    {
+        debug_assert_eq!(self.shards.len(), TT_SHARD_COUNT);
+        let generation = self.generation;
+        let cap = self.entry_limit_per_shard;
+        let shards_base = self.shards.as_mut_ptr() as usize;
+        let acc_base = group_accepted.as_mut_ptr() as usize;
+        let next_group = AtomicUsize::new(0);
+        let pruned_total = AtomicU64::new(0);
+        let workers = pool.num_threads().min(16);
+        let get_shards_ref = &get_shards;
+        let get_hl_ref = &get_hash_label;
+        pool.dispatch_indexed(workers, |_| {
+            let mut local_pruned = 0u64;
+            loop {
+                let g = next_group.fetch_add(1, Ordering::Relaxed);
+                if g >= 16 {
+                    break;
+                }
+                // SAFETY: Each `g` in `0..16` owns disjoint `shards[g*16..(g+1)*16]` and `group_accepted[g]`.
+                let shard_group =
+                    unsafe { std::slice::from_raw_parts_mut((shards_base as *mut TtShard).add(g * 16), 16) };
+                let acc = unsafe { &mut *(acc_base as *mut Vec<u32>).add(g) };
+                acc.clear();
+                let g_u16 = g as u16;
+                let mut q: [std::mem::MaybeUninit<(usize, u32, StateHash, TranspositionLabel)>; 4] =
+                    [const { std::mem::MaybeUninit::uninit() }; 4];
+                let mut q_head = 0usize;
+                let mut q_len = 0usize;
+                for &(base_sort, w_idx, start, len) in active_slices {
+                    let w = w_idx as usize;
+                    let s = start as usize;
+                    let sub = &get_shards_ref(w)[s..s + len as usize];
+                    for (i, &sh) in sub.iter().enumerate() {
+                        if (sh >> 4) == g_u16 {
+                            if q_len == 4 {
+                                let (ls, s_idx, h, lbl) = unsafe { q[q_head].assume_init_read() };
+                                q_head = (q_head + 1) & 3;
+                                q_len -= 1;
+                                if shard_group[ls].try_insert(generation, cap, h, lbl) {
+                                    acc.push(s_idx);
+                                } else {
+                                    local_pruned += 1;
+                                }
+                            }
+                            let local_s = (sh & 15) as usize;
+                            let (hash, label) = get_hl_ref(w, s + i);
+                            shard_group[local_s].prefetch(hash);
+                            q[(q_head + q_len) & 3].write((
+                                local_s,
+                                base_sort + i as u32,
+                                hash,
+                                label,
+                            ));
+                            q_len += 1;
+                        }
+                    }
+                }
+                while q_len > 0 {
+                    let (ls, s_idx, h, lbl) = unsafe { q[q_head].assume_init_read() };
+                    q_head = (q_head + 1) & 3;
+                    q_len -= 1;
+                    if shard_group[ls].try_insert(generation, cap, h, lbl) {
+                        acc.push(s_idx);
+                    } else {
+                        local_pruned += 1;
+                    }
+                }
+            }
+            if local_pruned > 0 {
+                pruned_total.fetch_add(local_pruned, Ordering::Relaxed);
+            }
+        });
+        self.branches_pruned += pruned_total.load(Ordering::Relaxed);
     }
 
     /// Deterministically deduplicates and inserts worker-slice candidates across 16 shard groups
