@@ -306,7 +306,7 @@ pub(crate) struct ChoiceProbeResult {
 }
 
 const CHOICE_PROBE_SHARDS: usize = 256;
-const CHOICE_PROBE_SETS_PER_SHARD: usize = 128;
+const CHOICE_PROBE_SETS_PER_SHARD: usize = 256;
 const CHOICE_PROBE_WAYS: usize = 4;
 const CHOICE_PROBE_SLOTS_PER_SHARD: usize = CHOICE_PROBE_SETS_PER_SHARD * CHOICE_PROBE_WAYS;
 const CHOICE_PROBE_L1_SETS: usize = 512;
@@ -1037,9 +1037,9 @@ impl<'a> ProbeCacheAccess<'a> {
     }
 }
 
-const TURN_ROLLOUT_SHARDS: usize = 64;
-const TURN_ROLLOUT_SETS_PER_SHARD: usize = 32;
-const TURN_ROLLOUT_WAYS: usize = 2;
+const TURN_ROLLOUT_SHARDS: usize = 256;
+const TURN_ROLLOUT_SETS_PER_SHARD: usize = 64;
+const TURN_ROLLOUT_WAYS: usize = 4;
 const TURN_ROLLOUT_SLOTS_PER_SHARD: usize = TURN_ROLLOUT_SETS_PER_SHARD * TURN_ROLLOUT_WAYS;
 const TURN_ROLLOUT_SLOT_NONE: u8 = 1;
 const TURN_ROLLOUT_SLOT_SOME: u8 = 2;
@@ -1576,22 +1576,38 @@ impl TurnRolloutAtomicSlot {
     }
 }
 
+struct TurnRolloutShardTable {
+    slots: Box<[TurnRolloutAtomicSlot; TURN_ROLLOUT_SLOTS_PER_SHARD]>,
+    victim_cursor: Box<[AtomicU8; TURN_ROLLOUT_SETS_PER_SHARD]>,
+}
+
 #[derive(Default)]
 struct TurnRolloutShard {
-    slots: OnceLock<Box<[TurnRolloutAtomicSlot; TURN_ROLLOUT_SLOTS_PER_SHARD]>>,
-    victim_bits: AtomicU32,
+    table: OnceLock<TurnRolloutShardTable>,
 }
 
 impl TurnRolloutShard {
     #[cold]
     #[inline(never)]
-    fn alloc_slots() -> Box<[TurnRolloutAtomicSlot; TURN_ROLLOUT_SLOTS_PER_SHARD]> {
-        (0..TURN_ROLLOUT_SLOTS_PER_SHARD)
-            .map(|_| TurnRolloutAtomicSlot::new())
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!())
+    fn alloc_table() -> TurnRolloutShardTable {
+        let slots: Box<[TurnRolloutAtomicSlot; TURN_ROLLOUT_SLOTS_PER_SHARD]> =
+            (0..TURN_ROLLOUT_SLOTS_PER_SHARD)
+                .map(|_| TurnRolloutAtomicSlot::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+        let victim_cursor: Box<[AtomicU8; TURN_ROLLOUT_SETS_PER_SHARD]> =
+            (0..TURN_ROLLOUT_SETS_PER_SHARD)
+                .map(|_| AtomicU8::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+        TurnRolloutShardTable {
+            slots,
+            victim_cursor,
+        }
     }
 }
 
@@ -1623,8 +1639,8 @@ impl TurnRolloutCache {
         if next == 0 {
             next = 1;
             for shard in self.shards.iter() {
-                if let Some(slots) = shard.slots.get() {
-                    for slot in slots.iter() {
+                if let Some(tbl) = shard.table.get() {
+                    for slot in tbl.slots.iter() {
                         let seq = slot.seq.load(Ordering::Acquire);
                         if (seq & 1) == 0 && seq != 0 {
                             if slot
@@ -1645,8 +1661,10 @@ impl TurnRolloutCache {
                             }
                         }
                     }
+                    for c in tbl.victim_cursor.iter() {
+                        c.store(0, Ordering::Relaxed);
+                    }
                 }
-                shard.victim_bits.store(0, Ordering::Relaxed);
             }
         }
         self.epoch.store(next, Ordering::Release);
@@ -1669,7 +1687,7 @@ impl TurnRolloutCache {
     ) -> Option<Option<TurnRolloutEntry>> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let (shard_idx, set_idx) = Self::slot_indices(exact_state_hash, cfg_hash);
-        let slots = self.shards[shard_idx].slots.get()?;
+        let slots = &self.shards[shard_idx].table.get()?.slots;
         let lo = exact_state_hash.0 as u64;
         let hi = (exact_state_hash.0 >> 64) as u64;
         let base = set_idx * TURN_ROLLOUT_WAYS;
@@ -1691,7 +1709,8 @@ impl TurnRolloutCache {
         let epoch = self.epoch.load(Ordering::Acquire);
         let (shard_idx, set_idx) = Self::slot_indices(exact_state_hash, cfg_hash);
         let shard = &self.shards[shard_idx];
-        let slots = shard.slots.get_or_init(TurnRolloutShard::alloc_slots);
+        let tbl = shard.table.get_or_init(TurnRolloutShard::alloc_table);
+        let slots = &tbl.slots;
         let lo = exact_state_hash.0 as u64;
         let hi = (exact_state_hash.0 >> 64) as u64;
         let base = set_idx * TURN_ROLLOUT_WAYS;
@@ -1736,9 +1755,8 @@ impl TurnRolloutCache {
         } else if let Some(ew) = empty_way {
             ew
         } else {
-            let bit = 1u32 << set_idx;
-            let prev = shard.victim_bits.fetch_xor(bit, Ordering::Relaxed);
-            let w = usize::from((prev & bit) != 0);
+            let w = (tbl.victim_cursor[set_idx].fetch_add(1, Ordering::Relaxed) as usize)
+                & (TURN_ROLLOUT_WAYS - 1);
             let seq = slots[base + w].seq.load(Ordering::Acquire);
             if (seq & 1) != 0 {
                 return;

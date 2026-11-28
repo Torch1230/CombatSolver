@@ -1993,7 +1993,7 @@ pub struct StandPatEvaluation {
     pub delayed_damage: i32,
 }
 
-const STAND_PAT_SETS: usize = 2048;
+const STAND_PAT_SETS: usize = 8192;
 const STAND_PAT_WAYS: usize = 4;
 const STAND_PAT_SLOTS: usize = STAND_PAT_SETS * STAND_PAT_WAYS;
 
