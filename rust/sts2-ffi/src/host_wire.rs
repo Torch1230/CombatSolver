@@ -12,8 +12,8 @@ use std::time::Instant;
 use sts2_content::Sts2Content;
 use sts2_kernel::snapshot::{LiveStateJson, import_live_state};
 use sts2_kernel::{
-    BattleState, CardHandle, ChoiceRequest, ChoiceTiming, CombatEngine, ContentDispatcher,
-    CreatureHandle, KernelErrorKind, StepOutcome,
+    BattleState, CardExtension, CardHandle, CardInst, ChoiceRequest, ChoiceTiming, CombatEngine,
+    ContentDispatcher, CreatureHandle, KernelErrorKind, StepOutcome,
 };
 use sts2_search::eval::{
     ActEndingBossPolicy, BossHpStrategy, EvalMode, PotionSlotDirective, PotionUsePolicy,
@@ -198,6 +198,8 @@ pub struct HostChoiceCardTokenDto {
     pub upgrade_level: i32,
     pub option_occurrence: i32,
     pub source_occurrence: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1599,6 +1601,7 @@ fn replay_solution_trace(
                     upgrade_level: cand_card.upgrade_level,
                     option_occurrence: opt_occ.max(0),
                     source_occurrence: src_occ,
+                    state_key: None,
                 });
             }
             traced_choices.push(HostChoiceTraceDto {
@@ -2067,33 +2070,105 @@ fn actual_choice_timing_label(state: &BattleState, req: &ChoiceRequest) -> &'sta
     }
 }
 
+enum EndTurnChoiceResolveError {
+    Mismatch(String),
+    StateKeyFallback(String),
+}
+
+fn card_extension_equivalent(a: Option<&CardExtension>, b: Option<&CardExtension>) -> bool {
+    fn is_empty_ext(ext: &CardExtension) -> bool {
+        ext.local_energy_modifiers.is_empty()
+            && ext.enchantment.is_none()
+            && ext.private_fields.iter_raw().next().is_none()
+    }
+    match (a, b) {
+        (None, None) => true,
+        (Some(ea), None) => is_empty_ext(ea),
+        (None, Some(eb)) => is_empty_ext(eb),
+        (Some(ea), Some(eb)) => ea == eb,
+    }
+}
+
+fn cards_have_equivalent_non_clone_state(
+    state: &BattleState,
+    a: &CardInst,
+    b: &CardInst,
+) -> bool {
+    a.id == b.id
+        && a.upgrade_level == b.upgrade_level
+        && a.affliction == b.affliction
+        && a.deck_card_handle.is_some() == b.deck_card_handle.is_some()
+        && a.local_keywords == b.local_keywords
+        && a.canonical_base_energy_cost == b.canonical_base_energy_cost
+        && a.base_energy_cost == b.base_energy_cost
+        && a.keywords_added_from_outside == b.keywords_added_from_outside
+        && a.keywords_removed_from_outside == b.keywords_removed_from_outside
+        && a.temp_flags == b.temp_flags
+        && a.captured_energy_x_value == b.captured_energy_x_value
+        && a.base_replay_count == b.base_replay_count
+        && a.temp_star_cost_override_this_turn == b.temp_star_cost_override_this_turn
+        && a.temp_cost_override_this_turn == b.temp_cost_override_this_turn
+        && a.temp_cost_override_this_turn_or_until_played
+            == b.temp_cost_override_this_turn_or_until_played
+        && a.temp_cost_override_this_combat == b.temp_cost_override_this_combat
+        && a.transform_into_after_play == b.transform_into_after_play
+        && card_extension_equivalent(state.card_ext(a.ext_index), state.card_ext(b.ext_index))
+}
+
+fn cards_have_equivalent_instance_state(state: &BattleState, a: &CardInst, b: &CardInst) -> bool {
+    if !cards_have_equivalent_non_clone_state(state, a, b) {
+        return false;
+    }
+    match (a.clone_of_handle.get(), b.clone_of_handle.get()) {
+        (None, None) => true,
+        (Some(ha), Some(hb)) => {
+            ha == hb
+                || state
+                    .card(ha)
+                    .zip(state.card(hb))
+                    .is_some_and(|(sa, sb)| cards_have_equivalent_non_clone_state(state, sa, sb))
+        }
+        _ => false,
+    }
+}
+
 fn resolve_end_turn_choice_candidates(
     state: &BattleState,
     req: &ChoiceRequest,
     tokens: &[HostChoiceCardTokenDto],
-) -> Result<Vec<usize>, String> {
+) -> Result<Vec<usize>, EndTurnChoiceResolveError> {
     let (_, matching_pile) = identify_source_pile(state, req);
     let mut used = vec![false; req.candidates.len()];
     let mut selected = Vec::with_capacity(tokens.len());
 
     for tok in tokens {
+        if let Some(sk) = tok.state_key.as_deref() {
+            let expected_prefix = format!("{}+{}|", tok.card_id, tok.upgrade_level);
+            if !sk.starts_with(&expected_prefix) {
+                return Err(EndTurnChoiceResolveError::Mismatch(format!(
+                    "choice token '{}'@{} has inconsistent stateKey prefix for '{}'",
+                    tok.card_id, tok.upgrade_level, req.source_id
+                )));
+            }
+        }
+
+        let mut all_matching: Vec<usize> = Vec::new();
+        let mut unused_matching: Vec<usize> = Vec::new();
         let mut exact_src: Option<usize> = None;
         let mut exact_opt: Option<usize> = None;
-        let mut fallback: Option<usize> = None;
 
         for (cand_idx, &cand_h) in req.candidates.iter().enumerate() {
-            if used[cand_idx] {
-                continue;
-            }
             let Some(card) = state.card(cand_h) else {
                 continue;
             };
             if card.id.model_entry() != tok.card_id || card.upgrade_level != tok.upgrade_level {
                 continue;
             }
-            if fallback.is_none() {
-                fallback = Some(cand_idx);
+            all_matching.push(cand_idx);
+            if used[cand_idx] {
+                continue;
             }
+            unused_matching.push(cand_idx);
             let opt_occ = count_preceding_matching_card(state, &req.candidates, cand_h);
             if exact_opt.is_none() && tok.option_occurrence >= 0 && opt_occ == tok.option_occurrence
             {
@@ -2110,23 +2185,58 @@ fn resolve_end_turn_choice_candidates(
             }
         }
 
-        let picked = if matching_pile.is_some() && tok.source_occurrence >= 0 {
-            exact_src
-        } else if tok.option_occurrence >= 0 {
-            exact_opt
-        } else {
-            fallback
-        }
-        .ok_or_else(|| {
-            format!(
+        let mismatch_err = || {
+            EndTurnChoiceResolveError::Mismatch(format!(
                 "choice token '{}'@{} (src={}, opt={}) missing or occurrence mismatched for '{}'",
                 tok.card_id,
                 tok.upgrade_level,
                 tok.source_occurrence,
                 tok.option_occurrence,
                 req.source_id
-            )
-        })?;
+            ))
+        };
+
+        let has_src = tok.source_occurrence >= 0;
+        let has_opt = tok.option_occurrence >= 0;
+        let picked = if matching_pile.is_some() {
+            match (has_src, has_opt) {
+                (true, true) => match (exact_src, exact_opt) {
+                    (Some(s), Some(o)) if s == o => Some(s),
+                    _ => None,
+                },
+                (true, false) => exact_src,
+                (false, true) => exact_opt,
+                (false, false) => (unused_matching.len() == 1).then(|| unused_matching[0]),
+            }
+        } else {
+            match (has_src, has_opt) {
+                (true, true) => exact_opt.filter(|&o| o == tok.source_occurrence as usize),
+                (false, true) => exact_opt,
+                (true, false) => {
+                    let target = tok.source_occurrence as usize;
+                    unused_matching.contains(&target).then_some(target)
+                }
+                (false, false) => (unused_matching.len() == 1).then(|| unused_matching[0]),
+            }
+        }
+        .ok_or_else(mismatch_err)?;
+
+        if all_matching.len() > 1 {
+            if let Some(first_c) = state.card(req.candidates[all_matching[0]]) {
+                let all_equivalent = all_matching[1..].iter().all(|&idx| {
+                    state
+                        .card(req.candidates[idx])
+                        .is_some_and(|other| cards_have_equivalent_instance_state(state, first_c, other))
+                });
+                if !all_equivalent {
+                    return Err(EndTurnChoiceResolveError::StateKeyFallback(format!(
+                        "choice token '{}'@{} has non-equivalent duplicate candidates requiring host StateKey matching for '{}'",
+                        tok.card_id, tok.upgrade_level, req.source_id
+                    )));
+                }
+            }
+        }
+
         used[picked] = true;
         selected.push(picked);
     }
@@ -2333,8 +2443,11 @@ pub fn eval_end_turn_risk_v1_json(req_json: &[u8]) -> HostEndTurnRiskResponseDto
             let slice = &current.cards[card_cursor..card_cursor + take_count];
             let resolved = match resolve_end_turn_choice_candidates(&state, &choice_req, slice) {
                 Ok(v) => v,
-                Err(msg) => {
+                Err(EndTurnChoiceResolveError::Mismatch(msg)) => {
                     return end_turn_risk_error("Failed", "choice_mismatch", msg);
+                }
+                Err(EndTurnChoiceResolveError::StateKeyFallback(msg)) => {
+                    return end_turn_risk_error("CapabilityMiss", "choice_state_key_fallback", msg);
                 }
             };
             card_cursor += take_count;

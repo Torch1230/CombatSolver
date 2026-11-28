@@ -956,7 +956,7 @@ pub fn render_rust_contract_constants(game_version: &str) -> String {
         out,
         "pub const MAX_SOFT_TIME_BUDGET_MS: i32 = {CONTRACT_MAX_SOFT_TIME_BUDGET_MS};\n"
     );
-    for (name, items) in [
+    for (idx, (name, items)) in [
         ("SUPPORTED_GAME_MODES", CONTRACT_SUPPORTED_GAME_MODES),
         (
             "SUPPORTED_VANILLA_MODIFIERS",
@@ -967,12 +967,18 @@ pub fn render_rust_contract_constants(game_version: &str) -> String {
             "SUPPORTED_STARTER_CHARACTERS",
             CONTRACT_SUPPORTED_STARTER_CHARACTERS,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if idx > 0 {
+            out.push('\n');
+        }
         let _ = writeln!(out, "pub const {name}: &[&str] = &[");
         for item in items {
             let _ = writeln!(out, "    \"{item}\",");
         }
-        let _ = writeln!(out, "];\n");
+        let _ = writeln!(out, "];");
     }
     out
 }

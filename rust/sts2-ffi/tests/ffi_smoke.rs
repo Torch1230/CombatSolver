@@ -1850,6 +1850,75 @@ fn ffi_eval_end_turn_risk_v1_strict_choice_matching() {
     ));
     assert_eq!(explicit_skip.outcome, "Succeeded");
 
+    let contradictory_occ = call_eval_end_turn_risk_v1(&make_risk_req(
+        &opt_live,
+        serde_json::json!([{
+            "timing": "PlayerTurnEnd",
+            "sourceId": "PURITY",
+            "effect": "Exhaust",
+            "sourcePile": "Hand",
+            "cards": [{ "cardId": "STRIKE_SILENT", "upgradeLevel": 0, "optionOccurrence": 1, "sourceOccurrence": 0 }]
+        }]),
+    ));
+    assert_eq!(contradictory_occ.outcome, "Failed");
+    assert_eq!(
+        contradictory_occ.failure_code.as_deref(),
+        Some("choice_mismatch")
+    );
+
+    let oob_occ = call_eval_end_turn_risk_v1(&make_risk_req(
+        &opt_live,
+        serde_json::json!([{
+            "timing": "PlayerTurnEnd",
+            "sourceId": "PURITY",
+            "effect": "Exhaust",
+            "sourcePile": "Hand",
+            "cards": [{ "cardId": "STRIKE_SILENT", "upgradeLevel": 0, "optionOccurrence": 99, "sourceOccurrence": 0 }]
+        }]),
+    ));
+    assert_eq!(oob_occ.outcome, "Failed");
+    assert_eq!(oob_occ.failure_code.as_deref(), Some("choice_mismatch"));
+
+    let missing_occ_dup = call_eval_end_turn_risk_v1(&make_risk_req(
+        &opt_live,
+        serde_json::json!([{
+            "timing": "PlayerTurnEnd",
+            "sourceId": "PURITY",
+            "effect": "Exhaust",
+            "sourcePile": "Hand",
+            "cards": [{ "cardId": "STRIKE_SILENT", "upgradeLevel": 0, "optionOccurrence": -1, "sourceOccurrence": -1 }]
+        }]),
+    ));
+    assert_eq!(missing_occ_dup.outcome, "Failed");
+    assert_eq!(
+        missing_occ_dup.failure_code.as_deref(),
+        Some("choice_mismatch")
+    );
+
+    let mut distinct_live = opt_live.clone();
+    distinct_live.cards[1].temporary_cost_override_this_turn = Some(0);
+    let state_key_fallback = call_eval_end_turn_risk_v1(&make_risk_req(
+        &distinct_live,
+        serde_json::json!([{
+            "timing": "PlayerTurnEnd",
+            "sourceId": "PURITY",
+            "effect": "Exhaust",
+            "sourcePile": "Hand",
+            "cards": [{
+                "cardId": "STRIKE_SILENT",
+                "upgradeLevel": 0,
+                "optionOccurrence": 0,
+                "sourceOccurrence": 0,
+                "stateKey": "STRIKE_SILENT+0|energy=False:0"
+            }]
+        }]),
+    ));
+    assert_eq!(state_key_fallback.outcome, "CapabilityMiss");
+    assert_eq!(
+        state_key_fallback.failure_code.as_deref(),
+        Some("choice_state_key_fallback")
+    );
+
     let leftover_extra = call_eval_end_turn_risk_v1(&make_risk_req(
         &opt_live,
         serde_json::json!([

@@ -424,7 +424,8 @@ internal sealed record RustKernelChoiceCardTokenDto(
     string CardId,
     int UpgradeLevel,
     int OptionOccurrence,
-    int SourceOccurrence);
+    int SourceOccurrence,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StateKey = null);
 
 internal sealed record RustKernelChoiceTraceDto(
     string Timing,

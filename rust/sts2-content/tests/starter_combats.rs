@@ -632,7 +632,7 @@ fn hook_order_1082_places_powers_before_relics_and_dominion_last() {
 
 #[test]
 fn stop_before_player_turn_start_matches_end_turn_and_extra_turn_boundaries() {
-    use sts2_types::PowerId;
+    use sts2_types::{Dec, PlayerTurnPhase, PowerId};
 
     let content = Sts2Content;
     let deck = [
@@ -655,6 +655,10 @@ fn stop_before_player_turn_start_matches_end_turn_and_extra_turn_boundaries() {
         40,
     );
     CombatEngine::start_combat(&mut baseline_state, &content).unwrap();
+    baseline_state.player.counters.attack_cards_played_this_turn = 1;
+    baseline_state.player.counters.cards_played_this_turn = 2;
+    baseline_state.player.counters.stars_gained_this_turn = Dec::from_i32(3);
+    baseline_state.player.counters.wah_started_this_turn = 2;
 
     let mut stop_state = baseline_state.clone();
     {
@@ -672,6 +676,14 @@ fn stop_before_player_turn_start_matches_end_turn_and_extra_turn_boundaries() {
     assert_eq!(stop_state.current_side, CombatSide::Enemy);
     assert_eq!(stop_state.round_number, 1);
     assert_eq!(stop_state.player.turn_number, 1);
+    assert_eq!(stop_state.player.phase, PlayerTurnPhase::None);
+    assert_eq!(stop_state.player.counters.attack_cards_played_this_turn, 1);
+    assert_eq!(stop_state.player.counters.cards_played_this_turn, 2);
+    assert_eq!(
+        stop_state.player.counters.stars_gained_this_turn,
+        Dec::from_i32(3)
+    );
+    assert_eq!(stop_state.player.counters.wah_started_this_turn, 2);
     assert!(stop_state.player.hand.is_empty());
     assert_eq!(
         stop_state.player.current_hp,
@@ -682,6 +694,21 @@ fn stop_before_player_turn_start_matches_end_turn_and_extra_turn_boundaries() {
         baseline_state.player.cumulative_hp_lost
     );
     assert!(stop_state.has_living_player_creature());
+
+    // Normal Turn 2 baseline resets both regular and melody turn counters upon side switch.
+    assert_eq!(baseline_state.current_side, CombatSide::Player);
+    assert_eq!(baseline_state.round_number, 2);
+    assert_eq!(baseline_state.player.turn_number, 2);
+    assert_eq!(
+        baseline_state.player.counters.attack_cards_played_this_turn,
+        0
+    );
+    assert_eq!(baseline_state.player.counters.cards_played_this_turn, 0);
+    assert_eq!(
+        baseline_state.player.counters.stars_gained_this_turn,
+        Dec::ZERO
+    );
+    assert_eq!(baseline_state.player.counters.wah_started_this_turn, 0);
 
     let base_monster = baseline_state
         .creature(baseline_enemy)
@@ -741,6 +768,9 @@ fn stop_before_player_turn_start_matches_end_turn_and_extra_turn_boundaries() {
         let ctx = Arc::make_mut(&mut extra_state.static_ctx);
         ctx.stop_before_player_turn_start = true;
     }
+    extra_state.player.counters.attack_cards_played_this_turn = 1;
+    extra_state.player.counters.cards_played_this_turn = 2;
+    extra_state.player.counters.stars_gained_this_turn = Dec::from_i32(3);
     extra_state.player.counters.wah_started_this_turn = 2;
     let hp_before_extra = extra_state.player.current_hp;
     let extra_out = CombatEngine::end_player_turn(&mut extra_state, &content).unwrap();
@@ -748,6 +778,13 @@ fn stop_before_player_turn_start_matches_end_turn_and_extra_turn_boundaries() {
     assert_eq!(extra_state.current_side, CombatSide::Player);
     assert_eq!(extra_state.round_number, 1);
     assert_eq!(extra_state.player.turn_number, 1);
+    assert_eq!(extra_state.player.phase, PlayerTurnPhase::None);
+    assert_eq!(extra_state.player.counters.attack_cards_played_this_turn, 1);
+    assert_eq!(extra_state.player.counters.cards_played_this_turn, 2);
+    assert_eq!(
+        extra_state.player.counters.stars_gained_this_turn,
+        Dec::from_i32(3)
+    );
     assert_eq!(extra_state.player.counters.wah_started_this_turn, 2);
     assert_eq!(extra_state.player.current_hp, hp_before_extra);
     assert!(extra_state.player.hand.is_empty());

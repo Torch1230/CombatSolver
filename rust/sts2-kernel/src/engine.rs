@@ -2404,6 +2404,7 @@ impl CombatEngine {
 
         let allies_end: SmallVec<[CreatureHandle; 8]> = state.ally_handles.iter().copied().collect();
         hooks::after_side_turn_end(state, content, CombatSide::Player, &allies_end)?;
+        state.player.phase = PlayerTurnPhase::None;
 
         if state.player_creature().is_some_and(|c| c.is_alive()) {
             if let Some(extra_source) = hooks::should_take_extra_turn(state, content)? {
@@ -2423,9 +2424,7 @@ impl CombatEngine {
             }
         }
 
-        Self::reset_melody_turn_counters(state);
         state.is_player_extra_turn = false;
-        Self::reset_turn_counters(state);
         state.current_side = CombatSide::Enemy;
         Self::notify_side_switch(state);
         Self::start_turn(state, content, false)
@@ -2646,6 +2645,7 @@ impl CombatEngine {
             return Ok(StepOutcome::Completed);
         }
         Self::reset_turn_counters(state);
+        Self::reset_melody_turn_counters(state);
         state.current_side = CombatSide::Player;
         state.round_number += 1;
         state.player.turn_number += 1;
@@ -2674,7 +2674,6 @@ impl CombatEngine {
                     );
                 }
             }
-            Self::reset_turn_counters(state);
             return;
         }
         let start = if !state.deck_dirty.0 {
@@ -2828,7 +2827,6 @@ impl CombatEngine {
             }
         }
         state.eot_card_cleanup_dirty.0 = skipped_non_combat_dirty;
-        Self::reset_turn_counters(state);
     }
 
     fn reset_turn_counters(state: &mut BattleState) {

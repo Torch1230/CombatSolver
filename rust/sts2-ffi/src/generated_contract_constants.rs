@@ -46,4 +46,3 @@ pub const SUPPORTED_STARTER_CHARACTERS: &[&str] = &[
     "NECROBINDER",
     "FOOL",
 ];
-

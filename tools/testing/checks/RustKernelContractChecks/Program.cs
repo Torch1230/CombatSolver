@@ -7,8 +7,9 @@ static void Assert(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
-static void CheckEligibilityContracts()
+static int CheckEligibilityContracts()
 {
+    int cases = 0;
     Assert(
         RustKernelWireValidator.TryParseEligibilityResponseBytes(
             Encoding.UTF8.GetBytes("""{"abiVersion":1,"eligible":true}"""),
@@ -20,6 +21,7 @@ static void CheckEligibilityContracts()
         && okCode is null
         && okErr is null,
         "Valid eligible response must succeed.");
+    cases++;
 
     Assert(
         RustKernelWireValidator.TryParseEligibilityResponseBytes(
@@ -33,6 +35,7 @@ static void CheckEligibilityContracts()
         && detail == "bad mod"
         && ineligErr is null,
         "Valid ineligible response must preserve failure code.");
+    cases++;
 
     foreach (string badJson in new[]
     {
@@ -53,6 +56,7 @@ static void CheckEligibilityContracts()
                 out string? err)
             && !string.IsNullOrEmpty(err),
             $"Invalid eligibility payload should fail closed: {badJson}");
+        cases++;
     }
 
     byte[] oversized = new byte[RustKernelAbi.MaxControlResponseBytes + 1];
@@ -66,10 +70,13 @@ static void CheckEligibilityContracts()
             out string? sizeErr)
         && sizeErr!.Contains("length_out_of_range", StringComparison.Ordinal),
         "Oversized eligibility response must be rejected.");
+    cases++;
+    return cases;
 }
 
-static void CheckEndTurnRiskContracts()
+static int CheckEndTurnRiskContracts()
 {
+    int cases = 0;
     Assert(
         RustKernelWireValidator.TryParseEndTurnRiskResponseBytes(
             Encoding.UTF8.GetBytes("""{"abiVersion":1,"outcome":"Succeeded","hpBefore":40,"hpAfter":32,"hpLost":8,"playerDead":false,"monsterMoves":"JAW_WORM:CHOMP"}"""),
@@ -89,6 +96,7 @@ static void CheckEndTurnRiskContracts()
         && okErr is null
         && !okViolation,
         "Valid Succeeded end-turn risk response must succeed.");
+    cases++;
 
     Assert(
         !RustKernelWireValidator.TryParseEndTurnRiskResponseBytes(
@@ -104,6 +112,7 @@ static void CheckEndTurnRiskContracts()
         && !capViolation
         && capReason!.StartsWith("CapabilityMiss:model_unmapped:", StringComparison.Ordinal),
         "Clean CapabilityMiss response must request fallback without marking runtime corrupt.");
+    cases++;
 
     foreach (string badPayload in new[]
     {
@@ -132,6 +141,7 @@ static void CheckEndTurnRiskContracts()
                 out bool violation)
             && violation,
             $"Broken/incomplete end-turn risk payload must fail closed as contract violation: {badPayload}");
+        cases++;
     }
 
     byte[] oversized = new byte[RustKernelAbi.MaxControlResponseBytes + 1];
@@ -149,8 +159,9 @@ static void CheckEndTurnRiskContracts()
             out bool oversizedViolation)
         && oversizedViolation,
         "Oversized end-turn risk payload must fail as contract violation.");
+    cases++;
+    return cases;
 }
 
-CheckEligibilityContracts();
-CheckEndTurnRiskContracts();
-Console.WriteLine("RUST_KERNEL_CONTRACT_CHECKS_OK cases=19");
+int totalCases = CheckEligibilityContracts() + CheckEndTurnRiskContracts();
+Console.WriteLine($"RUST_KERNEL_CONTRACT_CHECKS_OK cases={totalCases}");

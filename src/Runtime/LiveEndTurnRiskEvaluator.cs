@@ -86,7 +86,8 @@ internal static class LiveEndTurnRiskEvaluator
                     t.CardId,
                     t.UpgradeLevel,
                     t.OptionOccurrence,
-                    t.SourceOccurrence);
+                    t.SourceOccurrence,
+                    string.IsNullOrEmpty(t.StateKey) ? null : t.StateKey);
             }
             mapped.Add(new RustKernelEndTurnChoiceDto(
                 c.Timing.ToString(),
