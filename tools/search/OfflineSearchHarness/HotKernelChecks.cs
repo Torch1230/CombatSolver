@@ -445,6 +445,106 @@ internal static class HotKernelChecks
         }
         Check(wrongSourceEmptyThrew,
             "Wrong prompt SourceId with empty card selection must throw InvalidOperationException.");
+
+        // 6. Successive optional MultiPick groups (Purity with BaseReplayCount=1 + 4x StrikeSilent UID 41..44).
+        CombatHotState replayPurityState = root;
+        replayPurityState.Cards[0].BaseReplayCount = 1;
+        replayPurityState.HandCount = 5;
+        replayPurityState.Cards[3] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 43,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 3,
+        };
+        replayPurityState.Cards[4] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 44,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 4,
+        };
+
+        string key43 = HotContinuationStamp.FormatChoiceCardKey(in replayPurityState.Cards[3], cold, rules);
+        string key44 = HotContinuationStamp.FormatChoiceCardKey(in replayPurityState.Cards[4], cold, rules);
+        var group1Choice = new PlanCardChoice(
+            PlanChoiceEffect.Exhaust,
+            PileType.Hand,
+            [
+                new PlanCardToken("STRIKE_SILENT", 0, key41, 0, 0, "Strike"),
+                new PlanCardToken("STRIKE_SILENT", 0, key42, 1, 1, "Strike"),
+                new PlanCardToken("STRIKE_SILENT", 0, key43, 2, 2, "Strike"),
+            ],
+            SourceId: "PURITY",
+            Timing: PlanChoiceTiming.PlayerTurnEnd);
+        var group2Choice = new PlanCardChoice(
+            PlanChoiceEffect.Exhaust,
+            PileType.Hand,
+            [new PlanCardToken("STRIKE_SILENT", 0, key44, 0, 0, "Strike")],
+            SourceId: "PURITY",
+            Timing: PlanChoiceTiming.PlayerTurnEnd);
+
+        CombatHotState validTwoGroupState = replayPurityState;
+        HotColdSidecar? validTwoGroupCold = cold;
+        LiveEndTurnRiskProjection twoGroupProj = HotEndTurnRiskEvaluator.EvaluateHotState(
+            ref validTwoGroupState,
+            ref validTwoGroupCold,
+            rules,
+            [group1Choice, group2Choice]);
+        Check(twoGroupProj.HpLost == 4 && twoGroupProj.HpAfter == 66 && !twoGroupProj.PlayerDead,
+            $"Unexpected two-group Purity projection: {twoGroupProj}");
+        Check(
+            HotCombatEngine.FindCardIndexByUid(in validTwoGroupState, HotPileKind.Exhaust, 41) >= 0
+            && HotCombatEngine.FindCardIndexByUid(in validTwoGroupState, HotPileKind.Exhaust, 42) >= 0
+            && HotCombatEngine.FindCardIndexByUid(in validTwoGroupState, HotPileKind.Exhaust, 43) >= 0
+            && HotCombatEngine.FindCardIndexByUid(in validTwoGroupState, HotPileKind.Exhaust, 44) >= 0,
+            "Valid two-group Purity plan must exhaust all four cards (UID 41..44).");
+
+        CombatHotState missingSecondGroupState = replayPurityState;
+        HotColdSidecar? missingSecondGroupCold = cold;
+        bool missingSecondThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref missingSecondGroupState,
+                ref missingSecondGroupCold,
+                rules,
+                [group1Choice]);
+        }
+        catch (InvalidOperationException)
+        {
+            missingSecondThrew = true;
+        }
+        Check(missingSecondThrew,
+            "Plan omitting the second Purity choice group must throw InvalidOperationException.");
+
+        CombatHotState badSecondGroupState = replayPurityState;
+        HotColdSidecar? badSecondGroupCold = cold;
+        bool badSecondThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref badSecondGroupState,
+                ref badSecondGroupCold,
+                rules,
+                [
+                    group1Choice,
+                    new PlanCardChoice(
+                        PlanChoiceEffect.Exhaust,
+                        PileType.Hand,
+                        [],
+                        SourceId: "STRIKE_SILENT",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            badSecondThrew = true;
+        }
+        Check(badSecondThrew,
+            "Mismatched SourceId empty selection on the second Purity choice group must throw InvalidOperationException.");
     }
 
     private static HotRules BuildStateKeyFallbackTestRules()

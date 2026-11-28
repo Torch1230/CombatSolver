@@ -103,6 +103,7 @@ internal static class HotEndTurnRiskEvaluator
         HotExecScratch probeScratch = new();
         int promptIdx = 0;
         int cardInPromptIdx = 0;
+        int activeGroupSeq = 0;
 
         for (int guard = 0; guard <= HotLimits.MaxChoicesPerAction; guard++)
         {
@@ -120,16 +121,18 @@ internal static class HotEndTurnRiskEvaluator
                 if (!res.Executed)
                     throw new InvalidOperationException("结束回合复核未能执行步进。");
 
-                if (promptIdx < relevantChoices.Count
-                    && cardInPromptIdx >= relevantChoices[promptIdx].Cards.Count)
+                if (activeGroupSeq != 0)
                 {
+                    if (promptIdx >= relevantChoices.Count
+                        || cardInPromptIdx < relevantChoices[promptIdx].Cards.Count)
+                    {
+                        throw new InvalidOperationException("结束回合复核选牌组尚未消费完毕。");
+                    }
                     promptIdx++;
                     cardInPromptIdx = 0;
+                    activeGroupSeq = 0;
                     usedInPrompt.Clear();
                 }
-
-                while (promptIdx < relevantChoices.Count && relevantChoices[promptIdx].Cards.Count == 0)
-                    promptIdx++;
 
                 if (promptIdx < relevantChoices.Count)
                 {
@@ -145,11 +148,41 @@ internal static class HotEndTurnRiskEvaluator
             if (guard == HotLimits.MaxChoicesPerAction)
                 break;
 
+            int currentGroupSeq = probeScratch.PendingChoiceGroupSeq;
+            if (activeGroupSeq != 0 && currentGroupSeq != activeGroupSeq)
+            {
+                if (promptIdx >= relevantChoices.Count
+                    || cardInPromptIdx < relevantChoices[promptIdx].Cards.Count)
+                {
+                    throw new InvalidOperationException(
+                        $"结束回合选牌提示 '{relevantChoices[Math.Min(promptIdx, relevantChoices.Count - 1)].SourceId}' 候选未全部消费即进入下一提示组。");
+                }
+                promptIdx++;
+                cardInPromptIdx = 0;
+                activeGroupSeq = 0;
+                usedInPrompt.Clear();
+            }
+
             if (promptIdx >= relevantChoices.Count)
                 throw new InvalidOperationException("结束回合复核产生了路线未提供的选牌。");
 
             PlanCardChoice currentPrompt = relevantChoices[promptIdx];
-            if (currentPrompt.Cards.Count == 0)
+            if (activeGroupSeq != 0 && currentGroupSeq == activeGroupSeq && cardInPromptIdx >= currentPrompt.Cards.Count)
+            {
+                if (probeScratch.PendingChoiceMin == 0)
+                {
+                    selections.Add(new HotChoiceSelection(HotChoiceKind.None, 0, 0));
+                    promptIdx++;
+                    cardInPromptIdx = 0;
+                    activeGroupSeq = 0;
+                    usedInPrompt.Clear();
+                    continue;
+                }
+                throw new InvalidOperationException(
+                    $"结束回合选牌提示 '{currentPrompt.SourceId}' 候选数量不足。");
+            }
+
+            if (activeGroupSeq == 0 && currentPrompt.Cards.Count == 0)
             {
                 if (probeScratch.PendingChoiceMin > 0)
                 {
@@ -160,20 +193,13 @@ internal static class HotEndTurnRiskEvaluator
                 selections.Add(new HotChoiceSelection(HotChoiceKind.None, 0, 0));
                 promptIdx++;
                 cardInPromptIdx = 0;
+                activeGroupSeq = 0;
                 usedInPrompt.Clear();
                 continue;
             }
 
             if (cardInPromptIdx >= currentPrompt.Cards.Count)
             {
-                if (probeScratch.PendingChoiceMin == 0)
-                {
-                    selections.Add(new HotChoiceSelection(HotChoiceKind.None, 0, 0));
-                    promptIdx++;
-                    cardInPromptIdx = 0;
-                    usedInPrompt.Clear();
-                    continue;
-                }
                 throw new InvalidOperationException(
                     $"结束回合选牌提示 '{currentPrompt.SourceId}' 候选数量不足。");
             }
@@ -208,18 +234,8 @@ internal static class HotEndTurnRiskEvaluator
             }
 
             selections.Add(matched);
+            activeGroupSeq = currentGroupSeq;
             cardInPromptIdx++;
-            bool isMultiPickGroup = (probeScratch.PendingChoiceGroupFlags & HotChoiceGroupFlags.MultiPick) != 0;
-            bool reachedPromptCap = probeScratch.PendingChoiceMax > 0
-                && (probeScratch.PendingChoiceMax == 1 || cardInPromptIdx >= probeScratch.PendingChoiceMax);
-            if (!isMultiPickGroup
-                && cardInPromptIdx >= currentPrompt.Cards.Count
-                && (probeScratch.PendingChoiceMin > 0 || reachedPromptCap))
-            {
-                promptIdx++;
-                cardInPromptIdx = 0;
-                usedInPrompt.Clear();
-            }
         }
 
         throw new InvalidOperationException("结束回合复核超出最大嵌套选牌步数上限。");
