@@ -733,7 +733,7 @@ internal sealed class NativeChoiceSession : IDisposable
         return true;
     }
 
-    private static CardModel? SelectPlannedCard(
+    internal static CardModel? SelectPlannedCard(
         PlanCardToken token,
         NativeChoiceRequest request,
         bool useObservedIdentity,

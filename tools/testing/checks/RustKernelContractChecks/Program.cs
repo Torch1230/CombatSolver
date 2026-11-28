@@ -114,6 +114,22 @@ static int CheckEndTurnRiskContracts()
         "Clean CapabilityMiss response must request fallback without marking runtime corrupt.");
     cases++;
 
+    Assert(
+        !RustKernelWireValidator.TryParseEndTurnRiskResponseBytes(
+            Encoding.UTF8.GetBytes("""{"abiVersion":1,"outcome":"CapabilityMiss","failureCode":"choice_state_key_fallback","error":"divergent duplicate"}"""),
+            expectedHpBefore: 40,
+            out _,
+            out _,
+            out _,
+            out _,
+            out _,
+            out string? stateKeyFallbackReason,
+            out bool stateKeyFallbackViolation)
+        && !stateKeyFallbackViolation
+        && stateKeyFallbackReason!.StartsWith("CapabilityMiss:choice_state_key_fallback:", StringComparison.Ordinal),
+        "choice_state_key_fallback CapabilityMiss must request C# StateKey fallback without marking runtime corrupt.");
+    cases++;
+
     foreach (string badPayload in new[]
     {
         "",

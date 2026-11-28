@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using CombatSolver;
 using CombatSolver.HotKernel;
@@ -6,6 +7,7 @@ using CombatSolver.HotSearch;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Runs;
@@ -159,8 +161,513 @@ internal static class HotKernelChecks
         VerifyHotCostModifiers();
         Console.WriteLine("[PASS] 7. HotCostModifiers inline merge, >4 cold overflow, turn-end & after-play expiration");
 
+        // 8. End-turn risk CapabilityMiss StateKey fallback vs NativeChoiceSession.SelectPlannedCard cross-path parity
+        VerifyEndTurnRiskStateKeyFallbackParity();
+        Console.WriteLine("[PASS] 8. End-turn risk StateKey fallback parity & fail-closed divergence guard (UID 42 across fallback & deployment)");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
+    }
+
+    private static void VerifyEndTurnRiskStateKeyFallbackParity()
+    {
+        Check(
+            !RustKernelWireValidator.TryParseEndTurnRiskResponseBytes(
+                Encoding.UTF8.GetBytes(
+                    """{"abiVersion":1,"outcome":"CapabilityMiss","failureCode":"choice_state_key_fallback","error":"divergent duplicate"}"""),
+                expectedHpBefore: 70,
+                out _,
+                out _,
+                out _,
+                out _,
+                out _,
+                out string? fallbackReason,
+                out bool isContractViolation)
+            && !isContractViolation
+            && fallbackReason!.StartsWith("CapabilityMiss:choice_state_key_fallback:", StringComparison.Ordinal),
+            "Native choice_state_key_fallback CapabilityMiss must trigger C# fallback cleanly without corrupting bridge.");
+
+        HotRules rules = BuildStateKeyFallbackTestRules();
+        CombatHotState root = default;
+        root.CombatFlags = HotCombatFlags.IsInProgress | HotCombatFlags.PlayerHooksActive;
+        root.CurrentSide = HotCombatSide.Player;
+        root.PlayerPhase = (byte)PlayerTurnPhase.Play;
+        root.RoundNumber = 1;
+        root.PlayerTurnNumber = 1;
+        root.MaxHandSize = 10;
+        root.Energy = 3;
+        root.Player = new HotCreature
+        {
+            CombatId = 1,
+            CurrentHp = 70,
+            MaxHp = 70,
+            Flags = HotCreatureFlags.Alive,
+            SlotIdx = 0,
+        };
+        root.EnemyCount = 1;
+        root.RosterCount = 1;
+        root.ActiveEnemyRoster[0] = 0;
+        root.Enemies[0] = new HotEnemy
+        {
+            Vital = new HotCreature
+            {
+                CombatId = 2,
+                CurrentHp = 50,
+                MaxHp = 50,
+                Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                SlotIdx = 3,
+            },
+            MonsterDefId = 1,
+            CurrentMoveNode = 0,
+            Flags = HotEnemyFlags.Awake,
+        };
+        root.PowerCount = 1;
+        root.Powers[0] = new HotPower
+        {
+            PowerDefId = 1,
+            OwnerSlot = 0,
+            ApplierSlot = 0,
+            TargetSlot = 0xFF,
+            Amount = 1,
+        };
+        root.ActiveHookMask = (ulong)HotHookMask.AfterAutoPostPlay;
+        for (int r = 0; r < HotLimits.MaxRngStreams; r++)
+            root.Rng[r] = HotRng.CreateFromSeed((ulong)(900 + r));
+
+        HotColdSidecar? cold = null;
+        root.HandCount = 3;
+        root.Cards[0] = new HotCard
+        {
+            CardDefId = 1,
+            CardUid = 40,
+            BaseEnergyCost = 0,
+            BaseStarCost = -1,
+            BaseReplayCount = 0,
+        };
+        root.Cards[1] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 41,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 1,
+        };
+        root.Cards[2] = new HotCard
+        {
+            CardDefId = 2,
+            CardUid = 42,
+            BaseEnergyCost = 1,
+            BaseStarCost = -1,
+            BaseReplayCount = 2,
+        };
+
+        string key41 = HotContinuationStamp.FormatChoiceCardKey(in root.Cards[1], cold, rules);
+        string key42 = HotContinuationStamp.FormatChoiceCardKey(in root.Cards[2], cold, rules);
+        Check(!string.Equals(key41, key42, StringComparison.Ordinal),
+            "Distinct BaseReplayCount copies must produce distinct StateKeys.");
+
+        var tokenFor42 = new PlanCardToken(
+            CardId: "STRIKE_SILENT",
+            UpgradeLevel: 0,
+            StateKey: key42,
+            SourceOccurrence: 0,
+            OptionOccurrence: 0,
+            Title: "Strike");
+
+        // 1. Both HotEndTurnRiskEvaluator fallback and NativeChoiceSession deployment resolve the second copy (UID 42 / option 2).
+        Check(
+            HotEndTurnRiskEvaluator.TryResolveChoiceToken(
+                in root,
+                cold,
+                rules,
+                HotChoiceKind.HandCard,
+                tokenFor42,
+                out HotChoiceSelection riskSel)
+            && riskSel.CardUidOrIndex == 42,
+            $"HotEndTurnRiskEvaluator.TryResolveChoiceToken expected UID 42 via StateKey, got UID {riskSel.CardUidOrIndex}.");
+
+        var optFirst = new MegaCrit.Sts2.Core.Models.Cards.StrikeSilent();
+        var optSecond = new MegaCrit.Sts2.Core.Models.Cards.StrikeSilent();
+        var deployReq = new NativeChoiceRequest(
+            Sequence: 1,
+            Surface: NativeChoiceSurfaceKind.Hand,
+            Player: null!,
+            Options: [optFirst, optSecond],
+            ObservedOptions:
+            [
+                new NativeChoiceObservedOption("STRIKE_SILENT", 0, key41),
+                new NativeChoiceObservedOption("STRIKE_SILENT", 0, key42),
+            ],
+            MinSelect: 0,
+            MaxSelect: 1,
+            RequiresSurface: false,
+            CanSkip: true,
+            RequireManualConfirmation: false,
+            SourceId: "PURITY",
+            SourcePile: PileType.Hand);
+        var deployCard = NativeChoiceSession.SelectPlannedCard(
+            tokenFor42,
+            deployReq,
+            useObservedIdentity: true,
+            alreadySelected: []);
+        Check(ReferenceEquals(deployCard, optSecond),
+            "NativeChoiceSession.SelectPlannedCard expected second option matching key42.");
+
+        // 2. End-to-end HotEndTurnRiskEvaluator.EvaluateHotState (SimpletonPower -> Purity) exhausts UID 42 rather than UID 41.
+        CombatHotState evalState = root;
+        HotColdSidecar? evalCold = cold;
+        var choicesFor42 = new[]
+        {
+            new PlanCardChoice(
+                PlanChoiceEffect.Exhaust,
+                PileType.Hand,
+                [tokenFor42],
+                SourceId: "PURITY",
+                Timing: PlanChoiceTiming.PlayerTurnEnd),
+        };
+        LiveEndTurnRiskProjection proj = HotEndTurnRiskEvaluator.EvaluateHotState(
+            ref evalState,
+            ref evalCold,
+            rules,
+            choicesFor42);
+        Check(proj.HpLost == 4 && proj.HpAfter == 66 && !proj.PlayerDead,
+            $"Unexpected end-turn risk projection: {proj}");
+        Check(HotCombatEngine.FindCardIndexByUid(in evalState, HotPileKind.Exhaust, 42) >= 0,
+            "UID 42 must be exhausted by Purity during fallback risk evaluation.");
+        Check(HotCombatEngine.FindCardIndexByUid(in evalState, HotPileKind.Exhaust, 41) < 0,
+            "UID 41 must remain unexhausted when StateKey selects UID 42.");
+
+        // 3. Drifted StateKey or missing StateKey among distinct duplicates fails closed and throws so FullAuto pauses.
+        var driftedToken = tokenFor42 with { StateKey = key42.Replace("|replay=2:0|", "|replay=3:0|", StringComparison.Ordinal) };
+        Check(
+            !HotEndTurnRiskEvaluator.TryResolveChoiceToken(in root, cold, rules, HotChoiceKind.HandCard, driftedToken, out _),
+            "Drifted StateKey among distinct duplicate copies must return false.");
+
+        var emptyKeyToken = tokenFor42 with { StateKey = string.Empty };
+        Check(
+            !HotEndTurnRiskEvaluator.TryResolveChoiceToken(in root, cold, rules, HotChoiceKind.HandCard, emptyKeyToken, out _),
+            "Empty StateKey among distinct duplicate copies must return false.");
+
+        CombatHotState driftedState = root;
+        HotColdSidecar? driftedCold = cold;
+        bool driftedThrew = false;
+        try
+        {
+            _ = HotEndTurnRiskEvaluator.EvaluateHotState(
+                ref driftedState,
+                ref driftedCold,
+                rules,
+                [
+                    new PlanCardChoice(
+                        PlanChoiceEffect.Exhaust,
+                        PileType.Hand,
+                        [driftedToken],
+                        SourceId: "PURITY",
+                        Timing: PlanChoiceTiming.PlayerTurnEnd),
+                ]);
+        }
+        catch (InvalidOperationException)
+        {
+            driftedThrew = true;
+        }
+        Check(driftedThrew, "Drifted StateKey in HotEndTurnRiskEvaluator.EvaluateHotState must throw to pause FullAuto.");
+
+        // 4. Identical duplicate copies still reject contradictory (0,1) and missing (-1,-1) occurrences.
+        CombatHotState identicalState = root;
+        identicalState.Cards[2].BaseReplayCount = 1;
+        string sharedKey = HotContinuationStamp.FormatChoiceCardKey(in identicalState.Cards[1], cold, rules);
+        Check(
+            !HotEndTurnRiskEvaluator.TryResolveChoiceToken(
+                in identicalState,
+                cold,
+                rules,
+                HotChoiceKind.HandCard,
+                new PlanCardToken("STRIKE_SILENT", 0, sharedKey, 0, 1, "Strike"),
+                out _),
+            "Contradictory occurrence pair with non-matching key/occ among identical duplicates must return false.");
+        Check(
+            !HotEndTurnRiskEvaluator.TryResolveChoiceToken(
+                in identicalState,
+                cold,
+                rules,
+                HotChoiceKind.HandCard,
+                new PlanCardToken("STRIKE_SILENT", 0, sharedKey, -1, -1, "Strike"),
+                out _),
+            "Missing occurrences among identical duplicates must return false.");
+    }
+
+    private static HotRules BuildStateKeyFallbackTestRules()
+    {
+        var cards = new HotCardDef[]
+        {
+            new()
+            {
+                DefId = 0,
+                CanonicalDefId = 0,
+                Entry = string.Empty,
+                Type = CardType.None,
+                Target = TargetType.None,
+                BaseCost = 0,
+                UpgradedCost = 0,
+                BaseStarCost = -1,
+                BaseKeywords = 0,
+                BaseDamage = 0,
+                UpgradedDamage = 0,
+                BaseBlock = 0,
+                UpgradedBlock = 0,
+                BaseMagic = 0,
+                UpgradedMagic = 0,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = 0,
+                OpStart = 0,
+                OpCount = 0,
+                CalcVarKind = 0,
+                CustomHandlerId = 0,
+                OrderedVarNames = [],
+                BaseVarValues = [],
+                UpgradedVarValues = [],
+                IsAllowedInBlitz = true,
+            },
+            new()
+            {
+                DefId = 1,
+                CanonicalDefId = 1,
+                CardId = HotCustomCardId.Purity,
+                CustomCardId = HotCustomCardId.Purity,
+                Entry = "PURITY",
+                Type = CardType.Skill,
+                Target = TargetType.Self,
+                BaseCost = 0,
+                UpgradedCost = 0,
+                BaseStarCost = -1,
+                BaseKeywords = 0,
+                BaseDamage = 0,
+                UpgradedDamage = 0,
+                BaseBlock = 0,
+                UpgradedBlock = 0,
+                BaseMagic = 3,
+                UpgradedMagic = 5,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = 0,
+                OpStart = 0,
+                OpCount = 0,
+                CalcVarKind = 0,
+                CustomHandlerId = (ushort)HotCustomCardId.Purity,
+                OrderedVarNames = ["Cards"],
+                BaseVarValues = [3m],
+                UpgradedVarValues = [5m],
+                IsAllowedInBlitz = true,
+            },
+            new()
+            {
+                DefId = 2,
+                CanonicalDefId = 2,
+                CardId = HotCustomCardId.StrikeSilent,
+                CustomCardId = HotCustomCardId.StrikeSilent,
+                Entry = "STRIKE_SILENT",
+                Type = CardType.Attack,
+                Target = TargetType.AnyEnemy,
+                BaseCost = 1,
+                UpgradedCost = 1,
+                BaseStarCost = -1,
+                BaseKeywords = 0,
+                BaseDamage = 6,
+                UpgradedDamage = 9,
+                BaseBlock = 0,
+                UpgradedBlock = 0,
+                BaseMagic = 0,
+                UpgradedMagic = 0,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = 0,
+                OpStart = 0,
+                OpCount = 0,
+                CalcVarKind = 0,
+                CustomHandlerId = (ushort)HotCustomCardId.StrikeSilent,
+                OrderedVarNames = ["Damage"],
+                BaseVarValues = [6m],
+                UpgradedVarValues = [9m],
+                IsAllowedInBlitz = true,
+                IsStrikeTag = true,
+            },
+        };
+
+        var powers = new HotPowerDef[]
+        {
+            new()
+            {
+                DefId = 0,
+                Entry = string.Empty,
+                Type = PowerType.Buff,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                HasRelevantTurnStartAmount = false,
+                HasRelevantSkipDurationTick = false,
+                SetupWeight = 0,
+                OrderedVarNames = [],
+                DefaultVarValues = [],
+            },
+            new()
+            {
+                DefId = 1,
+                PowerId = HotPowerId.SimpletonPower,
+                Domain = HotPowerDomain.Fool,
+                Entry = "SIMPLETON_POWER",
+                Type = PowerType.Buff,
+                HookMask = HotHookMask.AfterAutoPostPlay,
+                CanHealPlayer = false,
+                HasRelevantTurnStartAmount = false,
+                HasRelevantSkipDurationTick = false,
+                SetupWeight = 0,
+                OrderedVarNames = [],
+                DefaultVarValues = [],
+            },
+        };
+
+        var monsterMoveNode = new HotMonsterNode
+        {
+            NodeId = 0,
+            MoveId = "BITE_MOVE",
+            NodeKind = HotMonsterNodeKind.Move,
+            BaseDamage = 4,
+            Repeats = 1,
+            Attacks = [new HotMonsterAttack(4, 1)],
+            NextNode = 0,
+            BranchTargets = [],
+            BranchWeights = [],
+            BranchRepeatTypes = [],
+            BranchMaxTimes = [],
+            BranchCooldowns = [],
+            Cooldown = 0,
+            MustPerformOnceBeforeRepeat = false,
+            CannotRepeat = false,
+            ConditionalKind = HotMonsterConditionalKind.None,
+            MoveEffects = [],
+        };
+
+        var monsterMachine = new HotMonsterMachine
+        {
+            MonsterDefId = 1,
+            MonsterEntry = "FUZZY_WURM_CRAWLER",
+            InitialNode = 0,
+            Nodes = [monsterMoveNode],
+            NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["BITE_MOVE"] = 0 },
+        };
+
+        var monsters = new HotMonsterDef[]
+        {
+            new()
+            {
+                DefId = 0,
+                Entry = string.Empty,
+                TypeName = string.Empty,
+                StateKind = HotMonsterStateKind.None,
+                MachineIndex = -1,
+            },
+            new()
+            {
+                DefId = 1,
+                MonsterId = HotMonsterId.FuzzyWurmCrawler,
+                Entry = "FUZZY_WURM_CRAWLER",
+                TypeName = "FuzzyWurmCrawler",
+                StateKind = HotMonsterStateKind.None,
+                MachineIndex = 0,
+            },
+        };
+
+        var cardDefById = new ushort[Enum.GetValues<HotCustomCardId>().Max(static v => (int)v) + 1];
+        cardDefById[(int)HotCustomCardId.Purity] = 1;
+        cardDefById[(int)HotCustomCardId.StrikeSilent] = 2;
+
+        var powerDefById = new ushort[Enum.GetValues<HotPowerId>().Max(static v => (int)v) + 1];
+        powerDefById[(int)HotPowerId.SimpletonPower] = 1;
+
+        var relicDefById = new ushort[Enum.GetValues<HotRelicId>().Max(static v => (int)v) + 1];
+        var relicStateSlotById = new byte[relicDefById.Length];
+        var hasActiveRelicById = new bool[relicDefById.Length];
+        var potionDefById = new ushort[Enum.GetValues<HotCustomPotionId>().Max(static v => (int)v) + 1];
+        var monsterDefById = new ushort[Enum.GetValues<HotMonsterId>().Max(static v => (int)v) + 1];
+        monsterDefById[(int)HotMonsterId.FuzzyWurmCrawler] = 1;
+        var orbDefById = new byte[Enum.GetValues<HotOrbId>().Max(static v => (int)v) + 1];
+        var enchDefById = new byte[Enum.GetValues<HotEnchantmentId>().Max(static v => (int)v) + 1];
+        var afflDefById = new byte[Enum.GetValues<HotAfflictionId>().Max(static v => (int)v) + 1];
+
+        var relicHooksByBit = new byte[64][];
+        Array.Fill(relicHooksByBit, Array.Empty<byte>());
+
+        return new HotRules
+        {
+            Cards = cards,
+            Powers = powers,
+            Relics = [new HotRelicDef { DefId = 0, Entry = string.Empty, HookMask = HotHookMask.None, IsStateful = false, IsTracked = false, CanHealPlayer = false, CanGenerateUnknown = false }],
+            Potions = [new HotPotionDef { DefId = 0, Entry = string.Empty, Target = TargetType.None, CanHealPlayer = false, CanGenerateUnknown = false }],
+            Orbs = [new HotOrbDef { DefId = 0, Entry = string.Empty, BasePassiveVal = 0, BaseEvokeVal = 0 }],
+            Enchantments = [new HotEnchantmentDef { DefId = 0, Entry = string.Empty, HasMomentumExtraDamage = false }],
+            Afflictions = [new HotAfflictionDef { DefId = 0, Entry = string.Empty }],
+            Monsters = monsters,
+            EffectOps = [],
+            MonsterMachines = [monsterMachine],
+            CardDefIdByCardId = cardDefById,
+            PowerDefIdByPowerId = powerDefById,
+            RelicDefIdByRelicId = relicDefById,
+            RelicStateSlotByRelicId = relicStateSlotById,
+            HasActiveRelicByRelicId = hasActiveRelicById,
+            PotionDefIdByPotionId = potionDefById,
+            MonsterDefIdByMonsterId = monsterDefById,
+            OrbDefIdByOrbId = orbDefById,
+            EnchDefIdByEnchId = enchDefById,
+            AfflDefIdByAfflId = afflDefById,
+            ActiveRelicDefIds = [],
+            ActiveRelics = [],
+            StatefulRelicOrder = [],
+            TrackedRelicOrder = [],
+            RelicHooksByBit = relicHooksByBit,
+            RelicDefIdToStateSlot = new Dictionary<ushort, byte>(),
+            StaticRelicHookMask = 0,
+            RulesSnapshot = new HotCombatRulesSnapshot(GameMode.Standard, 0, 0, null),
+            MaxHandSize = 10,
+            EncounterGoldForfeited = false,
+            BaseMaxEnergy = 3,
+            BaseHandDraw = 5,
+            EnemySlotNames = ["slot_0"],
+            EnemyMonsterEntries = ["FUZZY_WURM_CRAWLER"],
+            RootPets = [],
+            RootAllyOwnerSlots = [],
+            CoverageManifest = new HotCoverageManifest
+            {
+                SupportedCardDefs = [true, true, true],
+                SupportedPowerDefs = [true, true],
+                SupportedRelicDefs = [true],
+                SupportedMonsterDefs = [true, true],
+                IsRootFullySupported = true,
+                UnsupportedReasons = [],
+            },
+            CardDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal)
+            {
+                ["PURITY"] = 1,
+                ["STRIKE_SILENT"] = 2,
+            },
+            PowerDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal)
+            {
+                ["SIMPLETON_POWER"] = 1,
+            },
+            RelicDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
+            MonsterDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal)
+            {
+                ["FUZZY_WURM_CRAWLER"] = 1,
+            },
+        };
     }
 
     private static CombatHotState BuildPopulated30CardState(ushort uidOffset, bool dirtyPadding)
