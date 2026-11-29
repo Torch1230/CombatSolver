@@ -475,7 +475,7 @@ internal static class CombatDiffFuzzer
         return (diffBuckets == 0 && crashBuckets == 0) ? 0 : 1;
     }
 
-    public static int RunReplay(string jsonPath)
+    public static int RunReplay(string jsonPath, bool nativeChoiceTiming = false)
     {
         string fullPath = Path.GetFullPath(jsonPath);
         if (!File.Exists(fullPath))
@@ -512,7 +512,7 @@ internal static class CombatDiffFuzzer
         {
             bool passed = RunSingleFight(
                 loop, artifact.Scenario, artifact.Steps, coverage, buckets, dumpDir: null,
-                scratch, legalBuf, choiceOptBuf, verboseReplay: true, out int stepsExecuted);
+                scratch, legalBuf, choiceOptBuf, verboseReplay: true, out int stepsExecuted, nativeChoiceTiming);
 
             if (passed)
             {
@@ -545,7 +545,8 @@ internal static class CombatDiffFuzzer
         HotAction[] legalBuf,
         HotChoiceSelection[] choiceOptBuf,
         bool verboseReplay,
-        out int stepsExecuted)
+        out int stepsExecuted,
+        bool nativeChoiceTiming = false)
     {
         stepsExecuted = 0;
         List<RecordedFuzzAction> recorded = [];
@@ -645,7 +646,10 @@ internal static class CombatDiffFuzzer
                 // 同步在实机 sts2.dll 上执行同一个动作与相同选牌
                 HotCombatOutcome liveOutcome;
                 LockstepCardSelector lockstepSelector = new(chosenSpecs, autoSkippableChoices);
-                using (RunManager.Instance.CardSelectorStack.PushSelector(player, lockstepSelector))
+                // 保留选牌暂停，让回合钩子与原版在同一时点执行。
+                using (nativeChoiceTiming
+                    ? NativeTestCardSelectors.Push(lockstepSelector, localOnly: true)
+                    : RunManager.Instance.CardSelectorStack.PushSelector(player, lockstepSelector))
                 {
                     liveOutcome = RealCombatDriver.RunRealCombatAction(
                         loop, combat, liveAction, externalErrorProbe: () => lockstepSelector.LastError);

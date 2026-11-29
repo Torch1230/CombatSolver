@@ -312,30 +312,6 @@ internal static partial class HotCombatEngine
             modifiedAmount = Math.Max(0m, capPre.DecimalValue);
         }
 
-        // BeforeDamageReceived hook (Thorns, etc.)
-        if ((s.ActiveHookMask & (ulong)HotHookMask.BeforeDamageReceived) != 0)
-        {
-            cardIdx = RefreshCardIdxByUid(in s, cardIdx, cardUid);
-            HotHookArgs beforeArgs = new()
-            {
-                ActorSlot = dealerSlot,
-                TargetSlot = targetSlot,
-                CardIdx = cardIdx,
-                CardUid = cardUid,
-                CardDefId = cardDefId,
-                IsPoweredAttack = isPoweredAttack,
-                IsUnblockable = isUnblockable,
-                Amount = (int)Math.Clamp(modifiedAmount, 0m, SettlementCeilingDecimal),
-            };
-            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.BeforeDamageReceived, ref beforeArgs);
-            if (scratch.NeedsChoice)
-                return 0;
-        }
-
-        ref readonly HotCreature postBeforeTarget = ref GetCreatureRef(ref s, targetSlot);
-        if ((postBeforeTarget.Flags & HotCreatureFlags.Alive) == 0 || postBeforeTarget.CurrentHp <= 0)
-            return 0;
-
         decimal damageRemaining = modifiedAmount;
 
         // Pre-block Wuppy interception when player is targeted on powered attacks (WuppysLoyaltyPower.cs:28-43).
@@ -353,11 +329,8 @@ internal static partial class HotCombatEngine
             int wuppyDmg = (int)Math.Clamp(damageRemaining, 0m, SettlementCeilingDecimal);
             int wuppyPrev = s.Wuppy.CurrentHp;
             bool wuppyKilled = wuppyPrev > 0 && damageRemaining >= wuppyPrev;
-            s.Wuppy.CurrentHp = Math.Max(0, wuppyPrev - wuppyDmg);
-            wuppyLoss = wuppyPrev - s.Wuppy.CurrentHp;
+            wuppyLoss = Math.Min(wuppyPrev, wuppyDmg);
             int wuppyOverkill = wuppyKilled ? Math.Max(wuppyDmg - wuppyPrev, 0) : 0;
-            if (wuppyKilled || s.Wuppy.CurrentHp <= 0)
-                s.Wuppy.Flags &= ~HotCreatureFlags.Alive;
             damageRemaining = wuppyOverkill;
         }
 
@@ -370,10 +343,10 @@ internal static partial class HotCombatEngine
             ? 0m
             : Math.Min((decimal)blockBefore, damageRemaining);
         int blockedInt = (int)blockedDamage;
-        blockTarget.Block -= blockedInt;
         damageRemaining = Math.Max(damageRemaining - blockedDamage, 0m);
         ref readonly HotCreature origTargetBlock = ref GetCreatureRef(ref s, targetSlot);
-        bool wasBlockBroken = origTargetBlock.Block <= 0 && blockedDamage > 0m;
+        int targetBlockBefore = origTargetBlock.Block;
+        bool wasBlockBroken = targetBlockBefore <= blockedDamage && blockedDamage > 0m;
 
         // Post-block, pre-Osty HP loss cap matching STS2 0.114.0 CreatureCmd.cs:522 & Hook.ModifyHpLost(BeforeOsty):
         // Pass 0 (Amount = 0): ModifyHpLostBeforeOstyLate (HardToKillPower, HardenedShellPower).
@@ -441,14 +414,8 @@ internal static partial class HotCombatEngine
             int ostyDmg = (int)Math.Clamp(ostyDamageRemaining, 0m, SettlementCeilingDecimal);
             int ostyPrev = s.Osty.CurrentHp;
             bool ostyKilled = ostyPrev > 0 && ostyDamageRemaining >= ostyPrev;
-            s.Osty.CurrentHp = Math.Max(0, ostyPrev - ostyDmg);
-            ostyLoss = ostyPrev - s.Osty.CurrentHp;
+            ostyLoss = Math.Min(ostyPrev, ostyDmg);
             int ostyOverkill = ostyKilled ? Math.Max(ostyDmg - ostyPrev, 0) : 0;
-            if (ostyKilled || s.Osty.CurrentHp <= 0)
-            {
-                s.Osty.Flags &= ~HotCreatureFlags.Alive;
-                ostyDiedNow = true;
-            }
             damageRemaining = ostyOverkill;
         }
 
@@ -495,11 +462,46 @@ internal static partial class HotCombatEngine
         int hpPrev = target.CurrentHp;
         bool wasTargetKilled = hpPrev > 0 && damageRemaining >= hpPrev;
         int hpLoss = (int)Math.Clamp(damageRemaining, 0m, SettlementCeilingDecimal);
-        target.CurrentHp = Math.Max(0, hpPrev - hpLoss);
-        int unblockedDamage = hpPrev - target.CurrentHp;
+        int unblockedDamage = Math.Min(hpPrev, hpLoss);
         int overkillDamage = wasTargetKilled ? Math.Max(hpLoss - hpPrev, 0) : 0;
         int hitTotalPlusOverkill = blockedInt + unblockedDamage + overkillDamage;
-        bool wasFullyBlocked = !isUnblockable && (blockedDamage > 0m || target.Block > 0) && unblockedDamage == 0 && ostyLoss == 0;
+        bool wasFullyBlocked = !isUnblockable && (blockedDamage > 0m || targetBlockBefore > 0) && unblockedDamage == 0 && ostyLoss == 0;
+
+        // 原版先冻结本次伤害结算，再让荆棘等伤前回调触发独立伤害，最后应用已冻结的结果。
+        if ((s.ActiveHookMask & (ulong)HotHookMask.BeforeDamageReceived) != 0)
+        {
+            cardIdx = RefreshCardIdxByUid(in s, cardIdx, cardUid);
+            HotHookArgs beforeArgs = new()
+            {
+                ActorSlot = dealerSlot,
+                TargetSlot = targetSlot,
+                CardIdx = cardIdx,
+                CardUid = cardUid,
+                CardDefId = cardDefId,
+                IsPoweredAttack = isPoweredAttack,
+                IsUnblockable = isUnblockable,
+                Amount = (int)Math.Clamp(modifiedAmount, 0m, SettlementCeilingDecimal),
+            };
+            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.BeforeDamageReceived, ref beforeArgs);
+            if (scratch.NeedsChoice)
+                return 0;
+        }
+
+        if (wuppyLoss > 0)
+        {
+            s.Wuppy.CurrentHp = Math.Max(0, s.Wuppy.CurrentHp - wuppyLoss);
+            if (s.Wuppy.CurrentHp == 0)
+                s.Wuppy.Flags &= ~HotCreatureFlags.Alive;
+        }
+        blockTarget.Block = Math.Max(0, blockTarget.Block - blockedInt);
+        if (ostyLoss > 0 && (s.Osty.Flags & HotCreatureFlags.Alive) != 0)
+        {
+            s.Osty.CurrentHp = Math.Max(0, s.Osty.CurrentHp - ostyLoss);
+            ostyDiedNow = s.Osty.CurrentHp == 0;
+            if (ostyDiedNow)
+                s.Osty.Flags &= ~HotCreatureFlags.Alive;
+        }
+        target.CurrentHp = Math.Max(0, target.CurrentHp - unblockedDamage);
 
         // STS2 0.113.1 CreatureCmd.cs:339,364: History.DamageReceived records every hit unconditionally
         // before AfterDamageReceived/Kill (including fatal hits revived by LizardTail/FairyInABottle,

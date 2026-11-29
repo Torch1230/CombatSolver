@@ -20,7 +20,7 @@ namespace CombatSolver.HotSearch;
 ///       Pareto scanning the union of top-32 candidates from EACH niche rather than only Top-128 by raw Score).
 /// 100% deterministic across DOP=1 and DOP=N.
 /// </summary>
-internal sealed class HotBeamRetention : IDisposable
+internal sealed partial class HotBeamRetention : IDisposable
 {
     public const int MaxActionsPerTurn = 64;
     public const int MaxPotionBuckets = 4; // 0, 1, 2, 3+
@@ -480,6 +480,15 @@ internal sealed class HotBeamRetention : IDisposable
                 seenKeys[seenCount++] = sig;
                 marks[i] = 1;
                 dst[selectedCount++] = bucketNodes[i];
+            }
+
+            if (!isTurnBoundary && policy.EffectivePotionPolicy == SolverPotionPolicy.Smart
+                && policy.PaidSwiftPotionSlotMask != 0)
+            {
+                int drawQuota = Math.Min(potionDiversityQuota - selectedCount, Math.Min(4, quota / 16));
+                SelectSwiftDrawContinuations(bucketNodes, arena, policy.PaidSwiftPotionSlotMask,
+                    drawQuota, nodeSigs, sigKeys, sigCounts, sigMask, maxClonesPerSig, marks, dst,
+                    ref selectedCount);
             }
 
             // Round 2 (on wide buckets with multiple potion signatures): protect 2nd best-PrimaryScore rep per signature.

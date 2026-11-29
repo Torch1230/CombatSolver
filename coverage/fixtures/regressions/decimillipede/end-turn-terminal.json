@@ -1,0 +1,433 @@
+{
+  "BucketKey": "EndTurn|END_TURN|TerminalOutcome|None",
+  "ActionEntityId": "END_TURN",
+  "FirstDiffSection": "TerminalOutcome",
+  "ActionKind": "EndTurn",
+  "ExceptionType": "None",
+  "Summary": "EndTurn END_TURN -> TerminalOutcome (None) at step 33",
+  "FirstDiffLine": "field=TerminalOutcome expected=Ongoing actual=Victory",
+  "ExpectedOutcome": "Ongoing",
+  "ActualOutcome": "Victory",
+  "Scenario": {
+    "ScenarioIndex": 251,
+    "Phase": "high-risk-synergy",
+    "Tag": "hr_synergy_combo_fool_decimillipede_elite_251",
+    "ActionRngSeed": 1080118519,
+    "MaxTurns": 30,
+    "Setup": {
+      "CharacterId": "FOOL",
+      "EncounterId": "DECIMILLIPEDE_ELITE",
+      "Seed": "HRSYN5A7ED82A_251",
+      "GameMode": "Blitz",
+      "Ascension": 5,
+      "ActIndex": 2,
+      "PlayerMaxHp": 115,
+      "PlayerHp": 95,
+      "ClearStarterDeck": true,
+      "ClearStarterRelics": false,
+      "Cards": [
+        {
+          "CardId": "FOOLISH_SHOT",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "CHO_KI",
+          "UpgradeLevel": 0,
+          "EnchantmentId": "GLAM",
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "MOURNING_BLOW",
+          "UpgradeLevel": 0,
+          "EnchantmentId": "VIGOROUS",
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "KI_VERSE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "GOD_BYRD",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "RUMMAGE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "DUALCAST",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionId": "BOUND",
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "SERRATED_ARROWS",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "MOTIF",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "KI_WHIP",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "TRICK_SHOT",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "WAH_CHO_KI",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        }
+      ],
+      "Relics": [
+        "BEATING_REMNANT",
+        "CONDUCTORS_BATON",
+        "CLOAK_CLASP",
+        "VELVET_CHOKER",
+        "REGALITE"
+      ],
+      "RelicSpecs": [],
+      "PotionSlotCount": 3,
+      "Potions": [
+        "ENERGY_POTION",
+        "LIQUID_MEMORIES",
+        "DUPLICATOR"
+      ],
+      "InitialPowers": [],
+      "InitialOrbs": [],
+      "ExtraEnergy": 3,
+      "ExtraStars": 0
+    }
+  },
+  "Steps": [
+    {
+      "StepIndex": 0,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": 2,
+      "EntityId": "WAH_CHO_KI",
+      "Choices": []
+    },
+    {
+      "StepIndex": 1,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": 2,
+      "EntityId": "TRICK_SHOT",
+      "Choices": []
+    },
+    {
+      "StepIndex": 2,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "DUALCAST",
+      "Choices": []
+    },
+    {
+      "StepIndex": 3,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": 0,
+      "EntityId": "MOURNING_BLOW",
+      "Choices": []
+    },
+    {
+      "StepIndex": 4,
+      "Turn": 1,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "DUPLICATOR",
+      "Choices": []
+    },
+    {
+      "StepIndex": 5,
+      "Turn": 1,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "LIQUID_MEMORIES",
+      "Choices": [
+        {
+          "Kind": "DiscardPile",
+          "CardEntry": "WAH_CHO_KI",
+          "UpgradeLevel": 0,
+          "StateKey": "WAH_CHO_KI+0|energy=False:2|stars=False:-1|replay=0:0|exhaust=False|sly=False|retain=False|deck=True|keywords=|vars=Block=8;Cards=1;Damage=8|-|:0|baselib=-|keywordsAdded=|keywordsRemoved=|dupe=False",
+          "GeneratedOptionIndex": -1,
+          "OptionOccurrence": 0
+        }
+      ]
+    },
+    {
+      "StepIndex": 6,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 6,
+      "TargetEnemySlot": 2,
+      "EntityId": "WAH_CHO_KI",
+      "Choices": []
+    },
+    {
+      "StepIndex": 7,
+      "Turn": 1,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 8,
+      "Turn": 2,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "ENERGY_POTION",
+      "Choices": []
+    },
+    {
+      "StepIndex": 9,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 3,
+      "TargetEnemySlot": 0,
+      "EntityId": "TRICK_SHOT",
+      "Choices": []
+    },
+    {
+      "StepIndex": 10,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": 2,
+      "EntityId": "FOOLISH_SHOT",
+      "Choices": []
+    },
+    {
+      "StepIndex": 11,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 3,
+      "TargetEnemySlot": 2,
+      "EntityId": "KI_WHIP",
+      "Choices": []
+    },
+    {
+      "StepIndex": 12,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "RUMMAGE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 13,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "MOTIF",
+      "Choices": []
+    },
+    {
+      "StepIndex": 14,
+      "Turn": 2,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 15,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 6,
+      "TargetEnemySlot": 0,
+      "EntityId": "KI_WHIP",
+      "Choices": []
+    },
+    {
+      "StepIndex": 16,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": 0,
+      "EntityId": "WAH_CHO_KI",
+      "Choices": []
+    },
+    {
+      "StepIndex": 17,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 5,
+      "TargetEnemySlot": -1,
+      "EntityId": "RUMMAGE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 18,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 9,
+      "TargetEnemySlot": 0,
+      "EntityId": "KI_WHIP",
+      "Choices": []
+    },
+    {
+      "StepIndex": 19,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 6,
+      "TargetEnemySlot": 0,
+      "EntityId": "FOOLISH_SHOT",
+      "Choices": []
+    },
+    {
+      "StepIndex": 20,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 3,
+      "TargetEnemySlot": -1,
+      "EntityId": "GOD_BYRD",
+      "Choices": []
+    },
+    {
+      "StepIndex": 21,
+      "Turn": 3,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 22,
+      "Turn": 4,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 23,
+      "Turn": 5,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "KI_VERSE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 24,
+      "Turn": 5,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "RUMMAGE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 25,
+      "Turn": 5,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 7,
+      "TargetEnemySlot": -1,
+      "EntityId": "SERRATED_ARROWS",
+      "Choices": []
+    },
+    {
+      "StepIndex": 26,
+      "Turn": 5,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 6,
+      "TargetEnemySlot": -1,
+      "EntityId": "CHO_KI",
+      "Choices": []
+    },
+    {
+      "StepIndex": 27,
+      "Turn": 5,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 28,
+      "Turn": 6,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 8,
+      "TargetEnemySlot": -1,
+      "EntityId": "RUMMAGE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 29,
+      "Turn": 6,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 5,
+      "TargetEnemySlot": 0,
+      "EntityId": "FOOLISH_SHOT",
+      "Choices": []
+    },
+    {
+      "StepIndex": 30,
+      "Turn": 6,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": -1,
+      "EntityId": "KI_VERSE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 31,
+      "Turn": 6,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 6,
+      "TargetEnemySlot": -1,
+      "EntityId": "GOD_BYRD",
+      "Choices": []
+    },
+    {
+      "StepIndex": 32,
+      "Turn": 6,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    }
+  ]
+}

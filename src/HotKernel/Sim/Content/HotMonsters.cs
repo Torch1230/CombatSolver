@@ -846,7 +846,9 @@ internal static class HotMonsters
         int wuppyUnblocked = Math.Max(0, wuppyHpBefore - s.Wuppy.CurrentHp);
         int blocked = Math.Max(0, playerBlockBefore - s.Player.Block);
 
-        if (playerUnblocked == 0 && ostyUnblocked == 0 && wuppyUnblocked == 0 && blocked > 0)
+        // 瓦皮在格挡前代挡。瓦皮完全接下攻击时，玩家已有的格挡仍可触发失衡。
+        if (playerUnblocked == 0 && ostyUnblocked == 0
+            && (blocked > 0 || (wuppyUnblocked > 0 && playerBlockBefore > 0)))
             fullyBlockedAnyHit = true;
 
         if (playerUnblocked > 0)
@@ -3801,7 +3803,11 @@ internal static class HotMonsters
         {
             byte eSlot = s.ActiveEnemyRoster[r];
             if (HotCombatEngine.GetPowerAmount(in s, (byte)(3 + eSlot), reattachDefId) > 0)
+            {
+                // 最后一节死亡后，其他零血节段也退出复活，不能再算作存活敌人。
+                s.Enemies[eSlot].Vital.Flags &= ~HotCreatureFlags.Alive;
                 s.Enemies[eSlot].DeathPhase = HotDeathPhase.PermanentlyDead;
+            }
         }
     }
 

@@ -89,6 +89,7 @@ internal readonly struct HotSearchPolicy
     public readonly ushort PaidHealPotionSlotMask;
     public readonly ushort PaidFruitJuiceSlotMask;
     public readonly ushort PaidEntropicBrewSlotMask;
+    public readonly ushort PaidSwiftPotionSlotMask;
     public readonly byte ForcedDirectiveCount;
     public readonly byte DisabledDirectiveCount;
     public readonly byte SearchablePotionCount;
@@ -294,6 +295,7 @@ internal readonly struct HotSearchPolicy
         ushort paidHealMask = 0;
         ushort paidFruitJuiceMask = 0;
         ushort paidEntropicMask = 0;
+        ushort paidSwiftMask = 0;
         byte forcedCount = 0;
         byte disabledCount = 0;
         byte searchableCount = 0;
@@ -355,6 +357,8 @@ internal readonly struct HotSearchPolicy
                     ushort slotBit = (ushort)(1 << slot);
                     paidOptionalCount++;
                     paidOptionalMask |= slotBit;
+                    if (pId == HotCustomPotionId.SwiftPotion)
+                        paidSwiftMask |= slotBit;
                     if (slotCost < minPaidOptionalRawCost)
                         minPaidOptionalRawCost = slotCost;
 
@@ -419,6 +423,7 @@ internal readonly struct HotSearchPolicy
         PaidHealPotionSlotMask = paidHealMask;
         PaidFruitJuiceSlotMask = paidFruitJuiceMask;
         PaidEntropicBrewSlotMask = paidEntropicMask;
+        PaidSwiftPotionSlotMask = paidSwiftMask;
         ForcedDirectiveCount = forcedCount;
         DisabledDirectiveCount = disabledCount;
         SearchablePotionCount = searchableCount;
