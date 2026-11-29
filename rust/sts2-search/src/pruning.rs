@@ -975,6 +975,7 @@ struct BucketPruneScratch {
     heap_sig_worst_idx: Vec<i32>,
     selected_indices: Vec<usize>,
     order: Vec<(u64, u32)>,
+    sel_dom: Vec<ParetoDomKey>,
 }
 
 #[derive(Clone, Debug)]
@@ -3255,7 +3256,7 @@ fn fast_key_aux_flag_128(has_flag: bool, aux_score: f64, primary: f64) -> u128 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ParetoDomKey {
     primary: f64,
     effective_net_hp_loss_centi: i32,
@@ -3522,6 +3523,7 @@ fn heap_sig_decrement(
     }
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn select_top_k_unmarked<F>(
     entries: &[ExtendedPruneEntry],
@@ -3569,23 +3571,67 @@ where
     let mut heap_full = false;
     let n = entries.len();
     debug_assert_eq!(fast_keys.len(), n);
-    for i in 0..n {
-        if marks[i] != 0 {
-            continue;
-        }
-        let fk = fast_keys[i];
+    debug_assert_eq!(marks.len(), n);
+    debug_assert_eq!(node_sigs.len(), n);
+    let mut i = 0usize;
+    while i < n {
         if heap_full {
-            if fk > worst_key {
+            // Fast 4-way sequential reject on `fast_keys` before touching `marks` or hash tables.
+            let wk = worst_key;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n == fast_keys.len()`.
+                let (fk0, fk1, fk2, fk3) = unsafe {
+                    (
+                        *fast_keys.get_unchecked(i),
+                        *fast_keys.get_unchecked(i + 1),
+                        *fast_keys.get_unchecked(i + 2),
+                        *fast_keys.get_unchecked(i + 3),
+                    )
+                };
+                if (fk0 > wk) & (fk1 > wk) & (fk2 > wk) & (fk3 > wk) {
+                    i += 4;
+                    continue;
+                }
+                if fk0 > wk {
+                    i += 1;
+                    if fk1 > wk {
+                        i += 1;
+                        if fk2 > wk {
+                            i += 1;
+                        }
+                    }
+                }
+                break;
+            }
+            if i >= n {
+                break;
+            }
+            // SAFETY: `i < n == fast_keys.len() == marks.len()`.
+            let fk = unsafe { *fast_keys.get_unchecked(i) };
+            if fk > wk {
+                i += 1;
                 continue;
             }
-            if fk == worst_key
+            if unsafe { *marks.get_unchecked(i) } != 0 {
+                i += 1;
+                continue;
+            }
+            if fk == wk
                 && !is_better_entry(i, heap[0].1 as usize, entries, state_hashes, &cmp_entry)
             {
+                i += 1;
                 continue;
             }
+        } else if unsafe { *marks.get_unchecked(i) } != 0 {
+            i += 1;
+            continue;
         }
 
-        let sig = node_sigs[i];
+        let fk = unsafe { *fast_keys.get_unchecked(i) };
+        let sig = unsafe { *node_sigs.get_unchecked(i) };
+        let cur_idx = i;
+        i += 1;
+
         let rem = (max_clones_per_sig as i32)
             - (get_sig_count(sig, sig_keys, sig_counts, sig_mask) as i32);
         if rem <= 0 {
@@ -3609,7 +3655,7 @@ where
         if in_heap < rem {
             if !heap_full {
                 let mut pos = heap.len();
-                heap.push((fk, i as u32));
+                heap.push((fk, cur_idx as u32));
                 while pos > 0 {
                     let parent = (pos - 1) >> 1;
                     let (pk, pi) = heap[parent];
@@ -3636,7 +3682,7 @@ where
                 if in_heap == 0 {
                     heap_sig_keys[slot] = sig;
                     heap_sig_counts[slot] = 1;
-                    heap_sig_worst_idx[slot] = i as i32;
+                    heap_sig_worst_idx[slot] = cur_idx as i32;
                 } else {
                     heap_sig_counts[slot] = (in_heap + 1) as u8;
                     let prev_worst = heap_sig_worst_idx[slot];
@@ -3646,23 +3692,23 @@ where
                             fast_keys[pwi],
                             pwi,
                             fk,
-                            i,
+                            cur_idx,
                             entries,
                             state_hashes,
                             &cmp_entry,
                         ) {
-                            heap_sig_worst_idx[slot] = i as i32;
+                            heap_sig_worst_idx[slot] = cur_idx as i32;
                         }
                     }
                 }
             } else {
                 let evicted = heap[0].1 as usize;
                 let evicted_sig = node_sigs[evicted];
-                heap[0] = (fk, i as u32);
+                heap[0] = (fk, cur_idx as u32);
                 sift_down_niche_heap(heap, 0, entries, state_hashes, &cmp_entry);
                 worst_key = heap[0].0;
                 if evicted_sig == sig {
-                    heap_sig_worst_idx[slot] = if in_heap == 1 { i as i32 } else { -1 };
+                    heap_sig_worst_idx[slot] = if in_heap == 1 { cur_idx as i32 } else { -1 };
                 } else {
                     heap_sig_decrement(
                         evicted_sig,
@@ -3674,7 +3720,7 @@ where
                     heap_sig_increment(
                         sig,
                         fk,
-                        i,
+                        cur_idx,
                         fast_keys,
                         heap_sig_keys,
                         heap_sig_counts,
@@ -3692,7 +3738,7 @@ where
                 let cwi = cached_worst as usize;
                 if !is_better_fast_128(
                     fk,
-                    i,
+                    cur_idx,
                     fast_keys[cwi],
                     cwi,
                     entries,
@@ -3727,16 +3773,16 @@ where
                 continue;
             };
             let (wk, wi) = heap[wp];
-            if !is_better_fast_128(fk, i, wk, wi as usize, entries, state_hashes, &cmp_entry) {
+            if !is_better_fast_128(fk, cur_idx, wk, wi as usize, entries, state_hashes, &cmp_entry) {
                 heap_sig_worst_idx[slot] = wi as i32;
                 continue;
             }
-            heap[wp] = (fk, i as u32);
+            heap[wp] = (fk, cur_idx as u32);
             sift_down_niche_heap(heap, wp, entries, state_hashes, &cmp_entry);
             if heap_full {
                 worst_key = heap[0].0;
             }
-            heap_sig_worst_idx[slot] = if rem == 1 { i as i32 } else { -1 };
+            heap_sig_worst_idx[slot] = if rem == 1 { cur_idx as i32 } else { -1 };
         }
     }
 
@@ -3793,9 +3839,6 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
     let BucketPruneScratch {
         nodes: bucket_nodes,
         out,
-        marks,
-        unmarked,
-        heap,
         entries,
         state_hashes,
         node_sigs,
@@ -3803,14 +3846,8 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
         tempo_keys,
         invest_keys,
         opt_keys,
-        aux_keys,
-        sig_keys,
-        sig_counts,
-        heap_sig_keys,
-        heap_sig_counts,
-        heap_sig_worst_idx,
-        selected_indices,
         order,
+        ..
     } = bucket;
     out.clear();
     let count = bucket_nodes.len();
@@ -3997,6 +4034,73 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
 
     #[cfg(feature = "phase-profile")]
     prune_prof::add(&prune_prof::NS_BUILD, _t_bld);
+    select_from_built_potion_bucket(
+        bucket,
+        count,
+        quota,
+        bucket_index,
+        has_pure_growth,
+        has_relic,
+        has_any_strategy,
+        preserve_theft,
+        forced_potion_mask,
+        require_explicit_potion,
+        second_rank_band,
+        aggressive_power_commitment,
+        prefer_potion_buckets,
+        is_turn_boundary,
+        use_rollout_scores,
+        allow_death_save_rescue,
+        any_rollout,
+        any_choice_la,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn select_from_built_potion_bucket(
+    bucket: &mut BucketPruneScratch,
+    count: usize,
+    quota: usize,
+    bucket_index: usize,
+    has_pure_growth: bool,
+    has_relic: bool,
+    has_any_strategy: bool,
+    preserve_theft: bool,
+    forced_potion_mask: u64,
+    require_explicit_potion: bool,
+    second_rank_band: bool,
+    aggressive_power_commitment: bool,
+    prefer_potion_buckets: bool,
+    is_turn_boundary: bool,
+    use_rollout_scores: bool,
+    allow_death_save_rescue: bool,
+    any_rollout: bool,
+    any_choice_la: bool,
+) {
+    let BucketPruneScratch {
+        out,
+        marks,
+        unmarked,
+        heap,
+        entries,
+        state_hashes,
+        node_sigs,
+        surv_keys,
+        tempo_keys,
+        invest_keys,
+        opt_keys,
+        aux_keys,
+        sig_keys,
+        sig_counts,
+        heap_sig_keys,
+        heap_sig_counts,
+        heap_sig_worst_idx,
+        selected_indices,
+        order,
+        sel_dom,
+        ..
+    } = bucket;
     #[cfg(feature = "phase-profile")]
     let _t_srt = std::time::Instant::now();
     // Exact canonical ranking with lazy partial sort on large bucket-0 non-rotated waves.
@@ -4573,7 +4677,8 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
             && !has_pure_growth
             && !has_relic;
         if simple_pareto {
-            let mut sel_dom: Vec<ParetoDomKey> = Vec::with_capacity(selected_indices.len() + pareto_budget);
+            sel_dom.clear();
+            sel_dom.reserve(selected_indices.len() + pareto_budget);
             for &sel_idx in selected_indices.iter() {
                 sel_dom.push(ParetoDomKey::from_entry(&entries[sel_idx]));
             }
@@ -4597,7 +4702,7 @@ fn select_from_potion_bucket_scratch<S: PruneSource>(
                 let cand_sig = pareto_sigs[p];
                 let cand_dom = &pool_dom[p];
                 let mut dominated = false;
-                for other in &sel_dom {
+                for other in sel_dom.iter() {
                     if other.dominates_simple(cand_dom) {
                         dominated = true;
                         break;
