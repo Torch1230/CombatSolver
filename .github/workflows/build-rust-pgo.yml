@@ -60,7 +60,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-            REPO_ROOT="$(pwd -W)"
+            REPO_ROOT="$(pwd -W | tr -d '\r')"
           else
             REPO_ROOT="$(pwd)"
           fi
@@ -69,8 +69,8 @@ jobs:
           rm -rf "$PGO_DIR" "$DIST_DIR"
           mkdir -p "$PGO_DIR" "$DIST_DIR"
 
-          SYSROOT="$(rustc --print sysroot | tr '\\' '/')"
-          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          SYSROOT="$(rustc --print sysroot | tr -d '\r' | tr '\\' '/')"
+          HOST_TRIPLE="$(rustc -vV | tr -d '\r' | awk '/^host:/ {print $2}')"
           LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata${EXE_EXT}"
           if [[ ! -f "$LLVM_PROFDATA" ]]; then
             echo "missing llvm-profdata at $LLVM_PROFDATA" >&2

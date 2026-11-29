@@ -27,7 +27,7 @@ Options:
                            on the same target ABI (LLVM CFG hashes differ across ABIs).
   --train-mode MODE        auto | harness | rust | both (default: auto)
                            - harness: OfflineSearchHarness dev slice only (never touches holdout)
-                           - rust: pure Rust cargo test workloads (bench_throughput + ffi_smoke)
+                           - rust: pure Rust same-hash cdylib driver (pgo_train)
                            - both: combine both workloads
   --profile-in PATH        Reuse an existing merged .profdata (skips training)
   --profile-out PATH       Save merged .profdata to PATH before cleanup
@@ -56,8 +56,8 @@ resolve_llvm_profdata() {
         return 0
     fi
     local sysroot host_triple candidate
-    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
-    host_triple="$(rustc -vV 2>/dev/null | awk '/^host:/ {print $2}')"
+    sysroot="$(rustc --print sysroot 2>/dev/null | tr -d '\r' | tr '\\' '/' || true)"
+    host_triple="$(rustc -vV 2>/dev/null | tr -d '\r' | awk '/^host:/ {print $2}')"
     candidate="$sysroot/lib/rustlib/$host_triple/bin/llvm-profdata"
     if [[ -x "$candidate" ]]; then
         printf '%s\n' "$candidate"
@@ -115,7 +115,7 @@ esac
 command -v cargo >/dev/null 2>&1 || die "cargo is required"
 [[ -f "$manifest_path" ]] || die "missing Cargo manifest: $manifest_path"
 
-host_triple="$(rustc -vV | awk '/^host:/ {print $2}')"
+host_triple="$(rustc -vV | tr -d '\r' | awk '/^host:/ {print $2}')"
 if [[ -n "$target_triple" && "$target_triple" != "$host_triple" && -z "$profile_in" ]]; then
     die "cross-target PGO ($host_triple -> $target_triple) requires --profile-in collected on $target_triple; host-collected profiles mismatch LLVM CFG hashes across ABIs"
 fi
