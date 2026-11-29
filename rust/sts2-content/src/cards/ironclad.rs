@@ -893,10 +893,11 @@ pub fn on_play(
         CardId::Feed => {
             let target = require_target(ctx, card.id)?;
             let dmg = Dec::from_i32(if upg { 12 } else { 10 });
-            let max_hp = Dec::from_i32(if upg { 4 } else { 3 });
             let can_trigger_fatal = hooks::should_owner_death_trigger_fatal(state, content, target)?;
             let results = attack_single(state, content, owner, ctx, target, dmg, 1)?;
             if can_trigger_fatal && results.iter().any(|r| r.was_target_killed) {
+                let live_upg = state.card(ctx.card).is_some_and(|c| c.upgrade_level > 0);
+                let max_hp = Dec::from_i32(if live_upg { 4 } else { 3 });
                 creature::gain_max_hp(state, content, owner, max_hp)?;
                 state
                     .semantic_history
@@ -1189,8 +1190,10 @@ pub fn on_play(
             let target = require_target(ctx, card.id)?;
             let cur_dmg = rampage_damage(state, ctx.card);
             attack_single(state, content, owner, ctx, target, cur_dmg, 1)?;
-            let inc = Dec::from_i32(if upg { 10 } else { 5 });
-            set_rampage_damage(state, ctx.card, cur_dmg.checked_add(inc)?);
+            let live_upg = state.card(ctx.card).is_some_and(|c| c.upgrade_level > 0);
+            let inc = Dec::from_i32(if live_upg { 10 } else { 5 });
+            let live_dmg = rampage_damage(state, ctx.card);
+            set_rampage_damage(state, ctx.card, live_dmg.checked_add(inc)?);
             Ok(CardPlayOutcome::default())
         }
         CardId::Rupture => {
@@ -1346,7 +1349,9 @@ pub fn on_play(
                     Some(selected),
                     None,
                 )?;
-                let next_dmg = cur_dmg.checked_add(mod_val)?;
+                let live_upg_level = state.card(ctx.card).map_or(card.upgrade_level, |c| c.upgrade_level);
+                let live_dmg = thrash_damage(state, ctx.card, live_upg_level);
+                let next_dmg = live_dmg.checked_add(mod_val)?;
                 set_thrash_damage(state, ctx.card, next_dmg);
                 card_pile::exhaust(state, content, selected, false)?;
             }
@@ -1539,6 +1544,28 @@ pub fn on_upgrade(state: &mut BattleState, card: CardHandle) -> Result<(), Kerne
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+pub fn on_downgrade(state: &mut BattleState, card: CardHandle) -> Result<(), KernelError> {
+    let ci = *state
+        .card(card)
+        .ok_or_else(|| KernelError::InvalidState("missing card".to_owned()))?;
+    let _ = card_meta(ci.id)?;
+    let levels = ci.upgrade_level;
+    if levels <= 0 {
+        return Ok(());
+    }
+    if ci.id == CardId::Thrash {
+        if let Some(idx) = ci.ext_index {
+            if let Some(FieldValue::Decimal(d)) =
+                state.card_extensions[idx as usize].private_fields.get_mut("Thrash._damage")
+            {
+                let delta = Dec::from_i32(2 * levels);
+                *d = d.checked_sub(delta)?;
+            }
+        }
     }
     Ok(())
 }

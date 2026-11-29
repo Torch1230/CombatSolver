@@ -560,31 +560,7 @@ pub fn droplet_of_precognition_candidates(
     }
     let mut out: SmallVec<[CardHandle; 16]> = state.player.draw.iter().copied().collect();
     if out.len() > 1 {
-        if out.len() <= u16::MAX as usize {
-            let mut pairs: SmallVec<[(u64, CardHandle); 64]> = SmallVec::with_capacity(out.len());
-            for (orig_idx, &h) in out.iter().enumerate() {
-                let cid = state
-                    .card(h)
-                    .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                    .id;
-                let key = (u64::from(crate::card_draw_sort_key(cid)) << 16) | (orig_idx as u64);
-                pairs.push((key, h));
-            }
-            pairs.sort_unstable_by_key(|&(k, _)| k);
-            out.clear();
-            out.extend(pairs.into_iter().map(|(_, h)| h));
-        } else {
-            let mut pairs: SmallVec<[(u32, CardHandle); 64]> = SmallVec::with_capacity(out.len());
-            for &h in &out {
-                let cid = state
-                    .card(h)
-                    .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                    .id;
-                pairs.push((crate::card_draw_sort_key(cid), h));
-            }
-            pairs.sort_by_key(|&(k, _)| k);
-            out = pairs.into_iter().map(|(_, h)| h).collect();
-        }
+        sts2_kernel::ordering::sort_draw_pile_candidates(state, content, &mut out)?;
     }
     Ok(out)
 }

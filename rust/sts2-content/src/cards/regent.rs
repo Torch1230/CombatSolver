@@ -391,38 +391,14 @@ fn finish_quasar_choice(
 }
 
 fn sorted_draw_candidates(
-    state: &BattleState,
-    _content: &dyn ContentDispatcher,
+    state: &mut BattleState,
+    content: &dyn ContentDispatcher,
     min_count: usize,
     max_count: usize,
 ) -> Result<SmallVec<[CardHandle; 16]>, KernelError> {
     let mut cands: SmallVec<[CardHandle; 16]> = state.player.draw.iter().copied().collect();
     if min_count != max_count || cands.len() > min_count {
-        if cands.len() <= u16::MAX as usize {
-            let mut pairs: SmallVec<[(u64, CardHandle); 64]> = SmallVec::with_capacity(cands.len());
-            for (orig_idx, &h) in cands.iter().enumerate() {
-                let cid = state
-                    .card(h)
-                    .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                    .id;
-                let key = (u64::from(crate::card_draw_sort_key(cid)) << 16) | (orig_idx as u64);
-                pairs.push((key, h));
-            }
-            pairs.sort_unstable_by_key(|&(k, _)| k);
-            cands.clear();
-            cands.extend(pairs.into_iter().map(|(_, h)| h));
-        } else {
-            let mut pairs: SmallVec<[(u32, CardHandle); 64]> = SmallVec::with_capacity(cands.len());
-            for &h in &cands {
-                let cid = state
-                    .card(h)
-                    .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                    .id;
-                pairs.push((crate::card_draw_sort_key(cid), h));
-            }
-            pairs.sort_by_key(|&(k, _)| k);
-            cands = pairs.into_iter().map(|(_, h)| h).collect();
-        }
+        sts2_kernel::ordering::sort_draw_pile_candidates(state, content, &mut cands)?;
     }
     Ok(cands)
 }
@@ -452,7 +428,7 @@ fn select_from_hand(
 }
 
 fn select_from_pile(
-    state: &BattleState,
+    state: &mut BattleState,
     content: &dyn ContentDispatcher,
     pile: PileType,
     count: usize,
@@ -1769,6 +1745,29 @@ pub fn on_upgrade(state: &mut BattleState, card: CardHandle) -> Result<(), Kerne
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+pub fn on_downgrade(state: &mut BattleState, card: CardHandle) -> Result<(), KernelError> {
+    let ci = *state
+        .card(card)
+        .ok_or_else(|| KernelError::InvalidState("missing card".to_owned()))?;
+    let _ = card_meta(ci.id)?;
+    let levels = ci.upgrade_level;
+    if levels <= 0 {
+        return Ok(());
+    }
+    if ci.id == CardId::KinglyPunch {
+        if let Some(idx) = ci.ext_index {
+            let fields = &mut state.card_extensions[idx as usize].private_fields;
+            let delta = Dec::from_i32(2 * levels);
+            match fields.get_mut(KINGLY_PUNCH_DAMAGE_KEY) {
+                Some(FieldValue::Decimal(d)) => *d = d.checked_sub(delta)?,
+                Some(FieldValue::Int(i)) => *i -= 2 * levels,
+                _ => {}
+            }
+        }
     }
     Ok(())
 }

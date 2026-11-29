@@ -496,38 +496,14 @@ fn power_type_for_amount(meta: &PowerMeta, amount: i32) -> PowerType {
 }
 
 fn sorted_draw_candidates(
-    state: &BattleState,
-    _content: &dyn ContentDispatcher,
+    state: &mut BattleState,
+    content: &dyn ContentDispatcher,
     min_count: usize,
     max_count: usize,
 ) -> Result<SmallVec<[CardHandle; 16]>, KernelError> {
     let mut cands: SmallVec<[CardHandle; 16]> = state.player.draw.iter().copied().collect();
     if min_count != max_count || cands.len() > min_count {
-        if cands.len() <= u16::MAX as usize {
-            let mut pairs: SmallVec<[(u64, CardHandle); 64]> = SmallVec::with_capacity(cands.len());
-            for (orig_idx, &h) in cands.iter().enumerate() {
-                let cid = state
-                    .card(h)
-                    .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                    .id;
-                let key = (u64::from(crate::card_draw_sort_key(cid)) << 16) | (orig_idx as u64);
-                pairs.push((key, h));
-            }
-            pairs.sort_unstable_by_key(|&(k, _)| k);
-            cands.clear();
-            cands.extend(pairs.into_iter().map(|(_, h)| h));
-        } else {
-            let mut pairs: SmallVec<[(u32, CardHandle); 64]> = SmallVec::with_capacity(cands.len());
-            for &h in &cands {
-                let cid = state
-                    .card(h)
-                    .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                    .id;
-                pairs.push((crate::card_draw_sort_key(cid), h));
-            }
-            pairs.sort_by_key(|&(k, _)| k);
-            cands = pairs.into_iter().map(|(_, h)| h).collect();
-        }
+        sts2_kernel::ordering::sort_draw_pile_candidates(state, content, &mut cands)?;
     }
     Ok(cands)
 }
@@ -557,7 +533,7 @@ fn select_from_hand(
 }
 
 fn select_from_pile(
-    state: &BattleState,
+    state: &mut BattleState,
     content: &dyn ContentDispatcher,
     pile: PileType,
     count: usize,
@@ -1854,7 +1830,8 @@ pub fn on_play(
             let dmg = Dec::from_i32(13 + the_scythe_increased_damage(state, ctx.card));
             AttackBuilder::from_card(owner, ctx.card, *ctx, dmg, AttackTargetSpec::Single(target))
                 .execute(state, content)?;
-            let inc = if upg { 7 } else { 5 };
+            let live_upg = state.card(ctx.card).is_some_and(|c| c.upgrade_level > 0);
+            let inc = if live_upg { 7 } else { 5 };
             add_the_scythe_increased_damage(state, ctx.card, inc)?;
             if let Some(deck_h) = card.deck_card_handle.get() {
                 if state.card(deck_h).is_some() {

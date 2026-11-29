@@ -2672,8 +2672,11 @@ pub fn resolve_stratagem_after_shuffle(
     if creature != state.player.creature_handle {
         return Ok(None);
     }
-    let candidates: SmallVec<[CardHandle; 32]> = state.player.draw.iter().copied().collect();
+    let mut candidates: SmallVec<[CardHandle; 32]> = state.player.draw.iter().copied().collect();
     let count = power_amount.max(0) as usize;
+    if candidates.len() > count {
+        sts2_kernel::ordering::sort_draw_pile_candidates(state, content, &mut candidates)?;
+    }
     match card_select::select_cards(
         state,
         &candidates,
@@ -2690,7 +2693,6 @@ pub fn resolve_stratagem_after_shuffle(
             for card in selected {
                 card_pile::add_sync(state, card, PileType::Hand, CardPilePosition::Bottom);
             }
-            let _ = content;
             Ok(None)
         }
     }
@@ -3003,9 +3005,11 @@ pub fn dispatch_hook(
                             .map(|pw| pw.amount)
                             .sum();
                         let trigger_count = p.amount.min(1 + accelerant_sum);
+                        let mut detached_amount = p.amount;
                         for _ in 0..trigger_count {
-                            let cur_amount = find_power_by_handle(state, creature, p.handle)
-                                .map_or(0, |(_, cur)| cur.amount);
+                            let live_amount = find_power_by_handle(state, creature, p.handle)
+                                .map(|(_, cur)| cur.amount);
+                            let cur_amount = live_amount.unwrap_or(detached_amount);
                             if cur_amount <= 0 {
                                 break;
                             }
@@ -3022,15 +3026,24 @@ pub fn dispatch_hook(
                             if state.creature(creature).is_none_or(|c| !c.is_alive()) {
                                 return Ok(HookResult::default());
                             }
-                            let _ = power::modify_amount_by_handle(
-                                state,
-                                content,
-                                creature,
-                                p.handle,
-                                Dec::from_i32(-1),
-                                None,
-                                None,
-                            )?;
+                            if find_power_by_handle(state, creature, p.handle).is_some() {
+                                let next = power::modify_amount_by_handle(
+                                    state,
+                                    content,
+                                    creature,
+                                    p.handle,
+                                    Dec::from_i32(-1),
+                                    None,
+                                    None,
+                                )?;
+                                detached_amount = next;
+                            } else {
+                                // STS2 0.114.0 PoisonPower.cs:68-80 + PowerCmd.Decrement(this):
+                                // if PoisonPower was removed mid-loop while target revived (e.g.
+                                // WaterfallGiant SteamEruptionPower), the detached instance still
+                                // decrements its local Amount and deals remaining Accelerant ticks.
+                                detached_amount = cur_amount - 1;
+                            }
                         }
                     }
                 }

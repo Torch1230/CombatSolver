@@ -53,7 +53,6 @@ struct ContentMetaTables {
     card_has_custom_playability_bits: [u64; (CardId::COUNT + 63) / 64],
     card_is_status_or_curse_bits: [u64; (CardId::COUNT + 63) / 64],
     card_generic_choice_quality: [GenericChoiceQualityEntry; CardId::COUNT],
-    card_draw_sort_keys: [u32; CardId::COUNT],
     keywords_in_combat_known_only: bool,
     unpowered_damage_no_card_surrounded_only: bool,
     unpowered_block_no_card_shadowmeld_only: bool,
@@ -74,7 +73,6 @@ pub(crate) static CONTENT_TABLES: LazyLock<ContentMetaTables> = LazyLock::new(||
     let mut card_has_custom_playability_bits = [0u64; (CardId::COUNT + 63) / 64];
     let mut card_is_status_or_curse_bits = [0u64; (CardId::COUNT + 63) / 64];
     let mut card_generic_choice_quality = [GenericChoiceQualityEntry::default(); CardId::COUNT];
-    let mut card_draw_sort_keys = [0u32; CardId::COUNT];
     let mut all_cards = HookMask::EMPTY;
     for (idx, meta) in card_metas.iter().enumerate() {
         let mask = meta.hook_mask;
@@ -131,8 +129,6 @@ pub(crate) static CONTENT_TABLES: LazyLock<ContentMetaTables> = LazyLock::new(||
                 upg_bonus: 35,
             }
         };
-        card_draw_sort_keys[idx] =
-            ((meta.rarity as u32) << 16) | u32::from(id.model_entry_sort_rank());
         all_cards = all_cards.union(mask);
     }
 
@@ -499,7 +495,6 @@ pub(crate) static CONTENT_TABLES: LazyLock<ContentMetaTables> = LazyLock::new(||
         card_has_custom_playability_bits,
         card_is_status_or_curse_bits,
         card_generic_choice_quality,
-        card_draw_sort_keys,
         keywords_in_combat_known_only,
         unpowered_damage_no_card_surrounded_only,
         unpowered_block_no_card_shadowmeld_only,
@@ -509,11 +504,6 @@ pub(crate) static CONTENT_TABLES: LazyLock<ContentMetaTables> = LazyLock::new(||
         should_allow_hitting_known_only,
     }
 });
-
-#[inline(always)]
-pub(crate) fn card_draw_sort_key(id: CardId) -> u32 {
-    CONTENT_TABLES.card_draw_sort_keys[id as usize]
-}
 
 static HOOK_MASK_TABLE_VIEW: LazyLock<HookMaskTableView> = LazyLock::new(|| HookMaskTableView {
     categories: CONTENT_TABLES.categories,
@@ -1641,6 +1631,14 @@ impl ContentDispatcher for Sts2Content {
 
     fn card_on_upgrade(&self, state: &mut BattleState, card: CardHandle) -> Result<(), KernelError> {
         cards::card_on_upgrade(state, card)
+    }
+
+    fn card_on_downgrade(
+        &self,
+        state: &mut BattleState,
+        card: CardHandle,
+    ) -> Result<(), KernelError> {
+        cards::card_on_downgrade(state, card)
     }
 
     fn card_comparison_base_values(

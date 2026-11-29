@@ -118,6 +118,20 @@ pub fn card_on_upgrade(state: &mut BattleState, card: CardHandle) -> Result<(), 
     }
 }
 
+pub fn card_on_downgrade(state: &mut BattleState, card: CardHandle) -> Result<(), KernelError> {
+    let id = state
+        .card(card)
+        .ok_or_else(|| KernelError::InvalidState("missing card".to_owned()))?
+        .id;
+    match card_partition(id) {
+        CardPartition::Ironclad => ironclad::on_downgrade(state, card),
+        CardPartition::Defect => defect::on_downgrade(state, card),
+        CardPartition::Regent => regent::on_downgrade(state, card),
+        CardPartition::ColorlessSpecial => colorless_special::on_downgrade(state, card),
+        CardPartition::Silent | CardPartition::Necrobinder | CardPartition::Fool => Ok(()),
+    }
+}
+
 pub fn card_comparison_base_values(
     state: &BattleState,
     card: CardHandle,

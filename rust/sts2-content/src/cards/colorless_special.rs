@@ -816,7 +816,7 @@ pub fn on_play(
             let amt = if upg { 3 } else { 2 };
             gold::gain_energy(state, content, Dec::from_i32(amt))?;
             let _ = card_pile::draw(state, content, amt, false)?;
-            lose_max_hp(state, content, owner, Dec::from_i32(2))?;
+            lose_max_hp(state, content, owner, Dec::from_i32(2), Some(ctx.card))?;
             state.semantic_history.record_brightest_flame_max_hp_loss(2);
             Ok(CardPlayOutcome::default())
         }
@@ -852,8 +852,15 @@ pub fn on_play(
             Ok(CardPlayOutcome::default())
         }
         CardId::Catastrophe => {
-            let count = if upg { 3 } else { 2 };
-            for _ in 0..count {
+            // STS2 0.114.0 Catastrophe.cs:23 evaluates DynamicVars.Cards live on every iteration
+            // (e.g. killing MagiKnight mid-loop clears DampenPower and upgrades Catastrophe +0 -> +1).
+            let mut i = 0;
+            while i < if state.card(ctx.card).is_some_and(|c| c.upgrade_level > 0) {
+                3
+            } else {
+                2
+            } {
+                i += 1;
                 let mut candidates: SmallVec<[CardHandle; 64]> = SmallVec::new();
                 let draw: SmallVec<[CardHandle; 64]> = SmallVec::from_slice(&state.player.draw);
                 for h in draw {
@@ -1541,15 +1548,17 @@ pub fn on_play(
                 "Maul._damage",
                 Dec::from_i32(if upg { 6 } else { 5 }),
             );
+            AttackBuilder::from_card(owner, ctx.card, *ctx, dmg, AttackTargetSpec::Single(target))
+                .with_hit_count(2)
+                .execute(state, content)?;
+            // STS2 0.114.0 Maul.cs:54 reads live DynamicVars["Increase"] AFTER the attack.
+            let live_upg = state.card(ctx.card).is_some_and(|c| c.upgrade_level > 0);
             let inc = get_card_dec_field(
                 state,
                 ctx.card,
                 "Maul._increase",
-                Dec::from_i32(if upg { 3 } else { 2 }),
+                Dec::from_i32(if live_upg { 3 } else { 2 }),
             );
-            AttackBuilder::from_card(owner, ctx.card, *ctx, dmg, AttackTargetSpec::Single(target))
-                .with_hit_count(2)
-                .execute(state, content)?;
             let all_mauls: Vec<CardHandle> = state
                 .player
                 .hand
@@ -2152,7 +2161,7 @@ pub fn on_play(
                 .filter(|h| draw_shuffled.contains(h))
                 .collect();
             if options.len() > 1 {
-                sort_draw_candidates(state, &mut options)?;
+                sort_draw_candidates(state, content, &mut options)?;
             }
             match card_select::select_cards(
                 state,
@@ -2414,7 +2423,9 @@ pub fn on_play(
             let dmg = get_card_dec_field(state, ctx.card, "TheBall._damage", Dec::from_i32(10));
             AttackBuilder::from_card(owner, ctx.card, *ctx, dmg, AttackTargetSpec::Single(target))
                 .execute(state, content)?;
-            let next_dmg = dmg.checked_add(Dec::from_i32(if upg { 15 } else { 10 }))?;
+            let live_upg = state.card(ctx.card).is_some_and(|c| c.upgrade_level > 0);
+            let live_dmg = get_card_dec_field(state, ctx.card, "TheBall._damage", Dec::from_i32(10));
+            let next_dmg = live_dmg.checked_add(Dec::from_i32(if live_upg { 15 } else { 10 }))?;
             if let Some(ext) = state.card_ext_mut(ctx.card) {
                 ext.private_fields
                     .insert(Cow::Borrowed("TheBall._damage"), FieldValue::Decimal(next_dmg));
@@ -3064,6 +3075,49 @@ pub fn on_upgrade(state: &mut BattleState, card: CardHandle) -> Result<(), Kerne
     Ok(())
 }
 
+pub fn on_downgrade(state: &mut BattleState, card: CardHandle) -> Result<(), KernelError> {
+    let ci = *state
+        .card(card)
+        .ok_or_else(|| KernelError::InvalidState("missing card".to_owned()))?;
+    let _ = card_meta(ci.id)?;
+    let levels = ci.upgrade_level;
+    if levels <= 0 {
+        return Ok(());
+    }
+    let Some(idx) = ci.ext_index else {
+        return Ok(());
+    };
+    let fields = &mut state.card_extensions[idx as usize].private_fields;
+    match ci.id {
+        CardId::Bolas => {
+            if let Some(FieldValue::Decimal(d)) = fields.get_mut("Bolas._damage") {
+                *d = d.checked_sub(Dec::from_i32(levels))?;
+            }
+        }
+        CardId::ThrummingHatchet => {
+            if let Some(FieldValue::Decimal(d)) = fields.get_mut("ThrummingHatchet._damage") {
+                *d = d.checked_sub(Dec::from_i32(3 * levels))?;
+            }
+        }
+        CardId::Maul => {
+            let delta = Dec::from_i32(levels);
+            if let Some(FieldValue::Decimal(d)) = fields.get_mut("Maul._damage") {
+                *d = d.checked_sub(delta)?;
+            }
+            if let Some(FieldValue::Decimal(i)) = fields.get_mut("Maul._increase") {
+                *i = i.checked_sub(delta)?;
+            }
+        }
+        CardId::TheShot => {
+            if let Some(FieldValue::Decimal(d)) = fields.get_mut("TheShot._extraDamage") {
+                *d = d.checked_sub(Dec::from_i32(3 * levels))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn comparison_base_values(
     state: &BattleState,
     card: CardHandle,
@@ -3497,6 +3551,7 @@ fn lose_max_hp(
     content: &dyn ContentDispatcher,
     target: CreatureHandle,
     amount: Dec,
+    card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
     if amount < Dec::ZERO {
         return Err(KernelError::InvalidAction(
@@ -3512,14 +3567,19 @@ fn lose_max_hp(
     let new_max_hp = Dec::from_i32(cur_max).checked_sub(amount)?;
     if new_max_hp < Dec::from_i32(cur_hp) {
         let loss = Dec::from_i32(cur_hp).checked_sub(new_max_hp)?;
+        let props = if card_source.is_some() {
+            ValueProp::UNBLOCKABLE | ValueProp::UNPOWERED | ValueProp::MOVE
+        } else {
+            ValueProp::UNBLOCKABLE | ValueProp::UNPOWERED
+        };
         damage::damage_targets(
             state,
             content,
             &[target],
             loss,
-            ValueProp::UNBLOCKABLE | ValueProp::UNPOWERED,
+            props,
             None,
-            None,
+            card_source,
             None,
         )?;
     }
@@ -3811,43 +3871,16 @@ fn move_selected_to_hand(state: &mut BattleState, selected: &[CardHandle]) {
 }
 
 fn sort_draw_candidates(
-    state: &BattleState,
+    state: &mut BattleState,
+    content: &dyn ContentDispatcher,
     options: &mut [CardHandle],
 ) -> Result<(), KernelError> {
-    if options.len() <= u16::MAX as usize {
-        let mut pairs: SmallVec<[(u64, CardHandle); 64]> = SmallVec::with_capacity(options.len());
-        for (orig_idx, &h) in options.iter().enumerate() {
-            let cid = state
-                .card(h)
-                .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                .id;
-            let key = (u64::from(crate::card_draw_sort_key(cid)) << 16) | (orig_idx as u64);
-            pairs.push((key, h));
-        }
-        pairs.sort_unstable_by_key(|&(k, _)| k);
-        for (i, &(_, h)) in pairs.iter().enumerate() {
-            options[i] = h;
-        }
-    } else {
-        let mut pairs: SmallVec<[(u32, CardHandle); 64]> = SmallVec::with_capacity(options.len());
-        for &h in options.iter() {
-            let cid = state
-                .card(h)
-                .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
-                .id;
-            pairs.push((crate::card_draw_sort_key(cid), h));
-        }
-        pairs.sort_by_key(|&(k, _)| k);
-        for (i, &(_, h)) in pairs.iter().enumerate() {
-            options[i] = h;
-        }
-    }
-    Ok(())
+    ordering::sort_draw_pile_candidates(state, content, options)
 }
 
 fn select_from_draw_pile<F>(
     state: &mut BattleState,
-    _content: &dyn ContentDispatcher,
+    content: &dyn ContentDispatcher,
     source_id: &'static str,
     resume_step: u8,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -3859,44 +3892,16 @@ where
     if hooks::is_ending(state) || state.player_creature().is_none_or(|c| c.is_dead()) {
         return Ok(CardPlayOutcome::default());
     }
-    let draw = &state.player.draw;
-    let cards = &state.cards;
-    let options: SmallVec<[CardHandle; 64]> = if draw.len() <= u16::MAX as usize {
-        let mut pairs: SmallVec<[(u64, CardHandle); 64]> = SmallVec::new();
-        for (i, &h) in draw.iter().enumerate() {
-            #[cfg(target_arch = "x86_64")]
-            if i + 4 < draw.len() {
-                let ahead = unsafe { *draw.get_unchecked(i + 4) }.0.wrapping_sub(1) as usize;
-                if ahead < cards.len() {
-                    unsafe {
-                        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                            cards.as_ptr().add(ahead).cast::<i8>(),
-                        );
-                    }
-                }
-            }
-            if let Some(c) = state.card(h) {
-                if filter(state, c) {
-                    let key = (u64::from(crate::card_draw_sort_key(c.id)) << 16) | (i as u64);
-                    pairs.push((key, h));
-                }
-            }
-        }
-        if pairs.len() > 1 {
-            pairs.sort_unstable_by_key(|&(k, _)| k);
-        }
-        pairs.into_iter().map(|(_, h)| h).collect()
-    } else {
-        let mut opts: SmallVec<[CardHandle; 64]> = draw
-            .iter()
-            .copied()
-            .filter(|&h| state.card(h).is_some_and(|c| filter(state, c)))
-            .collect();
-        if opts.len() > 1 {
-            sort_draw_candidates(state, &mut opts)?;
-        }
-        opts
-    };
+    let mut options: SmallVec<[CardHandle; 64]> = state
+        .player
+        .draw
+        .iter()
+        .copied()
+        .filter(|&h| state.card(h).is_some_and(|c| filter(state, c)))
+        .collect();
+    if options.len() > 1 {
+        sort_draw_candidates(state, content, &mut options)?;
+    }
     match card_select::select_cards(
         state,
         &options,

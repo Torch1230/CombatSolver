@@ -576,12 +576,12 @@ pub fn on_play(
         }
         CardId::Expose => {
             let target = require_target(ctx, "Expose")?;
+            let vuln = Dec::from_i32(if upg { 3 } else { 2 });
             let blk = state.creature(target).map_or(0, |c| c.block);
             if blk > 0 {
-                block::lose_block(state, content, target, Dec::from_i32(blk))?;
+                block::lose_block_by(state, content, target, Dec::from_i32(blk), Some(owner))?;
             }
             let _ = power::remove_by_id(state, content, target, PowerId::ArtifactPower)?;
-            let vuln = Dec::from_i32(if upg { 3 } else { 2 });
             power::apply(state, content, PowerId::VulnerablePower, target, vuln, Some(owner), src)?;
             Ok(CardPlayOutcome::default())
         }

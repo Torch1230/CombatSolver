@@ -3160,17 +3160,11 @@ fn dispatch_hook_cold(
                 let mut candidates: SmallVec<[CardHandle; 16]> =
                     state.player.draw.iter().copied().collect();
                 if candidates.len() > count {
-                    candidates.sort_by_key(|&ch| {
-                        state
-                            .card(ch)
-                            .and_then(|ci| {
-                                content
-                                    .card_meta(ci.id)
-                                    .ok()
-                                    .map(|m| (csharp_card_rarity_rank(m.rarity), ci.id.model_entry()))
-                            })
-                            .unwrap_or((u8::MAX, ""))
-                    });
+                    sts2_kernel::ordering::sort_draw_pile_candidates(
+                        state,
+                        content,
+                        &mut candidates,
+                    )?;
                 }
                 let mut empty_queue = SmallVec::new();
                 match card_select::select_cards(
@@ -4892,23 +4886,6 @@ pub fn resume_hook_choice(
 }
 
 type HookSlotAlias = HookSlot;
-
-#[inline]
-fn csharp_card_rarity_rank(r: CardRarity) -> u8 {
-    match r {
-        CardRarity::None => 0,
-        CardRarity::Basic => 1,
-        CardRarity::Common => 2,
-        CardRarity::Uncommon => 3,
-        CardRarity::Rare => 4,
-        CardRarity::Ancient => 5,
-        CardRarity::Event => 6,
-        CardRarity::Token => 7,
-        CardRarity::Status => 8,
-        CardRarity::Curse => 9,
-        CardRarity::Quest => 10,
-    }
-}
 
 #[inline]
 fn dec_result(v: Dec) -> HookResult {

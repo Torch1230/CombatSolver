@@ -577,9 +577,9 @@ pub fn on_play(
         CardId::Claw => {
             let target = require_target(ctx, card.id)?;
             let dmg = read_claw_damage(state, ctx.card);
-            let inc = read_claw_increase(state, ctx.card);
             AttackBuilder::from_card(owner, ctx.card, *ctx, dmg, AttackTargetSpec::Single(target))
                 .execute(state, content)?;
+            let inc = read_claw_increase(state, ctx.card);
             let all_claws: SmallVec<[CardHandle; 8]> = state
                 .player
                 .hand
@@ -1896,6 +1896,41 @@ pub fn on_upgrade(state: &mut BattleState, card_handle: CardHandle) -> Result<()
                             FieldValue::Int(i + 1),
                         );
                     }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn on_downgrade(state: &mut BattleState, card_handle: CardHandle) -> Result<(), KernelError> {
+    let ci = *state
+        .card(card_handle)
+        .ok_or_else(|| KernelError::InvalidState("missing card".to_owned()))?;
+    let _ = card_meta(ci.id)?;
+    let levels = ci.upgrade_level;
+    if levels <= 0 {
+        return Ok(());
+    }
+    match ci.id {
+        CardId::Claw => {
+            if let Some(idx) = ci.ext_index {
+                let fields = &mut state.card_extensions[idx as usize].private_fields;
+                let delta = Dec::from_i32(levels);
+                if let Some(FieldValue::Decimal(d)) = fields.get_mut("Claw._damage") {
+                    *d = d.checked_sub(delta)?;
+                }
+                if let Some(FieldValue::Decimal(i)) = fields.get_mut("Claw._increase") {
+                    *i = i.checked_sub(delta)?;
+                }
+            }
+        }
+        CardId::GeneticAlgorithm => {
+            if let Some(idx) = ci.ext_index {
+                let fields = &mut state.card_extensions[idx as usize].private_fields;
+                if let Some(FieldValue::Int(i)) = fields.get_mut("GeneticAlgorithm._increase") {
+                    *i -= levels;
                 }
             }
         }

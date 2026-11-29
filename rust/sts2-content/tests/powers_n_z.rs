@@ -2101,5 +2101,307 @@ fn tools_of_the_trade_sly_tactician_interleaves_after_side_turn_start_before_res
         assert!(matches!(out, StepOutcome::Completed));
     }
     assert_eq!(state.creature(enemy).unwrap().current_hp, hp_before - 5);
+    assert_eq!(state.creature(enemy).unwrap().current_hp, 115);
     assert_eq!(letter_skills(&state), Some(3));
+}
+
+#[test]
+fn poison_accelerant_detached_ticks_after_steam_eruption_revive() {
+    let content = Sts2Content;
+    let (mut state, enemy) = build_battle(CharacterId::Silent, &[], 4);
+    let pc = state.player.creature_handle;
+    state.creature_mut(enemy).unwrap().monster_id = Some(MonsterId::WaterfallGiant);
+    if let Some(m) = state.creature_mut(enemy).unwrap().monster.as_mut() {
+        m.monster_id = MonsterId::WaterfallGiant;
+    }
+    state.invalidate_hook_cache();
+
+    power::apply(
+        &mut state,
+        &content,
+        PowerId::SteamEruptionPower,
+        enemy,
+        Dec::ONE,
+        Some(enemy),
+        None,
+    )
+    .unwrap();
+    power::apply(
+        &mut state,
+        &content,
+        PowerId::PoisonPower,
+        enemy,
+        Dec::from_i32(5),
+        Some(pc),
+        None,
+    )
+    .unwrap();
+    power::apply(
+        &mut state,
+        &content,
+        PowerId::AccelerantPower,
+        pc,
+        Dec::TWO,
+        Some(pc),
+        None,
+    )
+    .unwrap();
+
+    // TriggerCount = min(5, 1 + 2) = 3:
+    // Tick 1: 5 dmg kills WaterfallGiant -> SteamEruptionPower revives to 999_999_999 HP and removes PoisonPower.
+    // Tick 2: detached PoisonPower decrements 5 -> 4 and deals 4 dmg.
+    // Tick 3: detached PoisonPower decrements 4 -> 3 and deals 3 dmg.
+    sts2_kernel::hooks::after_side_turn_start(&mut state, &content, CombatSide::Enemy, &[enemy])
+        .unwrap();
+
+    let giant = state.creature(enemy).unwrap();
+    assert!(giant.is_alive());
+    assert_eq!(giant.max_hp, 999_999_999);
+    assert_eq!(giant.current_hp, 999_999_999 - 4 - 3);
+    assert!(!giant.powers.iter().any(|p| p.id == PowerId::PoisonPower));
+}
+
+#[test]
+fn expose_breaks_block_with_owner_triggering_hand_drill() {
+    let content = Sts2Content;
+    let (mut state, enemy) = build_battle(CharacterId::Silent, &[CardId::Expose], 50);
+    let expose_h = state.player.hand[0];
+    sts2_kernel::commands::card::upgrade(&mut state, &content, expose_h).unwrap();
+    state.player.relics.push(sts2_kernel::RelicInst {
+        id: RelicId::HandDrill,
+        is_wax: false,
+        is_melted: false,
+        stack_count: 1,
+        floor_added_to_deck: None,
+        private_fields: Default::default(),
+    });
+    state.creature_mut(enemy).unwrap().block = 10;
+    state.invalidate_hook_cache();
+
+    let mut q = SmallVec::new();
+    let out = CombatEngine::play_card(&mut state, &content, expose_h, Some(enemy), &mut q).unwrap();
+    assert!(matches!(out, StepOutcome::Completed));
+    assert_eq!(state.creature(enemy).unwrap().block, 0);
+    // HandDrill (+2 Vulnerable) + Expose+1 (+3 Vulnerable) = 5.
+    let vuln = state
+        .creature(enemy)
+        .unwrap()
+        .powers
+        .iter()
+        .find(|p| p.id == PowerId::VulnerablePower)
+        .map_or(0, |p| p.amount);
+    assert_eq!(vuln, 5);
+}
+
+#[test]
+fn dampen_downgrade_roundtrip_and_kill_restore_live_vars_parity() {
+    let content = Sts2Content;
+
+    // Part A: Maul+1 / Claw+1 / Thrash+1 downgrade + restore must not double-apply upgrade deltas.
+    let (mut state, enemy) = build_battle(
+        CharacterId::Ironclad,
+        &[CardId::Maul, CardId::Claw, CardId::Thrash],
+        100,
+    );
+    let pc = state.player.creature_handle;
+    // Keep a second living enemy so killing the Dampen caster does not trigger IsEnding (CardCmd.Upgrade guard).
+    let enemy2 = CreatureHandle(state.next_creature_handle);
+    state.next_creature_handle += 1;
+    let mut e2 = state.creature(enemy).unwrap().clone();
+    e2.handle = enemy2;
+    e2.combat_id = Some(3);
+    state.creatures.push(e2);
+    state.enemy_handles.push(enemy2);
+    state.spawned_enemy_handles.push(enemy2);
+    state.invalidate_hook_cache();
+    let maul_h = state.player.hand[0];
+    let claw_h = state.player.hand[1];
+    let thrash_h = state.player.hand[2];
+    for h in [maul_h, claw_h, thrash_h] {
+        sts2_kernel::commands::card::upgrade(&mut state, &content, h).unwrap();
+    }
+    // Seed private_fields by playing Maul+1 once before DampenPower.
+    state.player.energy = 10;
+    let mut q = SmallVec::new();
+    CombatEngine::play_card(&mut state, &content, maul_h, Some(enemy), &mut q).unwrap();
+    // Maul+1 now has _damage = 6 + 3 = 9, _increase = 3 (not written yet unless explicit; write explicitly to test both).
+    if let Some(ext) = state.card_ext_mut(maul_h) {
+        ext.private_fields
+            .insert(Cow::Borrowed("Maul._increase"), FieldValue::Decimal(Dec::from_i32(3)));
+    }
+    if let Some(ext) = state.card_ext_mut(claw_h) {
+        ext.private_fields
+            .insert(Cow::Borrowed("Claw._damage"), FieldValue::Decimal(Dec::from_i32(4)));
+        ext.private_fields
+            .insert(Cow::Borrowed("Claw._increase"), FieldValue::Decimal(Dec::from_i32(3)));
+    }
+    if let Some(ext) = state.card_ext_mut(thrash_h) {
+        ext.private_fields
+            .insert(Cow::Borrowed("Thrash._damage"), FieldValue::Decimal(Dec::from_i32(6)));
+    }
+
+    let dampen_idx = power::apply(
+        &mut state,
+        &content,
+        PowerId::DampenPower,
+        pc,
+        Dec::ONE,
+        Some(enemy),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let dampen_h = state.creature(pc).unwrap().powers[dampen_idx].handle;
+    sts2_content::powers::batch_a_m::dampen_add_caster(&mut state, pc, dampen_h, enemy);
+
+    // After DampenPower downgrade: Maul _damage=8 (5 base + 3 play), _increase=2; Claw=3/2; Thrash=4.
+    let get_dec = |s: &BattleState, h: CardHandle, key: &str| -> Dec {
+        match s
+            .card(h)
+            .and_then(|c| s.card_ext(c.ext_index))
+            .and_then(|e| e.private_fields.get(key))
+        {
+            Some(FieldValue::Decimal(d)) => *d,
+            other => panic!("missing decimal {key}: {other:?}"),
+        }
+    };
+    assert_eq!(get_dec(&state, maul_h, "Maul._damage"), Dec::from_i32(8));
+    assert_eq!(get_dec(&state, maul_h, "Maul._increase"), Dec::TWO);
+    assert_eq!(get_dec(&state, claw_h, "Claw._damage"), Dec::from_i32(3));
+    assert_eq!(get_dec(&state, claw_h, "Claw._increase"), Dec::TWO);
+    assert_eq!(get_dec(&state, thrash_h, "Thrash._damage"), Dec::from_i32(4));
+
+    // Kill Dampen caster -> restores +1 cleanly without double-upgrading.
+    damage::damage_targets(
+        &mut state,
+        &content,
+        &[enemy],
+        Dec::from_i32(200),
+        ValueProp::UNBLOCKABLE | ValueProp::UNPOWERED,
+        Some(pc),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(get_dec(&state, maul_h, "Maul._damage"), Dec::from_i32(9));
+    assert_eq!(get_dec(&state, maul_h, "Maul._increase"), Dec::from_i32(3));
+    assert_eq!(get_dec(&state, claw_h, "Claw._damage"), Dec::from_i32(4));
+    assert_eq!(get_dec(&state, claw_h, "Claw._increase"), Dec::from_i32(3));
+    assert_eq!(get_dec(&state, thrash_h, "Thrash._damage"), Dec::from_i32(6));
+
+    // Part B: Feed+1 dampened to +0 kills sole Dampen caster while another enemy survives -> live re-read grants +4 max HP.
+    let (mut fstate, fenemy) = build_battle(CharacterId::Ironclad, &[CardId::Feed], 5);
+    let fpc = fstate.player.creature_handle;
+    let fenemy2 = CreatureHandle(fstate.next_creature_handle);
+    fstate.next_creature_handle += 1;
+    let mut fe2 = fstate.creature(fenemy).unwrap().clone();
+    fe2.handle = fenemy2;
+    fe2.combat_id = Some(3);
+    fe2.current_hp = 50;
+    fe2.max_hp = 50;
+    fstate.creatures.push(fe2);
+    fstate.enemy_handles.push(fenemy2);
+    fstate.spawned_enemy_handles.push(fenemy2);
+    fstate.invalidate_hook_cache();
+    let feed_h = fstate.player.hand[0];
+    sts2_kernel::commands::card::upgrade(&mut fstate, &content, feed_h).unwrap();
+    let d_idx = power::apply(
+        &mut fstate,
+        &content,
+        PowerId::DampenPower,
+        fpc,
+        Dec::ONE,
+        Some(fenemy),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let d_h = fstate.creature(fpc).unwrap().powers[d_idx].handle;
+    sts2_content::powers::batch_a_m::dampen_add_caster(&mut fstate, fpc, d_h, fenemy);
+    assert_eq!(fstate.card(feed_h).unwrap().upgrade_level, 0);
+    let max_hp_before = fstate.creature(fpc).unwrap().max_hp;
+    let mut fq = SmallVec::new();
+    CombatEngine::play_card(&mut fstate, &content, feed_h, Some(fenemy), &mut fq).unwrap();
+    assert_eq!(fstate.card(feed_h).unwrap().upgrade_level, 1);
+    assert_eq!(fstate.creature(fpc).unwrap().max_hp, max_hp_before + 4);
+
+    // Part C: Catastrophe+1 dampened to +0 kills Dampen caster on 1st played draw card -> loop extends 2 -> 3.
+    let (mut cstate, cenemy) = build_battle(CharacterId::Ironclad, &[CardId::Catastrophe], 5);
+    let cpc = cstate.player.creature_handle;
+    let cat_h = cstate.player.hand[0];
+    sts2_kernel::commands::card::upgrade(&mut cstate, &content, cat_h).unwrap();
+    // Add 3 Stomps (AoE 12 dmg) into draw pile: first kills Dampen caster -> Catastrophe becomes +1 -> 3 plays.
+    for _ in 0..3 {
+        let h = CardHandle(cstate.next_card_handle);
+        cstate.next_card_handle += 1;
+        cstate.cards.push(make_card(h.0, CardId::Stomp, PileType::Draw));
+        cstate.player.draw.push(h);
+    }
+    // Add a second surviving enemy so combat does not end after killing Dampen caster.
+    let cenemy2 = CreatureHandle(cstate.next_creature_handle);
+    cstate.next_creature_handle += 1;
+    let mut e2 = cstate.creature(cenemy).unwrap().clone();
+    e2.handle = cenemy2;
+    e2.combat_id = Some(3);
+    e2.current_hp = 50;
+    e2.max_hp = 50;
+    cstate.creatures.push(e2);
+    cstate.enemy_handles.push(cenemy2);
+    cstate.spawned_enemy_handles.push(cenemy2);
+    cstate.invalidate_hook_cache();
+
+    let cd_idx = power::apply(
+        &mut cstate,
+        &content,
+        PowerId::DampenPower,
+        cpc,
+        Dec::ONE,
+        Some(cenemy),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let cd_h = cstate.creature(cpc).unwrap().powers[cd_idx].handle;
+    sts2_content::powers::batch_a_m::dampen_add_caster(&mut cstate, cpc, cd_h, cenemy);
+    assert_eq!(cstate.card(cat_h).unwrap().upgrade_level, 0);
+    cstate.invalidate_hook_cache();
+
+    let mut cq = SmallVec::new();
+    CombatEngine::play_card(&mut cstate, &content, cat_h, None, &mut cq).unwrap();
+    assert_eq!(cstate.card(cat_h).unwrap().upgrade_level, 1);
+    // All 3 Stomps must have been auto-played (draw pile emptied; 3 * 12 = 36 dmg to cenemy2).
+    assert!(cstate.player.draw.is_empty());
+    assert_eq!(cstate.creature(cenemy2).unwrap().current_hp, 50 - 36);
+}
+
+#[test]
+fn stratagem_and_draw_pile_selector_full_card_compare_order() {
+    let content = Sts2Content;
+    let (mut state, _enemy) = build_battle(CharacterId::Ironclad, &[], 50);
+    let pc = state.player.creature_handle;
+
+    // Place Strike+1 BEFORE Strike+0 in draw pile; CardModel.CompareTo orders +0 before +1.
+    let h_upg = CardHandle(state.next_card_handle);
+    state.next_card_handle += 1;
+    let mut c_upg = make_card(h_upg.0, CardId::StrikeIronclad, PileType::Draw);
+    c_upg.upgrade_level = 1;
+    state.cards.push(c_upg);
+    state.player.draw.push(h_upg);
+
+    let h_base = CardHandle(state.next_card_handle);
+    state.next_card_handle += 1;
+    state
+        .cards
+        .push(make_card(h_base.0, CardId::StrikeIronclad, PileType::Draw));
+    state.player.draw.push(h_base);
+
+    // Under Vakuu auto-select, StratagemPower sorts draw candidates by (Rarity, CompareTo)
+    // and picks Strike+0 (h_base), not the raw draw-pile front Strike+1 (h_upg).
+    state.vakuu_auto_select_depth = 1;
+    let mut q = SmallVec::new();
+    let req = batch_n_z::resolve_stratagem_after_shuffle(&mut state, &content, pc, 1, &mut q)
+        .unwrap();
+    assert!(req.is_none());
+    assert_eq!(state.player.hand, vec![h_base]);
+    assert_eq!(state.player.draw, vec![h_upg]);
 }

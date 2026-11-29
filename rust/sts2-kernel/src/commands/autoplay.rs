@@ -112,7 +112,7 @@ pub fn from_prepaid_card(
                 .copied()
                 .filter(|&ah| {
                     ah != state.player.creature_handle
-                        && state.creature(ah).is_some_and(|c| c.is_alive())
+                        && state.creature(ah).is_some_and(|c| c.is_alive() && c.is_player)
                 })
                 .collect(),
             _ => SmallVec::new(),

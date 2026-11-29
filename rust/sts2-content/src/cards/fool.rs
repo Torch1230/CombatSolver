@@ -177,24 +177,8 @@ fn impale_target_after_action(
 }
 
 /// C# `CardRarity` enum order (differs from Rust `sts2_types::CardRarity` discriminant).
-const fn csharp_rarity_rank(rarity: CardRarity) -> u8 {
-    match rarity {
-        CardRarity::None => 0,
-        CardRarity::Basic => 1,
-        CardRarity::Common => 2,
-        CardRarity::Uncommon => 3,
-        CardRarity::Rare => 4,
-        CardRarity::Ancient => 5,
-        CardRarity::Event => 6,
-        CardRarity::Token => 7,
-        CardRarity::Status => 8,
-        CardRarity::Curse => 9,
-        CardRarity::Quest => 10,
-    }
-}
-
 fn from_combat_pile_select<F>(
-    state: &BattleState,
+    state: &mut BattleState,
     content: &dyn ContentDispatcher,
     pile: PileType,
     min_count: usize,
@@ -226,19 +210,7 @@ where
         .collect();
 
     if pile == PileType::Draw && (min_count != max_count || candidates.len() > min_count) {
-        let mut keyed: SmallVec<[(u32, CardHandle); 64]> = SmallVec::with_capacity(candidates.len());
-        for &h in &candidates {
-            let cid = state
-                .card(h)
-                .ok_or_else(|| KernelError::InvalidState("missing candidate card".to_owned()))?
-                .id;
-            let meta = content.card_meta(cid)?;
-            let key = (u32::from(csharp_rarity_rank(meta.rarity)) << 16)
-                | u32::from(cid.model_entry_sort_rank());
-            keyed.push((key, h));
-        }
-        keyed.sort_by_key(|&(k, _)| k);
-        candidates = keyed.into_iter().map(|(_, h)| h).collect();
+        sts2_kernel::ordering::sort_draw_pile_candidates(state, content, &mut candidates)?;
     }
 
     card_select::select_cards(

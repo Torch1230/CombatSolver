@@ -5,7 +5,7 @@ use crate::state::{BattleState, CardHandle, CardInst};
 use core::cmp::Ordering;
 use smallvec::SmallVec;
 use std::sync::LazyLock;
-use sts2_types::{AfflictionId, CardId, CardStaticFlags, Dec, EnchantmentId, HookSlot, Rng};
+use sts2_types::{AfflictionId, CardId, CardRarity, CardStaticFlags, Dec, EnchantmentId, HookSlot, Rng};
 
 #[inline(always)]
 pub fn resolve_local_energy_cost_card(state: &BattleState, card: &CardInst, is_x_energy: bool) -> i32 {
@@ -659,5 +659,180 @@ pub fn stable_shuffle_cards(
         stable_sort_shuffle_cards_generic(state, content, handles)?;
     }
     rng.unstable_shuffle(handles);
+    Ok(())
+}
+
+#[inline(always)]
+fn csharp_rarity_rank(r: CardRarity) -> u8 {
+    match r {
+        CardRarity::None => 0,
+        CardRarity::Basic => 1,
+        CardRarity::Common => 2,
+        CardRarity::Uncommon => 3,
+        CardRarity::Rare => 4,
+        CardRarity::Ancient => 5,
+        CardRarity::Event => 6,
+        CardRarity::Token => 7,
+        CardRarity::Status => 8,
+        CardRarity::Curse => 9,
+        CardRarity::Quest => 10,
+    }
+}
+
+/// Exact port of `CardSelectCmd.FromCombatPile` DrawPile selector ordering:
+/// stable `orderby x.Rarity, x` using `CardModel.CompareTo` (`compare_cards`).
+pub fn sort_draw_pile_candidates(
+    state: &mut BattleState,
+    content: &dyn ContentDispatcher,
+    handles: &mut [CardHandle],
+) -> Result<(), KernelError> {
+    if handles.len() <= 1 {
+        return Ok(());
+    }
+    let has_cost_hook = state.hook_cache.masks_are_valid()
+        && (state
+            .hook_cache
+            .masks
+            .combat_combined
+            .contains(HookSlot::TryModifyEnergyCostInCombat)
+            || state
+                .hook_cache
+                .masks
+                .combat_combined
+                .contains(HookSlot::TryModifyEnergyCostInCombatLate));
+    if !has_cost_hook && handles.len() <= 4096 {
+        if let Some(tables) = state
+            .hook_cache
+            .cached_tables
+            .or_else(|| content.hook_mask_tables())
+        {
+            let card_ranks = &*CARD_MODEL_ORDER;
+            let ench_ranks = &*ENCH_MODEL_ORDER;
+            let aff_ranks = &*AFF_MODEL_ORDER;
+            let mut fast_keys: SmallVec<[(u64, CardHandle); 64]> =
+                SmallVec::with_capacity(handles.len());
+            let mut fast_ok = true;
+            for (orig_idx, &h) in handles.iter().enumerate() {
+                let Some(c) = state.card(h) else {
+                    return Err(KernelError::InvalidState("missing draw card".to_owned()));
+                };
+                if card_has_dynamic_comparison_values(c.id)
+                    || !(0..=63).contains(&c.upgrade_level)
+                    || !(0..=255).contains(&c.base_replay_count)
+                {
+                    fast_ok = false;
+                    break;
+                }
+                let meta = &tables.card_metas[c.id as usize];
+                let is_x = meta.flags.contains(CardStaticFlags::IS_X_ENERGY_COST);
+                let cost = local_cmp_cost(state, c, is_x);
+                if !(0..=255).contains(&cost) {
+                    fast_ok = false;
+                    break;
+                }
+                let rarity_rank = csharp_rarity_rank(meta.rarity);
+                debug_assert!(rarity_rank < 16);
+                let card_rank = card_ranks[c.id as usize];
+                debug_assert!(card_rank < 1024);
+                let ench_rank = state
+                    .card_ext(c.ext_index)
+                    .and_then(|e| e.enchantment.as_ref().map(|x| ench_ranks[x.id as usize] + 1))
+                    .unwrap_or(0);
+                let aff_rank = c
+                    .affliction
+                    .map_or(0, |x| aff_ranks[x.id as usize] + 1);
+                debug_assert!(ench_rank <= 255 && aff_rank <= 255);
+                let key: u64 = ((rarity_rank as u64) << 60)
+                    | ((card_rank as u64) << 50)
+                    | ((c.upgrade_level as u64) << 44)
+                    | ((ench_rank as u64) << 36)
+                    | ((aff_rank as u64) << 28)
+                    | ((cost as u64) << 20)
+                    | ((c.base_replay_count as u64) << 12)
+                    | (orig_idx as u64);
+                fast_keys.push((key, h));
+            }
+            if fast_ok {
+                fast_keys.sort_unstable_by_key(|&(k, _)| k);
+                for (dst, &(_, h)) in handles.iter_mut().zip(fast_keys.iter()) {
+                    *dst = h;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // General fallback: stable insertion/merge sort by (Rarity, compare_cards, orig_idx).
+    let mut err: Option<KernelError> = None;
+    let mut keyed: SmallVec<[(u8, usize, CardHandle); 64]> =
+        SmallVec::with_capacity(handles.len());
+    for (orig_idx, &h) in handles.iter().enumerate() {
+        let cid = state
+            .card(h)
+            .ok_or_else(|| KernelError::InvalidState("missing draw card".to_owned()))?
+            .id;
+        let rarity = csharp_rarity_rank(state.fast_card_meta(content, cid)?.rarity);
+        keyed.push((rarity, orig_idx, h));
+    }
+    // Stable sort via insertion/shell-free Vec::sort_by using interior RefCell-free loop:
+    // use simple merge sort over `keyed` so we can propagate `&mut BattleState` + `Result`.
+    let mut scratch = keyed.clone();
+    fn merge_sort_draw(
+        state: &mut BattleState,
+        content: &dyn ContentDispatcher,
+        src: &mut [(u8, usize, CardHandle)],
+        dst: &mut [(u8, usize, CardHandle)],
+        err: &mut Option<KernelError>,
+    ) {
+        let n = src.len();
+        if n <= 1 || err.is_some() {
+            return;
+        }
+        let mid = n / 2;
+        merge_sort_draw(state, content, &mut dst[..mid], &mut src[..mid], err);
+        merge_sort_draw(state, content, &mut dst[mid..], &mut src[mid..], err);
+        if err.is_some() {
+            return;
+        }
+        let (mut i, mut j, mut k) = (0, mid, 0);
+        while i < mid && j < n {
+            let a = src[i];
+            let b = src[j];
+            let ord = a.0.cmp(&b.0).then_with(|| {
+                match compare_cards(state, content, a.2, b.2) {
+                    Ok(o) => o.then_with(|| a.1.cmp(&b.1)),
+                    Err(e) => {
+                        if err.is_none() {
+                            *err = Some(e);
+                        }
+                        Ordering::Equal
+                    }
+                }
+            });
+            if err.is_some() {
+                return;
+            }
+            if ord != Ordering::Greater {
+                dst[k] = a;
+                i += 1;
+            } else {
+                dst[k] = b;
+                j += 1;
+            }
+            k += 1;
+        }
+        if i < mid {
+            dst[k..].copy_from_slice(&src[i..mid]);
+        } else if j < n {
+            dst[k..].copy_from_slice(&src[j..n]);
+        }
+    }
+    merge_sort_draw(state, content, &mut scratch, &mut keyed, &mut err);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    for (dst, &(_, _, h)) in handles.iter_mut().zip(keyed.iter()) {
+        *dst = h;
+    }
     Ok(())
 }

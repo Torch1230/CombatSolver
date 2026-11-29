@@ -720,7 +720,7 @@ fn whispering_earring_autoplay_loop(
             TargetType::AnyAlly => {
                 let mut allies: SmallVec<[CreatureHandle; 4]> = SmallVec::new();
                 for &ah in &state.ally_handles {
-                    if ah != pc && state.creature(ah).is_some_and(|c| c.is_alive()) {
+                    if ah != pc && state.creature(ah).is_some_and(|c| c.is_alive() && c.is_player) {
                         allies.push(ah);
                     }
                 }
