@@ -1,0 +1,344 @@
+{
+  "BucketKey": "EndTurn|END_TURN|H|None",
+  "ActionEntityId": "END_TURN",
+  "FirstDiffSection": "H",
+  "ActionKind": "EndTurn",
+  "ExceptionType": "None",
+  "Summary": "EndTurn END_TURN -> H (None) at step 1",
+  "FirstDiffLine": "field=H[0] expected={INFECTION+0/False:-1/False:-1/0:0/False/False/False/False/False/-:0:0/-:0[Damage=3,]/private=-|keywordsAdded=|keywordsRemoved=|dupe=False/keywords=[Unplayable]/baselib=-} actual={BECKON+0/False:1/False:-1/0:0/False/False/False/False/False/-:0:0/-:0[HpLoss=6,]/private=-|keywordsAdded=|keywordsRemoved=|dupe=False/keywords=[]/baselib=-} expected_count=9 actual_count=9",
+  "ExpectedOutcome": "Ongoing",
+  "ActualOutcome": "Ongoing",
+  "Scenario": {
+    "ScenarioIndex": 352,
+    "Phase": "high-risk-synergy",
+    "Tag": "hr_stress_capacity_42relics_50powers_352",
+    "ActionRngSeed": 40765728,
+    "MaxTurns": 5,
+    "Setup": {
+      "CharacterId": "IRONCLAD",
+      "EncounterId": "EXOSKELETONS_NORMAL",
+      "Seed": "HRCAPRP5A7ED829_352",
+      "GameMode": "Standard",
+      "Ascension": 0,
+      "ActIndex": 2,
+      "PlayerMaxHp": 120,
+      "PlayerHp": 100,
+      "ClearStarterDeck": true,
+      "ClearStarterRelics": false,
+      "Cards": [
+        {
+          "CardId": "WHIRLWIND",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "SHOCKWAVE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "FIEND_FIRE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "IMPERVIOUS",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "ANGER",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "OFFERING",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "BATTLE_TRANCE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "DARK_EMBRACE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        }
+      ],
+      "Relics": [
+        "AKABEKO",
+        "ANCHOR",
+        "ART_OF_WAR",
+        "BAG_OF_MARBLES",
+        "BAG_OF_PREPARATION",
+        "BATH_ROBES",
+        "BATH_TOWEL",
+        "BEATING_REMNANT",
+        "BELLOWS",
+        "BELT_BUCKLE",
+        "BIG_HAT",
+        "BIG_MUSHROOM",
+        "BIIIG_HUG",
+        "BIZARRE_LAMP",
+        "BLESSED_ANTLER",
+        "BLOOD_SOAKED_ROSE",
+        "BLOOD_VIAL",
+        "BONE_FLUTE",
+        "BONE_TEA",
+        "BOOMING_CONCH",
+        "BOUND_PHYLACTERY",
+        "BREAD",
+        "BRILLIANT_SCARF",
+        "BRIMSTONE",
+        "BURNING_STICKS",
+        "BYRDINE",
+        "BYRDPIP",
+        "CANDELABRA",
+        "CAPTAINS_WHEEL",
+        "CENTENNIAL_PUZZLE",
+        "CHANDELIER",
+        "CHARONS_ASHES",
+        "CHEMICAL_X",
+        "CHOICES_PARADOX",
+        "CLOAK_CLASP",
+        "CONDUCTORS_BATON",
+        "CRACKED_CORE",
+        "CROSSBOW",
+        "DAUGHTER_OF_THE_WIND",
+        "DELICATE_FROND",
+        "DEMON_TONGUE",
+        "DIAMOND_DIADEM"
+      ],
+      "RelicSpecs": [],
+      "PotionSlotCount": 4,
+      "Potions": [
+        "BLOCK_POTION",
+        "FIRE_POTION",
+        "STRENGTH_POTION"
+      ],
+      "InitialPowers": [
+        {
+          "PowerId": "STRENGTH_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "DEXTERITY_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "THORNS_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "ARTIFACT_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "PLATING_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "BLUR_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "BARRICADE_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "AFTERIMAGE_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "DARK_EMBRACE_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "FEEL_NO_PAIN_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "BUFFER_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "REGEN_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "VIGOR_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "RITUAL_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "FOCUS_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "AIM_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "STRETCH_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "ENTROPY_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "STAMPEDE_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "ACCURACY_POWER",
+          "Amount": 2,
+          "OnPlayer": true,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "VULNERABLE_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "WEAK_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "POISON_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "DOOM_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "STRENGTH_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "THORNS_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "ARTIFACT_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "PLATING_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "HARD_TO_KILL_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        },
+        {
+          "PowerId": "RITUAL_POWER",
+          "Amount": 2,
+          "OnPlayer": false,
+          "EnemyIndex": -1
+        }
+      ],
+      "InitialOrbs": [],
+      "ExtraEnergy": 4,
+      "ExtraStars": 0
+    }
+  },
+  "Steps": [
+    {
+      "StepIndex": 0,
+      "Turn": 1,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": [
+        {
+          "Kind": "HandCard",
+          "CardEntry": "SADNESS",
+          "UpgradeLevel": 0,
+          "StateKey": "SADNESS+0|energy=False:-1|stars=False:-1|replay=0:0|exhaust=False|sly=False|retain=False|deck=False|keywords=Unplayable,Retain|vars=|-|:0|baselib=-|keywordsAdded=|keywordsRemoved=|dupe=False",
+          "GeneratedOptionIndex": -1,
+          "OptionOccurrence": 0
+        },
+        {
+          "Kind": "HandCard",
+          "CardEntry": "DAZED",
+          "UpgradeLevel": 0,
+          "StateKey": "DAZED+0|energy=False:-1|stars=False:-1|replay=0:0|exhaust=False|sly=False|retain=False|deck=False|keywords=Ethereal,Unplayable|vars=|-|:0|baselib=-|keywordsAdded=|keywordsRemoved=|dupe=False",
+          "GeneratedOptionIndex": -1,
+          "OptionOccurrence": 0
+        }
+      ]
+    }
+  ]
+}

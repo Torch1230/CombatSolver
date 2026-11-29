@@ -1,0 +1,154 @@
+{
+  "BucketKey": "EndTurn|END_TURN|E0.move|None",
+  "ActionEntityId": "END_TURN",
+  "FirstDiffSection": "E0.move",
+  "ActionKind": "EndTurn",
+  "ExceptionType": "None",
+  "Summary": "EndTurn END_TURN -> E0.move (None) at step 3",
+  "FirstDiffLine": "field=E0.move expected={HEADBUTT_MOVE} actual={STUNNED}",
+  "ExpectedOutcome": "Ongoing",
+  "ActualOutcome": "Ongoing",
+  "Scenario": {
+    "ScenarioIndex": 285,
+    "Phase": "high-risk-synergy",
+    "Tag": "hr_synergy_combo_regent_bowlbugs_normal_285",
+    "ActionRngSeed": 1080143386,
+    "MaxTurns": 30,
+    "Setup": {
+      "CharacterId": "REGENT",
+      "EncounterId": "BOWLBUGS_NORMAL",
+      "Seed": "HRSYN5A7ED829_285",
+      "GameMode": "Standard",
+      "Ascension": 10,
+      "ActIndex": 0,
+      "PlayerMaxHp": 115,
+      "PlayerHp": 95,
+      "ClearStarterDeck": true,
+      "ClearStarterRelics": false,
+      "Cards": [
+        {
+          "CardId": "FALLING_STAR",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "VENERATE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "I_AM_INVINCIBLE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "COMET",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "LUNAR_BLAST",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "ROYALTIES",
+          "UpgradeLevel": 0,
+          "EnchantmentId": "CLONE",
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "GUARDS",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "ROYALTIES",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "SUPERMASSIVE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 2,
+          "AfflictionId": "RINGING",
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "HEGEMONY",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "FASTEN",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "PARTICLE_WALL",
+          "UpgradeLevel": 0,
+          "EnchantmentId": "SOWN",
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        }
+      ],
+      "Relics": [
+        "WUPPY",
+        "UNSETTLING_LAMP",
+        "HAND_DRILL",
+        "VITRUVIAN_MINION",
+        "FAKE_ANCHOR"
+      ],
+      "RelicSpecs": [],
+      "PotionSlotCount": 3,
+      "Potions": [
+        "HEART_OF_IRON",
+        "POISON_POTION",
+        "FAIRY_IN_A_BOTTLE"
+      ],
+      "InitialPowers": [],
+      "InitialOrbs": [],
+      "ExtraEnergy": 3,
+      "ExtraStars": 4
+    }
+  },
+  "Steps": [
+    {
+      "StepIndex": 0,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": -1,
+      "EntityId": "FASTEN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 1,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": 1,
+      "EntityId": "FALLING_STAR",
+      "Choices": []
+    },
+    {
+      "StepIndex": 2,
+      "Turn": 1,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    }
+  ]
+}

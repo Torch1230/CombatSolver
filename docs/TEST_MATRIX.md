@@ -1,5 +1,9 @@
 # CombatSolver 测试入口
 
+## 盛碗虫（石）、荆棘与残杀千足虫结算
+
+游戏 v0.114.0 上，`OfflineSearchHarness --verify-hot-parity --gate b1` 覆盖瓦皮代挡与失衡、荆棘引爆和残杀千足虫接续。使用 `--replay-fuzz <文件>` 与原版逐动作对拍 [盛碗虫（石）头槌](../coverage/fixtures/regressions/wuppy/imbalanced-headbutt.json)、[荆棘触发爆炸](../coverage/fixtures/regressions/thorns/explosive-frozen-block.json)、[残杀千足虫结束回合](../coverage/fixtures/regressions/decimillipede/end-turn-terminal.json)和[残杀千足虫迫降](../coverage/fixtures/regressions/decimillipede/crash-landing-terminal.json)。使用 `--verify-swift-draw-retention` 检查 [迅捷药水](../coverage/fixtures/search/swift-draw-retention.json) 的保留条件。使用 `--replay-fuzz <文件> --native-choice-timing` 对拍 [熵与十字弓](../coverage/fixtures/regressions/native-choice/entropy-crossbow.json)。
+
 ## 1.0.5 偷窃遭遇保牌保钱修复与 C# `HotKernel` 语义对拍
 
 `--verify-strategy-policies`（5/5 suites、31/31 checks，含 Suite E `E0`–`E5` 偷窃遭遇端到端合同）、`--verify-hot-parity --dop 8`（Gate A 19/19、Gate B1 6 角色 246 步、Gate B2 DOP1==DOP8、Gate C `1,233,764 trans/s`, `0.0 B/step`）、`--check-hot-layout`、`--audit-hot-coverage`（0 gaps, 185/185）、发布安全门禁与 6/6 独立检查全绿记录见[历史卷 38](archive/testing/volume-38.md)。

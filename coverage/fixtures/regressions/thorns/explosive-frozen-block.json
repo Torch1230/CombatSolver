@@ -1,0 +1,278 @@
+{
+  "BucketKey": "EndTurn|END_TURN|hp|None",
+  "ActionEntityId": "END_TURN",
+  "FirstDiffSection": "hp",
+  "ActionKind": "EndTurn",
+  "ExceptionType": "None",
+  "Summary": "EndTurn END_TURN -> hp (None) at step 16",
+  "FirstDiffLine": "field=hp expected={70} actual={72}",
+  "ExpectedOutcome": "Ongoing",
+  "ActualOutcome": "Ongoing",
+  "Scenario": {
+    "ScenarioIndex": 47,
+    "Phase": "high-risk-sweep",
+    "Tag": "hr_sweep_047_fool_dread_phrog_parasite_elite",
+    "ActionRngSeed": 89264686,
+    "MaxTurns": 24,
+    "Setup": {
+      "CharacterId": "FOOL",
+      "EncounterId": "PHROG_PARASITE_ELITE",
+      "Seed": "HRSWP24CB1C_047",
+      "GameMode": "Dread",
+      "DominionId": "WATERFALL_GIANT_DOMINION",
+      "Ascension": 2,
+      "ActIndex": 2,
+      "PlayerMaxHp": 115,
+      "PlayerHp": 95,
+      "ClearStarterDeck": true,
+      "ClearStarterRelics": false,
+      "Cards": [
+        {
+          "CardId": "FOOLISH_SHOT",
+          "UpgradeLevel": 0,
+          "EnchantmentId": "SLUMBERING_ESSENCE",
+          "EnchantmentAmount": 1,
+          "AfflictionId": "SMOG",
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "QUIETUS",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionId": "GALVANIZED",
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "WAH_SWEEP",
+          "UpgradeLevel": 1,
+          "EnchantmentId": "INKY",
+          "EnchantmentAmount": 2,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "GLOW",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "THE_FOOL",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "PULL_AGGRO",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "CALAMITY",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "REFLECT",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "BRACE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "MURDER",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "FORBIDDEN_GRIMOIRE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "IMPERVIOUS",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "IMPATIENCE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        }
+      ],
+      "Relics": [
+        "MUSIC_BOX",
+        "HAPPY_FLOWER",
+        "RUINED_HELMET",
+        "CLOAK_CLASP"
+      ],
+      "RelicSpecs": [],
+      "PotionSlotCount": 4,
+      "Potions": [
+        "POTION_OF_DOOM",
+        "VULNERABLE_POTION",
+        "LIQUID_BRONZE"
+      ],
+      "InitialPowers": [],
+      "InitialOrbs": [],
+      "ExtraEnergy": 2,
+      "ExtraStars": 0
+    }
+  },
+  "Steps": [
+    {
+      "StepIndex": 0,
+      "Turn": 1,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "BRACE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 1,
+      "Turn": 1,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "LIQUID_BRONZE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 2,
+      "Turn": 1,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 3,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "WAH_SWEEP",
+      "Choices": []
+    },
+    {
+      "StepIndex": 4,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "GLOW",
+      "Choices": []
+    },
+    {
+      "StepIndex": 5,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "THE_FOOL",
+      "Choices": []
+    },
+    {
+      "StepIndex": 6,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "IMPATIENCE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 7,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "QUIETUS",
+      "Choices": []
+    },
+    {
+      "StepIndex": 8,
+      "Turn": 2,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": 2,
+      "EntityId": "POTION_OF_DOOM",
+      "Choices": []
+    },
+    {
+      "StepIndex": 9,
+      "Turn": 2,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": 3,
+      "EntityId": "VULNERABLE_POTION",
+      "Choices": []
+    },
+    {
+      "StepIndex": 10,
+      "Turn": 2,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 11,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "FORBIDDEN_GRIMOIRE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 12,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": -1,
+      "EntityId": "IMPERVIOUS",
+      "Choices": []
+    },
+    {
+      "StepIndex": 13,
+      "Turn": 3,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 14,
+      "Turn": 4,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": 4,
+      "EntityId": "FOOLISH_SHOT",
+      "Choices": []
+    },
+    {
+      "StepIndex": 15,
+      "Turn": 4,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    }
+  ]
+}

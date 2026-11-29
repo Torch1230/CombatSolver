@@ -1,0 +1,314 @@
+{
+  "BucketKey": "PlayCard|CRASH_LANDING|TerminalOutcome|None",
+  "ActionEntityId": "CRASH_LANDING",
+  "FirstDiffSection": "TerminalOutcome",
+  "ActionKind": "PlayCard",
+  "ExceptionType": "None",
+  "Summary": "PlayCard CRASH_LANDING -> TerminalOutcome (None) at step 20",
+  "FirstDiffLine": "field=TerminalOutcome expected=Ongoing actual=Victory",
+  "ExpectedOutcome": "Ongoing",
+  "ActualOutcome": "Victory",
+  "Scenario": {
+    "ScenarioIndex": 207,
+    "Phase": "high-risk-sweep",
+    "Tag": "hr_sweep_207_regent_dread_decimillipede_elite",
+    "ActionRngSeed": 89424243,
+    "MaxTurns": 30,
+    "Setup": {
+      "CharacterId": "REGENT",
+      "EncounterId": "DECIMILLIPEDE_ELITE",
+      "Seed": "HRSWP24CB1D_207",
+      "GameMode": "Dread",
+      "DominionId": "WATERFALL_GIANT_DOMINION",
+      "Ascension": 0,
+      "ActIndex": 0,
+      "PlayerMaxHp": 115,
+      "PlayerHp": 95,
+      "ClearStarterDeck": true,
+      "ClearStarterRelics": false,
+      "Cards": [
+        {
+          "CardId": "FALLING_STAR",
+          "UpgradeLevel": 0,
+          "EnchantmentId": "CLONE",
+          "EnchantmentAmount": 1,
+          "AfflictionId": "GALVANIZED",
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "VENERATE",
+          "UpgradeLevel": 1,
+          "EnchantmentId": "SOWN",
+          "EnchantmentAmount": 1,
+          "AfflictionId": "HEXED",
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "CRUSH_UNDER",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "RICOCHET",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "DEFY",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "MANIFEST_AUTHORITY",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "WAH_CHO_KI",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "CRASH_LANDING",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "DARKNESS",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "SPOILS_OF_BATTLE",
+          "UpgradeLevel": 0,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "CHARGE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "EXPOSE",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        },
+        {
+          "CardId": "GO_FOR_THE_EYES",
+          "UpgradeLevel": 1,
+          "EnchantmentAmount": 1,
+          "AfflictionAmount": 1
+        }
+      ],
+      "Relics": [
+        "LIZARD_TAIL",
+        "PAELS_TEARS",
+        "RADIANT_PEARL",
+        "BYRDPIP"
+      ],
+      "RelicSpecs": [],
+      "PotionSlotCount": 4,
+      "Potions": [
+        "SHACKLING_POTION",
+        "SOLDIERS_STEW",
+        "POTION_OF_BINDING"
+      ],
+      "InitialPowers": [],
+      "InitialOrbs": [],
+      "ExtraEnergy": 2,
+      "ExtraStars": 3
+    }
+  },
+  "Steps": [
+    {
+      "StepIndex": 0,
+      "Turn": 1,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 1,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": 2,
+      "EntityId": "EXPOSE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 2,
+      "Turn": 2,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "POTION_OF_BINDING",
+      "Choices": []
+    },
+    {
+      "StepIndex": 3,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": 2,
+      "EntityId": "GO_FOR_THE_EYES",
+      "Choices": []
+    },
+    {
+      "StepIndex": 4,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": 0,
+      "EntityId": "FALLING_STAR",
+      "Choices": []
+    },
+    {
+      "StepIndex": 5,
+      "Turn": 2,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "SHACKLING_POTION",
+      "Choices": []
+    },
+    {
+      "StepIndex": 6,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "LUMINESCE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 7,
+      "Turn": 2,
+      "Kind": "UsePotion",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "SOLDIERS_STEW",
+      "Choices": []
+    },
+    {
+      "StepIndex": 8,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "DARKNESS",
+      "Choices": []
+    },
+    {
+      "StepIndex": 9,
+      "Turn": 2,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "RICOCHET",
+      "Choices": []
+    },
+    {
+      "StepIndex": 10,
+      "Turn": 2,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 11,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": 1,
+      "EntityId": "WAH_CHO_KI",
+      "Choices": []
+    },
+    {
+      "StepIndex": 12,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 4,
+      "TargetEnemySlot": -1,
+      "EntityId": "DARKNESS",
+      "Choices": []
+    },
+    {
+      "StepIndex": 13,
+      "Turn": 3,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "VENERATE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 14,
+      "Turn": 3,
+      "Kind": "EndTurn",
+      "SlotOrHandIdx": 0,
+      "TargetEnemySlot": -1,
+      "EntityId": "END_TURN",
+      "Choices": []
+    },
+    {
+      "StepIndex": 15,
+      "Turn": 4,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 3,
+      "TargetEnemySlot": -1,
+      "EntityId": "MANIFEST_AUTHORITY",
+      "Choices": []
+    },
+    {
+      "StepIndex": 16,
+      "Turn": 4,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": 0,
+      "EntityId": "FALLING_STAR",
+      "Choices": []
+    },
+    {
+      "StepIndex": 17,
+      "Turn": 4,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": 1,
+      "EntityId": "GO_FOR_THE_EYES",
+      "Choices": []
+    },
+    {
+      "StepIndex": 18,
+      "Turn": 4,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 2,
+      "TargetEnemySlot": -1,
+      "EntityId": "DRAMATIC_ENTRANCE",
+      "Choices": []
+    },
+    {
+      "StepIndex": 19,
+      "Turn": 4,
+      "Kind": "PlayCard",
+      "SlotOrHandIdx": 1,
+      "TargetEnemySlot": -1,
+      "EntityId": "CRASH_LANDING",
+      "Choices": []
+    }
+  ]
+}

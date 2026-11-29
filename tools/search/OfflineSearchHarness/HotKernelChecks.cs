@@ -657,6 +657,9 @@ internal static class HotKernelChecks
                 Console.WriteLine();
                 Console.WriteLine("=== Gate B1: HotKernel Multi-Turn Self-Consistency (All 6 Characters incl. Fool) ===");
                 failures += RunGateB1SelfConsistency(loop);
+                failures += WuppyHeadbuttChecks.Run(loop);
+                failures += ThornsDamageSettlementChecks.Run(loop);
+                failures += DecimillipedeTerminalChecks.Run(loop);
             }
 
             if (runB2)

@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "SYNTHETIC-SWIFT-LETHAL-PRESSURE",
+  "characterId": "IRONCLAD",
+  "encounterId": "FUZZY_WURM_CRAWLER_WEAK",
+  "seed": "SWIFTCOMPETITION256",
+  "initialEnemyMoveIds": [
+    "FIRST_ACID_GOOP"
+  ],
+  "initialPlayerHp": 12,
+  "initialPlayerMaxHp": 80,
+  "initialPlayerEnergy": 7,
+  "clearRunDeck": true,
+  "clearPlayerPiles": true,
+  "clearAllPowers": true,
+  "cards": [
+    {
+      "cardId": "INFLAME",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "ANGER",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "STRIKE_IRONCLAD",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "BASH",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "TWIN_STRIKE",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "THUNDERCLAP",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "SWORD_BOOMERANG",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "UPPERCUT",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "ARMAMENTS",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "RAGE",
+      "pile": "Hand",
+      "count": 1
+    },
+    {
+      "cardId": "BLUDGEON",
+      "pile": "Draw",
+      "count": 3
+    }
+  ],
+  "potions": [
+    {
+      "potionId": "SWIFT_POTION"
+    },
+    {
+      "potionId": "WEAK_POTION"
+    },
+    {
+      "potionId": "FIRE_POTION"
+    }
+  ],
+  "initialEnemyMaxHps": [
+    123
+  ],
+  "initialEnemyCurrentHps": [
+    123
+  ],
+  "powers": [
+    {
+      "powerId": "STRENGTH_POWER",
+      "target": "Enemy",
+      "amount": 70
+    }
+  ]
+}
