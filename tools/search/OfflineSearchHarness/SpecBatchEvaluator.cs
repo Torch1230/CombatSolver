@@ -124,7 +124,10 @@ internal static class SpecBatchEvaluator
     private sealed record EvalResolvedCard(
         [property: JsonPropertyName("card_id")] string CardId,
         [property: JsonPropertyName("upgrade_level")] int UpgradeLevel,
-        [property: JsonPropertyName("enchantment_id")] string? EnchantmentId);
+        [property: JsonPropertyName("enchantment_id")] string? EnchantmentId,
+        [property: JsonPropertyName("enchantment_amount")] int EnchantmentAmount = 0,
+        [property: JsonPropertyName("tinker_time_type")] string? TinkerTimeType = null,
+        [property: JsonPropertyName("tinker_time_rider")] string? TinkerTimeRider = null);
 
     private sealed record EvalEnemySnapshot(
         [property: JsonPropertyName("id")] string Id,
@@ -249,7 +252,10 @@ internal static class SpecBatchEvaluator
     private sealed record EvalDeckMutation(
         [property: JsonPropertyName("deck_index")] int DeckIndex,
         [property: JsonPropertyName("card_id")] string CardId,
-        [property: JsonPropertyName("ints")] Dictionary<string, int> Ints);
+        [property: JsonPropertyName("ints")] Dictionary<string, int> Ints,
+        [property: JsonPropertyName("upgrade_level")] int? UpgradeLevel = null,
+        [property: JsonPropertyName("enchantment_id")] string? EnchantmentId = null,
+        [property: JsonPropertyName("enchantment_amount")] int? EnchantmentAmount = null);
 
     private sealed record EvalPostCombatState(
         [property: JsonPropertyName("combat_outcome")] string CombatOutcome,
@@ -298,6 +304,12 @@ internal static class SpecBatchEvaluator
 
         [JsonPropertyName("resolved_potions")]
         public string[] ResolvedPotions { get; init; } = [];
+
+        [JsonPropertyName("pre_entry_potions")]
+        public string?[]? PreEntryPotions { get; init; }
+
+        [JsonPropertyName("potion_slot_count")]
+        public int? PotionSlotCount { get; init; }
 
         [JsonPropertyName("outcome")]
         public required FightOutcomeRecord Outcome { get; init; }
@@ -750,6 +762,35 @@ internal static class SpecBatchEvaluator
         return inputs;
     }
 
+    internal static string EvaluateSetupForVerification(
+        MainLoopContext loop,
+        string specId,
+        CombatSetupSpec setup,
+        string workspaceDir,
+        string logDir,
+        bool emitPostState = true,
+        string profile = "Low",
+        SolverPotionPolicy potionPolicy = SolverPotionPolicy.Smart,
+        int budgetMs = 10_000,
+        int dop = 1,
+        int maxTurns = 15)
+    {
+        EvalSpecInput input = new()
+        {
+            SpecId = specId,
+            Setup = setup,
+            EmitPostState = emitPostState,
+            IncludePerTurn = false,
+        };
+        EvalSpecResultRecord record = EvaluateSingleSpec(
+            loop, input, workspaceDir, logDir,
+            profile, defaultBeam: null, defaultNodes: null,
+            potionPolicy, budgetMs, dop, maxTurns,
+            emitPostState: emitPostState,
+            includePerTurn: false);
+        return JsonSerializer.Serialize(record, WriteJsonLineOptions);
+    }
+
     private static EvalSpecResultRecord EvaluateSingleSpec(
         MainLoopContext loop,
         EvalSpecInput input,
@@ -807,10 +848,12 @@ internal static class SpecBatchEvaluator
 
         try
         {
+            PreEntryCombatBoundary? preEntryBoundary = null;
             CombatState combat;
             if (input.Setup != null)
             {
-                combat = RealCombatDriver.StartCombat(loop, input.Setup);
+                combat = RealCombatDriver.StartCombat(loop, input.Setup, out PreEntryCombatBoundary capturedBoundary);
+                preEntryBoundary = capturedBoundary;
             }
             else if (!string.IsNullOrWhiteSpace(input.BundlePath))
             {
@@ -845,22 +888,41 @@ internal static class SpecBatchEvaluator
 
             Player player = LocalContext.GetMe(combat)
                 ?? throw new InvalidOperationException($"Spec '{input.SpecId}' 缺少本地玩家。");
-            int startGold = input.Setup?.PlayerGold ?? player.Gold;
+            int startGold = preEntryBoundary?.PreEntryGold ?? input.Setup?.PlayerGold ?? player.Gold;
+            int realizedPotionSlotCount = preEntryBoundary?.PreEntryPotionSlotCount ?? player.PotionSlots.Count;
+            string?[]? preEntryPotions = preEntryBoundary?.PreEntryPotions;
             string?[] initialPotionSlots = emitPostState
                 ? player.PotionSlots.Select(static p => p?.Id.Entry).ToArray()
                 : [];
             Dictionary<string, int> initialRelicCounters = emitPostState
                 ? CaptureInitialRelicCounters(input.Setup, player)
                 : [];
-            Dictionary<int, Dictionary<string, int>> initialDeckScalars = emitPostState
-                ? CaptureDeckPersistentScalars(player)
+            PreEntryDeckCardSnapshot[] initialDeckState = emitPostState
+                ? (preEntryBoundary?.PreEntryDeckCards ?? RealCombatDriver.CaptureDeckPersistentSnapshot(player))
                 : [];
 
             EvalResolvedCard[] resolvedDeck = player.Deck.Cards
-                .Select(static c => new EvalResolvedCard(
-                    c.Id.Entry,
-                    c.CurrentUpgradeLevel,
-                    c.Enchantment?.Id.Entry))
+                .Select(static c =>
+                {
+                    string? enchId = c.Enchantment?.Id.Entry;
+                    int enchAmount = c.Enchantment != null ? c.Enchantment.Amount : 0;
+                    string? ttType = null;
+                    string? ttRider = null;
+                    if (c is MegaCrit.Sts2.Core.Models.Cards.MadScience ms)
+                    {
+                        if (ms.TinkerTimeType != CardType.None)
+                            ttType = ms.TinkerTimeType.ToString();
+                        if (ms.TinkerTimeRider != MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.None)
+                            ttRider = ms.TinkerTimeRider.ToString();
+                    }
+                    return new EvalResolvedCard(
+                        c.Id.Entry,
+                        c.CurrentUpgradeLevel,
+                        enchId,
+                        enchAmount,
+                        ttType,
+                        ttRider);
+                })
                 .ToArray();
             string[] resolvedRelics = player.Relics
                 .Select(static r => r.Id.Entry)
@@ -881,12 +943,13 @@ internal static class SpecBatchEvaluator
                 replanDiffs, perTurn, potionsUsedIds,
                 out bool turn1Exhausted, out bool allSolvesExhausted,
                 out bool onlyDeathRoutes, out int? deathTurn,
-                activePotionsUsed);
+                activePotionsUsed,
+                preEntryBoundary);
 
             EvalPostCombatState? postCombatState = emitPostState
                 ? CapturePostCombatState(
                     combat, player, startGold, initialPotionSlots, activePotionsUsed,
-                    initialRelicCounters, initialDeckScalars)
+                    initialRelicCounters, initialDeckState)
                 : null;
 
             totalSw.Stop();
@@ -908,6 +971,8 @@ internal static class SpecBatchEvaluator
                 ResolvedDeck = resolvedDeck,
                 ResolvedRelics = resolvedRelics,
                 ResolvedPotions = resolvedPotions,
+                PreEntryPotions = preEntryPotions,
+                PotionSlotCount = realizedPotionSlotCount,
                 Outcome = outcome with { BossHpRelief = bossHpRelief },
                 Turn1WasLosslesslyExhausted = turn1Exhausted,
                 WasLosslesslyExhausted = allSolvesExhausted,
@@ -1013,42 +1078,12 @@ internal static class SpecBatchEvaluator
             {
                 baseline.TryAdd("BYRDPIP.SwoopsPlayed", byrdpip.SwoopsPlayed);
             }
-        }
-        return baseline;
-    }
-
-    private static Dictionary<int, Dictionary<string, int>> CaptureDeckPersistentScalars(Player player)
-    {
-        Dictionary<int, Dictionary<string, int>> result = [];
-        IReadOnlyList<CardModel> cards = player.Deck.Cards;
-        for (int i = 0; i < cards.Count; i++)
-        {
-            switch (cards[i])
+            else if (relic is MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle pumpkinCandle)
             {
-                case MegaCrit.Sts2.Core.Models.Cards.GeneticAlgorithm ga:
-                    result[i] = new Dictionary<string, int>(StringComparer.Ordinal)
-                    {
-                        ["CurrentBlock"] = ga.CurrentBlock,
-                        ["IncreasedBlock"] = ga.IncreasedBlock,
-                    };
-                    break;
-                case MegaCrit.Sts2.Core.Models.Cards.TheScythe scythe:
-                    result[i] = new Dictionary<string, int>(StringComparer.Ordinal)
-                    {
-                        ["CurrentDamage"] = scythe.CurrentDamage,
-                        ["IncreasedDamage"] = scythe.IncreasedDamage,
-                    };
-                    break;
-                case MegaCrit.Sts2.Core.Models.Cards.ShowOff showOff:
-                    result[i] = new Dictionary<string, int>(StringComparer.Ordinal)
-                    {
-                        ["CurrentAim"] = showOff.CurrentAim,
-                        ["IncreasedAim"] = showOff.IncreasedAim,
-                    };
-                    break;
+                baseline.TryAdd("PUMPKIN_CANDLE.KindleCount", pumpkinCandle.KindleCount);
             }
         }
-        return result;
+        return baseline;
     }
 
     private static EvalPostCombatState CapturePostCombatState(
@@ -1058,7 +1093,7 @@ internal static class SpecBatchEvaluator
         string?[] initialPotionSlots,
         List<(int Slot, string PotionId)> activePotionsUsed,
         Dictionary<string, int> initialRelicCounters,
-        Dictionary<int, Dictionary<string, int>> initialDeckScalars)
+        PreEntryDeckCardSnapshot[] initialDeckState)
     {
         HotCombatOutcome liveOutcome = RealCombatDriver.GetLiveOutcome(combat);
         string outcomeLabel = liveOutcome switch
@@ -1165,6 +1200,12 @@ internal static class SpecBatchEvaluator
                 case MegaCrit.Sts2.Core.Models.Relics.LavaLamp r:
                     bools = new(StringComparer.Ordinal) { ["TookDamageThisCombat"] = r.TookDamageThisCombat };
                     break;
+                case MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle r:
+                    ints = new(StringComparer.Ordinal) { ["KindleCount"] = r.KindleCount };
+                    break;
+                case MegaCrit.Sts2.Core.Models.Relics.BathRobes r:
+                    bools = new(StringComparer.Ordinal) { ["WasUsed"] = r.WasUsed };
+                    break;
             }
 
             if (ints != null || bools != null)
@@ -1186,20 +1227,30 @@ internal static class SpecBatchEvaluator
         }
 
         List<EvalDeckMutation> deckMutations = [];
-        Dictionary<int, Dictionary<string, int>> finalDeckScalars = CaptureDeckPersistentScalars(player);
-        foreach ((int idx, Dictionary<string, int> afterMap) in finalDeckScalars)
+        PreEntryDeckCardSnapshot[] finalDeckState = RealCombatDriver.CaptureDeckPersistentSnapshot(player);
+        int deckCount = Math.Min(initialDeckState.Length, finalDeckState.Length);
+        for (int idx = 0; idx < deckCount; idx++)
         {
-            if (idx >= player.Deck.Cards.Count)
+            PreEntryDeckCardSnapshot before = initialDeckState[idx];
+            PreEntryDeckCardSnapshot after = finalDeckState[idx];
+            if (!string.Equals(before.CardId, after.CardId, StringComparison.Ordinal))
                 continue;
-            initialDeckScalars.TryGetValue(idx, out Dictionary<string, int>? beforeMap);
-            bool changed = beforeMap == null
-                || afterMap.Any(kv => !beforeMap.TryGetValue(kv.Key, out int prev) || prev != kv.Value);
-            if (changed)
+
+            bool scalarsChanged = after.Scalars.Count > 0
+                && after.Scalars.Any(kv => !before.Scalars.TryGetValue(kv.Key, out int prev) || prev != kv.Value);
+            bool upgradeChanged = after.UpgradeLevel != before.UpgradeLevel;
+            bool enchChanged = !string.Equals(before.EnchantmentId, after.EnchantmentId, StringComparison.Ordinal)
+                || after.EnchantmentAmount != before.EnchantmentAmount;
+
+            if (scalarsChanged || upgradeChanged || enchChanged)
             {
                 deckMutations.Add(new EvalDeckMutation(
-                    idx,
-                    player.Deck.Cards[idx].Id.Entry,
-                    afterMap));
+                    DeckIndex: idx,
+                    CardId: after.CardId,
+                    Ints: scalarsChanged ? after.Scalars : new Dictionary<string, int>(StringComparer.Ordinal),
+                    UpgradeLevel: upgradeChanged ? after.UpgradeLevel : null,
+                    EnchantmentId: enchChanged ? after.EnchantmentId : null,
+                    EnchantmentAmount: enchChanged && after.EnchantmentId != null ? after.EnchantmentAmount : null));
             }
         }
 
@@ -1293,16 +1344,21 @@ internal static class SpecBatchEvaluator
         out bool allSolvesLosslesslyExhausted,
         out bool lastOnlyDeathRoutesFound,
         out int? lastDeathTurn,
-        List<(int Slot, string PotionId)>? activePotionsUsed = null)
+        List<(int Slot, string PotionId)>? activePotionsUsed = null,
+        PreEntryCombatBoundary? preEntryBoundary = null)
     {
         Player player = LocalContext.GetMe(combat)!;
-        int startHp = player.Creature.CurrentHp;
-        int startMaxHp = player.Creature.MaxHp;
-        int initialUnusedLizardTails = player.Relics
+        int rootHp = player.Creature.CurrentHp;
+        int rootMaxHp = player.Creature.MaxHp;
+        bool hasPreEntryBoundary = preEntryBoundary != null;
+        int startHp = preEntryBoundary?.PreEntryHp ?? rootHp;
+        int startMaxHp = preEntryBoundary?.PreEntryMaxHp ?? rootMaxHp;
+        int initialUnusedLizardTails = preEntryBoundary?.PreEntryUnusedLizardTails ?? player.Relics
             .OfType<MegaCrit.Sts2.Core.Models.Relics.LizardTail>()
             .Count(static t => !t.WasUsed);
-        int initialFairyCount = player.PotionSlots
+        int initialFairyCount = preEntryBoundary?.PreEntryFairyCount ?? player.PotionSlots
             .Count(static p => p != null && string.Equals(p.Id.Entry, "FAIRY_IN_A_BOTTLE", StringComparison.Ordinal));
+        int realizedPotionSlotCount = preEntryBoundary?.PreEntryPotionSlotCount ?? player.PotionSlots.Count;
 
         PlayerBeatReplayRunner.RootCanonicalContext rootContext = PlayerBeatReplayRunner.RootCanonicalContext.Empty;
         short[] rootSlotCosts = [];
@@ -1323,7 +1379,7 @@ internal static class SpecBatchEvaluator
         int choiceMismatches = 0;
         SolverTheftPolicy? fightTheftPolicy = null;
         string? firstRouteSignature = null;
-        int currentTurn = player.PlayerCombatState!.TurnNumber;
+        int currentTurn = player.PlayerCombatState?.TurnNumber ?? combat.RoundNumber;
 
         turn1WasLosslesslyExhausted = false;
         allSolvesLosslesslyExhausted = true;
@@ -1331,9 +1387,9 @@ internal static class SpecBatchEvaluator
         lastDeathTurn = null;
 
         SolverResult? activePlan = null;
-        int grossHpLoss = 0;
-        int observedDeathSaveUses = 0;
-        int observedDeathSaveHpRestored = 0;
+        int grossHpLoss = preEntryBoundary?.OpeningGrossHpLoss ?? 0;
+        int observedDeathSaveUses = preEntryBoundary?.OpeningDeathSaveUses ?? 0;
+        int observedDeathSaveHpRestored = preEntryBoundary?.OpeningDeathSaveHpRestored ?? 0;
         void OnPlayerHpChanged(int oldHp, int newHp)
         {
             if (newHp < oldHp)
@@ -2165,6 +2221,13 @@ internal static class SpecBatchEvaluator
             Won = won,
             Survives = survives,
             DeathSaveUseCount = deathSaveUses,
+            HasPreEntryBoundary = hasPreEntryBoundary,
+            PreEntryHp = preEntryBoundary?.PreEntryHp,
+            PreEntryMaxHp = preEntryBoundary?.PreEntryMaxHp,
+            RootHp = rootHp,
+            RootMaxHp = rootMaxHp,
+            OpeningGrossHpLoss = preEntryBoundary?.OpeningGrossHpLoss,
+            PotionSlotCount = realizedPotionSlotCount,
             StartHp = startHp,
             EndHp = endHp,
             StartMaxHp = startMaxHp,

@@ -95,6 +95,26 @@ internal sealed record CombatSetupSpec
     public int ExtraStars { get; init; }
 }
 
+internal sealed record PreEntryDeckCardSnapshot(
+    string CardId,
+    int UpgradeLevel,
+    string? EnchantmentId,
+    int EnchantmentAmount,
+    Dictionary<string, int> Scalars);
+
+internal sealed record PreEntryCombatBoundary(
+    int PreEntryHp,
+    int PreEntryMaxHp,
+    int PreEntryGold,
+    int PreEntryUnusedLizardTails,
+    int PreEntryFairyCount,
+    int PreEntryPotionSlotCount,
+    string?[] PreEntryPotions,
+    int OpeningGrossHpLoss,
+    int OpeningDeathSaveUses,
+    int OpeningDeathSaveHpRestored,
+    PreEntryDeckCardSnapshot[] PreEntryDeckCards);
+
 /// <summary>
 /// 纯 .NET 实机 sts2.dll 战斗驱动器：统一建局（Standard / Dread 全 12 Dominion / Blitz）、
 /// 注入装备/状态、通过 MainLoopContext 执行 PlayCard / UsePotion / EndTurn 并稳定排空到
@@ -102,6 +122,113 @@ internal sealed record CombatSetupSpec
 /// </summary>
 internal static class RealCombatDriver
 {
+    private sealed class OpeningBoundaryTracker
+    {
+        private Player? _subscribedPlayer;
+
+        public int PreEntryHp { get; private set; }
+        public int PreEntryMaxHp { get; private set; }
+        public int PreEntryGold { get; private set; }
+        public int PreEntryUnusedLizardTails { get; private set; }
+        public int PreEntryFairyCount { get; private set; }
+        public int PreEntryPotionSlotCount { get; private set; }
+        public string?[] PreEntryPotions { get; private set; } = [];
+        public PreEntryDeckCardSnapshot[] PreEntryDeckCards { get; private set; } = [];
+        public int OpeningGrossHpLoss { get; private set; }
+        public int OpeningDeathSaveUses { get; private set; }
+        public int OpeningDeathSaveHpRestored { get; private set; }
+
+        public void CaptureAndAttach(Player player)
+        {
+            PreEntryHp = player.Creature.CurrentHp;
+            PreEntryMaxHp = player.Creature.MaxHp;
+            PreEntryGold = player.Gold;
+            PreEntryUnusedLizardTails = player.Relics
+                .OfType<MegaCrit.Sts2.Core.Models.Relics.LizardTail>()
+                .Count(static t => !t.WasUsed);
+            PreEntryFairyCount = player.PotionSlots
+                .Count(static p => p != null && string.Equals(p.Id.Entry, "FAIRY_IN_A_BOTTLE", StringComparison.Ordinal));
+            PreEntryPotionSlotCount = player.PotionSlots.Count;
+            PreEntryPotions = player.PotionSlots.Select(static p => p?.Id.Entry).ToArray();
+            PreEntryDeckCards = CaptureDeckPersistentSnapshot(player);
+
+            _subscribedPlayer = player;
+            player.Creature.CurrentHpChanged += OnPlayerHpChanged;
+        }
+
+        public void Detach()
+        {
+            if (_subscribedPlayer != null)
+            {
+                _subscribedPlayer.Creature.CurrentHpChanged -= OnPlayerHpChanged;
+                _subscribedPlayer = null;
+            }
+        }
+
+        public PreEntryCombatBoundary BuildBoundary()
+            => new(
+                PreEntryHp: PreEntryHp,
+                PreEntryMaxHp: PreEntryMaxHp,
+                PreEntryGold: PreEntryGold,
+                PreEntryUnusedLizardTails: PreEntryUnusedLizardTails,
+                PreEntryFairyCount: PreEntryFairyCount,
+                PreEntryPotionSlotCount: PreEntryPotionSlotCount,
+                PreEntryPotions: PreEntryPotions,
+                OpeningGrossHpLoss: OpeningGrossHpLoss,
+                OpeningDeathSaveUses: OpeningDeathSaveUses,
+                OpeningDeathSaveHpRestored: OpeningDeathSaveHpRestored,
+                PreEntryDeckCards: PreEntryDeckCards);
+
+        private void OnPlayerHpChanged(int oldHp, int newHp)
+        {
+            if (newHp < oldHp)
+            {
+                OpeningGrossHpLoss += oldHp - newHp;
+            }
+            else if (oldHp == 0 && newHp > 0 && (CombatManager.Instance.IsInProgress || CombatManager.Instance.IsStarting))
+            {
+                OpeningDeathSaveUses++;
+                OpeningDeathSaveHpRestored += newHp;
+            }
+        }
+    }
+
+    internal static PreEntryDeckCardSnapshot[] CaptureDeckPersistentSnapshot(Player player)
+    {
+        IReadOnlyList<CardModel> cards = player.Deck.Cards;
+        PreEntryDeckCardSnapshot[] result = new PreEntryDeckCardSnapshot[cards.Count];
+        for (int i = 0; i < cards.Count; i++)
+        {
+            CardModel card = cards[i];
+            Dictionary<string, int> scalars = card switch
+            {
+                MegaCrit.Sts2.Core.Models.Cards.GeneticAlgorithm ga => new Dictionary<string, int>(StringComparer.Ordinal)
+                {
+                    ["CurrentBlock"] = ga.CurrentBlock,
+                    ["IncreasedBlock"] = ga.IncreasedBlock,
+                },
+                MegaCrit.Sts2.Core.Models.Cards.TheScythe scythe => new Dictionary<string, int>(StringComparer.Ordinal)
+                {
+                    ["CurrentDamage"] = scythe.CurrentDamage,
+                    ["IncreasedDamage"] = scythe.IncreasedDamage,
+                },
+                MegaCrit.Sts2.Core.Models.Cards.ShowOff showOff => new Dictionary<string, int>(StringComparer.Ordinal)
+                {
+                    ["CurrentAim"] = showOff.CurrentAim,
+                    ["IncreasedAim"] = showOff.IncreasedAim,
+                },
+                _ => new Dictionary<string, int>(StringComparer.Ordinal),
+            };
+            result[i] = new PreEntryDeckCardSnapshot(
+                CardId: card.Id.Entry,
+                UpgradeLevel: card.CurrentUpgradeLevel,
+                EnchantmentId: card.Enchantment?.Id.Entry,
+                EnchantmentAmount: card.Enchantment != null ? card.Enchantment.Amount : 0,
+                Scalars: scalars);
+        }
+        return result;
+    }
+
     public static void CleanupActiveRun()
     {
         try
@@ -137,23 +264,44 @@ internal static class RealCombatDriver
     /// 在纯 .NET 宿主中构建指定配置（含 Standard / Dread / Blitz）的实机战斗并推进到玩家第 1 回合出牌阶段。
     /// </summary>
     public static CombatState StartCombat(MainLoopContext loop, CombatSetupSpec spec, TimeSpan? timeout = null)
+        => StartCombat(loop, spec, out _, timeout);
+
+    /// <summary>
+    /// 构建指定配置的实机战斗并推进到玩家第 1 回合出牌阶段，同时返回进房前的真实预入场边界快照与开局掉血统计。
+    /// </summary>
+    public static CombatState StartCombat(
+        MainLoopContext loop,
+        CombatSetupSpec spec,
+        out PreEntryCombatBoundary preEntryBoundary,
+        TimeSpan? timeout = null)
     {
         CleanupActiveRun();
         TimeSpan limit = timeout ?? TimeSpan.FromSeconds(60);
 
-        using IDisposable setupSelectorScope = CardSelectorStack.SetTestSelector(new FallbackFirstCardSelector());
-        Task enterTask = EnterCombatAsync(spec);
-        loop.RunUntilCompleted(enterTask, limit, $"StartCombat({spec.CharacterId}/{spec.EncounterId}/{spec.GameMode})");
-
-        CombatState combat = WaitForPlayableOrEnded(loop, limit);
-        if (GetLiveOutcome(combat) == HotCombatOutcome.Ongoing)
+        OpeningBoundaryTracker tracker = new();
+        try
         {
-            Task postTask = ApplyPostStartInjectionsAsync(combat, spec);
-            loop.RunUntilCompleted(postTask, TimeSpan.FromSeconds(20), "ApplyPostStartInjections");
-            loop.DrainPending();
-        }
+            using IDisposable setupSelectorScope = CardSelectorStack.SetTestSelector(new FallbackFirstCardSelector());
+            Task enterTask = EnterCombatAsync(spec, tracker);
+            loop.RunUntilCompleted(enterTask, limit, $"StartCombat({spec.CharacterId}/{spec.EncounterId}/{spec.GameMode})");
 
-        return combat;
+            CombatState combat = WaitForPlayableOrEnded(loop, limit);
+            tracker.Detach();
+            preEntryBoundary = tracker.BuildBoundary();
+
+            if (GetLiveOutcome(combat) == HotCombatOutcome.Ongoing)
+            {
+                Task postTask = ApplyPostStartInjectionsAsync(combat, spec);
+                loop.RunUntilCompleted(postTask, TimeSpan.FromSeconds(20), "ApplyPostStartInjections");
+                loop.DrainPending();
+            }
+
+            return combat;
+        }
+        finally
+        {
+            tracker.Detach();
+        }
     }
 
     /// <summary>
@@ -181,8 +329,10 @@ internal static class RealCombatDriver
             (CardType.Attack, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Choking),
             (CardType.Skill, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Energized),
             (CardType.Skill, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Wisdom),
+            (CardType.Skill, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Chaos),
             (CardType.Power, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Expertise),
             (CardType.Power, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Curious),
+            (CardType.Power, MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Improvement),
         ];
         uint hash = 2166136261u;
         foreach (char ch in seed)
@@ -330,7 +480,7 @@ internal static class RealCombatDriver
         }
     }
 
-    private static async Task EnterCombatAsync(CombatSetupSpec spec)
+    private static async Task EnterCombatAsync(CombatSetupSpec spec, OpeningBoundaryTracker? openingTracker)
     {
         CharacterModel character = ResolveModel(ModelDb.AllCharacters, spec.CharacterId, "角色");
         EncounterModel encounter = ResolveModel(ModelDb.All.OfType<EncounterModel>(), spec.EncounterId, "遭遇");
@@ -389,55 +539,15 @@ internal static class RealCombatDriver
             runState.SetDominion(dominion);
         }
 
-        // 遗物准备：使用 AddRelicInternal 避免非战斗遗物触发地图/事件弹窗，同时保留完整战斗 Hook
+        // 先移除起始遗物与起始牌组，再在安装任何获取类遗物前静默恢复既有牌组：
+        // 避免 TOXIC_EGG / MOLTEN_EGG / FROZEN_EGG / FRESNEL_LENS 等 ModifyCardBeingAddedToDeck
+        // 或 AfterCardChangedPiles 钩子在离线回放重建既有牌组时二次篡改卡牌。
         if (spec.ClearStarterRelics)
         {
             foreach (RelicModel existing in player.Relics.ToArray())
                 player.RemoveRelicInternal(existing, silent: true);
         }
 
-        HashSet<ModelId> ownedRelicIds = player.Relics.Select(r => r.Id).ToHashSet();
-        foreach (string relicId in spec.Relics)
-        {
-            RelicModel canonical = ResolveModel(ModelDb.AllRelics, relicId, "遗物");
-            if (!ownedRelicIds.Add(canonical.Id))
-                continue;
-            RelicModel mutable = canonical.ToMutable();
-            if (mutable is MegaCrit.Sts2.Core.Models.Relics.Wuppy wuppyRelic)
-            {
-                int wuppyMaxHp = Math.Max(1, spec.WuppyMaxHp ?? MegaCrit.Sts2.Core.Models.Relics.Wuppy.weakHp);
-                wuppyRelic.MaxHp = wuppyMaxHp;
-                wuppyRelic.CurrentHp = Math.Clamp(spec.WuppyCurrentHp ?? wuppyMaxHp, 0, wuppyMaxHp);
-            }
-            player.AddRelicInternal(mutable, -1, silent: true);
-        }
-
-        foreach (RelicInjectionSpec relicSpec in spec.RelicSpecs)
-        {
-            RelicModel canonical = ResolveModel(ModelDb.AllRelics, relicSpec.RelicId, "遗物");
-            if (!ownedRelicIds.Add(canonical.Id))
-                continue;
-            RelicModel mutable = canonical.ToMutable();
-            if (mutable is MegaCrit.Sts2.Core.Models.Relics.Wuppy wuppyRelic)
-            {
-                int wuppyMaxHp = Math.Max(1, spec.WuppyMaxHp ?? MegaCrit.Sts2.Core.Models.Relics.Wuppy.weakHp);
-                wuppyRelic.MaxHp = wuppyMaxHp;
-                wuppyRelic.CurrentHp = Math.Clamp(spec.WuppyCurrentHp ?? wuppyMaxHp, 0, wuppyMaxHp);
-            }
-            player.AddRelicInternal(mutable, -1, silent: true);
-            if (relicSpec.IntegerMembers != null)
-            {
-                foreach ((string memberName, int value) in relicSpec.IntegerMembers)
-                    SetRelicStateMember(mutable, memberName, value);
-            }
-            if (relicSpec.BooleanMembers != null)
-            {
-                foreach ((string memberName, bool value) in relicSpec.BooleanMembers)
-                    SetRelicStateMember(mutable, memberName, value);
-            }
-        }
-
-        // 牌组准备
         if (spec.ClearStarterDeck)
         {
             foreach (CardModel card in player.Deck.Cards.ToArray())
@@ -452,6 +562,10 @@ internal static class RealCombatDriver
             CardInjectionSpec cardSpec = spec.Cards[cardSpecIndex];
             CardModel canonical = ResolveModel(ModelDb.AllCards, cardSpec.CardId, "卡牌");
             CardModel card = runState.CreateCard(canonical, player);
+            // 1. 先写入显式 EnumMembers（如 MAD_SCIENCE 的 TinkerTimeType / TinkerTimeRider），
+            //    确保后续附魔合法性检查（如 GainsBlock / CardType）看到真实形态。
+            if (cardSpec.EnumMembers != null)
+                ApplyCardEnumMembers(card, cardSpec.EnumMembers);
             if (card is MegaCrit.Sts2.Core.Models.Cards.MadScience madScience
                 && madScience.TinkerTimeType == CardType.None)
             {
@@ -460,8 +574,28 @@ internal static class RealCombatDriver
                 madScience.TinkerTimeType = ttType;
                 madScience.TinkerTimeRider = ttRider;
             }
+
+            // 2. 与原版 CardModel.FromSerializable 保持一致：先贴附魔再执行升级，
+            //    确保 SOULS_POWER 贴在 Mirage+ 等“升级后移除 Exhaust”卡牌上能无损恢复。
+            EnchantmentModel? pendingEnchant = null;
+            bool enchanted = false;
+            if (!string.IsNullOrWhiteSpace(cardSpec.EnchantmentId))
+            {
+                pendingEnchant = ResolveModel(
+                    ModelDb.DebugEnchantments, cardSpec.EnchantmentId, "附魔").ToMutable();
+                if (CanSafelyEnchant(pendingEnchant, card))
+                {
+                    CardCmd.Enchant(pendingEnchant, card, Math.Max(1, cardSpec.EnchantmentAmount));
+                    enchanted = true;
+                }
+            }
+
             for (int u = 0; u < cardSpec.UpgradeLevel && card.IsUpgradable; u++)
                 CardCmd.Upgrade(card, CardPreviewStyle.None);
+
+            if (!enchanted && pendingEnchant != null && CanSafelyEnchant(pendingEnchant, card))
+                CardCmd.Enchant(pendingEnchant, card, Math.Max(1, cardSpec.EnchantmentAmount));
+
             if (cardSpec.DynamicVars != null)
             {
                 foreach ((string key, int value) in cardSpec.DynamicVars)
@@ -471,23 +605,48 @@ internal static class RealCombatDriver
                     dynamicVar.BaseValue = value;
                 }
             }
-            if (cardSpec.EnumMembers != null)
-                ApplyCardEnumMembers(card, cardSpec.EnumMembers);
-            if (!string.IsNullOrWhiteSpace(cardSpec.EnchantmentId))
-            {
-                EnchantmentModel ench = ResolveModel(
-                    ModelDb.DebugEnchantments, cardSpec.EnchantmentId, "附魔").ToMutable();
-                if (CanSafelyEnchant(ench, card))
-                    CardCmd.Enchant(ench, card, Math.Max(1, cardSpec.EnchantmentAmount));
-            }
-            await CardPileCmd.Add(card, PileType.Deck);
+
+            player.Deck.AddInternal(card, -1, silent: true);
         }
 
-        // 药水槽准备
+        // 遗物准备：结构化 RelicSpecs 优先于纯 ID 列表 Relics（防止 Relics 去重吞掉显式计数如 KindleCount=0）；
+        // 新合成的 PUMPKIN_CANDLE 默认初始化为 KindleCount=5，显式成员赋值（含显式 0）始终覆盖默认值。
+        HashSet<ModelId> ownedRelicIds = player.Relics.Select(r => r.Id).ToHashSet();
+        foreach (RelicInjectionSpec relicSpec in spec.RelicSpecs)
+        {
+            RelicModel canonical = ResolveModel(ModelDb.AllRelics, relicSpec.RelicId, "遗物");
+            if (!ownedRelicIds.Add(canonical.Id))
+                continue;
+            RelicModel mutable = CreateInitializedRelic(canonical, spec);
+            player.AddRelicInternal(mutable, -1, silent: true);
+            if (relicSpec.IntegerMembers != null)
+            {
+                foreach ((string memberName, int value) in relicSpec.IntegerMembers)
+                    SetRelicStateMember(mutable, memberName, value);
+            }
+            if (relicSpec.BooleanMembers != null)
+            {
+                foreach ((string memberName, bool value) in relicSpec.BooleanMembers)
+                    SetRelicStateMember(mutable, memberName, value);
+            }
+        }
+
+        foreach (string relicId in spec.Relics)
+        {
+            RelicModel canonical = ResolveModel(ModelDb.AllRelics, relicId, "遗物");
+            if (!ownedRelicIds.Add(canonical.Id))
+                continue;
+            RelicModel mutable = CreateInitializedRelic(canonical, spec);
+            player.AddRelicInternal(mutable, -1, silent: true);
+        }
+
+        // 药水槽准备（显式指定 PotionSlotCount 时同时支持扩容与缩容，使实际槽位与请求一致）
         foreach (PotionModel? p in player.PotionSlots.ToArray())
             p?.Discard();
-        int desiredSlots = spec.PotionSlotCount ?? Math.Max(player.PotionSlots.Count, spec.Potions.Length);
-        if (desiredSlots > player.PotionSlots.Count)
+        int desiredSlots = spec.PotionSlotCount is { } explicitSlots
+            ? Math.Max(explicitSlots, spec.Potions.Length)
+            : Math.Max(player.PotionSlots.Count, spec.Potions.Length);
+        if (desiredSlots >= 0 && desiredSlots != player.PotionSlots.Count)
             player.SetMaxPotionCountInternal(desiredSlots);
         for (int i = 0; i < spec.Potions.Length && i < player.PotionSlots.Count; i++)
         {
@@ -506,6 +665,9 @@ internal static class RealCombatDriver
         if (spec.PlayerGold is { } gold && gold >= 0)
             player.Gold = gold;
 
+        // 紧邻 EnterRoomDebug 前抓取真实预入场状态，并挂载开局掉血/免死订阅
+        openingTracker?.CaptureAndAttach(player);
+
         // 进战斗房：在 Dread 且指定了 Dominion 时避免触发 Boss 房自动卸载 Dominion
         EncounterModel mutableEncounter = encounter.ToMutable();
         RoomType roomType = encounter.RoomType is RoomType.Monster or RoomType.Elite or RoomType.Boss
@@ -521,6 +683,22 @@ internal static class RealCombatDriver
         };
 
         await RunManager.Instance.EnterRoomDebug(roomType, mapPointType, mutableEncounter);
+    }
+
+    private static RelicModel CreateInitializedRelic(RelicModel canonical, CombatSetupSpec spec)
+    {
+        RelicModel mutable = canonical.ToMutable();
+        if (mutable is MegaCrit.Sts2.Core.Models.Relics.Wuppy wuppyRelic)
+        {
+            int wuppyMaxHp = Math.Max(1, spec.WuppyMaxHp ?? MegaCrit.Sts2.Core.Models.Relics.Wuppy.weakHp);
+            wuppyRelic.MaxHp = wuppyMaxHp;
+            wuppyRelic.CurrentHp = Math.Clamp(spec.WuppyCurrentHp ?? wuppyMaxHp, 0, wuppyMaxHp);
+        }
+        else if (mutable is MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle pumpkinCandle)
+        {
+            pumpkinCandle.KindleCount = MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle.kindleAmount;
+        }
+        return mutable;
     }
 
     private static async Task ApplyPostStartInjectionsAsync(CombatState combat, CombatSetupSpec spec)

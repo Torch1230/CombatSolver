@@ -106,7 +106,8 @@ internal static class HotRelicCatalog
         arr[(int)HotRelicId.DarkstonePeriapt] = new(HotRelicId.DarkstonePeriapt, "DARKSTONE_PERIAPT", HotHookMask.AfterCardEnteredCombat, false, false, false, false);
         arr[(int)HotRelicId.DataDisk] = new(HotRelicId.DataDisk, "DATA_DISK", HotHookMask.None, false, false, false, false);
         arr[(int)HotRelicId.DaughterOfTheWind] = new(HotRelicId.DaughterOfTheWind, "DAUGHTER_OF_THE_WIND", HotHookMask.AfterCardPlayed, false, false, false, false);
-        arr[(int)HotRelicId.DelicateFrond] = new(HotRelicId.DelicateFrond, "DELICATE_FROND", HotHookMask.BeforeSideTurnStart, false, false, false, false);
+        // BeforeCombatStart fills open potion slots before Turn 1 root; realized potions are baked into RootState.Potions.
+        arr[(int)HotRelicId.DelicateFrond] = new(HotRelicId.DelicateFrond, "DELICATE_FROND", HotHookMask.None, false, false, false, false);
         arr[(int)HotRelicId.DemonTongue] = new(HotRelicId.DemonTongue, "DEMON_TONGUE", HotHookMask.AfterDamageReceived | HotHookMask.BeforeSideTurnStart, false, true, true, false);
         arr[(int)HotRelicId.DiamondDiadem] = new(HotRelicId.DiamondDiadem, "DIAMOND_DIADEM", HotHookMask.AfterSideTurnStart, false, false, false, false);
         arr[(int)HotRelicId.DingyRug] = new(HotRelicId.DingyRug, "DINGY_RUG", HotHookMask.None, false, false, false, false);

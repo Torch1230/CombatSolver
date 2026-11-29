@@ -43,6 +43,34 @@ internal sealed record FightOutcomeRecord
     [JsonPropertyName("forfeits_gold")]
     public bool ForfeitsGold { get; init; }
 
+    [JsonPropertyName("has_pre_entry_boundary")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HasPreEntryBoundary { get; init; }
+
+    [JsonPropertyName("pre_entry_hp")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PreEntryHp { get; init; }
+
+    [JsonPropertyName("pre_entry_max_hp")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PreEntryMaxHp { get; init; }
+
+    [JsonPropertyName("root_hp")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RootHp { get; init; }
+
+    [JsonPropertyName("root_max_hp")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RootMaxHp { get; init; }
+
+    [JsonPropertyName("opening_gross_hp_loss")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? OpeningGrossHpLoss { get; init; }
+
+    [JsonPropertyName("potion_slot_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PotionSlotCount { get; init; }
+
     [JsonPropertyName("start_hp")]
     public int StartHp { get; init; }
 
