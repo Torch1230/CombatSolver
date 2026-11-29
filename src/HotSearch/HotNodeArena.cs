@@ -22,6 +22,7 @@ internal enum HotNodeFlags : ushort
     HasChoiceLookahead = 1 << 10,
     AllGrowthTargetsSatisfied = 1 << 11,
     AllRelicTargetsSatisfied = 1 << 12,
+    TheftEscaped = 1 << 13,
 }
 
 /// <summary>
@@ -89,6 +90,7 @@ internal struct HotSearchNode
     public readonly bool HasChoiceLookahead => (Flags & HotNodeFlags.HasChoiceLookahead) != 0;
     public readonly bool AllGrowthTargetsSatisfied => (Flags & HotNodeFlags.AllGrowthTargetsSatisfied) != 0;
     public readonly bool AllRelicTargetsSatisfied => (Flags & HotNodeFlags.AllRelicTargetsSatisfied) != 0;
+    public readonly bool HasTheftEscaped => (Flags & HotNodeFlags.TheftEscaped) != 0;
     public readonly int StrategyGoalHpCredit => GrowthHpCredit + RelicHpCredit;
     public readonly int StrategicHpCredit => GrowthHpCredit + RelicHpCredit + RelicHealingHpCredit;
     public readonly int StrategyGoalCount => GrowthRewardCount + RelicSatisfiedPriority;
@@ -103,8 +105,9 @@ internal struct HotSearchNode
     {
         if (!HasRolloutScore)
             return Score;
-        long q = (Score / 100L) * 35L + (RolloutScore / 100L) * 65L;
-        long r = (Score % 100L) * 35L + (RolloutScore % 100L) * 65L;
+        long clampedStatic = Math.Clamp(Score, -15_000_000L, 15_000_000L);
+        long q = (clampedStatic / 100L) * 35L + (RolloutScore / 100L) * 65L;
+        long r = (clampedStatic % 100L) * 35L + (RolloutScore % 100L) * 65L;
         return q + (r / 100L);
     }
 }

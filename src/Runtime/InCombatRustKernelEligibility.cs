@@ -97,6 +97,13 @@ internal static class InCombatRustKernelEligibility
         }
         string roomType = state.Encounter.RoomType.ToString();
 
+        if (TheftEncounterStrategy.IsApplicable(state))
+        {
+            return RustKernelEligibilityResult.Ineligible(
+                "theft_encounter_unsupported",
+                $"Theft encounter '{state.Encounter.Id.Entry}' routes to HotKernel for authoritative escape/theft preservation.");
+        }
+
         if (state.Dominion is not null && state.Dominion.GetType().Assembly != VanillaGameAssembly)
         {
             return RustKernelEligibilityResult.Ineligible(
@@ -208,6 +215,13 @@ internal static class InCombatRustKernelEligibility
     {
         ArgumentNullException.ThrowIfNull(searchPolicy);
 
+        if (searchPolicy.TheftPolicy is not null)
+        {
+            return RustKernelEligibilityResult.Ineligible(
+                "policy_unsupported",
+                $"TheftPolicy '{searchPolicy.TheftPolicy}' routes to HotKernel for authoritative escape/theft preservation.");
+        }
+
         GrowthValues growth = searchPolicy.GrowthBudgets;
         Dictionary<string, int>? extras = growth.Extras.ToDictionary();
         bool hasNonzeroThirdParty = extras is not null && extras.Values.Any(static v => v != 0);
@@ -302,6 +316,7 @@ internal static class InCombatRustKernelEligibility
             return RustKernelEligibilityResult.Ineligible("policy_unsupported", "TranspositionPruningDisabledMask is not supported by Rust combat kernel.");
         if (flags.ShowOffGrowthBudget != 0 || flags.HasNonzeroThirdPartyGrowth)
             return RustKernelEligibilityResult.Ineligible("policy_unsupported", "ShowOff or third-party GrowthBudgets are nonzero and not supported by Rust combat kernel.");
+
         return RustKernelEligibilityResult.Eligible();
     }
 

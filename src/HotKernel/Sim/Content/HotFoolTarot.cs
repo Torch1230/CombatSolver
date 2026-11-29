@@ -400,7 +400,7 @@ internal static class HotFoolTarot
             {
                 if (!HotCombatEngine.IsOverOrEnding(in s))
                 {
-                    if (!HotCombatEngine.TrySelectMandatorySingleCard(ref s, rules, scratch, HotPileKind.Draw, HotChoiceKind.DrawPile, cardDefId, HotCustomCardId.LockedIn, out int idx))
+                    if (!HotCombatEngine.TrySelectMandatorySingleCard(ref s, rules, scratch, HotPileKind.Draw, HotChoiceKind.DrawPile, cardDefId, HotCustomCardId.LockedIn, out int idx, cold: cold))
                         return PauseForChoice(in s, out result);
                     if (idx >= 0)
                         MoveCardToHandOrDiscard(ref s, idx);
@@ -775,7 +775,7 @@ internal static class HotFoolTarot
                     }
                     else
                     {
-                        if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.DrawPile, cardDefId, 1, (byte)topActual, out HotChoiceSelection sel))
+                        if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.DrawPile, cardDefId, 1, (byte)topActual, out HotChoiceSelection sel, cold: cold))
                             return PauseForChoice(in s, out result);
                         chosenUid = sel.CardUidOrIndex;
                     }
@@ -1642,7 +1642,9 @@ internal static class HotFoolTarot
                     return true;
                 }
 
-                if (hook == HotHookMask.AfterDeath && args.TargetSlot == ownerSlot)
+                if (hook == HotHookMask.AfterDeath
+                    && args.TargetSlot == ownerSlot
+                    && (s.Player.Flags & HotCreatureFlags.Alive) != 0)
                 {
                     byte sourceUpgradeLevel = args.CardDefId != 0 ? ResolveHookCardUpgradeLevel(in s, in args) : (byte)0;
                     DislodgeAllArrowsFromEnemy(ref s, ref cold, rules, scratch, ownerSlot - 3, sourceCardDefId: args.CardDefId, sourceUpgradeLevel: sourceUpgradeLevel);

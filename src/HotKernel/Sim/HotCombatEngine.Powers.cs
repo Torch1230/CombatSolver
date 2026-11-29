@@ -22,7 +22,120 @@ internal static partial class HotCombatEngine
         HotExecScratch scratch,
         HotHookMask hook,
         ref HotHookArgs args)
-        => DispatchHooksCore(ref s, ref cold, rules, scratch, hook, ref args, skipPlayerTurnStartListeners: false);
+        => DispatchHooksCore(ref s, ref cold, rules, scratch, hook, ref args, skipPlayerTurnStartListeners: false, phaseMask: 3);
+
+    internal static void DispatchAfterDeathPlayerSide(
+        ref CombatHotState s,
+        ref HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch,
+        ref HotHookArgs args)
+        => DispatchHooksCore(ref s, ref cold, rules, scratch, HotHookMask.AfterDeath, ref args, skipPlayerTurnStartListeners: false, phaseMask: 1);
+
+    internal static void DispatchAfterDeathNonPlayerAndDominion(
+        ref CombatHotState s,
+        ref HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch,
+        ref HotHookArgs args,
+        ushort deadMonsterDefId = 0)
+    {
+        // Exact STS2 0.114.0 CombatState.IterateHookListeners (CombatState.cs:426-490):
+        // 1. Pet Powers (Osty/Wuppy) -> 2. Active Enemies in roster order, each enemy's Powers in
+        //    exact s.Powers[] order (e.g. StockPower applied on entry fires BEFORE ImpaledPower applied
+        //    later) -> 3. Enemy Monster AfterDeath hooks (e.g. Queen) -> 4. Active Dread Dominion.
+        HotRules? prevRules = HotPiles.PushActiveRules(rules);
+        try
+        {
+            if (s.PowerCount > 0 && (s.ActiveHookMask & (ulong)HotHookMask.AfterDeath) != 0)
+            {
+                Span<byte> snapOwners = stackalloc byte[HotLimits.MaxPowers];
+                Span<ushort> snapDefIds = stackalloc ushort[HotLimits.MaxPowers];
+                Span<byte> snapOcc = stackalloc byte[HotLimits.MaxPowers];
+                int snapCount = 0;
+
+                // Build creature iteration order matching _allies[1..] followed by _enemies (ActiveEnemyRoster).
+                Span<byte> creatureSlots = stackalloc byte[2 + HotLimits.MaxEnemies];
+                int creatureCount = 0;
+                if ((s.CombatFlags & HotCombatFlags.HasOsty) != 0)
+                    creatureSlots[creatureCount++] = 1;
+                if ((s.CombatFlags & HotCombatFlags.HasWuppy) != 0)
+                    creatureSlots[creatureCount++] = 2;
+                int rosterCount = Math.Min((int)s.RosterCount, HotLimits.MaxEnemies);
+                for (int r = 0; r < rosterCount; r++)
+                    creatureSlots[creatureCount++] = (byte)(3 + s.ActiveEnemyRoster[r]);
+
+                int powerCount = s.PowerCount;
+                for (int c = 0; c < creatureCount; c++)
+                {
+                    byte targetOwner = creatureSlots[c];
+                    for (int i = 0; i < powerCount; i++)
+                    {
+                        ref readonly HotPower p = ref s.Powers[i];
+                        if (p.OwnerSlot != targetOwner || p.Amount == 0 || p.PowerDefId >= rules.Powers.Length)
+                            continue;
+                        if ((rules.Powers[p.PowerDefId].HookMask & HotHookMask.AfterDeath) == 0)
+                            continue;
+
+                        byte occ = 0;
+                        for (int k = 0; k < i; k++)
+                        {
+                            if (s.Powers[k].OwnerSlot == targetOwner && s.Powers[k].PowerDefId == p.PowerDefId)
+                                occ++;
+                        }
+                        snapOwners[snapCount] = targetOwner;
+                        snapDefIds[snapCount] = p.PowerDefId;
+                        snapOcc[snapCount] = occ;
+                        snapCount++;
+                    }
+                }
+
+                for (int n = 0; n < snapCount; n++)
+                {
+                    byte owner = snapOwners[n];
+                    ushort defId = snapDefIds[n];
+                    byte occ = snapOcc[n];
+                    int liveIdx = FindPowerOccurrenceIndex(in s, owner, defId, occ);
+                    if (liveIdx < 0 || s.Powers[liveIdx].Amount == 0)
+                        continue;
+
+                    int beforeOccCount = CountPowerOccurrences(in s, owner, defId);
+                    HotPowerDef def = rules.Powers[defId];
+                    if (args.CardUid != 0)
+                        RefreshHookCardIdx(in s, ref args);
+                    DispatchSinglePowerHook(ref s, ref cold, rules, scratch, HotHookMask.AfterDeath, liveIdx, def, ref args);
+                    int afterOccCount = CountPowerOccurrences(in s, owner, defId);
+                    if (afterOccCount < beforeOccCount)
+                    {
+                        int removed = beforeOccCount - afterOccCount;
+                        for (int m = n + 1; m < snapCount; m++)
+                        {
+                            if (snapOwners[m] == owner && snapDefIds[m] == defId && snapOcc[m] > occ)
+                                snapOcc[m] = (byte)Math.Max(0, snapOcc[m] - removed);
+                        }
+                    }
+                    if (scratch.NeedsChoice)
+                        return;
+                }
+            }
+
+            // Enemy monster-level AfterDeath reactions (Queen reacting to TorchHeadAmalgam death).
+            if (deadMonsterDefId != 0)
+                HotMonsters.NotifyQueenIfAmalgamDied(ref s, rules, deadMonsterDefId);
+
+            // Active Dread Dominion AfterDeath.
+            if (rules.Dominion != HotDominionId.None)
+            {
+                if (args.CardUid != 0)
+                    RefreshHookCardIdx(in s, ref args);
+                HotFoolTarot.TryDispatchDominionHook(ref s, ref cold, rules, scratch, HotHookMask.AfterDeath, ref args);
+            }
+        }
+        finally
+        {
+            HotPiles.PopActiveRules(prevRules);
+        }
+    }
 
     internal static void DispatchAfterSideTurnStartRemaining(
         ref CombatHotState s,
@@ -30,7 +143,7 @@ internal static partial class HotCombatEngine
         HotRules rules,
         HotExecScratch scratch,
         ref HotHookArgs args)
-        => DispatchHooksCore(ref s, ref cold, rules, scratch, HotHookMask.AfterSideTurnStart, ref args, skipPlayerTurnStartListeners: true);
+        => DispatchHooksCore(ref s, ref cold, rules, scratch, HotHookMask.AfterSideTurnStart, ref args, skipPlayerTurnStartListeners: true, phaseMask: 3);
 
     /// <summary>
     /// Exact STS2 0.113.1 <c>Hook.AfterPlayerTurnStart</c> dispatch (runs inside <c>SetupPlayerTurn</c>
@@ -199,14 +312,17 @@ internal static partial class HotCombatEngine
         HotExecScratch scratch,
         HotHookMask hook,
         ref HotHookArgs args,
-        bool skipPlayerTurnStartListeners)
+        bool skipPlayerTurnStartListeners,
+        byte phaseMask)
     {
         ulong bitMask = (ulong)hook;
         if (bitMask == 0)
             return;
 
+        bool runPlayerPhase = (phaseMask & 1) != 0;
+        bool runNonPlayerPhase = (phaseMask & 2) != 0;
         bool hasMask = (s.ActiveHookMask & bitMask) != 0;
-        if (!hasMask && rules.Dominion == HotDominionId.None)
+        if (!hasMask && (!runNonPlayerPhase || rules.Dominion == HotDominionId.None))
             return;
 
         HotRules? prevRules = HotPiles.PushActiveRules(rules);
@@ -220,7 +336,7 @@ internal static partial class HotCombatEngine
         {
             if (IsReadOnlyModifierHook(hook))
             {
-                if (s.PowerCount > 0)
+                if (runPlayerPhase && s.PowerCount > 0)
                 {
                     int powerCount = s.PowerCount;
                     for (int i = 0; i < powerCount; i++)
@@ -239,7 +355,7 @@ internal static partial class HotCombatEngine
                     }
                 }
 
-                if ((uint)bit < (uint)rules.RelicHooksByBit.Length)
+                if (runPlayerPhase && (uint)bit < (uint)rules.RelicHooksByBit.Length)
                 {
                     byte[] relicIndices = rules.RelicHooksByBit[bit];
                     for (int r = 0; r < relicIndices.Length; r++)
@@ -250,7 +366,7 @@ internal static partial class HotCombatEngine
                     }
                 }
 
-                if (s.PowerCount > 0)
+                if (runNonPlayerPhase && s.PowerCount > 0)
                 {
                     int powerCount = s.PowerCount;
                     for (int i = 0; i < powerCount; i++)
@@ -288,6 +404,8 @@ internal static partial class HotCombatEngine
                         ref readonly HotPower p = ref s.Powers[i];
                         if (p.Amount == 0 || p.PowerDefId >= rules.Powers.Length)
                             continue;
+                        if (p.OwnerSlot == 0 ? !runPlayerPhase : !runNonPlayerPhase)
+                            continue;
 
                         if (((ulong)rules.Powers[p.PowerDefId].HookMask & bitMask) == 0)
                             continue;
@@ -310,6 +428,7 @@ internal static partial class HotCombatEngine
                 }
 
                 // 1. Player Powers (ownerSlot == 0)
+                if (runPlayerPhase)
                 for (int n = 0; n < snapCount; n++)
                 {
                     if (snapOwners[n] != 0)
@@ -352,7 +471,7 @@ internal static partial class HotCombatEngine
                 }
 
                 // 2. Player Relics
-                if ((uint)bit < (uint)rules.RelicHooksByBit.Length)
+                if (runPlayerPhase && (uint)bit < (uint)rules.RelicHooksByBit.Length)
                 {
                     byte[] relicIndices = rules.RelicHooksByBit[bit];
                     for (int r = 0; r < relicIndices.Length; r++)
@@ -381,6 +500,7 @@ internal static partial class HotCombatEngine
                 }
 
                 // 3. Non-player Powers (pets / enemies)
+                if (runNonPlayerPhase)
                 for (int n = 0; n < snapCount; n++)
                 {
                     if (snapOwners[n] == 0)
@@ -425,7 +545,7 @@ internal static partial class HotCombatEngine
         }
 
         // 4. Active Dread Dominion
-        if (rules.Dominion != HotDominionId.None)
+        if (runNonPlayerPhase && rules.Dominion != HotDominionId.None)
         {
             if (args.CardUid != 0)
                 RefreshHookCardIdx(in s, ref args);
@@ -675,7 +795,7 @@ internal static partial class HotCombatEngine
                         scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
                         for (int pick = 0; pick < picks && pickedCount < s.DrawCount; pick++)
                         {
-                            if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.DrawPile, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel))
+                            if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.DrawPile, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, cold: cold))
                                 return;
                             if (sel.CardUidOrIndex != 0)
                                 pickedUids[pickedCount++] = sel.CardUidOrIndex;
@@ -1564,9 +1684,12 @@ internal static partial class HotCombatEngine
         {
             case HotPowerId.AfterimagePower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (ownerSlot == 0 && snapAmt > 0)
-                    GainBlock(ref s, ref cold, rules, scratch, targetSlot: 0, baseAmount: snapAmt, isCardBlock: false);
+                if (ownerSlot == 0)
+                {
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    if (snapAmt > 0)
+                        GainBlock(ref s, ref cold, rules, scratch, targetSlot: 0, baseAmount: snapAmt, isCardBlock: false);
+                }
                 break;
             }
 
@@ -1577,35 +1700,52 @@ internal static partial class HotCombatEngine
 
             case HotPowerId.StormPower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (ownerSlot == 0 && cardDef.Type == CardType.Power && snapAmt > 0)
+                if (ownerSlot == 0 && cardDef.Type == CardType.Power)
                 {
-                    for (int k = 0; k < snapAmt; k++)
-                        ChannelOrb(ref s, ref cold, rules, scratch, HotOrbId.Lightning);
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    if (snapAmt > 0)
+                    {
+                        for (int k = 0; k < snapAmt; k++)
+                            ChannelOrb(ref s, ref cold, rules, scratch, HotOrbId.Lightning);
+                    }
                 }
                 break;
             }
 
             case HotPowerId.SubroutinePower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (ownerSlot == 0 && cardDef.Type == CardType.Power && snapAmt > 0)
-                    GainEnergy(ref s, rules, snapAmt);
+                if (ownerSlot == 0 && cardDef.Type == CardType.Power)
+                {
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    if (snapAmt > 0)
+                        GainEnergy(ref s, rules, snapAmt);
+                }
                 break;
             }
 
             case HotPowerId.CalamityPower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (ownerSlot == 0 && cardDef.Type == CardType.Attack && snapAmt > 0)
+                if (ownerSlot == 0 && cardDef.Type == CardType.Attack)
                 {
-                    ushort[] atkPool = rules.CombatCharacterAttackPool;
-                    if (atkPool.Length > 0)
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    // STS2 0.114.0 CalamityPower.cs:44-54: presence in amountsForPlayedCards gates trigger;
+                    // generation count uses current base.Amount and rolls all cards before adding to hand.
+                    int genCount = snapAmt > 0 ? amount : 0;
+                    if (genCount > 0)
                     {
-                        for (int k = 0; k < snapAmt && !scratch.NeedsChoice && !IsOverOrEnding(in s); k++)
+                        ushort[] atkPool = rules.CombatCharacterAttackPool;
+                        if (atkPool.Length > 0)
                         {
-                            ushort picked = atkPool[HotRng.NextInt(ref s.Rng[(int)HotRngStream.CombatCardGeneration], atkPool.Length)];
-                            AddGeneratedFixedCard(ref s, ref cold, rules, scratch, picked, HotPileKind.Hand, dstOffset: -1, upgraded: false, createdByPlayer: true);
+                            // STS2 0.114.0 CardFactory.GetForCombat (CardFactory.cs:146-152):
+                            // never truncate genCount at MaxStackAllocElements (128); stackalloc <= 128,
+                            // heap fallback > 128 so every RNG draw and generated card executes faithfully.
+                            Span<ushort> pickedCards = genCount <= HotLimits.MaxStackAllocElements
+                                ? stackalloc ushort[genCount]
+                                : new ushort[genCount];
+                            for (int k = 0; k < genCount; k++)
+                                pickedCards[k] = atkPool[HotRng.NextInt(ref s.Rng[(int)HotRngStream.CombatCardGeneration], atkPool.Length)];
+                            for (int k = 0; k < genCount && !scratch.NeedsChoice && !IsOverOrEnding(in s); k++)
+                                AddGeneratedFixedCard(ref s, ref cold, rules, scratch, pickedCards[k], HotPileKind.Hand, dstOffset: -1, upgraded: false, createdByPlayer: true);
                         }
                     }
                 }
@@ -1702,25 +1842,34 @@ internal static partial class HotCombatEngine
 
             case HotPowerId.GravityPower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (ownerSlot == 0 && snapAmt > 0)
-                    DamageAllEnemies(ref s, ref cold, rules, scratch, dealerSlot: 0, baseDamage: snapAmt, isPoweredAttack: false);
+                if (ownerSlot == 0)
+                {
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    if (snapAmt > 0)
+                        DamageAllEnemies(ref s, ref cold, rules, scratch, dealerSlot: 0, baseDamage: snapAmt, isPoweredAttack: false);
+                }
                 break;
             }
 
             case HotPowerId.SerpentFormPower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (ownerSlot == 0 && snapAmt > 0)
-                    DamageRandomEnemy(ref s, ref cold, rules, scratch, dealerSlot: 0, baseDamage: snapAmt, isPoweredAttack: false);
+                if (ownerSlot == 0)
+                {
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    if (snapAmt > 0)
+                        DamageRandomEnemy(ref s, ref cold, rules, scratch, dealerSlot: 0, baseDamage: snapAmt, isPoweredAttack: false);
+                }
                 break;
             }
 
             case HotPowerId.StranglePower:
             {
-                int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
-                if (args.ActorSlot == 0 && ownerSlot >= 3 && snapAmt > 0)
-                    DealDamage(ref s, ref cold, rules, scratch, dealerSlot: 0, targetSlot: ownerSlot, baseDamage: snapAmt, isPoweredAttack: false, isUnblockable: true);
+                if (args.ActorSlot == 0 && ownerSlot >= 3)
+                {
+                    int snapAmt = ConsumeCardPlayAmount(ref s.Powers[powerIdx]);
+                    if (snapAmt > 0)
+                        DealDamage(ref s, ref cold, rules, scratch, dealerSlot: 0, targetSlot: ownerSlot, baseDamage: snapAmt, isPoweredAttack: false, isUnblockable: true);
+                }
                 break;
             }
 
@@ -3474,7 +3623,7 @@ internal static partial class HotCombatEngine
                         scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
                         for (int k = 0; k < picks && pickedCount < s.DrawCount; k++)
                         {
-                            if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.DrawPile, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel))
+                            if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.DrawPile, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, cold: cold))
                                 return;
                             if (sel.CardUidOrIndex != 0)
                                 pickedUids[pickedCount++] = sel.CardUidOrIndex;
@@ -3715,21 +3864,17 @@ internal static partial class HotCombatEngine
         int amount,
         ref HotHookArgs args)
     {
-        // Enemy-side AfterDeath powers (Ravenous, CrabRage, Explosive on normal death, Stock, Adaptable,
-        // Illusion, Infested, Reattach, Surprise, Dampen, Heist, Swipe, etc.) are executed inside
-        // HotMonsters.HandleEnemyDeathEffect so they never double-trigger.
         switch (powerId)
         {
+            case HotPowerId.SteamEruptionPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && (uint)(ownerSlot - 3) < (uint)s.EnemyCount)
+                    HotMonsters.TriggerSteamEruptionAfterDeath(ref s, rules, (byte)(ownerSlot - 3));
+                break;
+
             case HotPowerId.ExplosivePower:
-                // Normal enemy deaths execute ExplosivePower inside HotMonsters.HandleEnemyDeathEffect (L497-510).
-                // WaterfallGiant SteamEruptionPower survival returns early at HotMonsters.cs:480 (setting Alive=true,
-                // SteamPhase=1) before reaching L497; vanilla CreatureCmd.cs:627 still fires Hook.AfterDeath
-                // (wasRemovalPrevented: false) before RemoveAllPowersAfterDeath, so deal the blast here only when
-                // the dying enemy was kept alive by that survival branch (preventing double-triggers on normal deaths).
                 if (ownerSlot == args.TargetSlot
                     && ownerSlot >= 3
                     && (uint)(ownerSlot - 3) < (uint)s.EnemyCount
-                    && (s.Enemies[ownerSlot - 3].Vital.Flags & HotCreatureFlags.Alive) != 0
                     && amount > 0
                     && (s.Player.Flags & HotCreatureFlags.Alive) != 0
                     && s.Player.CurrentHp > 0)
@@ -3744,6 +3889,95 @@ internal static partial class HotCombatEngine
                         baseDamage: amount,
                         isPoweredAttack: false,
                         isUnblockable: false);
+                }
+                break;
+
+            case HotPowerId.StockPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && amount > 0)
+                    HotMonsters.SpawnStockReplacementAxebot(ref s, ref cold, rules, scratch, ownerSlot, amount);
+                break;
+
+            case HotPowerId.AdaptablePower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && (uint)(ownerSlot - 3) < (uint)s.EnemyCount)
+                    HotMonsters.TriggerAdaptableAfterDeath(ref s, rules, (byte)(ownerSlot - 3));
+                break;
+
+            case HotPowerId.IllusionPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && (uint)(ownerSlot - 3) < (uint)s.EnemyCount)
+                    HotMonsters.TriggerIllusionAfterDeath(ref s, cold, rules, (byte)(ownerSlot - 3));
+                break;
+
+            case HotPowerId.InfestedPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3)
+                    HotMonsters.TriggerInfestedAfterDeath(ref s, ref cold, rules, scratch, ownerSlot);
+                break;
+
+            case HotPowerId.ReattachPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && (uint)(ownerSlot - 3) < (uint)s.EnemyCount)
+                    HotMonsters.TriggerReattachAfterDeath(ref s, rules, (byte)(ownerSlot - 3));
+                break;
+
+            case HotPowerId.SurprisePower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3)
+                    HotMonsters.TriggerSurpriseSpawn(ref s, ref cold, rules, scratch, ownerSlot);
+                break;
+
+            case HotPowerId.CrabRagePower:
+                if (ownerSlot >= 3
+                    && ownerSlot != args.TargetSlot
+                    && args.TargetSlot >= 3
+                    && (uint)(ownerSlot - 3) < (uint)s.EnemyCount
+                    && (s.Enemies[ownerSlot - 3].Vital.Flags & HotCreatureFlags.Alive) != 0)
+                {
+                    HotMonsters.TriggerCrabRagePower(ref s, ref cold, rules, scratch, ownerSlot);
+                }
+                break;
+
+            case HotPowerId.RavenousPower:
+                if (ownerSlot >= 3
+                    && ownerSlot != args.TargetSlot
+                    && args.TargetSlot >= 3
+                    && (uint)(ownerSlot - 3) < (uint)s.EnemyCount
+                    && (s.Enemies[ownerSlot - 3].Vital.Flags & HotCreatureFlags.Alive) != 0
+                    && amount > 0)
+                {
+                    HotMonsters.TriggerRavenousPower(ref s, ref cold, rules, scratch, (byte)(ownerSlot - 3), ownerSlot, amount);
+                }
+                break;
+
+            case HotPowerId.PossessStrengthPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3)
+                    HotMonsters.RefundPossessedStrength(ref s, ref cold, rules, scratch, powerIdx);
+                break;
+
+            case HotPowerId.PossessSpeedPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3)
+                    HotMonsters.RefundPossessedSpeed(ref s, ref cold, rules, scratch, powerIdx);
+                break;
+
+            case HotPowerId.HeistPower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && amount > 0)
+                    s.OutstandingStolenGold = Math.Max(0, s.OutstandingStolenGold - amount);
+                break;
+
+            case HotPowerId.SwipePower:
+                if (ownerSlot == args.TargetSlot && ownerSlot >= 3 && (s.Powers[powerIdx].AuxCardUid != 0 || amount > 0))
+                    s.OutstandingStolenCards = Math.Max(0, s.OutstandingStolenCards - 1);
+                break;
+
+            case HotPowerId.ConstrictPower:
+                if (ownerSlot == 0 && args.TargetSlot == s.Powers[powerIdx].ApplierSlot)
+                {
+                    RemovePowerAt(ref s, powerIdx);
+                    s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
+                }
+                break;
+
+            case HotPowerId.MagicBombPower:
+                if (args.TargetSlot == s.Powers[powerIdx].ApplierSlot)
+                {
+                    RemovePowerAt(ref s, powerIdx);
+                    s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
                 }
                 break;
 
@@ -3840,9 +4074,11 @@ internal static partial class HotCombatEngine
         }
 
         int triggerCount = Math.Min(poison, 1 + Math.Max(0, accelerant));
+        int detachedPoison = poison;
         for (int t = 0; t < triggerCount; t++)
         {
-            int cur = GetPowerAmount(in s, targetSlot, poisonDefId);
+            int liveCur = GetPowerAmount(in s, targetSlot, poisonDefId);
+            int cur = liveCur > 0 ? liveCur : detachedPoison;
             if (cur <= 0)
                 break;
 
@@ -3853,9 +4089,18 @@ internal static partial class HotCombatEngine
                 break;
 
             int postCur = GetPowerAmount(in s, targetSlot, poisonDefId);
-            if (postCur <= 0)
-                break;
-            SetPowerAmount(ref s, rules, targetSlot, poisonDefId, postCur - 1);
+            if (postCur > 0)
+            {
+                SetPowerAmount(ref s, rules, targetSlot, poisonDefId, postCur - 1);
+                detachedPoison = postCur - 1;
+            }
+            else
+            {
+                // STS2 0.114.0 PoisonPower.cs:68-80 + PowerCmd.Decrement(this): if PoisonPower was removed
+                // mid-loop while target revived (e.g. WaterfallGiant SteamEruptionPower), the detached
+                // PowerModel instance still decrements its local Amount and deals subsequent Accelerant ticks.
+                detachedPoison = cur - 1;
+            }
         }
     }
 

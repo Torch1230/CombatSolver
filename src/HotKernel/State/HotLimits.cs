@@ -71,6 +71,7 @@ internal enum HotDeathPhase : byte
     None = 0,
     Reviving = 1,
     PermanentlyDead = 2,
+    PendingDeathContinuation = 3,
 }
 
 [Flags]

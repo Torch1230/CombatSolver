@@ -366,7 +366,7 @@ internal static class HotPotions
             {
                 if (s.DrawCount == 0)
                     break;
-                if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.DrawPile, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel))
+                if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.DrawPile, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel, cold: cold))
                     return;
                 int idx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Draw, sel.CardUidOrIndex);
                 if (idx >= 0)

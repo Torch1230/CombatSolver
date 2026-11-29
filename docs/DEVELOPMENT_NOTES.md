@@ -2,6 +2,8 @@
 
 这里只记录当前未发布的行为变化。发布定稿后将该批次完整移入历史卷。
 
+1.0.5 的偷窃遭遇保牌保钱修复与 C# `HotKernel` 16 项语义对拍收口见[历史卷 38](archive/development/volume-38.md)，玩家说明见[1.0.5 更新日志](releases/1.0.5-RELEASE_NOTES.md)。
+
 1.0.4 的原生 Rust 并行战斗内核集成（PR #278）、审计加固、直播 API 与离线批测升级见[历史卷 37](archive/development/volume-37.md)，玩家说明见[1.0.4 更新日志](releases/1.0.4-RELEASE_NOTES.md)。
 
 1.0.3 的 STS2 v0.114.0 全量适配、发布安全加固与 30s/600s 求解时长调整见[历史卷 36](archive/development/volume-36.md)，玩家说明见[1.0.3 更新日志](releases/1.0.3-RELEASE_NOTES.md)。

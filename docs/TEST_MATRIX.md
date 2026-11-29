@@ -1,5 +1,9 @@
 # CombatSolver 测试入口
 
+## 1.0.5 偷窃遭遇保牌保钱修复与 C# `HotKernel` 语义对拍
+
+`--verify-strategy-policies`（5/5 suites、31/31 checks，含 Suite E `E0`–`E5` 偷窃遭遇端到端合同）、`--verify-hot-parity --dop 8`（Gate A 19/19、Gate B1 6 角色 246 步、Gate B2 DOP1==DOP8、Gate C `1,233,764 trans/s`, `0.0 B/step`）、`--check-hot-layout`、`--audit-hot-coverage`（0 gaps, 185/185）、发布安全门禁与 6/6 独立检查全绿记录见[历史卷 38](archive/testing/volume-38.md)。
+
 ## 1.0.4 原生 Rust 并行战斗内核集成与审计加固
 
 Rust 工作区 Release 测试（`sts2-kernel` 14/14、`sts2-ffi` 10/10、`sts2-search` 29+35 全通过）、带 `sts2_combat_rs.dll` 的发布安全门禁、无 Cargo 托管回退构建、6/6 独立检查与 `--verify-hot-parity` / `--verify-strategy-policies`（25/25）全绿记录见[历史卷 37](archive/testing/volume-37.md)。

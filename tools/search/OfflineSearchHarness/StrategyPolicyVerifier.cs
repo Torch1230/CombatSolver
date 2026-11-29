@@ -7,8 +7,11 @@ using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Models.Monsters;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 
 namespace OfflineSearchHarness;
@@ -31,7 +34,8 @@ internal static class StrategyPolicyVerifier
     private const string SuiteBName = "Suite B: HotSearch Out-of-Combat Growth End-to-End";
     private const string SuiteCName = "Suite C: HotSearch Relic Counter End-to-End";
     private const string SuiteDName = "Suite D: BrightestFlameMaxHpLossLimit End-to-End";
-    private static readonly string[] AllSuiteNames = [SuiteAName, SuiteBName, SuiteCName, SuiteDName];
+    private const string SuiteEName = "Suite E: Theft Encounter Preservation End-to-End";
+    private static readonly string[] AllSuiteNames = [SuiteAName, SuiteBName, SuiteCName, SuiteDName, SuiteEName];
 
     internal sealed record CheckOutcome(string Suite, string Name, bool Passed, long ElapsedMs, string? Error);
 
@@ -128,6 +132,7 @@ internal static class StrategyPolicyVerifier
         RunSuite(outcomes, SuiteBName, () => RunSuiteB_HotSearchGrowthEndToEnd(loop, outcomes));
         RunSuite(outcomes, SuiteCName, () => RunSuiteC_HotSearchRelicCountersEndToEnd(loop, outcomes));
         RunSuite(outcomes, SuiteDName, () => RunSuiteD_BrightestFlameLimitEndToEnd(loop, outcomes));
+        RunSuite(outcomes, SuiteEName, () => RunSuiteE_TheftEncounterPreservationEndToEnd(loop, outcomes));
 
         return outcomes;
     }
@@ -1158,6 +1163,383 @@ internal static class StrategyPolicyVerifier
     }
 
     // =========================================================================
+    // Suite E: Theft Encounter Preservation End-to-End
+    // =========================================================================
+
+    private static void RunSuiteE_TheftEncounterPreservationEndToEnd(MainLoopContext loop, List<CheckOutcome> outcomes)
+    {
+        static CombatState CreateHopperTradeoffCombat(MainLoopContext loop, int playerHp, int hopperHp, string seed)
+            => StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "THIEVING_HOPPER_WEAK",
+                    Seed = seed,
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 80,
+                    PlayerHp = playerHp,
+                    PotionSlotCount = 2,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                    ],
+                },
+                enemyHpBySlot: [hopperHp]);
+
+        // E0: ThievingHopper (PreserveResources) — passive blocking takes 0 HP and lets Hopper escape with
+        // a stolen card, while attacking aggressively takes non-lethal HP loss and kills Hopper before escape.
+        // Solver MUST kill Hopper (OutstandingStolen == 0, !ForfeitsGold), route theft encounters away from
+        // Rust kernel, and produce identical action sequence & outcome under DOP=1 and DOP=4!
+        RunCheck(outcomes, SuiteEName, "E0/ThievingHopper-PreserveResources-Kills", () =>
+        {
+            CombatState combat = CreateHopperTradeoffCombat(loop, playerHp: 60, hopperHp: 79, seed: "STRATE00");
+            Check(TheftEncounterStrategy.IsApplicable(combat),
+                "E0: ThievingHopper encounter must be recognized by TheftEncounterStrategy.");
+
+            SolverResult resultDop1 = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true,
+                verifyRustPolicyExcluded: true,
+                maxDegreeOfParallelism: 1);
+            AssertVictory(resultDop1, "E0/ThievingHopper-PreserveResources-Kills(DOP=1)");
+            Check(resultDop1.OutstandingStolenResource == 0
+                && !resultDop1.Snapshot.ForfeitsEncounterGold
+                && resultDop1.Snapshot.PlayerHp > 0
+                && resultDop1.Snapshot.CumulativePlayerHpLost > 0,
+                $"E0(DOP=1): expected non-lethal kill of ThievingHopper with 0 stolen cards (trading HP > 0); got stolen={resultDop1.OutstandingStolenResource}, forfeits={resultDop1.Snapshot.ForfeitsEncounterGold}, hp={resultDop1.Snapshot.PlayerHp}, hpLost={resultDop1.Snapshot.CumulativePlayerHpLost}, turn={resultDop1.CombatEndedTurn}, actions=[{FormatActions(resultDop1)}].");
+
+            SolverResult resultDop4 = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true,
+                maxDegreeOfParallelism: 4);
+            AssertVictory(resultDop4, "E0/ThievingHopper-PreserveResources-Kills(DOP=4)");
+            string actionsDop1 = FormatActions(resultDop1);
+            string actionsDop4 = FormatActions(resultDop4);
+            Check(string.Equals(actionsDop1, actionsDop4, StringComparison.Ordinal)
+                && resultDop4.Snapshot.PlayerHp == resultDop1.Snapshot.PlayerHp
+                && resultDop4.Snapshot.CumulativePlayerHpLost == resultDop1.Snapshot.CumulativePlayerHpLost
+                && resultDop4.OutstandingStolenResource == resultDop1.OutstandingStolenResource
+                && resultDop4.Snapshot.ForfeitsEncounterGold == resultDop1.Snapshot.ForfeitsEncounterGold
+                && resultDop4.CombatEndedTurn == resultDop1.CombatEndedTurn,
+                $"E0: DOP=1 vs DOP=4 determinism mismatch! DOP1=(hp={resultDop1.Snapshot.PlayerHp}, hpLost={resultDop1.Snapshot.CumulativePlayerHpLost}, stolen={resultDop1.OutstandingStolenResource}, forfeits={resultDop1.Snapshot.ForfeitsEncounterGold}, turn={resultDop1.CombatEndedTurn}, actions=[{actionsDop1}]) vs DOP4=(hp={resultDop4.Snapshot.PlayerHp}, hpLost={resultDop4.Snapshot.CumulativePlayerHpLost}, stolen={resultDop4.OutstandingStolenResource}, forfeits={resultDop4.Snapshot.ForfeitsEncounterGold}, turn={resultDop4.CombatEndedTurn}, actions=[{actionsDop4}]).");
+        });
+
+        // E1: ThievingHopper (PreserveResources, lethal check) — attacking is lethal (12 HP < 17/21/14 dmg),
+        // while blocking lets player survive and lets Hopper escape. Solver MUST survive rather than die.
+        RunCheck(outcomes, SuiteEName, "E1/ThievingHopper-PreserveResources-LethalSurvives", () =>
+        {
+            CombatState combat = CreateHopperTradeoffCombat(loop, playerHp: 12, hopperHp: 79, seed: "STRATE01");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true);
+            AssertVictory(result, "E1/ThievingHopper-PreserveResources-LethalSurvives");
+            Check(result.Snapshot.PlayerHp == 12
+                && result.Snapshot.CumulativePlayerHpLost == 0
+                && result.OutstandingStolenResource == 1,
+                $"E1: when killing ThievingHopper is lethal, solver must survive via escape (hp=12, stolen=1); got hp={result.Snapshot.PlayerHp}, hpLost={result.Snapshot.CumulativePlayerHpLost}, stolen={result.OutstandingStolenResource}, actions=[{FormatActions(result)}].");
+        });
+
+        // E2: ThievingHopper (LetEscape) — exact same non-lethal scenario as E0 under LetEscape
+        // must choose the 0-HP-loss escape route.
+        RunCheck(outcomes, SuiteEName, "E2/ThievingHopper-LetEscape-MinimizesHpLoss", () =>
+        {
+            CombatState combat = CreateHopperTradeoffCombat(loop, playerHp: 60, hopperHp: 79, seed: "STRATE00");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.LetEscape,
+                stopAtZeroLoss: true);
+            AssertVictory(result, "E2/ThievingHopper-LetEscape-MinimizesHpLoss");
+            Check(result.Snapshot.PlayerHp == 60
+                && result.Snapshot.CumulativePlayerHpLost == 0
+                && result.OutstandingStolenResource == 1,
+                $"E2: under LetEscape, solver should take 0-HP-loss escape line; got hp={result.Snapshot.PlayerHp}, hpLost={result.Snapshot.CumulativePlayerHpLost}, stolen={result.OutstandingStolenResource}, actions=[{FormatActions(result)}].");
+        });
+
+        // E3: GremlinMerc / FatGremlin (PreserveResources vs LetEscape) — must kill FatGremlin before FLEE_MOVE
+        // even when doing so requires taking strictly more non-lethal HP damage than letting FatGremlin flee.
+        RunCheck(outcomes, SuiteEName, "E3/GremlinMerc-FatGremlin-PreserveResources-Kills", () =>
+        {
+            static CombatState CreateGremlinMercTradeoffCombat(MainLoopContext l) => StartConfiguredCombat(
+                l,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "GREMLIN_MERC_NORMAL",
+                    Seed = "STRATE03",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 80,
+                    PlayerHp = 60,
+                    PlayerGold = 100,
+                    PotionSlotCount = 2,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                    ],
+                },
+                enemyHpBySlot: [48]);
+
+            CombatState combat = CreateGremlinMercTradeoffCombat(loop);
+            Check(TheftEncounterStrategy.IsApplicable(combat),
+                "E3: GremlinMercNormal encounter must be recognized by TheftEncounterStrategy.");
+
+            SolverResult preserveRes = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true,
+                verifyRustPolicyExcluded: true);
+            AssertVictory(preserveRes, "E3/GremlinMerc-PreserveResources");
+
+            SolverResult letEscapeRes = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.LetEscape,
+                stopAtZeroLoss: true);
+            AssertVictory(letEscapeRes, "E3/GremlinMerc-LetEscape");
+
+            Check(preserveRes.OutstandingStolenResource == 0
+                && !preserveRes.Snapshot.ForfeitsEncounterGold
+                && preserveRes.Snapshot.CumulativePlayerHpLost > 0
+                && preserveRes.Snapshot.CumulativePlayerHpLost > letEscapeRes.Snapshot.CumulativePlayerHpLost
+                && (letEscapeRes.Snapshot.ForfeitsEncounterGold || letEscapeRes.OutstandingStolenResource > 0),
+                $"E3: expected PreserveResources to trade strictly more HP (> 0) to kill FatGremlin vs LetEscape escape alternative; PreserveResources=(stolen={preserveRes.OutstandingStolenResource}, forfeits={preserveRes.Snapshot.ForfeitsEncounterGold}, hpLost={preserveRes.Snapshot.CumulativePlayerHpLost}, actions=[{FormatActions(preserveRes)}]) vs LetEscape=(stolen={letEscapeRes.OutstandingStolenResource}, forfeits={letEscapeRes.Snapshot.ForfeitsEncounterGold}, hpLost={letEscapeRes.Snapshot.CumulativePlayerHpLost}, actions=[{FormatActions(letEscapeRes)}]).");
+        });
+
+        // E4: Mid-combat Turn 2+ root re-capture — card/gold ALREADY stolen on Turn 1 must be imported by
+        // HotRootBuilder (OutstandingStolenCards, OutstandingStolenGold, ThieveryPower.Aux0, split FatGremlin
+        // HeistPower, and post-escape FatGremlin unreturned gold) and cleanly recovered when alive.
+        RunCheck(outcomes, SuiteEName, "E4/MidCombatTurn2-ImportsStolenAndKills", () =>
+        {
+            // Part 1: ThievingHopper steals a card on Turn 1 -> re-capture on Turn 2.
+            CombatState hopperCombat = CreateHopperTradeoffCombat(loop, playerHp: 75, hopperHp: 50, seed: "STRATE04A");
+            HotCombatOutcome outcomeA = RealCombatDriver.RunRealCombatAction(loop, hopperCombat, RealCombatAction.EndTurn());
+            Check(outcomeA == HotCombatOutcome.Ongoing,
+                $"E4/Hopper: expected Ongoing after Turn 1 EndTurn, got {outcomeA}.");
+
+            HotRootBundle hopperRoot = HotRootBuilder.BuildFromLive(hopperCombat);
+            Check(hopperRoot.RootState.OutstandingStolenCards == 1,
+                $"E4/Hopper: HotRootBuilder must import OutstandingStolenCards=1 on Turn 2; got {hopperRoot.RootState.OutstandingStolenCards}.");
+
+            SolverResult hopperRes = SolveWithPolicy(
+                hopperCombat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true);
+            AssertVictory(hopperRes, "E4/Hopper-Turn2");
+            Check(hopperRes.OutstandingStolenResource == 0 && !hopperRes.Snapshot.ForfeitsEncounterGold,
+                $"E4/Hopper-Turn2: solver must kill Hopper on Turn 2+ to recover stolen card; got stolen={hopperRes.OutstandingStolenResource}, hp={hopperRes.Snapshot.PlayerHp}, actions=[{FormatActions(hopperRes)}].");
+
+            // Part 2: GremlinMerc steals 20 gold on Turn 1 -> re-capture on Turn 2 (pre-split).
+            CombatState mercCombat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "GREMLIN_MERC_NORMAL",
+                    Seed = "STRATE04B",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 80,
+                    PlayerHp = 75,
+                    PlayerGold = 100,
+                    PotionSlotCount = 2,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                    ],
+                },
+                enemyHpBySlot: [48]);
+
+            HotCombatOutcome outcomeB = RealCombatDriver.RunRealCombatAction(loop, mercCombat, RealCombatAction.EndTurn());
+            Check(outcomeB == HotCombatOutcome.Ongoing,
+                $"E4/GremlinMerc: expected Ongoing after Turn 1 EndTurn, got {outcomeB}.");
+
+            HotRootBundle mercRoot = HotRootBuilder.BuildFromLive(mercCombat);
+            ushort thieveryDefId = mercRoot.Rules.GetPowerDefId(HotPowerId.ThieveryPower);
+            int importedThieveryAux0 = 0;
+            for (int p = 0; p < mercRoot.RootState.PowerCount; p++)
+            {
+                if (mercRoot.RootState.Powers[p].PowerDefId == thieveryDefId)
+                    importedThieveryAux0 += mercRoot.RootState.Powers[p].Aux0;
+            }
+            Check(mercRoot.RootState.OutstandingStolenGold == 20 && importedThieveryAux0 == 20,
+                $"E4/GremlinMerc: HotRootBuilder must import OutstandingStolenGold=20 & ThieveryPower.Aux0=20 on Turn 2; got stolenGold={mercRoot.RootState.OutstandingStolenGold}, aux0={importedThieveryAux0}.");
+
+            SolverResult mercRes = SolveWithPolicy(
+                mercCombat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true);
+            AssertVictory(mercRes, "E4/GremlinMerc-Turn2");
+            Check(mercRes.OutstandingStolenResource == 0 && !mercRes.Snapshot.ForfeitsEncounterGold,
+                $"E4/GremlinMerc-Turn2: solver must recover stolen gold & kill FatGremlin on Turn 2+; got stolen={mercRes.OutstandingStolenResource}, forfeits={mercRes.Snapshot.ForfeitsEncounterGold}, actions=[{FormatActions(mercRes)}].");
+
+            // Part 3: Turn 2+ split FatGremlin carrying HeistPower(20) — verify root capture + clean kill recovery.
+            CombatState splitCombat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "GREMLIN_MERC_NORMAL",
+                    Seed = "STRATE04C",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 80,
+                    PlayerHp = 75,
+                    PlayerGold = 100,
+                    PotionSlotCount = 2,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("BLUDGEON"),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                    ],
+                },
+                enemyHpBySlot: [30]);
+
+            HotCombatOutcome outcomeC1 = RealCombatDriver.RunRealCombatAction(loop, splitCombat, RealCombatAction.EndTurn());
+            Check(outcomeC1 == HotCombatOutcome.Ongoing,
+                $"E4/SplitFatGremlin: expected Ongoing after Turn 1 EndTurn, got {outcomeC1}.");
+
+            Player splitPlayer = LocalContext.GetMe(splitCombat)!;
+            CardModel? bludgeon = splitPlayer.PlayerCombatState!.Hand.Cards.FirstOrDefault(
+                static c => string.Equals(c.Id.Entry, "BLUDGEON", StringComparison.Ordinal));
+            Creature? liveMerc = splitCombat.Enemies.FirstOrDefault(static e => !e.IsDead && e.Monster is GremlinMerc);
+            Check(bludgeon != null && liveMerc != null,
+                $"E4/SplitFatGremlin: expected BLUDGEON in Turn 2 hand and live GremlinMerc; hand=[{string.Join(",", splitPlayer.PlayerCombatState.Hand.Cards.Select(static c => c.Id.Entry))}].");
+
+            HotCombatOutcome outcomeC2 = RealCombatDriver.RunRealCombatAction(
+                loop, splitCombat, RealCombatAction.PlayCard(bludgeon!, liveMerc));
+            Check(outcomeC2 == HotCombatOutcome.Ongoing,
+                $"E4/SplitFatGremlin: expected Ongoing after splitting GremlinMerc, got {outcomeC2}.");
+
+            Creature? liveFat = splitCombat.Enemies.FirstOrDefault(static e => !e.IsDead && e.Monster is FatGremlin);
+            Check(liveFat != null && liveFat.GetPowerAmount<HeistPower>() == 20,
+                $"E4/SplitFatGremlin: expected live FatGremlin carrying HeistPower=20 after split; fatAlive={liveFat != null}, heist={liveFat?.GetPowerAmount<HeistPower>() ?? 0}.");
+
+            HotRootBundle splitRoot = HotRootBuilder.BuildFromLive(splitCombat);
+            ushort heistDefId = splitRoot.Rules.GetPowerDefId(HotPowerId.HeistPower);
+            int importedHeistAmount = 0;
+            for (int p = 0; p < splitRoot.RootState.PowerCount; p++)
+            {
+                if (splitRoot.RootState.Powers[p].PowerDefId == heistDefId)
+                    importedHeistAmount += splitRoot.RootState.Powers[p].Amount;
+            }
+            Check(splitRoot.RootState.OutstandingStolenGold == 20
+                && importedHeistAmount == 20
+                && (splitRoot.RootState.CombatFlags & HotCombatFlags.EncounterGoldForfeited) == 0,
+                $"E4/SplitFatGremlin: HotRootBuilder must import OutstandingStolenGold=20, HeistPower=20, !ForfeitsGold; got stolenGold={splitRoot.RootState.OutstandingStolenGold}, heist={importedHeistAmount}, flags={splitRoot.RootState.CombatFlags}.");
+
+            SolverResult splitRes = SolveWithPolicy(
+                splitCombat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true);
+            AssertVictory(splitRes, "E4/SplitFatGremlin-Turn2");
+            Check(splitRes.OutstandingStolenResource == 0 && !splitRes.Snapshot.ForfeitsEncounterGold,
+                $"E4/SplitFatGremlin-Turn2: solver must kill split FatGremlin and recover stolen gold; got stolen={splitRes.OutstandingStolenResource}, forfeits={splitRes.Snapshot.ForfeitsEncounterGold}, actions=[{FormatActions(splitRes)}].");
+
+            // Part 4: Post-escape FatGremlin re-capture while SneakyGremlin is still alive — verify
+            // HotRootBuilder preserves BOTH EncounterGoldForfeited AND OutstandingStolenGold == 20!
+            for (int turnWait = 0; turnWait < 3 && !splitCombat.EscapedCreatures.Any(static c => c.Monster is FatGremlin); turnWait++)
+            {
+                HotCombatOutcome waitOutcome = RealCombatDriver.RunRealCombatAction(loop, splitCombat, RealCombatAction.EndTurn());
+                Check(waitOutcome == HotCombatOutcome.Ongoing,
+                    $"E4/EscapedFatGremlin: expected Ongoing while waiting for FatGremlin escape (step {turnWait}), got {waitOutcome}.");
+            }
+            Check(splitCombat.EscapedCreatures.Any(static c => c.Monster is FatGremlin)
+                && splitCombat.Enemies.Any(static e => !e.IsDead),
+                $"E4/EscapedFatGremlin: expected FatGremlin in EscapedCreatures with SneakyGremlin still alive; escaped={splitCombat.EscapedCreatures.Count}, aliveEnemies={splitCombat.Enemies.Count(static e => !e.IsDead)}.");
+
+            HotRootBundle escapedRoot = HotRootBuilder.BuildFromLive(splitCombat);
+            Check((escapedRoot.RootState.CombatFlags & HotCombatFlags.EncounterGoldForfeited) != 0
+                && escapedRoot.RootState.OutstandingStolenGold == 20,
+                $"E4/EscapedFatGremlin: HotRootBuilder must import EncounterGoldForfeited AND OutstandingStolenGold=20 after FatGremlin escapes; got stolenGold={escapedRoot.RootState.OutstandingStolenGold}, flags={escapedRoot.RootState.CombatFlags}.");
+        });
+
+        // E5: ThievingHopper (PreserveResources) — 0-potion routes can only block for 0 HP loss and let
+        // Hopper escape, while spending a paid FirePotion kills Hopper -> Phase B MUST escalate and drink potion.
+        RunCheck(outcomes, SuiteEName, "E5/ThievingHopper-PreserveResources-SpendsPaidPotion", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "THIEVING_HOPPER_WEAK",
+                    Seed = "STRATE05",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 80,
+                    PlayerHp = 60,
+                    PotionSlotCount = 2,
+                    Potions = ["FIRE_POTION"],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                        new CardInjectionSpec("DEFEND_IRONCLAD", UpgradeLevel: 1),
+                    ],
+                },
+                enemyHpBySlot: [18]);
+
+            SolverResult result = SolveWithPolicy(
+                combat,
+                theftPolicyOverride: SolverTheftPolicy.PreserveResources,
+                stopAtZeroLoss: true);
+            AssertVictory(result, "E5/ThievingHopper-PreserveResources-SpendsPaidPotion");
+            Check(result.OutstandingStolenResource == 0
+                && !result.Snapshot.ForfeitsEncounterGold
+                && result.ExplicitPotionCount == 1,
+                $"E5: Phase B must escalate and spend FirePotion to kill ThievingHopper (stolen=0, potions=1); got stolen={result.OutstandingStolenResource}, potions={result.ExplicitPotionCount}, actions=[{FormatActions(result)}].");
+        });
+    }
+
+    // =========================================================================
     // Helpers
     // =========================================================================
 
@@ -1278,7 +1660,10 @@ internal static class StrategyPolicyVerifier
         RelicCounterRule[]? relicCounterRules = null,
         int? brightestFlameLimit = null,
         bool ignoreLongTermRewards = false,
-        bool stopAtZeroLoss = true)
+        bool stopAtZeroLoss = true,
+        SolverTheftPolicy? theftPolicyOverride = null,
+        bool verifyRustPolicyExcluded = false,
+        int maxDegreeOfParallelism = 1)
     {
         SolverSearchProfile profile = SolverSearchProfile.Default;
         SolverSettings.ApplyForTesting(new SolverSettingsData
@@ -1288,7 +1673,7 @@ internal static class StrategyPolicyVerifier
             SearchMaxExpandedNodes = profile.MaxExpandedNodes,
             SearchBeamWidth = profile.BeamWidth,
             SearchTimeLimitSeconds = 15,
-            SearchMaxDegreeOfParallelism = 1,
+            SearchMaxDegreeOfParallelism = maxDegreeOfParallelism,
             SearchMaxCardBranchesPerNode = profile.MaxCardBranchesPerNode,
             SearchMaxPileChoiceBranchesPerAction = profile.MaxPileChoiceBranchesPerAction,
             SearchMaxHandChoiceBranchesPerAction = profile.MaxHandChoiceBranchesPerAction,
@@ -1309,9 +1694,18 @@ internal static class StrategyPolicyVerifier
         CombatRootSnapshot root = CombatRootSnapshot.Capture(combat);
         SolverDisplayNames names = SolverDisplayNames.Capture(combat);
         SolverSettingsSnapshot settings = SolverSettings.Capture();
-        SolverTheftPolicy? theftPolicy = SolverController.ResolveTheftPolicy(combat);
+        SolverTheftPolicy? theftPolicy = theftPolicyOverride ?? SolverController.ResolveTheftPolicy(combat);
         SearchPolicySnapshot policy = SolverController.CaptureSearchPolicy(
             settings, combat, includeTurnSetup: false, theftPolicy: theftPolicy);
+
+        if (verifyRustPolicyExcluded)
+        {
+            RustKernelEligibilityResult rustPolicy = InCombatRustKernelEligibility.AssessSearchPolicy(policy);
+            Check(!rustPolicy.IsEligible
+                && string.Equals(rustPolicy.FailureCode, "policy_unsupported", StringComparison.Ordinal)
+                && (rustPolicy.Detail?.Contains("TheftPolicy", StringComparison.Ordinal) ?? false),
+                $"Expected TheftPolicy={policy.TheftPolicy} to be excluded from Rust combat kernel by TheftPolicy gate, got IsEligible={rustPolicy.IsEligible}, FailureCode='{rustPolicy.FailureCode}', Detail='{rustPolicy.Detail}'.");
+        }
 
         return HotSearchCoordinator.Solve(root, names, damage, policy, CancellationToken.None, null);
     }
