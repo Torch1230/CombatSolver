@@ -2178,7 +2178,7 @@ fn move_name_is_summoner(name: &str) -> bool {
 /// and prioritizes lethal / 0-cost / energy / draw / power / setup / block / debuff cards.
 fn filter_play_candidates_priority(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     hand_cards: &[CardHandle],
     play_candidates: &[(usize, usize, CardHandle, Option<CreatureHandle>, PorActionClass)],
     max_branches: usize,
@@ -2424,7 +2424,7 @@ fn enumerate_parent_tasks(
     parent_has_choice_lookahead: bool,
     parent_choice_lookahead_score: Option<f64>,
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     _root_sensitivity: &CombatOrderSensitivity,
@@ -2652,7 +2652,7 @@ fn prepare_staged_candidate(
     use_choice_slab: bool,
     defer_pack: bool,
     defer_mid_turn_pack: bool,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -3289,7 +3289,7 @@ fn finalize_candidate(
     choices: &[SmallVec<[usize; 8]>],
     choice_ord: u32,
     defer_mid_turn_pack: bool,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -3398,7 +3398,7 @@ fn replay_deferred_choice_state_from_arena(
     choices_offset: u32,
     choices_len: u8,
     has_extra_end_turn: bool,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> bool {
     clone_battle_state_into(paused_base, dst);
     let mut sel_buf: SmallVec<[usize; 16]> = SmallVec::new();
@@ -3425,7 +3425,7 @@ fn stage_resolved_choice(
     por_key: u64,
     choices: &[SmallVec<[usize; 8]>],
     defer_pack: bool,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -3547,7 +3547,7 @@ fn stage_resolved_choice(
 fn probe_choice_selection_1t(
     scratch: &mut WorkerScratch,
     _static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -3713,7 +3713,7 @@ fn screen_high_branching_multi_pick(
     defer_choice_probes: bool,
     defer_mid_turn_pack: bool,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -4148,7 +4148,7 @@ fn resolve_choices_recursive(
     defer_choice_probes: bool,
     defer_mid_turn_pack: bool,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -4977,7 +4977,7 @@ fn emit_selected_choices(
     _pack_buf: Option<&mut Vec<u8>>,
     defer_mid_turn_pack: bool,
     root_baseline: &RootEvalBaseline,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) {
     for (choice_ord, &idx) in selected.iter().enumerate() {
         let cand = resolved[idx];
@@ -5093,7 +5093,7 @@ fn commit_resolved_choices(
     is_turn_setup: bool,
     max_branches: usize,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -5423,7 +5423,7 @@ fn resolve_deferred_choice_batches_on_pool(
     probe_jobs: &mut Vec<ProbeJob>,
     probe_cache: &ChoiceProbeCache,
     static_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -5745,7 +5745,7 @@ fn execute_action_from_parent(
     defer_mid_turn_pack: bool,
     turn_boundary_rollouts_enabled: bool,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -5789,7 +5789,7 @@ fn execute_action_in_scratch(
     defer_mid_turn_pack: bool,
     turn_boundary_rollouts_enabled: bool,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -6041,7 +6041,7 @@ fn expand_wave_tasks(
     static_ctx: &Arc<RootStaticContext>,
     arena: &NodeArena,
     parent_source: ParentStateSource<'_>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -6555,7 +6555,7 @@ fn replay_fixed_prefix(
     prefix: &[PlannedAction],
     policy: &SearchPolicy,
     root_baseline: &RootEvalBaseline,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(BattleState, u16, u16, i32, i32, u16, u16, u64, u16), KernelError> {
     let mut state = root.clone();
     let mut potion_count = 0u16;
@@ -8071,7 +8071,7 @@ fn materialize_promoted_victory(
 #[allow(clippy::too_many_arguments)]
 fn init_beam_pass_root(
     root: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -8215,7 +8215,7 @@ fn expand_depth0_turn_setup(
     active_pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -8578,7 +8578,7 @@ fn flush_stand_pat_end_turn(
     cancel: &AtomicBool,
     abort: &SearchAbortSlot,
     static_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -8871,7 +8871,7 @@ fn replay_and_pack_one_survivor_in_place(
     w_idx: usize,
     item: &DeferredRepackItem,
     repack_choices: &ChoiceArena,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> PackedHandle {
     let mut empty_q: SmallVec<[Vec<usize>; 2]> = SmallVec::new();
     match item.action.kind() {
@@ -8944,7 +8944,7 @@ fn repack_parent_group(
     arena: &NodeArena,
     parent_source: ParentStateSource<'_>,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handles_base: usize,
 ) {
     let pbytes = parent_source.get(arena.get(group[0].parent_id).state_handle);
@@ -8996,7 +8996,7 @@ fn repack_deferred_mid_turn_survivors(
     arena: &NodeArena,
     parent_source: ParentStateSource<'_>,
     static_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     dop: usize,
     pool: Option<&SpinPool>,
     scratches: &mut [WorkerScratch],
@@ -9184,7 +9184,7 @@ fn run_turn_boundary_rollouts_and_promote(
     active_pool: Option<&SpinPool>,
     cancel: &AtomicBool,
     static_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -9598,7 +9598,7 @@ fn finalize_beam_pass_output(
 #[allow(clippy::too_many_arguments)]
 fn run_beam_pass(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -9642,7 +9642,7 @@ fn run_beam_pass(
 #[allow(clippy::too_many_arguments)]
 fn run_beam_pass_with_resources(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -9694,7 +9694,7 @@ fn run_beam_pass_with_resources(
 #[allow(clippy::too_many_arguments)]
 fn run_beam_pass_with_resources_inner(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -10740,7 +10740,7 @@ fn run_beam_pass_with_resources_inner(
 #[inline(never)]
 fn run_novelty_pass(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -11269,7 +11269,7 @@ fn run_novelty_pass(
 #[inline(never)]
 fn run_boss_tempo_depth_first(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -12067,7 +12067,7 @@ fn resolve_initial_beam_width(configured_beam_width: usize, root: &RootEvalBasel
 #[allow(clippy::too_many_arguments)]
 fn run_adaptive_stage(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     base_profile: &SolverSearchProfile,
     root_baseline_info: &RootEvalBaseline,
@@ -12632,7 +12632,7 @@ fn should_escalate_to_stage3(
 #[allow(clippy::too_many_arguments)]
 fn solve_adaptive_stages(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13043,7 +13043,7 @@ fn solve_adaptive_stages(
 #[allow(clippy::too_many_arguments)]
 fn solve_beam_portfolio_orchestration(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13252,7 +13252,7 @@ fn solve_beam_portfolio_orchestration(
 #[allow(clippy::too_many_arguments)]
 fn solve_beam_or_portfolio(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13326,7 +13326,7 @@ fn solve_beam_or_portfolio(
 
 #[cold]
 #[inline(never)]
-fn prepare_compacted_root(root: &BattleState, content: &dyn ContentDispatcher) -> Option<BattleState> {
+fn prepare_compacted_root(root: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> Option<BattleState> {
     let need_card_floors =
         root.static_ctx.root_card_floors.is_empty() && !root.cards.is_empty();
     let need_clutter_indices = !root.static_ctx.has_root_clutter_indices
@@ -13441,7 +13441,7 @@ fn prepare_compacted_root(root: &BattleState, content: &dyn ContentDispatcher) -
 #[allow(clippy::too_many_arguments)]
 fn run_novelty_mode(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13545,7 +13545,7 @@ fn run_novelty_mode(
 #[allow(clippy::too_many_arguments)]
 fn run_adaptive_novelty_mode(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13636,7 +13636,7 @@ fn run_adaptive_novelty_mode(
 #[allow(clippy::too_many_arguments)]
 fn run_early_turn_exploration_pass(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13763,7 +13763,7 @@ fn run_early_turn_exploration_pass(
 #[allow(clippy::too_many_arguments)]
 fn run_boss_tempo_post_pass(
     root: &BattleState,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     policy: &SearchPolicy,
     base_profile: &SolverSearchProfile,
     cert: &ClosureCertificate,
@@ -13931,7 +13931,7 @@ impl CombatSearchCoordinator {
     pub fn solve(
         root: &BattleState,
         policy: &SearchPolicy,
-        content: &(dyn ContentDispatcher + Sync),
+        content: &(impl ContentDispatcher + Sync + ?Sized),
         cancel: &AtomicBool,
         progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
     ) -> Result<InCombatSolveResponse, KernelError> {

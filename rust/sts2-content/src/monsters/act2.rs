@@ -210,7 +210,7 @@ fn create_ephemeral_choice_card(state: &mut BattleState, card_id: CardId) -> Car
 
 fn escape_creature(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
     let alive = state.creature(creature).is_some_and(|c| c.is_alive());
@@ -253,7 +253,7 @@ fn escape_creature(
 
 fn thieving_hopper_priority(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<i32, KernelError> {
     let card = state
@@ -486,7 +486,7 @@ pub fn monster_setup_for_combat(
 }
 
 pub fn monster_after_added_to_room(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -1030,7 +1030,7 @@ pub fn monster_roll_move(
 }
 
 pub fn monster_perform_move(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -1940,7 +1940,7 @@ pub fn monster_perform_move(
 }
 
 pub fn monster_resume_move_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     selected: &[CardHandle],
@@ -2035,7 +2035,7 @@ pub fn monster_resume_move_choice(
 }
 
 pub fn dispatch_hook(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     _slot: HookSlot,
@@ -2052,7 +2052,7 @@ pub fn dispatch_hook(
 }
 
 pub fn resume_hook_choice(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     slot: HookSlot,

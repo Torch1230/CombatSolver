@@ -90,7 +90,7 @@ fn require_target(ctx: &CardPlayContext, card_id: CardId) -> Result<CreatureHand
 }
 
 fn target_intends_attack(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &BattleState,
     target: CreatureHandle,
 ) -> Result<bool, KernelError> {
@@ -98,7 +98,7 @@ fn target_intends_attack(
 }
 
 fn resolve_x_value(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
 ) -> Result<i32, KernelError> {
@@ -216,7 +216,7 @@ fn add_energy_cost_until_played(state: &mut BattleState, handle: CardHandle, amo
 }
 
 fn set_to_free_this_turn(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     handle: CardHandle,
 ) -> Result<(), KernelError> {
@@ -295,7 +295,7 @@ fn clone_card_in_combat(
 
 fn collect_hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
     let mut out = SmallVec::new();
@@ -311,7 +311,7 @@ fn collect_hittable_enemies(
 
 fn generate_cards_in_discard(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_id: CardId,
     count: usize,
     creator: CreatureHandle,
@@ -331,7 +331,7 @@ fn generate_cards_in_discard(
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1784,7 +1784,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -1959,7 +1959,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -1997,7 +1997,7 @@ pub fn dispatch_hook(
 }
 
 pub fn on_turn_end_in_hand(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

@@ -158,7 +158,7 @@ pub fn lose_block_internal(
 
 pub fn heal(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: Dec,
 ) -> Result<(), KernelError> {
@@ -225,7 +225,7 @@ pub fn stun(
 
 pub fn set_current_hp(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: Dec,
 ) -> Result<(), KernelError> {
@@ -257,7 +257,7 @@ pub fn set_current_hp(
 
 pub fn set_max_and_current_hp(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: Dec,
 ) -> Result<(), KernelError> {
@@ -293,7 +293,7 @@ pub fn set_max_hp(
 
 pub fn gain_max_hp(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: Dec,
 ) -> Result<(), KernelError> {
@@ -316,7 +316,7 @@ pub fn gain_max_hp(
 
 pub fn kill(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
@@ -339,7 +339,7 @@ pub fn kill(
 
 pub fn resolve_potential_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
@@ -365,7 +365,7 @@ pub fn resolve_potential_death(
 
 fn resolve_confirmed_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
@@ -445,13 +445,12 @@ fn resolve_confirmed_death(
         }
     }
 
-    let _ = power::remove_by_id;
     Ok(())
 }
 
 fn cleanup_confirmed_death_creature(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     should_remove: bool,
     side: CombatSide,
@@ -499,7 +498,7 @@ fn cleanup_confirmed_death_creature(
 
 pub fn flush_deferred_death_cleanup(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
 ) -> Result<(), KernelError> {
     let pos = state
@@ -533,7 +532,7 @@ pub fn flush_deferred_death_cleanup(
 
 pub fn flush_all_eligible_deferred_death_cleanups(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     if state.deferred_death_cleanup.is_empty() {
         return Ok(());
@@ -547,7 +546,7 @@ pub fn flush_all_eligible_deferred_death_cleanups(
 
 pub fn spawn_monster_in_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     monster_id: MonsterId,
     side: CombatSide,
     slot_name: Option<Cow<'static, str>>,
@@ -599,7 +598,7 @@ fn select_available_hp(
 
 pub fn create_monster_creature(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     monster_id: MonsterId,
     side: CombatSide,
     slot_name: Option<Cow<'static, str>>,
@@ -684,7 +683,7 @@ pub fn create_monster_creature(
 
 pub fn add_created_monster(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handle: CreatureHandle,
     side: CombatSide,
     slot_name: Option<Cow<'static, str>>,
@@ -723,7 +722,7 @@ pub fn add_created_monster(
 
 pub fn create_and_add_monster(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     monster_id: MonsterId,
     side: CombatSide,
     slot_name: Option<Cow<'static, str>>,

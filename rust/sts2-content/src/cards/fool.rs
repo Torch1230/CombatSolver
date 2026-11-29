@@ -60,7 +60,7 @@ fn require_target(ctx: &CardPlayContext, id: CardId) -> Result<CreatureHandle, K
 }
 
 fn resolve_x_value(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
 ) -> Result<i32, KernelError> {
@@ -84,7 +84,7 @@ fn creature_is_impaled_by_players_arrow(state: &BattleState, target: CreatureHan
 
 fn dislodge_all_player_arrows(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     source: CardHandle,
 ) -> Result<(), KernelError> {
@@ -113,7 +113,7 @@ fn dislodge_all_player_arrows(
 
 fn impale_target_after_action(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     arrow_idx: usize,
     source_card: CardHandle,
@@ -179,7 +179,7 @@ fn impale_target_after_action(
 /// C# `CardRarity` enum order (differs from Rust `sts2_types::CardRarity` discriminant).
 fn from_combat_pile_select<F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     pile: PileType,
     min_count: usize,
     max_count: usize,
@@ -299,7 +299,7 @@ fn show_off_current_aim(state: &BattleState, card: CardHandle) -> i32 {
 
 fn apply_power_to(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     amount: i32,
@@ -319,7 +319,7 @@ fn apply_power_to(
 
 fn gain_player_block(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ctx: &CardPlayContext,
     owner: CreatureHandle,
     amount: i32,
@@ -338,7 +338,7 @@ fn gain_player_block(
 
 fn shoot_single_target_arrow(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ctx: &CardPlayContext,
     owner: CreatureHandle,
     target: CreatureHandle,
@@ -359,7 +359,7 @@ fn shoot_single_target_arrow(
 
 fn generate_cards_into_hand(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_id: CardId,
     count: usize,
     creator: Option<CreatureHandle>,
@@ -379,7 +379,7 @@ fn generate_cards_into_hand(
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1527,7 +1527,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -1647,7 +1647,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -1791,7 +1791,7 @@ pub fn dispatch_hook(
 }
 
 pub fn on_turn_end_in_hand(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

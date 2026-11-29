@@ -555,13 +555,13 @@ fn remove_field(state: &mut BattleState, id: RelicId, key: &str) {
 
 fn hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     super::hittable_enemies_fast(state, content)
 }
 
 fn power_type_for_amount(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     amount: Dec,
 ) -> Result<PowerType, KernelError> {
@@ -653,7 +653,7 @@ fn set_to_free_this_turn(state: &mut BattleState, handle: CardHandle) {
 }
 
 fn generate_existing_card_into_pile(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card_handle: CardHandle,
     pile: PileType,
@@ -667,7 +667,7 @@ fn generate_existing_card_into_pile(
 
 #[inline]
 fn is_owned_minion(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: Option<&CardInst>,
 ) -> Result<bool, KernelError> {
     let Some(c) = card else {
@@ -677,7 +677,7 @@ fn is_owned_minion(
 }
 
 pub fn whispering_earring_after_auto_pre_play_phase_entered_late(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     if state.player.turn_number > 1 {
@@ -690,7 +690,7 @@ pub fn whispering_earring_after_auto_pre_play_phase_entered_late(
 }
 
 fn whispering_earring_autoplay_loop(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     let start_turn = state.player.turn_number;
@@ -744,7 +744,7 @@ fn whispering_earring_autoplay_loop(
 }
 
 fn reconcile_red_skull(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     let Some(pc_inst) = state.player_creature() else {
@@ -932,7 +932,7 @@ pub fn relic_meta(id: RelicId) -> Result<&'static RelicMeta, KernelError> {
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: RelicId,
     slot: HookSlot,
@@ -942,7 +942,7 @@ pub fn dispatch_hook(
 }
 
 pub(crate) fn dispatch_hook_at(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: RelicId,
     relic_idx: Option<usize>,
@@ -3717,7 +3717,7 @@ pub(crate) fn dispatch_hook_at(
 }
 
 pub fn resume_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: RelicId,
     slot: HookSlot,

@@ -1193,7 +1193,8 @@ fn necrobinder_death_march_pull_from_below_drain_power_and_osty_summon() {
     assert_eq!(upgraded_count, 2);
 
     // Ensure creature/osty imports stay exercised
-    let _ = (creature::heal, osty::summon);
+    let _: fn(&mut BattleState, &Sts2Content, _, _) -> _ = creature::heal;
+    let _: fn(&mut BattleState, &Sts2Content, _) -> _ = osty::summon;
 }
 
 #[test]

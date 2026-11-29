@@ -17,7 +17,7 @@ pub struct PrepaidXCapture {
 
 pub fn prepay_resources_for_autoplay(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<PrepaidXCapture, KernelError> {
     let (card_id, pile) = state
@@ -70,7 +70,7 @@ pub fn prepay_resources_for_autoplay(
 
 pub fn from_prepaid_card(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     fixed_target: Option<CreatureHandle>,
     x_capture: PrepaidXCapture,
@@ -142,7 +142,7 @@ pub fn from_prepaid_card(
 
 pub fn prepay_and_autoplay_card(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     fixed_target: Option<CreatureHandle>,
 ) -> Result<StepOutcome, KernelError> {
@@ -152,7 +152,7 @@ pub fn prepay_and_autoplay_card(
 
 pub fn from_cards(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
     fixed_target: Option<CreatureHandle>,
     spend_resources: bool,
@@ -172,7 +172,7 @@ pub fn from_cards(
 
 pub fn from_top_of_draw_pile(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     count: usize,
     force_exhaust: bool,
     choices: &mut SmallVec<[Vec<usize>; 2]>,
@@ -182,7 +182,7 @@ pub fn from_top_of_draw_pile(
 
 pub fn from_top_of_draw_pile_with_upgrade(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     count: usize,
     force_exhaust: bool,
     upgrade_drawn: bool,
@@ -221,7 +221,7 @@ pub fn from_top_of_draw_pile_with_upgrade(
 
 pub fn move_to_result_pile_without_playing(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<(), KernelError> {
     CombatEngine::move_to_result_pile_without_playing(state, content, card_handle)
@@ -230,7 +230,7 @@ pub fn move_to_result_pile_without_playing(
 #[allow(clippy::too_many_arguments)]
 pub fn resume_play_cards_core(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
     fixed_target: Option<CreatureHandle>,
     spend_resources: bool,
@@ -253,7 +253,7 @@ pub fn resume_play_cards_core(
 #[allow(clippy::too_many_arguments)]
 fn play_cards_core(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
     fixed_target: Option<CreatureHandle>,
     spend_resources: bool,

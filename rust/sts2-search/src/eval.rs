@@ -357,7 +357,7 @@ impl GrowthOpportunityTargets {
         self.is_bounded && rewards.satisfies(&self.required_rewards)
     }
 
-    pub fn capture(state: &BattleState, content: &dyn ContentDispatcher) -> Self {
+    pub fn capture(state: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> Self {
         use sts2_kernel::state::CardInst;
         use sts2_types::EnchantmentId;
 
@@ -544,7 +544,7 @@ impl GrowthOpportunityTargets {
     }
 }
 
-pub fn mad_science_upgrade_capacity(state: &BattleState, content: &dyn ContentDispatcher) -> i32 {
+pub fn mad_science_upgrade_capacity(state: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> i32 {
     let upgradable = state
         .player
         .deck
@@ -2194,7 +2194,7 @@ impl StandPatCache {
         state_hash: StateHash,
         round_index: i32,
         state: &BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         scratch: &mut BattleState,
         pack_buf: &mut Vec<u8>,
     ) -> StandPatEvaluation {
@@ -2209,7 +2209,7 @@ impl StandPatCache {
 
 fn compute_stand_pat(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     scratch: &mut BattleState,
     pack_buf: &mut Vec<u8>,
 ) -> StandPatEvaluation {
@@ -2420,7 +2420,7 @@ impl Default for RootEvalBaseline {
 
 fn detect_any_heal_or_unknown_generation(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> bool {
     for c in &state.cards {
         if c.removed_from_state || c.pile == PileType::Deck {
@@ -2565,13 +2565,13 @@ fn detect_any_heal_or_unknown_generation(
 }
 
 impl RootEvalBaseline {
-    pub fn from_state(state: &BattleState, content: &dyn ContentDispatcher) -> Self {
+    pub fn from_state(state: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> Self {
         Self::from_state_with_policy(state, content, &crate::SearchPolicy::default())
     }
 
     pub fn from_state_with_policy(
         state: &BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         policy: &crate::SearchPolicy,
     ) -> Self {
         let initial_player_hp = state
@@ -2983,7 +2983,7 @@ fn eval_forfeits_gold(state: &BattleState) -> bool {
 #[inline(always)]
 fn eval_live_deck_clutter(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     live_deck_size: i32,
 ) -> i32 {
     let mut live_deck_clutter = 0i32;
@@ -3503,7 +3503,7 @@ fn card_is_playable_in_hand(
 #[inline]
 fn evaluate_nightmare_bonus(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power: &sts2_kernel::state::PowerInst,
     card_metas: Option<&[CardMeta]>,
     card_rollout_profiles: Option<&[CardRolloutProfile]>,
@@ -3563,7 +3563,7 @@ fn evaluate_nightmare_bonus(
 fn eval_player_powers(
     state: &BattleState,
     pc: Option<&CreatureInst>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_metas: Option<&[PowerMeta]>,
     card_metas: Option<&[CardMeta]>,
     card_rollout_profiles: Option<&[CardRolloutProfile]>,
@@ -3665,7 +3665,7 @@ fn eval_player_powers(
 #[inline(always)]
 fn eval_player_pre_enemy_state(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root: &RootEvalBaseline,
     power_metas: Option<&[PowerMeta]>,
     card_metas: Option<&[CardMeta]>,
@@ -3898,9 +3898,9 @@ fn eval_player_pre_enemy_state(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_enemies_pass<const WANT_FAST: bool, const WANT_FULL: bool>(
+fn eval_enemies_pass<const WANT_FAST: bool, const WANT_FULL: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root: &RootEvalBaseline,
     power_metas: Option<&[PowerMeta]>,
     player_accelerant: i32,
@@ -4276,7 +4276,7 @@ fn eval_enemies_pass<const WANT_FAST: bool, const WANT_FULL: bool>(
 #[inline(always)]
 fn count_playable_hand_cards(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_metas: Option<&[CardMeta]>,
     has_player_corruption: bool,
 ) -> u8 {
@@ -4324,9 +4324,9 @@ const fn splitmix64(mut x: u64) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_build_fast_summary<const COMPUTE_PLAYABLE_HAND: bool>(
+fn eval_build_fast_summary<const COMPUTE_PLAYABLE_HAND: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root: &RootEvalBaseline,
     stand_pat_hp: Option<i32>,
     pc_dead: bool,
@@ -4581,7 +4581,7 @@ fn eval_build_fast_summary<const COMPUTE_PLAYABLE_HAND: bool>(
 /// Fast single-pass scan over `BattleState` with zero heap allocations.
 pub fn evaluate_fast(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root: &RootEvalBaseline,
     stand_pat_hp: Option<i32>,
 ) -> FastEvalSummary {
@@ -4594,7 +4594,7 @@ pub fn evaluate_fast(
 
     let mut fast_acc = EnemyFastEvalAcc::default();
     let mut dummy_full = EnemyFullEvalAcc::default();
-    eval_enemies_pass::<true, false>(
+    eval_enemies_pass::<true, false, _>(
         state,
         content,
         root,
@@ -4607,7 +4607,7 @@ pub fn evaluate_fast(
         &mut dummy_full,
     );
 
-    eval_build_fast_summary::<true>(
+    eval_build_fast_summary::<true, _>(
         state,
         content,
         root,
@@ -5073,7 +5073,7 @@ impl IntentHitsCache {
     pub(crate) fn lookup_i32<'a>(
         &'a mut self,
         state: &BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         eh: CreatureHandle,
         ec: &CreatureInst,
     ) -> &'a [(i32, i32)] {
@@ -5223,7 +5223,7 @@ fn read_sovereign_blade_damage(state: &BattleState, card: &CardInst) -> i32 {
 #[inline(always)]
 fn eval_finalize_full_details(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     fast: &FastEvalSummary,
     root: &RootEvalBaseline,
     card_metas: Option<&[CardMeta]>,
@@ -5898,7 +5898,7 @@ fn eval_finalize_full_details(
 
 pub fn evaluate_full_details(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     fast: &FastEvalSummary,
     root: &RootEvalBaseline,
 ) -> FullEvalDetails {
@@ -5907,7 +5907,7 @@ pub fn evaluate_full_details(
 
 pub(crate) fn evaluate_full_details_cached(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     fast: &FastEvalSummary,
     root: &RootEvalBaseline,
     intent_cache: Option<&mut IntentHitsCache>,
@@ -5932,7 +5932,7 @@ pub(crate) fn evaluate_full_details_cached(
 
     let mut dummy_fast = EnemyFastEvalAcc::default();
     let mut e_acc = EnemyFullEvalAcc::from_pre_enemy(&pre);
-    eval_enemies_pass::<false, true>(
+    eval_enemies_pass::<false, true, _>(
         state,
         content,
         root,
@@ -5959,7 +5959,7 @@ pub(crate) fn evaluate_full_details_cached(
 
 pub fn evaluate_full(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     fast: &FastEvalSummary,
     root: &RootEvalBaseline,
 ) -> FullEvalDetails {
@@ -6162,7 +6162,7 @@ fn debug_assert_fused_parity(
 /// Fused single-pass evaluation computing both `FastEvalSummary` and `FullEvalDetails` without scanning creatures twice.
 pub fn evaluate_fast_and_full_fused(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root: &RootEvalBaseline,
     _action_count: u16,
     _potion_count: u8,
@@ -6196,7 +6196,7 @@ pub fn evaluate_fast_and_full_fused(
 
     let mut fast_acc = EnemyFastEvalAcc::default();
     let mut e_acc = EnemyFullEvalAcc::from_pre_enemy(&pre);
-    eval_enemies_pass::<true, true>(
+    eval_enemies_pass::<true, true, _>(
         state,
         content,
         root,
@@ -6209,7 +6209,7 @@ pub fn evaluate_fast_and_full_fused(
         &mut e_acc,
     );
 
-    let mut fast = eval_build_fast_summary::<false>(
+    let mut fast = eval_build_fast_summary::<false, _>(
         state,
         content,
         root,

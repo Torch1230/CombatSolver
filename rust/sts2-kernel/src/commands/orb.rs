@@ -29,7 +29,7 @@ pub fn remove_slots(state: &mut BattleState, amount: i32) {
 
 pub fn channel(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     orb_id: OrbId,
 ) -> Result<(), KernelError> {
     if hooks::is_over_or_ending_checked(state, content)? {
@@ -57,7 +57,7 @@ pub fn channel(
 
 pub fn evoke_next(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     dequeue: bool,
 ) -> Result<(), KernelError> {
     if state.player.orbs.is_empty() {
@@ -68,7 +68,7 @@ pub fn evoke_next(
 
 pub fn evoke_last(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     dequeue: bool,
 ) -> Result<(), KernelError> {
     if state.player.orbs.is_empty() {
@@ -80,7 +80,7 @@ pub fn evoke_last(
 
 fn evoke_at(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     idx: usize,
     dequeue: bool,
 ) -> Result<(), KernelError> {
@@ -99,7 +99,7 @@ fn evoke_at(
 
 pub fn passive(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     orb_idx: usize,
     target: Option<CreatureHandle>,
     count_affected_by_hooks: bool,
@@ -128,7 +128,7 @@ pub fn passive(
 
 pub fn before_turn_end(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     let count = state.player.orbs.len();
     for idx in 0..count {
@@ -142,7 +142,7 @@ pub fn before_turn_end(
 
 pub fn after_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     let count = state.player.orbs.len();
     for idx in 0..count {

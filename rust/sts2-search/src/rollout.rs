@@ -1989,20 +1989,20 @@ fn has_retain_hand_or_pyramid(state: &BattleState) -> bool {
 }
 
 #[inline(always)]
-fn compute_fast_turn_context<const IS_SETUP: bool>(
+fn compute_fast_turn_context<const IS_SETUP: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root: &RootEvalBaseline,
     intent_cache: &mut IntentHitsCache,
 ) -> FastTurnContext {
     let mut out = std::mem::MaybeUninit::<FastTurnContext>::uninit();
-    compute_fast_turn_context_into::<IS_SETUP>(state, content, root, intent_cache, &mut out);
+    compute_fast_turn_context_into::<IS_SETUP, _>(state, content, root, intent_cache, &mut out);
     unsafe { out.assume_init() }
 }
 
-fn compute_fast_turn_context_into<'a, const IS_SETUP: bool>(
+fn compute_fast_turn_context_into<'a, const IS_SETUP: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root: &RootEvalBaseline,
     intent_cache: &mut IntentHitsCache,
     out: &'a mut std::mem::MaybeUninit<FastTurnContext>,
@@ -2382,7 +2382,7 @@ fn resolve_sole_player_power_in_slot<'a>(
 #[inline(always)]
 fn resolve_fast_query_and_hooks(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> (bool, sts2_types::HookMask, FastEnergyHook, FastShouldPlayHook) {
     let cache_ready = state.hook_cache.masks_are_valid();
     let comb = state.hook_cache.masks.combat_combined;
@@ -2481,7 +2481,7 @@ fn resolve_fast_query_and_hooks(
 #[inline(never)]
 fn resolve_fast_energy_hook_cost(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     comb: sts2_types::HookMask,
     ch: CardHandle,
     local_e: i32,
@@ -2565,7 +2565,7 @@ struct ExtractedFastPlayableCard {
 #[allow(clippy::too_many_arguments)]
 fn try_extract_fast_playable_hand_card(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     comb: sts2_types::HookMask,
     fast_energy_hook: FastEnergyHook,
     tables: &'static sts2_kernel::content_dispatch::HookMaskTableView,
@@ -2806,7 +2806,7 @@ fn resolve_fast_scan_meta(
 
 fn collect_fast_playable_hand_cards(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     comb: sts2_types::HookMask,
     fast_energy_hook: FastEnergyHook,
     fast_should_play: FastShouldPlayHook,
@@ -2862,7 +2862,7 @@ fn collect_fast_playable_hand_cards(
 
 fn collect_rollout_playable_cards(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     hand_buf: &mut Vec<CardHandle>,
     seen_keys: &mut Vec<RolloutDedupKey>,
     playable_buf: &mut Vec<PlayableRolloutCard>,
@@ -3234,7 +3234,7 @@ fn should_prefer_highest_hand_choice(
     req: &sts2_kernel::continuation::ChoiceRequest,
     source_card_id: Option<CardId>,
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> (bool, bool) {
     if let Some(id) = source_card_id {
         match id {
@@ -3376,7 +3376,7 @@ const fn upgrade_cost_reduction(id: CardId, base_cost: i32) -> i32 {
 
 fn compute_generic_choice_card_quality(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ch: CardHandle,
 ) -> i32 {
     let Some(card) = state.card(ch) else {
@@ -3433,7 +3433,7 @@ fn compute_generic_choice_card_quality(
 #[inline(always)]
 fn fast_generic_choice_card_quality(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[sts2_kernel::state::CardInst],
     cards_contiguous: bool,
     qtable: Option<&[GenericChoiceQualityEntry]>,
@@ -3591,7 +3591,7 @@ fn resolve_card_choice_energy_cost_ro(
 #[allow(clippy::too_many_arguments)]
 fn compute_choice_card_instance_quality_ro(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[sts2_kernel::state::CardInst],
     cards_contiguous: bool,
     qtable: Option<&[GenericChoiceQualityEntry]>,
@@ -3757,7 +3757,7 @@ fn compute_choice_card_instance_quality_ro(
 
 fn should_hold_or_skip_copy_card(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     copy_card_handle: CardHandle,
     attack_or_power_only: bool,
     can_retain: bool,
@@ -3875,7 +3875,7 @@ fn should_hold_or_skip_copy_card(
 #[allow(clippy::too_many_arguments)]
 fn pick_rollout_choice(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_choice_q: &[i16],
     req: &sts2_kernel::continuation::ChoiceRequest,
     unblocked_incoming: i32,
@@ -4085,7 +4085,7 @@ fn pick_rollout_choice(
 #[allow(clippy::too_many_arguments)]
 fn resolve_step_choices(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     start_turn: i32,
     mut ctx_choice_info: Option<(i32, bool)>,
@@ -4110,7 +4110,7 @@ fn resolve_step_choices(
             ),
             None => {
                 let ic = lazy_intent_cache.get_or_insert_with(IntentHitsCache::new);
-                let tmp_ctx = compute_fast_turn_context::<false>(
+                let tmp_ctx = compute_fast_turn_context::<false, _>(
                     state,
                     content,
                     root_baseline,
@@ -4158,7 +4158,7 @@ fn resolve_step_choices(
 
 fn replay_compact_steps(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     steps: &[CompactRolloutStep],
     choices: &RolloutChoiceSlab,
     choice_q: &mut SmallVec<[Vec<usize>; 2]>,
@@ -4219,7 +4219,7 @@ fn replay_compact_steps(
 #[inline]
 fn read_comparison_var(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ch: CardHandle,
     name: &str,
 ) -> Option<i32> {
@@ -4454,7 +4454,7 @@ fn get_growth_card_budget(
 #[inline]
 pub(crate) fn resolve_card_instance_base_damage(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ch: CardHandle,
     card_id: CardId,
     upg: bool,
@@ -4488,7 +4488,7 @@ pub(crate) fn resolve_card_instance_base_damage(
 #[inline]
 fn estimate_dynamic_card_base_damage(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ch: CardHandle,
     card_id: CardId,
     upg: bool,
@@ -4502,9 +4502,9 @@ fn estimate_dynamic_card_base_damage(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_rollout_strategy_context<const IS_SETUP: bool>(
+fn build_rollout_strategy_context<const IS_SETUP: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root: &RootEvalBaseline,
     playable: &[PlayableRolloutCard],
     blocked: &[CardHandle],
@@ -4744,7 +4744,7 @@ fn has_fatal_eligible_kill_target(
 }
 
 #[inline]
-fn has_setup_first_relevant_cards(state: &BattleState, content: &dyn ContentDispatcher) -> bool {
+fn has_setup_first_relevant_cards(state: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> bool {
     const SETUP_OPS: u8 =
         op::HAS_DRAW | op::HAS_ENGINE_OP | op::HAS_SELF_BUFF | op::HAS_ENEMY_DEBUFF;
     for &ch in state
@@ -4817,7 +4817,7 @@ fn can_use_single_card_shortcut(
 #[allow(clippy::too_many_arguments)]
 fn select_best_pilot_move(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     playable: &[PlayableRolloutCard],
     blocked: &[CardHandle],
@@ -4825,7 +4825,7 @@ fn select_best_pilot_move(
     pilot: PilotKind,
 ) -> Option<(CardHandle, Option<CreatureHandle>)> {
     match pilot {
-        PilotKind::DefensiveTempo => select_best_pilot_move_impl::<false>(
+        PilotKind::DefensiveTempo => select_best_pilot_move_impl::<false, _>(
             state,
             content,
             root_baseline,
@@ -4833,7 +4833,7 @@ fn select_best_pilot_move(
             blocked,
             ctx,
         ),
-        PilotKind::SetupFirst => select_best_pilot_move_impl::<true>(
+        PilotKind::SetupFirst => select_best_pilot_move_impl::<true, _>(
             state,
             content,
             root_baseline,
@@ -5244,7 +5244,7 @@ fn score_status_or_curse_card(
 #[inline(never)]
 fn read_genetic_algorithm_block(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ch: CardHandle,
     upg: bool,
     profile: &CardRolloutProfile,
@@ -5262,9 +5262,9 @@ const DEFENSIVE_FLAG_BONUS: [i32; 8] = [0, 320, 340, 660, 280, 600, 620, 940];
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn eval_and_update_best_pilot_card<const IS_SETUP: bool>(
+fn eval_and_update_best_pilot_card<const IS_SETUP: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root_baseline: &RootEvalBaseline,
     ctx: &FastTurnContext,
     pre: &MoveScorePrecomp,
@@ -5921,9 +5921,9 @@ fn eval_and_update_best_pilot_card<const IS_SETUP: bool>(
     }
 }
 
-fn select_best_pilot_move_impl<const IS_SETUP: bool>(
+fn select_best_pilot_move_impl<const IS_SETUP: bool, C: ContentDispatcher + ?Sized>(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root_baseline: &RootEvalBaseline,
     playable: &[PlayableRolloutCard],
     blocked: &[CardHandle],
@@ -5982,7 +5982,7 @@ fn select_best_pilot_move_impl<const IS_SETUP: bool>(
     let strat = if root_baseline.effective_has_growth_targets
         || !root_baseline.active_relic_targets.is_empty()
     {
-        build_rollout_strategy_context::<IS_SETUP>(
+        build_rollout_strategy_context::<IS_SETUP, _>(
             state,
             content,
             root_baseline,
@@ -6018,7 +6018,7 @@ fn select_best_pilot_move_impl<const IS_SETUP: bool>(
             fallback_profile = content.card_rollout_profile(card_id);
             &fallback_profile
         };
-        eval_and_update_best_pilot_card::<IS_SETUP>(
+        eval_and_update_best_pilot_card::<IS_SETUP, _>(
             state,
             content,
             root_baseline,
@@ -6056,7 +6056,7 @@ struct FirstDefensiveCand {
 #[allow(clippy::too_many_arguments)]
 fn init_defensive_ctx_and_eval_first(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     intent_cache: &mut IntentHitsCache,
     ctx_buf: &mut std::mem::MaybeUninit<FastTurnContext>,
@@ -6064,7 +6064,7 @@ fn init_defensive_ctx_and_eval_first(
     first: FirstDefensiveCand,
     best: &mut BestPilotMove,
 ) {
-    let ctx = compute_fast_turn_context_into::<false>(
+    let ctx = compute_fast_turn_context_into::<false, _>(
         state,
         content,
         root_baseline,
@@ -6073,7 +6073,7 @@ fn init_defensive_ctx_and_eval_first(
     );
     let pre = pre_buf.write(MoveScorePrecomp::new::<false>(ctx, false));
     let strat = RolloutStrategyContext::default();
-    eval_and_update_best_pilot_card::<false>(
+    eval_and_update_best_pilot_card::<false, _>(
         state,
         content,
         root_baseline,
@@ -6111,7 +6111,7 @@ fn is_brightest_flame_blocked(
 #[inline]
 fn try_single_card_fast_pick(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     handle: CardHandle,
     card_id: CardId,
@@ -6164,9 +6164,9 @@ fn try_single_card_fast_pick(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn select_best_pilot_move_fast<const IS_SETUP: bool>(
+fn select_best_pilot_move_fast<const IS_SETUP: bool, C: ContentDispatcher + ?Sized>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     root_baseline: &RootEvalBaseline,
     brightest_flame_limit: Option<i32>,
     intent_cache: &mut IntentHitsCache,
@@ -6299,7 +6299,7 @@ fn select_best_pilot_move_fast<const IS_SETUP: bool>(
             }
         }
         let mut ctx_buf = std::mem::MaybeUninit::<FastTurnContext>::uninit();
-        let ctx = compute_fast_turn_context_into::<IS_SETUP>(
+        let ctx = compute_fast_turn_context_into::<IS_SETUP, _>(
             state,
             content,
             root_baseline,
@@ -6308,7 +6308,7 @@ fn select_best_pilot_move_fast<const IS_SETUP: bool>(
         );
         let pre = MoveScorePrecomp::new::<IS_SETUP>(ctx, if IS_SETUP { has_non_retained } else { false });
         let strat = if has_strategy {
-            build_rollout_strategy_context::<IS_SETUP>(
+            build_rollout_strategy_context::<IS_SETUP, _>(
                 state,
                 content,
                 root_baseline,
@@ -6331,7 +6331,7 @@ fn select_best_pilot_move_fast<const IS_SETUP: bool>(
                 fallback_profile = content.card_rollout_profile(p.card_id);
                 &fallback_profile
             };
-            eval_and_update_best_pilot_card::<IS_SETUP>(
+            eval_and_update_best_pilot_card::<IS_SETUP, _>(
                 state,
                 content,
                 root_baseline,
@@ -6427,7 +6427,7 @@ fn select_best_pilot_move_fast<const IS_SETUP: bool>(
         }
         let ctx = unsafe { ctx_buf.assume_init_ref() };
         let pre = unsafe { pre_buf.assume_init_ref() };
-        eval_and_update_best_pilot_card::<false>(
+        eval_and_update_best_pilot_card::<false, _>(
             state,
             content,
             root_baseline,
@@ -6485,7 +6485,7 @@ fn select_best_pilot_move_fast<const IS_SETUP: bool>(
 #[allow(clippy::too_many_arguments)]
 fn collect_and_select_pilot_move_slow(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     brightest_flame_limit: Option<i32>,
     intent_cache: &mut IntentHitsCache,
@@ -6567,10 +6567,10 @@ fn collect_and_select_pilot_move_slow(
         #[cfg(debug_assertions)]
         {
             let dbg_ctx =
-                compute_fast_turn_context::<false>(state, content, root_baseline, intent_cache);
+                compute_fast_turn_context::<false, _>(state, content, root_baseline, intent_cache);
             debug_assert_eq!(
                 Some(pick),
-                select_best_pilot_move_impl::<false>(
+                select_best_pilot_move_impl::<false, _>(
                     state,
                     content,
                     root_baseline,
@@ -6583,9 +6583,9 @@ fn collect_and_select_pilot_move_slow(
         return (Some(pick), None);
     }
     let ctx = if pilot == PilotKind::DefensiveTempo {
-        compute_fast_turn_context::<false>(state, content, root_baseline, intent_cache)
+        compute_fast_turn_context::<false, _>(state, content, root_baseline, intent_cache)
     } else {
-        compute_fast_turn_context::<true>(state, content, root_baseline, intent_cache)
+        compute_fast_turn_context::<true, _>(state, content, root_baseline, intent_cache)
     };
     let mv = select_best_pilot_move(
         state,
@@ -6616,7 +6616,7 @@ fn run_pilot_turns<const TRACK_AUTO_POTIONS: bool, R>(
     sel_buf: &mut SmallVec<[usize; 16]>,
     intent_cache: &mut IntentHitsCache,
     mut restore_base: R,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     brightest_flame_limit: Option<i32>,
     pilot: PilotKind,
@@ -6674,7 +6674,7 @@ where
             }
             let fast_mv_opt = if blocked_buf.is_empty() {
                 if pilot == PilotKind::DefensiveTempo {
-                    select_best_pilot_move_fast::<false>(
+                    select_best_pilot_move_fast::<false, _>(
                         state,
                         content,
                         root_baseline,
@@ -6685,7 +6685,7 @@ where
                         seen_keys,
                     )
                 } else {
-                    select_best_pilot_move_fast::<true>(
+                    select_best_pilot_move_fast::<true, _>(
                         state,
                         content,
                         root_baseline,
@@ -6721,13 +6721,13 @@ where
                             });
                         }
                         let dbg_mv = if pilot == PilotKind::DefensiveTempo {
-                            let dbg_ctx = compute_fast_turn_context::<false>(
+                            let dbg_ctx = compute_fast_turn_context::<false, _>(
                                 state,
                                 content,
                                 root_baseline,
                                 intent_cache,
                             );
-                            select_best_pilot_move_impl::<false>(
+                            select_best_pilot_move_impl::<false, _>(
                                 state,
                                 content,
                                 root_baseline,
@@ -6736,13 +6736,13 @@ where
                                 &dbg_ctx,
                             )
                         } else {
-                            let dbg_ctx = compute_fast_turn_context::<true>(
+                            let dbg_ctx = compute_fast_turn_context::<true, _>(
                                 state,
                                 content,
                                 root_baseline,
                                 intent_cache,
                             );
-                            select_best_pilot_move_impl::<true>(
+                            select_best_pilot_move_impl::<true, _>(
                                 state,
                                 content,
                                 root_baseline,
@@ -6905,7 +6905,7 @@ fn finish_choice_probe_eval(
     cfg_hash: u64,
     cfg_hash_1t: u64,
     probe_cache: &mut ProbeCacheAccess<'_>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -7104,7 +7104,7 @@ fn evaluate_choice_probe_in_place_core<R>(
     restore_base: R,
     exact_state_hash: StateHash,
     probe_cache: &mut ProbeCacheAccess<'_>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -7191,7 +7191,7 @@ pub(crate) fn evaluate_choice_probe_in_place(
     exact_state_hash: StateHash,
     probe_cache: &mut ProbeCacheAccess<'_>,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -7225,7 +7225,7 @@ pub(crate) fn evaluate_choice_probe_in_place_with_restore<R>(
     restore_base: R,
     exact_state_hash: StateHash,
     probe_cache: &mut ProbeCacheAccess<'_>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -7261,7 +7261,7 @@ pub(crate) fn evaluate_choice_probe_packed(
     exact_state_hash: StateHash,
     probe_cache: &mut ProbeCacheAccess<'_>,
     static_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     profile: &SolverSearchProfile,
     eval_mode: EvalMode,
@@ -7422,7 +7422,7 @@ struct PilotOutcomeMeta {
 fn run_pilot_from_base(
     ws: &mut RolloutWorkspace,
     use_slab_b: bool,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     brightest_flame_limit: Option<i32>,
     profile: &SolverSearchProfile,
@@ -7566,7 +7566,7 @@ fn evaluate_single_candidate(
     state_arena: &MainStateArena,
     arena: &NodeArena,
     root_ctx: &Arc<RootStaticContext>,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -7797,7 +7797,7 @@ pub fn evaluate_turn_boundary_rollouts(
     arena: &NodeArena,
     shortlist: &[NodeId],
     root_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -7847,7 +7847,7 @@ pub(crate) fn evaluate_turn_boundary_rollouts_with_workspaces(
     arena: &NodeArena,
     shortlist: &[NodeId],
     root_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -7892,7 +7892,7 @@ pub(crate) fn evaluate_turn_boundary_rollouts_into(
     arena: &NodeArena,
     shortlist: &[NodeId],
     root_ctx: &Arc<RootStaticContext>,
-    content: &(dyn ContentDispatcher + Sync),
+    content: &(impl ContentDispatcher + Sync + ?Sized),
     root_baseline: &RootEvalBaseline,
     policy: &SearchPolicy,
     profile: &SolverSearchProfile,
@@ -9274,7 +9274,7 @@ mod tests {
         state.player.block = 40;
         state.creatures[0].block = 40;
         let ctx_no_bar =
-            compute_fast_turn_context::<false>(&state, &content, &root_baseline, &mut intent_cache);
+            compute_fast_turn_context::<false, _>(&state, &content, &root_baseline, &mut intent_cache);
         assert!(!ctx_no_bar.preserves_excess_block);
         assert_eq!(ctx_no_bar.unblocked_incoming, 0);
 
@@ -9290,7 +9290,7 @@ mod tests {
         state.hook_cache = Default::default();
         let _ = state.ensure_hook_cache(&content);
         let ctx_bar =
-            compute_fast_turn_context::<false>(&state, &content, &root_baseline, &mut intent_cache);
+            compute_fast_turn_context::<false, _>(&state, &content, &root_baseline, &mut intent_cache);
         assert!(ctx_bar.preserves_excess_block);
 
         // 2. Hold guards: CalculatedGamble in 1-card hand, GrandFinale with non-empty draw,
@@ -9411,7 +9411,7 @@ mod tests {
             &[(CardId::DefendIronclad, 0), (CardId::Inflame, 0)],
             &[],
         );
-        let ctx_zero = compute_fast_turn_context::<false>(
+        let ctx_zero = compute_fast_turn_context::<false, _>(
             &tier_state,
             &content,
             &root_baseline,
@@ -9449,7 +9449,7 @@ mod tests {
             tier_state.card(mv_lethal.unwrap().0).unwrap().id,
             CardId::DefendIronclad
         );
-        let ctx_lethal = compute_fast_turn_context::<false>(
+        let ctx_lethal = compute_fast_turn_context::<false, _>(
             &tier_state,
             &content,
             &root_baseline,
@@ -9459,7 +9459,7 @@ mod tests {
         // Critical danger (30 HP, 24 unblocked => 6*4 = 24 < 80): block_mult = 185.
         tier_state.creatures[0].current_hp = 30;
         tier_state.player.current_hp = 30;
-        let ctx_crit = compute_fast_turn_context::<false>(
+        let ctx_crit = compute_fast_turn_context::<false, _>(
             &tier_state,
             &content,
             &root_baseline,
@@ -9469,7 +9469,7 @@ mod tests {
         // Moderate danger (80 HP, 24 unblocked => 56*4 > 80): block_mult = 135.
         tier_state.creatures[0].current_hp = 80;
         tier_state.player.current_hp = 80;
-        let ctx_mod = compute_fast_turn_context::<false>(
+        let ctx_mod = compute_fast_turn_context::<false, _>(
             &tier_state,
             &content,
             &root_baseline,

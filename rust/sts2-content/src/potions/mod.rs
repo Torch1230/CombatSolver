@@ -422,7 +422,7 @@ fn make_free_this_combat(state: &mut BattleState, handle: CardHandle) {
 }
 
 fn generate_existing_card_into_hand(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     handle: CardHandle,
 ) -> Result<(), KernelError> {
@@ -472,7 +472,7 @@ fn require_player_target(
 
 fn require_enemy_target(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: Option<CreatureHandle>,
     potion_id: PotionId,
 ) -> Result<CreatureHandle, KernelError> {
@@ -497,7 +497,7 @@ fn require_enemy_target(
 
 fn collect_hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let mut out = SmallVec::new();
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
@@ -519,7 +519,7 @@ pub fn ashwater_candidates(state: &BattleState) -> SmallVec<[CardHandle; 16]> {
 }
 
 pub fn ashwater_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     selected: &[CardHandle],
 ) -> Result<(), KernelError> {
@@ -537,7 +537,7 @@ pub fn gamblers_brew_candidates(state: &BattleState) -> SmallVec<[CardHandle; 16
 }
 
 pub fn gamblers_brew_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     selected: &[CardHandle],
 ) -> Result<(), KernelError> {
@@ -551,7 +551,7 @@ pub fn gamblers_brew_resume(
 
 pub fn droplet_of_precognition_candidates(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CardHandle; 16]>, KernelError> {
     if hooks::is_ending_checked(state, content)?
         || state.player_creature().is_none_or(|c| c.is_dead())
@@ -595,7 +595,7 @@ pub fn liquid_memories_resume(
 
 pub fn touch_of_insanity_candidates(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CardHandle; 16]>, KernelError> {
     if hooks::is_ending_checked(state, content)?
         || state.player_creature().is_none_or(|c| c.is_dead())
@@ -703,7 +703,7 @@ pub fn card_choice_potion_candidates(
 }
 
 pub fn card_choice_potion_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     all_candidates: &[CardHandle],
     selected: &[CardHandle],
@@ -730,7 +730,7 @@ pub fn card_choice_potion_resume(
 }
 
 fn card_choice_potion_resume_from_pending(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     selected: &[CardHandle],
 ) -> Result<(), KernelError> {
@@ -824,7 +824,7 @@ pub fn entropic_brew_roll_out_of_combat_potion(state: &mut BattleState) -> Optio
 }
 
 pub fn potion_on_use(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     potion_id: PotionId,
     target: Option<CreatureHandle>,
@@ -1816,7 +1816,7 @@ pub fn potion_on_use(
 }
 
 pub fn potion_on_use_resume_after_select(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     potion_id: PotionId,
     _target: Option<CreatureHandle>,
@@ -1865,7 +1865,7 @@ pub fn potion_on_use_resume_after_select(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     potion_idx: usize,
     slot: HookSlot,

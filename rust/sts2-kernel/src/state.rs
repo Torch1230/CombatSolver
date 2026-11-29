@@ -4198,7 +4198,7 @@ impl BattleState {
     #[inline(always)]
     pub fn fast_card_meta(
         &self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         id: CardId,
     ) -> Result<&'static CardMeta, KernelError> {
         if let Some(t) = self.hook_cache.cached_tables {
@@ -4212,7 +4212,7 @@ impl BattleState {
     #[inline(always)]
     pub fn fast_card_resolved_type(
         &self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         id: CardId,
     ) -> Result<CardType, KernelError> {
@@ -4231,7 +4231,7 @@ impl BattleState {
     #[inline(always)]
     pub fn fast_power_meta(
         &self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         id: PowerId,
     ) -> Result<&'static PowerMeta, KernelError> {
         if let Some(t) = self.hook_cache.cached_tables {
@@ -4245,7 +4245,7 @@ impl BattleState {
     #[inline(always)]
     pub fn fast_card_rollout_profile(
         &self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         id: CardId,
     ) -> CardRolloutProfile {
         if let Some(t) = self.hook_cache.cached_tables {
@@ -4259,7 +4259,7 @@ impl BattleState {
     #[inline(always)]
     pub fn fast_card_resolved_target_type(
         &self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         handle: CardHandle,
         id: CardId,
         base_meta: &'static CardMeta,
@@ -4275,7 +4275,7 @@ impl BattleState {
     #[inline(always)]
     pub fn ensure_hook_cache(
         &mut self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<(), KernelError> {
         #[cfg(not(debug_assertions))]
         if self.hook_cache.dirty_mask == 0 {
@@ -4294,7 +4294,7 @@ impl BattleState {
     #[inline(always)]
     pub fn ensure_hook_cache_with_tables(
         &mut self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         tables: &'static HookMaskTableView,
     ) -> Result<(), KernelError> {
         #[cfg(debug_assertions)]
@@ -4341,7 +4341,7 @@ impl BattleState {
 
     fn collect_static_hook_masks(
         state: &BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         dirty: u16,
     ) -> Result<(Option<SmallVec<[(RunModelId, HookMask); 4]>>, Option<(DominionId, HookMask)>), KernelError> {
         if (dirty & HOOK_DIRTY_STATIC) == 0 {
@@ -4370,7 +4370,7 @@ impl BattleState {
     #[inline(never)]
     fn rebuild_dirty_hook_cache(
         &mut self,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         tables: &'static HookMaskTableView,
         dirty: u16,
     ) -> Result<(), KernelError> {

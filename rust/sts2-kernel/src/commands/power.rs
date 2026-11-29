@@ -21,7 +21,7 @@ fn invalidates_creature_hooks(state: &BattleState, power_id: PowerId) -> bool {
 
 pub fn find_existing_instance_for_stacking(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     applier: Option<CreatureHandle>,
@@ -43,7 +43,7 @@ pub fn find_existing_instance_for_stacking(
 
 pub fn apply(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     amount: Dec,
@@ -79,7 +79,7 @@ pub fn apply(
 
 pub fn apply_new_with_extension(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     amount: Dec,
@@ -104,7 +104,7 @@ pub fn apply_new_with_extension(
 #[allow(clippy::too_many_arguments)]
 fn apply_new(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     amount: Dec,
@@ -274,7 +274,7 @@ fn apply_new(
 
 pub fn modify_amount(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_idx: usize,
     offset: Dec,
@@ -425,7 +425,7 @@ pub fn modify_amount(
 
 pub fn remove_by_index(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_idx: usize,
 ) -> Result<Option<PowerInst>, KernelError> {
@@ -475,7 +475,7 @@ pub fn remove_by_index(
 
 pub fn remove_by_id(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_id: PowerId,
 ) -> Result<Option<PowerInst>, KernelError> {
@@ -523,7 +523,7 @@ pub fn remove_by_id(
 
 pub fn remove_by_handle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_handle: u32,
 ) -> Result<Option<PowerInst>, KernelError> {
@@ -574,7 +574,7 @@ pub fn remove_by_handle(
 
 pub fn modify_amount_by_handle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_handle: u32,
     offset: Dec,
@@ -592,7 +592,7 @@ pub fn modify_amount_by_handle(
 
 pub fn tick_down_duration(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_idx: usize,
 ) -> Result<(), KernelError> {
@@ -612,7 +612,7 @@ pub fn tick_down_duration(
 
 pub fn tick_down_duration_by_handle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     power_handle: u32,
 ) -> Result<(), KernelError> {

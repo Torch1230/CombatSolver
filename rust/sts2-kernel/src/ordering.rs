@@ -41,7 +41,7 @@ pub fn resolve_local_energy_cost(state: &BattleState, card_handle: CardHandle, i
 
 pub fn resolve_energy_cost(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<i32, KernelError> {
     let card = state
@@ -92,7 +92,7 @@ pub fn resolve_local_star_cost(state: &BattleState, card_handle: CardHandle, can
 
 pub fn resolve_star_cost(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<i32, KernelError> {
     let card = state
@@ -117,7 +117,7 @@ pub fn resolve_star_cost(
 
 pub fn resolved_energy_cost_for_comparison(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<i32, KernelError> {
     let card = state
@@ -139,7 +139,7 @@ pub fn resolved_energy_cost_for_comparison(
 /// Exact port of `CardModel.CompareTo(AbstractModel? other)` (v0.113.1).
 pub fn compare_cards(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     a: CardHandle,
     b: CardHandle,
 ) -> Result<Ordering, KernelError> {
@@ -439,7 +439,7 @@ pub fn dotnet_introspective_sort<T: Copy>(
 #[inline]
 fn compare_shuffle_tiebreak(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     a: &ShuffleCardKey,
     b: &ShuffleCardKey,
     cost_cache: &mut [i32],
@@ -486,7 +486,7 @@ fn compare_shuffle_tiebreak(
 
 fn stable_sort_shuffle_cards_generic(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handles: &mut [CardHandle],
 ) -> Result<(), KernelError> {
     let n = handles.len();
@@ -555,7 +555,7 @@ fn stable_sort_shuffle_cards_generic(
 /// Exact port of `ListExtensions.StableShuffle`: sort by `CardModel.CompareTo`, then `UnstableShuffle`.
 pub fn stable_shuffle_cards(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handles: &mut [CardHandle],
     rng: &mut Rng,
 ) -> Result<(), KernelError> {
@@ -683,7 +683,7 @@ fn csharp_rarity_rank(r: CardRarity) -> u8 {
 /// stable `orderby x.Rarity, x` using `CardModel.CompareTo` (`compare_cards`).
 pub fn sort_draw_pile_candidates(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handles: &mut [CardHandle],
 ) -> Result<(), KernelError> {
     if handles.len() <= 1 {
@@ -779,7 +779,7 @@ pub fn sort_draw_pile_candidates(
     let mut scratch = keyed.clone();
     fn merge_sort_draw(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         src: &mut [(u8, usize, CardHandle)],
         dst: &mut [(u8, usize, CardHandle)],
         err: &mut Option<KernelError>,

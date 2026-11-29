@@ -7,7 +7,7 @@ use sts2_types::{CombatSide, Dec, MonsterId, PowerId};
 
 pub fn summon(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     raw_amount: Dec,
 ) -> Result<(Option<CreatureHandle>, Dec), KernelError> {
     if !state.is_live_combat() && !state.is_starting {

@@ -46,7 +46,7 @@ pub fn orb_meta(id: OrbId) -> Result<&'static OrbMeta, KernelError> {
 }
 
 pub fn orb_before_turn_end(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     orb_idx: usize,
 ) -> Result<(), KernelError> {
@@ -65,7 +65,7 @@ pub fn orb_before_turn_end(
 }
 
 pub fn orb_after_turn_start(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     orb_idx: usize,
 ) -> Result<(), KernelError> {
@@ -82,7 +82,7 @@ pub fn orb_after_turn_start(
 }
 
 pub fn orb_passive(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     orb_idx: usize,
     target: Option<CreatureHandle>,
@@ -176,7 +176,7 @@ pub fn orb_passive(
 }
 
 pub fn orb_evoke(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     orb_idx: usize,
 ) -> Result<SmallVec<[CreatureHandle; 4]>, KernelError> {
@@ -270,7 +270,7 @@ pub fn orb_evoke(
 
 fn collect_hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let mut candidates: SmallVec<[CreatureHandle; 8]> = SmallVec::new();
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
@@ -285,7 +285,7 @@ fn collect_hittable_enemies(
 }
 
 fn apply_lightning_damage(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     value: Dec,
     target: Option<CreatureHandle>,
@@ -317,7 +317,7 @@ fn apply_lightning_damage(
 }
 
 pub fn dispatch_orb_hook(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     orb_idx: usize,
     _slot: HookSlot,
@@ -545,7 +545,7 @@ pub fn enchantment_damage_multiplicative(
 }
 
 pub fn enchantment_on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     ctx: &CardPlayContext,
@@ -696,7 +696,7 @@ pub fn enchantment_on_play(
 }
 
 pub fn dispatch_enchantment_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -829,7 +829,7 @@ pub fn affliction_hook_mask(id: AfflictionId) -> Result<HookMask, KernelError> {
 }
 
 pub fn affliction_on_play(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     _ctx: &CardPlayContext,
@@ -850,7 +850,7 @@ pub fn affliction_on_play(
 }
 
 pub fn dispatch_affliction_hook(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,

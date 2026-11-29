@@ -429,7 +429,7 @@ pub fn omnislice_splash_amount(primary_results: &[DamageResult]) -> Dec {
 
 /// Pure `TheDevil` draw-pile autoplay loop with optional per-card upgrade (awaiting `AutoPlayCmd::from_top_of_draw_pile_with_upgrade`).
 pub fn the_devil_play_top_of_draw_with_upgrade(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     count: usize,
     upgrade_each: bool,
@@ -462,7 +462,7 @@ pub fn the_devil_play_top_of_draw_with_upgrade(
 /// Pure `OnTurnEndInHand` semantic executor for all 11 turn-end-in-hand ColorlessSpecial cards
 /// (awaiting `ContentDispatcher::card_on_turn_end_in_hand` / `CombatEngine::do_turn_end` integration).
 pub fn on_turn_end_in_hand(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {
@@ -581,7 +581,7 @@ pub fn on_turn_end_in_hand(
 
 fn apply_turn_end_debuff_skip_tick(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     card: CardHandle,
     power_id: PowerId,
@@ -603,7 +603,7 @@ fn apply_turn_end_debuff_skip_tick(
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -2928,7 +2928,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -3168,7 +3168,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -3268,7 +3268,7 @@ pub fn dispatch_hook(
 
 /// Pure `MadScience` execution helper supporting Attack/Skill/Power and all 9 `MadScienceRider` variants.
 pub fn mad_science_on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
 ) -> Result<(), KernelError> {
@@ -3532,7 +3532,7 @@ fn set_power_dec_field(
 
 fn collect_hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let mut out = SmallVec::new();
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
@@ -3548,7 +3548,7 @@ fn collect_hittable_enemies(
 
 fn lose_max_hp(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     card_source: Option<CardHandle>,
@@ -3662,7 +3662,7 @@ fn set_temporary_cost_override_this_combat(
 }
 
 fn generate_existing_card_into_hand(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     handle: CardHandle,
 ) -> Result<(), KernelError> {
@@ -3752,7 +3752,7 @@ fn collect_marked_offer_cards(
 }
 
 fn finish_offer_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     all_candidates: &[CardHandle],
     selected: &[CardHandle],
@@ -3828,7 +3828,7 @@ fn clone_card_for_combat(state: &mut BattleState, original: CardHandle) -> Resul
 }
 
 fn apply_dual_wield(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     selected: &[CardHandle],
     upg: bool,
@@ -3845,7 +3845,7 @@ fn apply_dual_wield(
 }
 
 fn apply_the_hermit(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     selected: &[CardHandle],
     upg: bool,
@@ -3872,7 +3872,7 @@ fn move_selected_to_hand(state: &mut BattleState, selected: &[CardHandle]) {
 
 fn sort_draw_candidates(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     options: &mut [CardHandle],
 ) -> Result<(), KernelError> {
     ordering::sort_draw_pile_candidates(state, content, options)
@@ -3880,7 +3880,7 @@ fn sort_draw_candidates(
 
 fn select_from_draw_pile<F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     source_id: &'static str,
     resume_step: u8,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -3923,7 +3923,7 @@ where
 
 fn move_card_to_result_pile_without_playing_fallback(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
 ) -> Result<(), KernelError> {
     let (is_dupe, exhaust_next, pile) = match state.card(card_handle) {
@@ -3950,7 +3950,7 @@ fn move_card_to_result_pile_without_playing_fallback(
 
 fn count_non_temporary_debuffs(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
 ) -> Result<i32, KernelError> {
     let Some(c) = state.creature(target) else {
@@ -3976,7 +3976,7 @@ fn count_non_temporary_debuffs(
 
 fn discard_and_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
     draw_count: i32,
 ) -> Result<(), KernelError> {

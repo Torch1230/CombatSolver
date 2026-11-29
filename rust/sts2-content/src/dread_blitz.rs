@@ -169,7 +169,7 @@ pub const fn knowledge_demon_choice_cards() -> [CardId; 2] {
 }
 
 pub fn apply_knowledge_demon_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     chosen_card_id: CardId,
     card_source: Option<CardHandle>,
@@ -267,7 +267,7 @@ pub fn dominion_hook_mask(id: DominionId) -> Result<HookMask, KernelError> {
 }
 
 pub fn dispatch_dominion_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: DominionId,
     slot: HookSlot,
@@ -596,7 +596,7 @@ pub fn dispatch_dominion_hook(
 }
 
 pub fn resume_dominion_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: DominionId,
     slot: HookSlot,
@@ -633,7 +633,7 @@ pub fn run_model_hook_mask(id: RunModelId) -> Result<HookMask, KernelError> {
 }
 
 pub fn dispatch_run_model_hook(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     _state: &mut BattleState,
     id: RunModelId,
     _slot: HookSlot,

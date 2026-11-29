@@ -23,7 +23,7 @@ pub struct CombatEngine;
 impl CombatEngine {
     pub fn check_win_condition(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<bool, KernelError> {
         if !state.is_in_progress {
             return Ok(true);
@@ -43,7 +43,7 @@ impl CombatEngine {
 
     pub fn start_combat(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<StepOutcome, KernelError> {
         state.is_starting = true;
         state.initial_encounter_monster_count = state.enemy_handles.len();
@@ -137,7 +137,7 @@ impl CombatEngine {
 
     pub fn start_turn(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         is_extra_turn: bool,
     ) -> Result<StepOutcome, KernelError> {
         state.is_player_extra_turn = is_extra_turn;
@@ -197,7 +197,7 @@ impl CombatEngine {
 
     fn setup_player_turn(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         is_extra_turn: bool,
     ) -> Result<StepOutcome, KernelError> {
         state.player.phase = PlayerTurnPhase::Start;
@@ -237,7 +237,7 @@ impl CombatEngine {
 
     fn run_player_side_turn_start_and_orbs(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         is_extra_turn: bool,
     ) -> Result<bool, KernelError> {
         let participants: SmallVec<[CreatureHandle; 8]> = if is_extra_turn {
@@ -258,7 +258,7 @@ impl CombatEngine {
 
     fn finish_player_turn_start(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         is_extra_turn: bool,
         mut side_turn_start_done: bool,
     ) -> Result<StepOutcome, KernelError> {
@@ -303,7 +303,7 @@ impl CombatEngine {
 
     fn run_after_player_turn_start(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         is_extra_turn: bool,
         mut side_turn_start_done: bool,
     ) -> Result<StepOutcome, KernelError> {
@@ -336,7 +336,7 @@ impl CombatEngine {
 
     fn finish_after_player_turn_start(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         is_extra_turn: bool,
         side_turn_start_done: bool,
     ) -> Result<StepOutcome, KernelError> {
@@ -370,7 +370,7 @@ impl CombatEngine {
 
     fn arrange_draw_pile_for_first_hand(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<usize, KernelError> {
         let mut bottom: SmallVec<[CardHandle; 4]> = SmallVec::new();
         for &h in &state.player.draw {
@@ -411,7 +411,7 @@ impl CombatEngine {
 
     pub fn can_play_card(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
     ) -> Result<bool, KernelError> {
         Ok(Self::can_play_card_with_costs(state, content, card_handle)?.is_some())
@@ -419,7 +419,7 @@ impl CombatEngine {
 
     pub fn can_play_card_with_costs(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
     ) -> Result<Option<(i32, i32)>, KernelError> {
         let active = !hooks::is_over_or_ending_checked(state, content)?;
@@ -430,7 +430,7 @@ impl CombatEngine {
     #[inline]
     pub fn can_play_card_with_costs_in_progress(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
     ) -> Result<Option<(i32, i32)>, KernelError> {
         #[cfg(debug_assertions)]
@@ -445,7 +445,7 @@ impl CombatEngine {
     #[inline]
     pub fn can_play_card_with_costs_in_progress_at(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         card_idx: usize,
     ) -> Result<Option<(i32, i32)>, KernelError> {
@@ -462,7 +462,7 @@ impl CombatEngine {
     #[inline]
     fn can_play_card_with_costs_inner(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         active_combat: bool,
     ) -> Result<Option<(i32, i32)>, KernelError> {
@@ -475,7 +475,7 @@ impl CombatEngine {
     #[inline]
     fn can_play_card_with_costs_card(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card: crate::state::CardInst,
         active_combat: bool,
     ) -> Result<Option<(i32, i32)>, KernelError> {
@@ -615,7 +615,7 @@ impl CombatEngine {
 
     pub fn play_card_prechecked(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         target: Option<CreatureHandle>,
         choices: &mut SmallVec<[Vec<usize>; 2]>,
@@ -658,7 +658,7 @@ impl CombatEngine {
 
     pub fn play_card(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         target: Option<CreatureHandle>,
         choices: &mut SmallVec<[Vec<usize>; 2]>,
@@ -702,7 +702,7 @@ impl CombatEngine {
 
     pub fn autoplay_card(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         target: Option<CreatureHandle>,
         spend_resources: bool,
@@ -741,7 +741,7 @@ impl CombatEngine {
 
     pub fn autoplay_prepaid_card(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         target: Option<CreatureHandle>,
         x_capture: PrepaidXCapture,
@@ -761,7 +761,7 @@ impl CombatEngine {
 
     pub fn move_to_result_pile_without_playing(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
     ) -> Result<(), KernelError> {
         let (is_dupe, exhaust_next, pile) = match state.card(card_handle) {
@@ -789,7 +789,7 @@ impl CombatEngine {
 
     fn play_internal(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         target: Option<CreatureHandle>,
         is_auto_play: bool,
@@ -811,7 +811,7 @@ impl CombatEngine {
     #[allow(clippy::too_many_arguments)]
     fn play_internal_with_prepaid(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         target: Option<CreatureHandle>,
         is_auto_play: bool,
@@ -946,7 +946,7 @@ impl CombatEngine {
 
     fn default_result_location(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         is_auto_play: bool,
     ) -> Result<(PileType, CardPilePosition), KernelError> {
@@ -1010,7 +1010,7 @@ impl CombatEngine {
 
     fn try_transform_after_play(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
     ) -> Result<Option<CardHandle>, KernelError> {
         let Some(target_id) = state
@@ -1038,7 +1038,7 @@ impl CombatEngine {
     #[allow(clippy::too_many_arguments)]
     fn run_card_play_loop(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         original_owner_creature: CreatureHandle,
         target: Option<CreatureHandle>,
@@ -1149,7 +1149,7 @@ impl CombatEngine {
 
     fn finish_single_card_play_iteration(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         ctx: &CardPlayContext,
         is_auto_play: bool,
@@ -1207,7 +1207,7 @@ impl CombatEngine {
 
     fn conclude_card_play(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         result_card: CardHandle,
         _original_owner_creature: CreatureHandle,
@@ -1263,7 +1263,7 @@ impl CombatEngine {
 
     fn record_card_play_started(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         ctx: &CardPlayContext,
     ) -> Result<(), KernelError> {
         let card_id = state.card(ctx.card).unwrap().id;
@@ -1308,7 +1308,7 @@ impl CombatEngine {
 
     fn record_card_played(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         card_handle: CardHandle,
         is_auto_play: bool,
     ) -> Result<(), KernelError> {
@@ -1400,7 +1400,7 @@ impl CombatEngine {
 
     pub fn resume_choice(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         selected_indices: &[usize],
     ) -> Result<StepOutcome, KernelError> {
         let Some(mut pending) = state.pending.take() else {
@@ -1969,7 +1969,7 @@ impl CombatEngine {
 
     pub fn use_potion(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         potion_slot: usize,
         target: Option<CreatureHandle>,
         choices: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1997,7 +1997,7 @@ impl CombatEngine {
 
     fn unwind_outer_frames(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         mut outer: SmallVec<[ContinuationFrame; 2]>,
     ) -> Result<StepOutcome, KernelError> {
         while let Some(frame) = outer.pop() {
@@ -2299,7 +2299,7 @@ impl CombatEngine {
 
     fn finish_action_boundary(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<StepOutcome, KernelError> {
         if Self::check_win_condition(state, content)? {
             if state.hook_cache.cached_tables.is_none() {
@@ -2319,7 +2319,7 @@ impl CombatEngine {
 
     pub fn end_player_turn(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<StepOutcome, KernelError> {
         if state.pending.is_some() {
             return Err(KernelError::InvalidAction(
@@ -2351,7 +2351,7 @@ impl CombatEngine {
 
     fn continue_end_player_turn(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<StepOutcome, KernelError> {
         state.end_player_turn_requested = false;
         state.player.phase = PlayerTurnPhase::End;
@@ -2432,7 +2432,7 @@ impl CombatEngine {
 
     fn do_turn_end(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<(), KernelError> {
         orb::before_turn_end(state, content)?;
         if hooks::is_over_or_ending_checked(state, content)? {
@@ -2493,7 +2493,7 @@ impl CombatEngine {
 
     fn execute_enemy_turn(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<StepOutcome, KernelError> {
         let enemies = SmallVec::from_slice(&state.enemy_handles);
         Self::execute_enemy_turn_from(state, content, enemies)
@@ -2501,7 +2501,7 @@ impl CombatEngine {
 
     fn execute_enemy_turn_from(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
         enemies: SmallVec<[CreatureHandle; 8]>,
     ) -> Result<StepOutcome, KernelError> {
         for idx in 0..enemies.len() {
@@ -2560,7 +2560,7 @@ impl CombatEngine {
 
     fn prepare_enemy_moves_for_next_round(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<(), KernelError> {
         let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
         for eh in enemies {
@@ -2629,7 +2629,7 @@ impl CombatEngine {
 
     fn end_enemy_turn(
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<StepOutcome, KernelError> {
         let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
         hooks::before_side_turn_end_very_early(state, content, CombatSide::Enemy, &enemies)?;

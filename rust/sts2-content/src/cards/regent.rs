@@ -211,7 +211,7 @@ fn require_target(ctx: &CardPlayContext, card_name: &str) -> Result<CreatureHand
 
 fn hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
     let mut out = SmallVec::new();
@@ -331,7 +331,7 @@ fn clone_card_in_combat(
 }
 
 fn generate_existing_card_into_hand(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     handle: CardHandle,
 ) -> Result<(), KernelError> {
@@ -350,7 +350,7 @@ fn generate_existing_card_into_hand(
 
 fn create_quasar_offer(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_id: CardId,
     upgrade: bool,
 ) -> Result<CardHandle, KernelError> {
@@ -363,7 +363,7 @@ fn create_quasar_offer(
 }
 
 fn finish_quasar_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     all_candidates: &[CardHandle],
     selected: &[CardHandle],
@@ -392,7 +392,7 @@ fn finish_quasar_choice(
 
 fn sorted_draw_candidates(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     min_count: usize,
     max_count: usize,
 ) -> Result<SmallVec<[CardHandle; 16]>, KernelError> {
@@ -429,7 +429,7 @@ fn select_from_hand(
 
 fn select_from_pile(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     pile: PileType,
     count: usize,
     source_id: &'static str,
@@ -461,7 +461,7 @@ fn select_from_pile(
 }
 
 fn generate_distinct_colorless(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     count: usize,
     upgrade_generated: bool,
@@ -490,7 +490,7 @@ fn generate_distinct_colorless(
 }
 
 fn apply_self_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     power_id: PowerId,
@@ -509,7 +509,7 @@ fn apply_self_power(
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1575,7 +1575,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -1791,7 +1791,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -1922,7 +1922,7 @@ pub fn dispatch_hook(
 }
 
 pub fn on_turn_end_in_hand(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

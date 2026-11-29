@@ -165,7 +165,7 @@ fn require_target(ctx: &CardPlayContext, id: CardId) -> Result<CreatureHandle, K
 #[inline]
 fn attack_single(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     ctx: &CardPlayContext,
     target: CreatureHandle,
@@ -180,7 +180,7 @@ fn attack_single(
 #[inline]
 fn attack_all(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     ctx: &CardPlayContext,
     dmg: Dec,
@@ -194,7 +194,7 @@ fn attack_all(
 #[inline]
 fn self_damage(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     ctx: &CardPlayContext,
     amount: i32,
@@ -215,7 +215,7 @@ fn self_damage(
 #[inline]
 fn gain_block(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     ctx: &CardPlayContext,
     amount: Dec,
@@ -235,7 +235,7 @@ fn gain_block(
 #[inline]
 fn apply_power(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     amount: Dec,
@@ -263,7 +263,7 @@ fn power_amount(state: &BattleState, target: CreatureHandle, power_id: PowerId) 
 
 fn hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
     let mut out = SmallVec::new();
@@ -465,7 +465,7 @@ fn select_from_hand(
 
 fn select_from_hand_for_upgrade(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     source_id: &'static str,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
 ) -> Result<SelectResult, KernelError> {
@@ -519,7 +519,7 @@ fn select_from_discard(
 
 #[inline]
 fn resolve_x_value(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
 ) -> Result<i32, KernelError> {
@@ -573,7 +573,7 @@ fn perf_strike_count(state: &BattleState) -> i32 {
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1449,7 +1449,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -1588,7 +1588,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -1716,7 +1716,7 @@ pub fn dispatch_hook(
 }
 
 pub fn on_turn_end_in_hand(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

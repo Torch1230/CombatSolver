@@ -6,7 +6,7 @@ use sts2_types::Dec;
 
 pub fn gain_gold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<(), KernelError> {
     let modified = hooks::modify_gold_gained(state, content, amount)?;
@@ -24,7 +24,7 @@ pub fn lose_gold(state: &mut BattleState, amount: Dec) -> Result<(), KernelError
 
 pub fn gain_energy(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<(), KernelError> {
     if amount <= Dec::ZERO || hooks::is_ending_checked(state, content)? {
@@ -56,7 +56,7 @@ pub fn lose_energy(state: &mut BattleState, amount: Dec) -> Result<(), KernelErr
 
 pub fn gain_stars(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<(), KernelError> {
     if !state.is_live_combat() && !state.is_starting {

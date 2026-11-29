@@ -89,7 +89,7 @@ impl AttackBuilder {
     pub fn execute(
         self,
         state: &mut BattleState,
-        content: &dyn ContentDispatcher,
+        content: &(impl ContentDispatcher + ?Sized),
     ) -> Result<SmallVec<[DamageResult; 16]>, KernelError> {
         let attacker_dead = state
             .creature(self.attacker)
@@ -300,7 +300,7 @@ fn collect_valid_targets(state: &BattleState, builder: AttackBuilder) -> SmallVe
 
 pub fn damage_targets(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     targets: &[CreatureHandle],
     amount: Dec,
     props: ValueProp,
@@ -323,7 +323,7 @@ pub fn damage_targets(
 
 pub fn damage_targets_void(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     targets: &[CreatureHandle],
     amount: Dec,
     props: ValueProp,
@@ -349,7 +349,7 @@ pub fn damage_targets_void(
 #[allow(clippy::too_many_arguments)]
 pub fn damage_targets_with_hook_mode(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     targets: &[CreatureHandle],
     amount: Dec,
     props: ValueProp,
@@ -377,7 +377,7 @@ pub fn damage_targets_with_hook_mode(
 #[allow(clippy::too_many_arguments)]
 fn damage_targets_with_hook_mode_into(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     targets: &[CreatureHandle],
     amount: Dec,
     props: ValueProp,
@@ -497,7 +497,7 @@ fn damage_targets_with_hook_mode_into(
 #[allow(clippy::too_many_arguments)]
 fn damage_single(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,

@@ -413,7 +413,7 @@ impl SearchEngine {
         &self,
         root: &BattleState,
         policy: &SearchPolicy,
-        content: &(dyn ContentDispatcher + Sync),
+        content: &(impl ContentDispatcher + Sync + ?Sized),
     ) -> Result<InCombatSolveResponse, KernelError> {
         let cancel = AtomicBool::new(false);
         self.solve_state_with_controls(root, policy, content, &cancel, None)
@@ -423,7 +423,7 @@ impl SearchEngine {
         &self,
         root: &BattleState,
         policy: &SearchPolicy,
-        content: &(dyn ContentDispatcher + Sync),
+        content: &(impl ContentDispatcher + Sync + ?Sized),
         cancel: &AtomicBool,
         progress_cb: Option<&(dyn Fn(&SearchProgress) + Sync)>,
     ) -> Result<InCombatSolveResponse, KernelError> {
@@ -433,7 +433,7 @@ impl SearchEngine {
     pub fn solve(
         &self,
         request: &InCombatSolveRequest,
-        content: &(dyn ContentDispatcher + Sync),
+        content: &(impl ContentDispatcher + Sync + ?Sized),
     ) -> Result<InCombatSolveResponse, KernelError> {
         let Some(ref live_json) = request.root_state_json else {
             return Err(KernelError::unsupported(

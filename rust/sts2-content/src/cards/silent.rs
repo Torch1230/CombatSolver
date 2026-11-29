@@ -105,7 +105,7 @@ fn require_target(ctx: &CardPlayContext, name: &str) -> Result<CreatureHandle, K
 
 fn collect_hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
     let mut out = SmallVec::new();
@@ -121,7 +121,7 @@ fn collect_hittable_enemies(
 
 fn create_shivs_in_hand(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
     count: usize,
     upgrade_after: bool,
@@ -166,7 +166,7 @@ fn create_shivs_in_hand(
 /// after `AfterCardDiscarded` hooks and before `NotifyHandDeparture` / `AutoPlayCmd` (Sly).
 fn discard_and_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
     draw_count: usize,
 ) -> Result<(), KernelError> {
@@ -218,7 +218,7 @@ fn add_local_energy_modifier(
 
 fn set_to_free_this_turn(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handle: CardHandle,
 ) -> Result<(), KernelError> {
     let Some(card) = state.card(handle) else {
@@ -248,7 +248,7 @@ fn set_to_free_this_turn(
 }
 
 fn apply_nightmare_to_selected(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     owner: CreatureHandle,
     source_card: CardHandle,
@@ -281,7 +281,7 @@ fn apply_nightmare_to_selected(
 }
 
 fn discard_from_hand_select(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     source_id: &'static str,
     count: usize,
@@ -299,7 +299,7 @@ fn discard_from_hand_select(
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1120,7 +1120,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -1212,7 +1212,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -1264,7 +1264,7 @@ pub fn dispatch_hook(
 }
 
 pub fn on_turn_end_in_hand(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

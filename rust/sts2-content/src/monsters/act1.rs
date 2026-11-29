@@ -188,7 +188,7 @@ fn player_targets(state: &BattleState) -> SmallVec<[CreatureHandle; 2]> {
 
 fn apply_power_to_players(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     source: CreatureHandle,
     power_id: PowerId,
     amount: i32,
@@ -203,7 +203,7 @@ fn apply_power_to_players(
 
 fn apply_power_to_self(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     power_id: PowerId,
     amount: i32,
@@ -597,7 +597,7 @@ pub fn monster_setup_for_combat(
 }
 
 pub fn monster_after_added_to_room(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -1461,7 +1461,7 @@ pub fn monster_roll_move(
 
 fn generate_status_to_players(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_id: CardId,
     pile: PileType,
     pos: CardPilePosition,
@@ -1482,7 +1482,7 @@ fn generate_status_to_players(
 }
 
 pub fn monster_perform_move(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -2539,7 +2539,7 @@ fn gremlin_merc_steal(state: &mut BattleState, creature: CreatureHandle) -> Resu
 }
 
 pub fn dispatch_hook(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     slot: HookSlot,
@@ -2584,7 +2584,7 @@ pub fn dispatch_hook(
 }
 
 pub fn resume_hook_choice(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     slot: HookSlot,

@@ -1689,7 +1689,7 @@ fn clear_card_affliction(state: &mut BattleState, card: CardHandle, target_affli
 
 fn hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
     let mut out = SmallVec::new();
@@ -1717,7 +1717,7 @@ fn opponents_of(state: &BattleState, creature: CreatureHandle) -> SmallVec<[Crea
 /// Exact port of `CreatureCmd.LoseMaxHp`.
 fn lose_max_hp(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
 ) -> Result<(), KernelError> {
@@ -1787,7 +1787,7 @@ fn set_monster_move_immediate(
 
 /// Exact port of `WaterfallGiant.TriggerAboutToBlowState()`.
 pub fn trigger_waterfall_giant_about_to_blow(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -1868,7 +1868,7 @@ fn temporary_power_spec(id: PowerId) -> Option<(PowerId, i32)> {
 }
 
 fn temporary_power_after_turn_end(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     p: PowerInst,
@@ -1895,7 +1895,7 @@ fn temporary_power_after_turn_end(
 
 /// Lifecycle helper for `Power.BeforeApplied`.
 pub fn on_before_applied(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     power_id: PowerId,
     target: CreatureHandle,
@@ -1920,7 +1920,7 @@ pub fn on_before_applied(
 
 /// Lifecycle helper for `Power.AfterApplied`.
 pub fn on_after_applied(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -2003,7 +2003,7 @@ pub fn on_after_applied(
 
 /// Lifecycle helper for `Power.AfterRemoved`.
 pub fn on_after_removed(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     p: &PowerInst,
@@ -2099,7 +2099,7 @@ pub fn on_after_card_entry_aborted(
 
 /// W0-B helper for `ReflectPower.AfterDamageReceived` (awaits `blocked_damage` on `HookArgs::DamageResult`).
 pub fn apply_reflect_after_damage_received(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     target: CreatureHandle,
@@ -2126,7 +2126,7 @@ pub fn apply_reflect_after_damage_received(
 
 /// W0-B helper for `ReaperFormPower.AfterDamageGiven` (awaits `blocked_damage` / `TotalDamage` on `HookArgs::DamageResult`).
 pub fn apply_reaper_form_after_damage_given(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2151,7 +2151,7 @@ pub fn apply_reaper_form_after_damage_given(
 
 /// W0-B helper for `UnderworldPower.AfterDamageGiven` (awaits `blocked_damage` / `TotalDamage` on `HookArgs::DamageResult`).
 pub fn apply_underworld_after_damage_given(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2179,7 +2179,7 @@ pub fn apply_underworld_after_damage_given(
 }
 
 pub fn apply_painful_stabs_after_attack(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2225,7 +2225,7 @@ pub fn apply_painful_stabs_after_attack(
 }
 
 pub fn apply_skittish_after_attack(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -2269,7 +2269,7 @@ pub fn apply_skittish_after_attack(
 }
 
 pub fn apply_suck_after_attack(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2338,7 +2338,7 @@ pub fn no_draw_should_draw(state: &BattleState, creature: CreatureHandle, from_h
 
 /// W0-B helper for `SpeedsterPower.AfterCardDrawn` (awaits `from_hand_draw: bool`).
 pub fn apply_speedster_after_card_drawn(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2370,7 +2370,7 @@ pub fn apply_speedster_after_card_drawn(
 
 /// W0-B helper for `PillarOfCreationPower.AfterCardGeneratedForCombat` (awaits `creator`).
 pub fn apply_pillar_of_creation_after_generated(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2392,7 +2392,7 @@ pub fn apply_pillar_of_creation_after_generated(
 
 /// W0-B helper for `SmokestackPower.AfterCardGeneratedForCombat` (awaits `creator`).
 pub fn apply_smokestack_after_generated(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2419,7 +2419,7 @@ pub fn apply_smokestack_after_generated(
 
 /// W0-B helper for `TrashToTreasurePower.AfterCardGeneratedForCombat` (awaits `creator`).
 pub fn apply_trash_to_treasure_after_generated(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2449,7 +2449,7 @@ pub fn apply_trash_to_treasure_after_generated(
 }
 
 pub fn apply_soulbound_after_generated(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -2486,7 +2486,7 @@ pub fn apply_soulbound_after_generated(
 
 /// W0-B helper for `ThunderPower.AfterOrbEvoked` (awaits `targets` on `HookArgs::OrbEvoked`).
 pub fn apply_thunder_after_orb_evoked(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_amount: i32,
@@ -2585,7 +2585,7 @@ pub fn reattach_should_owner_death_trigger_fatal(
 
 /// Monster move helper for `DecimillipedeSegment.Reattach` (`ReattachPower.DoReattach`).
 pub fn reattach_do_reattach(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -2664,7 +2664,7 @@ pub fn thievery_steal(
 /// Interactive choice helper for `StratagemPower.AfterShuffle` (also awaits hook `NeedsChoice` in W0-B).
 pub fn resolve_stratagem_after_shuffle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     power_amount: i32,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -2701,7 +2701,7 @@ pub fn resolve_stratagem_after_shuffle(
 /// Interactive choice helper for `ToolsOfTheTradePower.AfterPlayerTurnStart`.
 pub fn resolve_tools_of_the_trade_after_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     power_amount: i32,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -2727,7 +2727,7 @@ pub fn resolve_tools_of_the_trade_after_turn_start(
 /// Interactive choice helper for `TyrannyPower.AfterPlayerTurnStart`.
 pub fn resolve_tyranny_after_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     power_amount: i32,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -2760,7 +2760,7 @@ pub fn resolve_tyranny_after_turn_start(
 
 fn resolved_energy_cost_for_comparison(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<i32, KernelError> {
     let Some(c) = state.card(card) else {
@@ -2791,7 +2791,7 @@ fn power_of_two_dec(exp: i32) -> Result<Dec, KernelError> {
 }
 
 pub fn dispatch_detached_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power: PowerInst,
@@ -2831,7 +2831,7 @@ pub fn dispatch_detached_hook(
 }
 
 pub fn resume_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_idx: usize,
@@ -2870,7 +2870,7 @@ pub fn resume_hook_choice(
 #[inline(always)]
 fn card_is_ethereal_fast(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<bool, KernelError> {
     let Some(ci) = state.card(card) else {
@@ -2894,7 +2894,7 @@ fn card_is_ethereal_fast(
 
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_idx: usize,
@@ -4281,7 +4281,7 @@ pub fn dispatch_hook(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_hook_cold(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     _power_idx: usize,
@@ -7085,7 +7085,7 @@ fn dispatch_hook_cold(
 }
 
 fn tick_slumber(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -7119,7 +7119,7 @@ fn tick_slumber(
 }
 
 pub fn run_auto_post_play_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_id: PowerId,

@@ -26,7 +26,7 @@ const fn is_batch_a_m(id: RelicId) -> bool {
 #[inline]
 pub(crate) fn hittable_enemies_fast(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     if state.hook_cache.dirty_mask == 0 && state.hook_cache.cached_tables.is_some() {
         if !state
@@ -142,7 +142,7 @@ pub fn relic_meta(id: RelicId) -> Result<&'static RelicMeta, KernelError> {
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     relic_idx: usize,
     slot: HookSlot,
@@ -905,7 +905,7 @@ pub fn dispatch_hook(
 }
 
 pub fn resume_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     relic_idx: usize,
     slot: HookSlot,

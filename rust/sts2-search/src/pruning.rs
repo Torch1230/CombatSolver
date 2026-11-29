@@ -1013,7 +1013,7 @@ pub struct ClosureCertificate {
 }
 
 impl ClosureCertificate {
-    pub fn certify(state: &BattleState, content: &dyn ContentDispatcher) -> Self {
+    pub fn certify(state: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> Self {
         let mut healing_certified = true;
         let mut max_in_combat_heal = 0i32;
         let mut growth_certified_zero = true;

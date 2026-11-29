@@ -148,7 +148,7 @@ fn dispatch_should_power_removed_on_death(
 
 #[inline(always)]
 fn dispatch_try_modify_energy_cost_early(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &BattleState,
     creature: CreatureHandle,
     p: PowerInst,
@@ -204,7 +204,7 @@ fn dispatch_try_modify_energy_cost_early(
 
 #[inline(always)]
 fn dispatch_try_modify_energy_cost_late(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     p: PowerInst,
@@ -328,7 +328,7 @@ pub fn power_meta(id: PowerId) -> Result<&'static PowerMeta, KernelError> {
 #[inline(always)]
 fn card_is_ethereal_fast(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<bool, KernelError> {
     let Some(ci) = state.card(card) else {
@@ -353,7 +353,7 @@ fn card_is_ethereal_fast(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_hook_resolved(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_idx: usize,
@@ -552,7 +552,7 @@ pub fn dispatch_hook_resolved(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -576,7 +576,7 @@ pub fn dispatch_hook(
 }
 
 pub fn dispatch_detached_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power: PowerInst,
@@ -591,7 +591,7 @@ pub fn dispatch_detached_hook(
 }
 
 pub fn resume_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -620,7 +620,7 @@ pub fn resume_hook_choice(
 }
 
 pub fn resume_auto_post_play_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_id: PowerId,

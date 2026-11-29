@@ -92,7 +92,7 @@ pub fn power_meta(id: PowerId) -> Result<&'static PowerMeta, KernelError> {
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_idx: usize,
@@ -869,7 +869,7 @@ pub fn dispatch_hook(
 #[cold]
 #[inline(never)]
 fn dispatch_hook_cold(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_idx: usize,
@@ -4793,7 +4793,7 @@ fn dispatch_hook_cold(
 }
 
 pub fn dispatch_detached_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power: PowerInst,
@@ -4847,7 +4847,7 @@ pub fn dispatch_detached_hook(
 }
 
 pub fn resume_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_idx: usize,
@@ -4913,7 +4913,7 @@ fn int_result(v: i32) -> HookResult {
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_temporary_stat_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     p: PowerInst,
@@ -4975,7 +4975,7 @@ fn dispatch_temporary_stat_power(
 }
 
 fn dispatch_temporary_thorns_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     owner_side: CombatSide,
@@ -5042,7 +5042,7 @@ fn dispatch_temporary_thorns_power(
 }
 
 fn dispatch_free_card_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     power_handle: u32,
@@ -5150,7 +5150,7 @@ fn clone_card_in_combat(
 
 pub(crate) fn is_card_type(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     expected: CardType,
 ) -> Result<bool, KernelError> {
@@ -5162,7 +5162,7 @@ pub(crate) fn is_card_type(
 
 fn is_card_with_tag(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: Option<CardHandle>,
     tag: CardTags,
 ) -> Result<bool, KernelError> {
@@ -5177,7 +5177,7 @@ fn is_card_with_tag(
 
 fn hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     if state.hook_cache.dirty_mask == 0
         && state.hook_cache.cached_tables.is_some()
@@ -5251,7 +5251,7 @@ fn get_doomed_creatures(state: &BattleState, side: CombatSide) -> SmallVec<[Crea
 }
 
 fn get_power_type_for_amount(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     amount: Dec,
 ) -> Result<PowerType, KernelError> {
@@ -5298,7 +5298,7 @@ fn has_infinite_hp_display(state: &BattleState, enemy: CreatureHandle) -> bool {
 
 fn count_first_melody_triggers(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> i32 {
     let Some(ci) = state.card(card) else {
@@ -5818,7 +5818,7 @@ pub const fn minion_should_owner_death_trigger_fatal() -> bool {
 
 pub fn temporary_power_before_applied(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     target: CreatureHandle,
     amount: Dec,
@@ -5861,7 +5861,7 @@ pub fn feral_after_applied(state: &mut BattleState, creature: CreatureHandle, po
 
 pub fn feral_modify_card_play_result_location(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     power_handle: u32,
     card_h: CardHandle,
@@ -5923,7 +5923,7 @@ pub fn lullaby_after_applied(state: &mut BattleState, creature: CreatureHandle, 
 
 pub fn illusion_after_applied(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
     let has_minion = state
@@ -5964,7 +5964,7 @@ pub const fn is_temporary_power(power_id: PowerId) -> bool {
 }
 
 pub fn illusion_should_power_be_removed_on_death(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
 ) -> Result<bool, KernelError> {
     let meta = content.power_meta(power_id)?;
@@ -5976,7 +5976,7 @@ pub fn illusion_should_power_be_removed_on_death(
 
 pub fn burrowed_after_removed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     old_owner: CreatureHandle,
 ) -> Result<(), KernelError> {
     let Some(c) = state.creature(old_owner) else {
@@ -6010,7 +6010,7 @@ pub fn dampen_add_caster(
 
 fn dampen_after_removed_by_ext(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ext_index: Option<u32>,
 ) -> Result<(), KernelError> {
     let Some(ext_idx) = ext_index else {
@@ -6033,7 +6033,7 @@ fn dampen_after_removed_by_ext(
 
 pub fn dampen_after_removed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     power_handle: u32,
 ) -> Result<(), KernelError> {
@@ -6065,7 +6065,7 @@ pub fn hex_after_removed(state: &mut BattleState, creature: CreatureHandle) {
 
 pub fn dark_embrace_after_card_exhausted(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: i32,
     caused_by_ethereal: bool,
@@ -6118,7 +6118,7 @@ pub fn imbalanced_after_damage_given(
 
 pub fn all_is_well_on_card_generated(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: i32,
     card_h: CardHandle,
@@ -6140,7 +6140,7 @@ pub fn all_is_well_on_card_generated(
 
 pub fn arsenal_on_card_generated(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: i32,
     creator: Option<CreatureHandle>,
@@ -6271,7 +6271,7 @@ pub fn ennui_increment_sadness_amount(
 
 pub fn intercept_after_removed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     old_owner: CreatureHandle,
 ) -> Result<(), KernelError> {
     let teammates: SmallVec<[CreatureHandle; 8]> = state.ally_handles.iter().copied().collect();

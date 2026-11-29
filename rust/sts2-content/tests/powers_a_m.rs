@@ -1190,11 +1190,13 @@ fn w0b_wired_lifecycle_choices_and_commands_end_to_end() {
     // 13. HammerTimePower AfterForge + ForgeCmd compiles & runs cleanly in single-player
     power::apply(&mut state_mh, &content, PowerId::HammerTimePower, pc_mh, Dec::ONE, Some(pc_mh), None)
         .unwrap();
-    let _ = forge::forge as fn(&mut BattleState, &dyn ContentDispatcher, Dec) -> Result<(), KernelError>;
-    let _ = gold::gain_gold;
+    let _: fn(&mut BattleState, &Sts2Content, Dec) -> Result<(), KernelError> = forge::forge;
+    let _: fn(&mut BattleState, &Sts2Content, Dec) -> Result<(), KernelError> = gold::gain_gold;
     let _ = orb::add_slots;
-    let _ = batch_a_m::all_is_well_on_card_generated;
-    let _ = batch_a_m::arsenal_on_card_generated;
+    let _: fn(&mut BattleState, &Sts2Content, _, _, _, _) -> _ =
+        batch_a_m::all_is_well_on_card_generated;
+    let _: fn(&mut BattleState, &Sts2Content, _, _, _) -> _ =
+        batch_a_m::arsenal_on_card_generated;
 
     // 14. v0.114.0 A-M powers: GravityPower, InterceptPower (+ AfterRemoved), LeadershipPower, MagicBombPower, HardToKillPower.
     let (mut state14, pc14, enemy14) = build_test_battle(CharacterId::Ironclad, &deck, 100);

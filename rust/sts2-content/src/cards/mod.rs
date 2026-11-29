@@ -49,7 +49,7 @@ pub fn card_is_playable(state: &BattleState, card: CardHandle) -> Result<bool, K
 }
 
 pub fn card_on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -75,7 +75,7 @@ pub fn card_on_play(
 }
 
 pub fn card_on_play_resume_after_select(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -155,7 +155,7 @@ pub fn card_comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -179,7 +179,7 @@ pub fn dispatch_hook(
 }
 
 pub fn card_on_turn_end_in_hand(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

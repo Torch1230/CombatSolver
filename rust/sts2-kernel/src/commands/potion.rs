@@ -9,7 +9,7 @@ use sts2_types::PotionId;
 
 pub fn can_procure(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: PotionId,
 ) -> Result<bool, KernelError> {
     hooks::should_procure_potion(state, content, potion_id)
@@ -17,7 +17,7 @@ pub fn can_procure(
 
 pub fn try_to_procure(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: PotionId,
 ) -> Result<bool, KernelError> {
     let _ = content.potion_meta(potion_id)?;
@@ -38,7 +38,7 @@ pub fn try_to_procure(
 
 pub fn discard_potion(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_slot: usize,
 ) -> Result<(), KernelError> {
     if !state.player.can_use_or_remove_potions {
@@ -61,7 +61,7 @@ pub fn discard_potion(
 
 pub fn use_potion(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_slot: usize,
     target: Option<CreatureHandle>,
     choices: &mut SmallVec<[Vec<usize>; 2]>,
@@ -71,7 +71,7 @@ pub fn use_potion(
 
 pub fn use_automatic(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_slot: usize,
     target: Option<CreatureHandle>,
 ) -> Result<StepOutcome, KernelError> {
@@ -81,7 +81,7 @@ pub fn use_automatic(
 
 fn use_internal(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_slot: usize,
     target: Option<CreatureHandle>,
     is_automatic: bool,
@@ -127,7 +127,7 @@ fn use_internal(
 
 pub fn resume_potion_use(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_slot: usize,
     potion_id: PotionId,
     target: Option<CreatureHandle>,
@@ -153,7 +153,7 @@ pub fn resume_potion_use(
 
 fn finish_potion_use(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: PotionId,
 ) -> Result<(), KernelError> {
     state.player.card_or_potion_effect_depth =

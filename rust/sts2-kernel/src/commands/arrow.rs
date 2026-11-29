@@ -26,7 +26,7 @@ pub fn try_get_next_arrow_to_shoot(state: &BattleState) -> Option<usize> {
 
 pub fn shoot_arrow_at_target(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     attack_cmd: AttackBuilder,
 ) -> Result<bool, KernelError> {
@@ -40,15 +40,15 @@ pub fn shoot_arrow_at_target(
     Ok(true)
 }
 
-pub fn shoot_arrow_at_target_with_action<F>(
+pub fn shoot_arrow_at_target_with_action<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     target: CreatureHandle,
     source_card: Option<CardHandle>,
     action: F,
 ) -> Result<bool, KernelError>
 where
-    F: FnMut(&mut BattleState, &dyn ContentDispatcher, usize) -> Result<(), KernelError>,
+    F: FnMut(&mut BattleState, &C, usize) -> Result<(), KernelError>,
 {
     if state.creature(target).is_none_or(|c| c.is_dead()) {
         return Ok(false);
@@ -60,16 +60,16 @@ where
     Ok(true)
 }
 
-pub fn impale_target_with_action<F>(
+pub fn impale_target_with_action<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     target: CreatureHandle,
     arrow_idx: usize,
     source_card: Option<CardHandle>,
     mut action: F,
 ) -> Result<(), KernelError>
 where
-    F: FnMut(&mut BattleState, &dyn ContentDispatcher, usize) -> Result<(), KernelError>,
+    F: FnMut(&mut BattleState, &C, usize) -> Result<(), KernelError>,
 {
     if state.creature(target).is_none_or(|c| c.is_dead()) {
         if let Some(slot) = state.player.arrows.get_mut(arrow_idx) {
@@ -137,7 +137,7 @@ where
 
 pub fn try_shoot_arrow(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     source: Option<CardHandle>,
 ) -> Result<Option<usize>, KernelError> {
     if !state.is_in_progress {
@@ -153,7 +153,7 @@ pub fn try_shoot_arrow(
 
 fn impale_target_with_attack(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     arrow_idx: usize,
     attack_cmd: AttackBuilder,
@@ -225,7 +225,7 @@ fn impale_target_with_attack(
 
 pub fn dislodge_first_arrow(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     applier: CreatureHandle,
     source_card: Option<CardHandle>,

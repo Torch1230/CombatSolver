@@ -308,7 +308,7 @@ fn select_random_branch(
 }
 
 fn escape_creature(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -389,7 +389,7 @@ fn roll_unique_monster_hp(
 
 fn spawn_enemy_with_unique_hp(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     monster_id: MonsterId,
     slot_name: Option<Cow<'static, str>>,
 ) -> Result<CreatureHandle, KernelError> {
@@ -739,7 +739,7 @@ pub fn monster_setup_for_combat(
 }
 
 pub fn monster_after_added_to_room(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -1563,7 +1563,7 @@ pub fn monster_roll_move(
 }
 
 fn generate_status_to_player(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card_id: CardId,
     pile: PileType,
@@ -1606,7 +1606,7 @@ fn parse_fabricator_last_spawned(raw: Option<&str>) -> Option<MonsterId> {
 }
 
 fn fabricator_spawn(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     fabricator: CreatureHandle,
     choices: &[MonsterId],
@@ -1675,7 +1675,7 @@ fn apply_wither_fake_upgrade(state: &mut BattleState, card: CardHandle, amount: 
 }
 
 pub fn monster_perform_move(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -2796,7 +2796,7 @@ pub fn monster_perform_move(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     slot: HookSlot,
@@ -2892,7 +2892,7 @@ pub fn dispatch_hook(
 }
 
 pub fn resume_hook_choice(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     creature: CreatureHandle,
     slot: HookSlot,

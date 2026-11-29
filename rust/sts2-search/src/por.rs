@@ -55,7 +55,7 @@ pub struct CombatOrderSensitivity {
 
 impl CombatOrderSensitivity {
     /// O(1) per-listener `HookMask` union check across active combat listeners.
-    pub fn analyze(state: &BattleState, content: &dyn ContentDispatcher) -> Self {
+    pub fn analyze(state: &BattleState, content: &(impl ContentDispatcher + ?Sized)) -> Self {
         let mut active_mask = HookMask::EMPTY;
         let mut order_sensitive_listener = false;
 
@@ -143,14 +143,14 @@ impl CombatOrderSensitivity {
     /// Recomputes live per-parent sensitivity using `ActiveHookCache` so mid-combat gained
     /// powers, relics, or created cards immediately disable unsafe POR windows.
     #[inline]
-    pub fn analyze_live(state: &mut BattleState, content: &dyn ContentDispatcher) -> Self {
+    pub fn analyze_live(state: &mut BattleState, content: &(impl ContentDispatcher + ?Sized)) -> Self {
         let _ = state.ensure_hook_cache(content);
         Self::analyze(state, content)
     }
 
     /// Fast O(1) live check for `AfterCurrentHpChanged` hooks when `ActiveHookCache` is populated.
     #[inline]
-    pub fn has_live_heal_hook(state: &mut BattleState, content: &dyn ContentDispatcher) -> bool {
+    pub fn has_live_heal_hook(state: &mut BattleState, content: &(impl ContentDispatcher + ?Sized)) -> bool {
         let _ = state.ensure_hook_cache(content);
         if state.hook_cache.dirty_mask == 0 && state.hook_cache.cached_tables.is_some() {
             (state.is_in_progress || state.is_starting)
@@ -168,7 +168,7 @@ impl CombatOrderSensitivity {
 /// Classifies a `PlayCard` action for sound Partial-Order Reduction (POR).
 pub fn classify_card_for_por(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     target: Option<CreatureHandle>,
 ) -> PorActionClass {
@@ -373,7 +373,7 @@ pub fn card_equiv_key_with_costs(
 
 pub fn card_equiv_key(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     handle: CardHandle,
 ) -> HandCardEquivKey {
     let Some(card) = state.card(handle).copied() else {
@@ -396,7 +396,7 @@ pub fn card_equiv_key(
 /// Deduplicates playable hand cards by exact equivalence key while preserving first-slot order.
 pub fn dedup_playable_hand_cards(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     enable_dedup: bool,
 ) -> SmallVec<[CardHandle; 12]> {
     let hand = SmallVec::<[CardHandle; 16]>::from_slice(&state.player.hand);
@@ -429,7 +429,7 @@ pub fn dedup_playable_hand_cards(
 /// Short-circuit check for whether any card in hand can currently be played.
 pub fn has_any_playable_hand_card(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> bool {
     let hand = SmallVec::<[CardHandle; 16]>::from_slice(&state.player.hand);
     for ch in hand {
@@ -764,7 +764,7 @@ pub fn dedup_and_filter_potions_with_root(
 /// Domain-agnostic card quality heuristic used to order choice candidates before bounded subset enumeration.
 pub fn choice_candidate_quality(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ch: CardHandle,
 ) -> i32 {
     let Some(card) = state.card(ch) else {
@@ -830,7 +830,7 @@ pub struct ChoiceEnumScratch {
 /// equivalent card combinations (e.g., picking 2 of 5 cards where 3 are identical `Strike+0`).
 pub fn enumerate_canonical_choices(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     req: &ChoiceRequest,
     max_branches: usize,
     enable_multiset_dedup: bool,
@@ -849,7 +849,7 @@ pub fn enumerate_canonical_choices(
 
 pub fn enumerate_canonical_choices_into(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     req: &ChoiceRequest,
     max_branches: usize,
     enable_multiset_dedup: bool,
@@ -869,7 +869,7 @@ pub fn enumerate_canonical_choices_into(
 
 pub fn enumerate_canonical_choices_with_scratch(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     req: &ChoiceRequest,
     max_branches: usize,
     enable_multiset_dedup: bool,

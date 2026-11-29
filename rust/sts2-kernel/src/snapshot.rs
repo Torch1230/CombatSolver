@@ -833,7 +833,7 @@ fn export_field_value(fv: &FieldValue) -> FieldValueDto {
 
 pub fn import_live_state(
     dto: &LiveStateJson,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<BattleState, KernelError> {
     let character_id = match dto.character_id.as_deref() {
         Some(s) => CharacterId::from_model_id_str(s)
@@ -1993,7 +1993,7 @@ pub fn export_live_state(state: &BattleState) -> Result<LiveStateJson, KernelErr
 
 pub fn export_canonical_oracle_state(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<CanonicalOracleStateDto, KernelError> {
     let project_pile = |state: &mut BattleState, handles: &[CardHandle]| -> Result<Vec<VerifiedCardDto>, KernelError> {
         let mut out = Vec::with_capacity(handles.len());

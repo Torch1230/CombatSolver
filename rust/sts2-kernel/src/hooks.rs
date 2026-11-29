@@ -21,7 +21,7 @@ bitflags! {
 
 fn collect_creature_listeners_for_mask(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature_handle: CreatureHandle,
     include_player_inventory: bool,
     mask: HookMask,
@@ -446,7 +446,7 @@ fn collect_combat_only_listeners_from_cache(
 #[inline(always)]
 fn skip_combat_hook_mask(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mask: HookMask,
 ) -> Result<bool, KernelError> {
     #[cfg(not(debug_assertions))]
@@ -467,7 +467,7 @@ fn skip_combat_hook_mask(
 #[inline(always)]
 fn skip_combat_hook_mask_checked(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mask: HookMask,
 ) -> Result<bool, KernelError> {
     if skip_combat_hook_mask(state, content, mask)? {
@@ -490,7 +490,7 @@ fn skip_combat_hook_mask_checked(
 #[inline(always)]
 fn skip_run_combat_hook_mask(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mask: HookMask,
 ) -> Result<bool, KernelError> {
     #[cfg(not(debug_assertions))]
@@ -613,7 +613,7 @@ impl SlotListenerBuf {
 #[inline(never)]
 fn ensure_hook_cache_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     if let Some(tables) = state
         .hook_cache
@@ -629,7 +629,7 @@ fn ensure_hook_cache_cold(
 #[inline(never)]
 fn dispatch_void_flat_bits_multi_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mut bits: u64,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -667,7 +667,7 @@ fn dispatch_void_flat_bits_multi_cold(
 #[inline(never)]
 fn dispatch_void_flat_multiword(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     slot: HookSlot,
     args: &HookArgs<'_>,
 ) -> Result<(), KernelError> {
@@ -706,7 +706,7 @@ fn dispatch_void_flat_multiword(
 #[inline(never)]
 fn dispatch_void_flat_wide_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     slot: HookSlot,
     args: &HookArgs<'_>,
 ) -> Result<(), KernelError> {
@@ -743,7 +743,7 @@ fn dispatch_void_flat_wide_cold(
 #[inline(never)]
 fn dispatch_void_run_deck_tail_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     first: CachedHookListener,
     second: CachedHookListener,
     deck_next: usize,
@@ -759,7 +759,7 @@ fn dispatch_void_run_deck_tail_cold(
 #[inline(never)]
 fn dispatch_void_run_deck_and_flat_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     first: CachedHookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -821,7 +821,7 @@ fn dispatch_void_run_deck_and_flat_cold(
 #[inline]
 fn dispatch_single_void_known_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: HookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -873,7 +873,7 @@ fn dispatch_single_void_known_slot(
 #[inline]
 fn dispatch_single_void_known_slot_cached(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: CachedHookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -932,7 +932,7 @@ fn dispatch_single_void_known_slot_cached(
 #[inline(never)]
 fn dispatch_void_combat_slot_uncached_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     slot: HookSlot,
     args: &HookArgs<'_>,
     check_ending: bool,
@@ -948,7 +948,7 @@ fn dispatch_void_combat_slot_uncached_cold(
 #[inline]
 fn dispatch_void_combat_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     slot: HookSlot,
     args: &HookArgs<'_>,
     check_ending: bool,
@@ -1044,7 +1044,7 @@ fn dispatch_void_combat_slot(
 #[inline(never)]
 fn dispatch_void_run_combat_slot_uncached_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     slot: HookSlot,
     args: &HookArgs<'_>,
 ) -> Result<(), KernelError> {
@@ -1056,7 +1056,7 @@ fn dispatch_void_run_combat_slot_uncached_cold(
 #[inline]
 fn dispatch_void_run_combat_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     slot: HookSlot,
     args: &HookArgs<'_>,
 ) -> Result<(), KernelError> {
@@ -1179,7 +1179,7 @@ fn dispatch_void_run_combat_slot(
 
 fn collect_combat_only_listeners_for_mask(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mask: HookMask,
 ) -> Result<SmallVec<[HookListener; 16]>, KernelError> {
     #[cfg(not(debug_assertions))]
@@ -1230,7 +1230,7 @@ fn collect_combat_only_listeners_for_mask(
 
 fn collect_run_combat_listeners_for_mask(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mask: HookMask,
 ) -> Result<SmallVec<[HookListener; 16]>, KernelError> {
     #[cfg(not(debug_assertions))]
@@ -1395,7 +1395,7 @@ fn collect_run_combat_listeners_for_mask(
 #[inline]
 fn collect_combat_hook_listeners_checked_for_mask(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     mask: HookMask,
 ) -> Result<SmallVec<[HookListener; 16]>, KernelError> {
     if skip_combat_hook_mask_checked(state, content, mask)? {
@@ -1521,7 +1521,7 @@ pub fn collect_combat_hook_listeners(state: &BattleState) -> Vec<HookListener> {
 
 pub fn collect_combat_hook_listeners_checked(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<Vec<HookListener>, KernelError> {
     if is_over_or_ending_checked(state, content)? && !state.is_starting {
         return Ok(Vec::new());
@@ -1544,7 +1544,7 @@ pub fn is_ending(state: &BattleState) -> bool {
 #[inline(never)]
 fn check_stop_ending_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     Ok(!should_stop_combat_from_ending(state, content)?)
 }
@@ -1552,7 +1552,7 @@ fn check_stop_ending_cold(
 #[inline(always)]
 fn is_ending_checked_cache_ready(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     #[cfg(debug_assertions)]
     {
@@ -1605,7 +1605,7 @@ fn is_ending_checked_cache_ready(
 #[inline]
 pub fn is_over_or_ending_checked(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     if !state.is_in_progress {
         return Ok(true);
@@ -1621,7 +1621,7 @@ pub fn is_over_or_ending_checked(
 #[inline]
 pub fn is_ending_checked(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     if !state.is_in_progress {
         return Ok(false);
@@ -1754,7 +1754,7 @@ pub fn is_eligible_hook_listener(state: &BattleState, listener: HookListener) ->
 #[inline]
 fn dispatch_if_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: HookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1772,7 +1772,7 @@ fn dispatch_if_active(
 #[inline]
 fn dispatch_if_eligible_known_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: HookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1821,7 +1821,7 @@ fn dispatch_if_eligible_known_slot(
 #[inline]
 fn dispatch_if_eligible_known_slot_cached(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: CachedHookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1907,7 +1907,7 @@ fn dispatch_if_eligible_known_slot_cached(
 
 fn dispatch_void_list(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listeners: &[HookListener],
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1921,7 +1921,7 @@ fn dispatch_void_list(
 #[inline]
 fn dispatch_void_cached_list_known_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listeners: &[CachedHookListener],
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1938,7 +1938,7 @@ fn dispatch_void_cached_list_known_slot(
 #[inline]
 fn dispatch_void_list_known_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listeners: &[HookListener],
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1955,7 +1955,7 @@ fn dispatch_void_list_known_slot(
 #[inline(always)]
 fn dispatch_query_known_slot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: HookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -1996,7 +1996,7 @@ fn dispatch_query_known_slot(
 #[inline(always)]
 fn dispatch_query_known_slot_cached(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     listener: CachedHookListener,
     slot: HookSlot,
     args: &HookArgs<'_>,
@@ -2051,16 +2051,16 @@ fn dispatch_query_known_slot_cached(
 
 #[cold]
 #[inline(never)]
-fn dispatch_query_flat_wide_cold<F>(
+fn dispatch_query_flat_wide_cold<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     slot: HookSlot,
     mut on_listener: F,
 ) -> Result<(), KernelError>
 where
     F: FnMut(
         &mut BattleState,
-        &dyn ContentDispatcher,
+        &C,
         CachedHookListener,
     ) -> Result<bool, KernelError>,
 {
@@ -2091,16 +2091,16 @@ where
 }
 
 #[inline]
-fn dispatch_cached_query_listeners_slot_ready<F>(
+fn dispatch_cached_query_listeners_slot_ready<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     slot: HookSlot,
     mut on_listener: F,
 ) -> Result<(), KernelError>
 where
     F: FnMut(
         &mut BattleState,
-        &dyn ContentDispatcher,
+        &C,
         CachedHookListener,
     ) -> Result<bool, KernelError>,
 {
@@ -2144,16 +2144,16 @@ where
 
 #[cold]
 #[inline(never)]
-fn dispatch_cached_query_listeners_slot_uncached_cold<F>(
+fn dispatch_cached_query_listeners_slot_uncached_cold<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     slot: HookSlot,
     mut on_listener: F,
 ) -> Result<(), KernelError>
 where
     F: FnMut(
         &mut BattleState,
-        &dyn ContentDispatcher,
+        &C,
         CachedHookListener,
     ) -> Result<bool, KernelError>,
 {
@@ -2172,16 +2172,16 @@ where
 }
 
 #[inline]
-fn dispatch_cached_query_listeners_slot<F>(
+fn dispatch_cached_query_listeners_slot<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     slot: HookSlot,
     on_listener: F,
 ) -> Result<(), KernelError>
 where
     F: FnMut(
         &mut BattleState,
-        &dyn ContentDispatcher,
+        &C,
         CachedHookListener,
     ) -> Result<bool, KernelError>,
 {
@@ -2216,16 +2216,16 @@ where
 
 #[cold]
 #[inline(never)]
-fn dispatch_cached_run_query_listeners_slot_uncached_cold<F>(
+fn dispatch_cached_run_query_listeners_slot_uncached_cold<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     slot: HookSlot,
     mut on_listener: F,
 ) -> Result<(), KernelError>
 where
     F: FnMut(
         &mut BattleState,
-        &dyn ContentDispatcher,
+        &C,
         CachedHookListener,
     ) -> Result<bool, KernelError>,
 {
@@ -2244,16 +2244,16 @@ where
 }
 
 #[inline]
-fn dispatch_cached_run_query_listeners_slot<F>(
+fn dispatch_cached_run_query_listeners_slot<C: ContentDispatcher + ?Sized, F>(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &C,
     slot: HookSlot,
     mut on_listener: F,
 ) -> Result<(), KernelError>
 where
     F: FnMut(
         &mut BattleState,
-        &dyn ContentDispatcher,
+        &C,
         CachedHookListener,
     ) -> Result<bool, KernelError>,
 {
@@ -2328,7 +2328,7 @@ where
 
 pub fn before_combat_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(state, content, HookSlot::BeforeCombatStart, &HookArgs::None)?;
     dispatch_void_run_combat_slot(
@@ -2341,14 +2341,14 @@ pub fn before_combat_start(
 
 pub fn after_room_entered(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(state, content, HookSlot::AfterRoomEntered, &HookArgs::None)
 }
 
 pub fn after_combat_victory(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(
         state,
@@ -2361,7 +2361,7 @@ pub fn after_combat_victory(
 
 pub fn after_combat_end(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(state, content, HookSlot::AfterCombatEnd, &HookArgs::None)?;
     for idx in 0..state.player.relics.len() {
@@ -2391,7 +2391,7 @@ pub fn after_combat_end(
 
 pub fn before_side_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     side: CombatSide,
     participants: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -2406,7 +2406,7 @@ pub fn before_side_turn_start(
 
 pub fn after_player_turn_start_early(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
         state,
@@ -2419,7 +2419,7 @@ pub fn after_player_turn_start_early(
 
 pub fn after_player_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<Option<(Box<crate::continuation::ChoiceRequest>, HookListener, Vec<HookListener>)>, KernelError> {
     if state.hook_cache.masks_are_valid()
         && !state
@@ -2440,7 +2440,7 @@ pub fn after_player_turn_start(
 
 pub fn continue_after_player_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     remaining: &[HookListener],
 ) -> Result<Option<(Box<crate::continuation::ChoiceRequest>, HookListener, Vec<HookListener>)>, KernelError> {
     for (idx, &listener) in remaining.iter().enumerate() {
@@ -2462,7 +2462,7 @@ pub fn continue_after_player_turn_start(
 
 pub fn after_player_turn_start_late(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
         state,
@@ -2475,7 +2475,7 @@ pub fn after_player_turn_start_late(
 
 pub fn after_side_turn_start(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     side: CombatSide,
     participants: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -2486,7 +2486,7 @@ pub fn after_side_turn_start(
 
 pub fn after_auto_pre_play_phase_entered(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     let listeners = collect_combat_hook_listeners_checked_for_mask(
         state,
@@ -2498,7 +2498,7 @@ pub fn after_auto_pre_play_phase_entered(
 
 pub fn continue_after_auto_pre_play_phase_entered(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     remaining: &[HookListener],
     stage: u8,
 ) -> Result<bool, KernelError> {
@@ -2544,7 +2544,7 @@ pub fn continue_after_auto_pre_play_phase_entered(
 
 pub fn after_auto_post_play_phase_entered(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     if !state.is_in_progress && !state.is_starting {
         return Ok(false);
@@ -2562,7 +2562,7 @@ pub fn after_auto_post_play_phase_entered(
 
 pub fn continue_after_auto_post_play_phase_entered(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     remaining: &[HookListener],
 ) -> Result<bool, KernelError> {
     for (idx, &listener) in remaining.iter().enumerate() {
@@ -2593,7 +2593,7 @@ pub fn continue_after_auto_post_play_phase_entered(
 
 pub fn before_side_turn_end_very_early(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     side: CombatSide,
     participants: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -2608,7 +2608,7 @@ pub fn before_side_turn_end_very_early(
 
 pub fn before_side_turn_end_early(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     side: CombatSide,
     participants: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -2623,7 +2623,7 @@ pub fn before_side_turn_end_early(
 
 pub fn before_side_turn_end(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     side: CombatSide,
     participants: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -2638,7 +2638,7 @@ pub fn before_side_turn_end(
 
 pub fn after_side_turn_end(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     side: CombatSide,
     participants: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -2649,7 +2649,7 @@ pub fn after_side_turn_end(
 
 pub fn should_clear_block(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<Option<HookListener>, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldClearBlock);
@@ -2670,7 +2670,7 @@ pub fn should_clear_block(
 
 pub fn after_preventing_block_clear(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     preventer: HookListener,
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -2686,7 +2686,7 @@ pub fn after_preventing_block_clear(
 
 pub fn after_block_cleared(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -2700,7 +2700,7 @@ pub fn after_block_cleared(
 
 pub fn should_player_reset_energy(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldPlayerResetEnergy);
     if skip_combat_hook_mask_checked(state, content, MASK)? {
@@ -2720,7 +2720,7 @@ pub fn should_player_reset_energy(
 
 pub fn modify_x_value(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     original_value: i32,
 ) -> Result<i32, KernelError> {
@@ -2750,7 +2750,7 @@ pub fn modify_x_value(
 
 pub fn modify_max_energy(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     base_max: Dec,
 ) -> Result<Dec, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ModifyMaxEnergy);
@@ -2778,7 +2778,7 @@ pub fn modify_max_energy(
 
 pub fn after_energy_reset(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
         state,
@@ -2798,7 +2798,7 @@ pub fn after_energy_reset(
 
 pub fn before_hand_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<Option<(Box<crate::continuation::ChoiceRequest>, HookListener, Vec<HookListener>)>, KernelError> {
     let listeners = collect_combat_hook_listeners_checked_for_mask(
         state,
@@ -2824,7 +2824,7 @@ pub fn before_hand_draw(
 
 pub fn continue_before_hand_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     remaining: &[HookListener],
 ) -> Result<Option<(Box<crate::continuation::ChoiceRequest>, HookListener, Vec<HookListener>)>, KernelError> {
     for (idx, &listener) in remaining.iter().enumerate() {
@@ -2846,7 +2846,7 @@ pub fn continue_before_hand_draw(
 
 pub fn modify_hand_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     base_count: Dec,
 ) -> Result<(Dec, SmallVec<[HookListener; 4]>), KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ModifyHandDraw);
@@ -2878,7 +2878,7 @@ pub fn modify_hand_draw(
 
 pub fn after_modifying_hand_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     modifiers: &[HookListener],
 ) -> Result<(), KernelError> {
     dispatch_void_list(
@@ -2892,7 +2892,7 @@ pub fn after_modifying_hand_draw(
 
 pub fn should_draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     from_hand_draw: bool,
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldDraw);
@@ -2919,7 +2919,7 @@ pub fn should_draw(
 
 pub fn should_flush(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldFlush);
     if skip_combat_hook_mask_checked(state, content, MASK)? {
@@ -2939,7 +2939,7 @@ pub fn should_flush(
 
 pub fn before_flush(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
         state,
@@ -2959,7 +2959,7 @@ pub fn before_flush(
 
 pub fn after_flush(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
         state,
@@ -2972,7 +2972,7 @@ pub fn after_flush(
 
 pub fn should_ethereal_trigger(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldEtherealTrigger);
@@ -2999,7 +2999,7 @@ pub fn should_ethereal_trigger(
 
 pub fn should_take_extra_turn(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<Option<HookListener>, KernelError> {
     const MASK: HookMask = HookMask::EMPTY
         .with(HookSlot::ShouldTakeExtraTurnEarly)
@@ -3054,7 +3054,7 @@ pub fn should_take_extra_turn(
 
 pub fn after_taking_extra_turn(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     source: HookListener,
 ) -> Result<(), KernelError> {
     let _ = dispatch_if_active(
@@ -3069,7 +3069,7 @@ pub fn after_taking_extra_turn(
 
 pub fn modify_vulnerable_multiplier(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: Option<CreatureHandle>,
     dealer: Option<CreatureHandle>,
     base_multiplier: Dec,
@@ -3237,7 +3237,7 @@ pub fn modify_vulnerable_multiplier(
 
 pub fn modify_weak_multiplier(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: Option<CreatureHandle>,
     dealer: Option<CreatureHandle>,
     base_multiplier: Dec,
@@ -3373,7 +3373,7 @@ pub fn modify_weak_multiplier(
 #[inline]
 pub fn should_allow_hitting(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<bool, KernelError> {
     let (word, bit) = HookMask::slot_parts(HookSlot::ShouldAllowHitting);
@@ -3483,7 +3483,7 @@ pub fn should_allow_hitting(
 
 pub fn modify_damage(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: Option<CreatureHandle>,
     dealer: Option<CreatureHandle>,
     damage: Dec,
@@ -3514,7 +3514,7 @@ fn target_has_power(state: &BattleState, target: CreatureHandle, id: PowerId) ->
 #[allow(clippy::too_many_arguments)]
 pub fn modify_damage_with_type(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: Option<CreatureHandle>,
     dealer: Option<CreatureHandle>,
     damage: Dec,
@@ -3756,7 +3756,7 @@ pub enum HpLossPhase {
 
 pub fn modify_hp_lost(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -3837,7 +3837,7 @@ pub fn modify_hp_lost(
 #[allow(clippy::too_many_arguments)]
 fn modify_hp_lost_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -3858,7 +3858,7 @@ fn modify_hp_lost_active(
 #[allow(clippy::too_many_arguments)]
 pub fn modify_hp_lost_no_notify(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -3903,7 +3903,7 @@ pub fn modify_hp_lost_no_notify(
 #[allow(clippy::too_many_arguments)]
 pub fn modify_hp_lost_and_notify(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -3947,7 +3947,7 @@ pub fn modify_hp_lost_and_notify(
 #[inline]
 pub fn after_modifying_hp_lost(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     modifiers: &[HookListener],
     phase: HpLossPhase,
 ) -> Result<(), KernelError> {
@@ -3963,7 +3963,7 @@ pub fn after_modifying_hp_lost(
 
 pub fn before_damage_received(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -3986,7 +3986,7 @@ pub fn before_damage_received(
 
 pub fn modify_pre_block_damage_target(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original_target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -4025,7 +4025,7 @@ pub fn modify_pre_block_damage_target(
 
 pub fn modify_unblocked_damage_target(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original_target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -4064,7 +4064,7 @@ pub fn modify_unblocked_damage_target(
 
 pub fn after_block_broken(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     breaker: Option<CreatureHandle>,
 ) -> Result<(), KernelError> {
@@ -4079,7 +4079,7 @@ pub fn after_block_broken(
 
 pub fn after_current_hp_changed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     delta: i32,
 ) -> Result<(), KernelError> {
@@ -4099,7 +4099,7 @@ pub fn after_current_hp_changed(
 
 pub fn after_damage_given(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     args: &HookArgs<'_>,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(state, content, HookSlot::AfterDamageGiven, args, false)
@@ -4107,7 +4107,7 @@ pub fn after_damage_given(
 
 pub fn after_damage_received(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     args: &HookArgs<'_>,
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(state, content, HookSlot::AfterDamageReceived, args)
@@ -4115,7 +4115,7 @@ pub fn after_damage_received(
 
 pub fn before_attack(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     info: crate::content_dispatch::AttackContextInfo,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -4129,7 +4129,7 @@ pub fn before_attack(
 
 pub fn modify_attack_hit_count(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     info: crate::content_dispatch::AttackContextInfo,
     original_hit_count: i32,
 ) -> Result<i32, KernelError> {
@@ -4167,7 +4167,7 @@ pub fn modify_attack_hit_count(
 
 pub fn after_attack(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     info: crate::content_dispatch::AttackContextInfo,
     results: &[DamageResult],
 ) -> Result<(), KernelError> {
@@ -4182,7 +4182,7 @@ pub fn after_attack(
 
 pub fn before_block_gained(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -4206,7 +4206,7 @@ pub fn before_block_gained(
 
 pub fn modify_block(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     block: Dec,
     props: ValueProp,
@@ -4298,7 +4298,7 @@ pub fn modify_block(
 #[allow(clippy::too_many_arguments)]
 fn modify_block_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     block: Dec,
     props: ValueProp,
@@ -4326,7 +4326,7 @@ fn modify_block_active(
 #[allow(clippy::too_many_arguments)]
 pub fn modify_block_and_notify(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     block: Dec,
     props: ValueProp,
@@ -4378,7 +4378,7 @@ pub fn modify_block_and_notify(
 #[allow(clippy::too_many_arguments)]
 pub fn after_modifying_block_amount(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     modified_amount: Dec,
     props: ValueProp,
@@ -4418,7 +4418,7 @@ pub fn after_modifying_block_amount(
 
 pub fn after_block_gained(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -4441,7 +4441,7 @@ pub fn after_block_gained(
 
 pub fn before_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(state, content, HookSlot::BeforeDeath, &HookArgs::Creature(target))
@@ -4449,7 +4449,7 @@ pub fn before_death(
 
 pub fn should_die(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
 ) -> Result<Option<HookListener>, KernelError> {
     const MASK: HookMask = HookMask::EMPTY
@@ -4500,7 +4500,7 @@ pub fn should_die(
 
 pub fn after_preventing_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     preventer: HookListener,
     target: CreatureHandle,
 ) -> Result<(), KernelError> {
@@ -4516,7 +4516,7 @@ pub fn after_preventing_death(
 
 pub fn after_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     card_source: Option<CardHandle>,
     was_removal_prevented: bool,
@@ -4536,7 +4536,7 @@ pub fn after_death(
 #[inline]
 pub fn should_creature_be_removed_after_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<bool, KernelError> {
     let (word, bit) =
@@ -4655,7 +4655,7 @@ pub fn should_creature_be_removed_after_death(
 
 pub fn should_owner_death_trigger_fatal(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     owner: CreatureHandle,
 ) -> Result<bool, KernelError> {
     if state.creature(owner).is_some_and(|c| {
@@ -4698,7 +4698,7 @@ pub fn should_owner_death_trigger_fatal(
 #[inline]
 pub fn should_power_be_removed_on_death(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_owner: CreatureHandle,
     power: PowerInst,
 ) -> Result<bool, KernelError> {
@@ -4786,7 +4786,7 @@ pub fn should_power_be_removed_on_death(
 
 pub fn should_stop_combat_from_ending(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldStopCombatFromEnding);
     if skip_combat_hook_mask(state, content, MASK)? {
@@ -4817,7 +4817,7 @@ pub fn should_stop_combat_from_ending(
 
 pub fn before_power_amount_changed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     power_handle: u32,
     owner: CreatureHandle,
@@ -4843,7 +4843,7 @@ pub fn before_power_amount_changed(
 
 pub fn modify_power_amount_given(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     power_handle: u32,
     owner: CreatureHandle,
@@ -4914,7 +4914,7 @@ pub fn modify_power_amount_given(
 #[inline(always)]
 pub fn has_modify_power_amount_received_hook(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::TryModifyPowerAmountReceived);
     Ok(!skip_combat_hook_mask_checked(state, content, MASK)?)
@@ -4922,7 +4922,7 @@ pub fn has_modify_power_amount_received_hook(
 
 pub fn modify_power_amount_received(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     power_handle: u32,
     owner: CreatureHandle,
@@ -4969,7 +4969,7 @@ pub fn modify_power_amount_received(
 #[inline]
 pub fn after_modifying_power_amount_received(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     modifiers: &[HookListener],
 ) -> Result<(), KernelError> {
     if modifiers.is_empty() {
@@ -4986,7 +4986,7 @@ pub fn after_modifying_power_amount_received(
 
 pub fn before_power_applied(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     power: PowerInst,
     amount: Dec,
@@ -5025,7 +5025,7 @@ pub fn before_power_applied(
 
 pub fn after_power_applied(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     power_id: PowerId,
     power_handle: u32,
@@ -5065,7 +5065,7 @@ pub fn after_power_applied(
 
 pub fn after_power_removed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     old_owner: CreatureHandle,
     removed: PowerInst,
 ) -> Result<(), KernelError> {
@@ -5101,7 +5101,7 @@ pub fn after_power_removed(
 
 pub fn after_power_amount_changed(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     power_id: PowerId,
     power_handle: u32,
     owner: CreatureHandle,
@@ -5127,7 +5127,7 @@ pub fn after_power_amount_changed(
 
 pub fn should_play_unchecked_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<bool, KernelError> {
     let mut allowed = true;
@@ -5150,7 +5150,7 @@ pub fn should_play_unchecked_active(
 
 pub fn should_play(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldPlay);
@@ -5162,7 +5162,7 @@ pub fn should_play(
 
 pub fn before_card_played(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ctx: &crate::content_dispatch::CardPlayContext,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -5176,7 +5176,7 @@ pub fn before_card_played(
 
 pub fn after_card_played(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     ctx: &crate::content_dispatch::CardPlayContext,
 ) -> Result<(), KernelError> {
     const MASK_EARLY: HookMask = HookMask::EMPTY.with(HookSlot::AfterCardPlayed);
@@ -5210,7 +5210,7 @@ pub fn after_card_played(
 
 pub fn modify_card_play_count(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     target: Option<CreatureHandle>,
     play_count: i32,
@@ -5251,7 +5251,7 @@ pub fn modify_card_play_count(
 
 pub fn after_modifying_card_play_count(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     modifiers: &[HookListener],
 ) -> Result<(), KernelError> {
@@ -5267,7 +5267,7 @@ pub fn after_modifying_card_play_count(
 #[allow(clippy::too_many_arguments)]
 pub fn modify_card_play_result_location(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     is_auto_play: bool,
     energy_value: i32,
@@ -5397,7 +5397,7 @@ pub fn modify_card_play_result_location(
 #[allow(clippy::too_many_arguments)]
 pub fn after_modifying_card_play_result_location(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     is_auto_play: bool,
     energy_value: i32,
@@ -5423,7 +5423,7 @@ pub fn after_modifying_card_play_result_location(
 #[inline]
 pub fn modify_energy_cost_in_combat_cached_ready(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     original_cost: Dec,
     comb: HookMask,
@@ -5488,7 +5488,7 @@ pub fn modify_energy_cost_in_combat_cached_ready(
 
 pub fn modify_energy_cost_in_combat_unchecked_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     original_cost: Dec,
 ) -> Result<(Dec, bool), KernelError> {
@@ -5555,7 +5555,7 @@ pub fn modify_energy_cost_in_combat_unchecked_active(
 
 pub fn modify_energy_cost_in_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     original_cost: Dec,
 ) -> Result<(Dec, bool), KernelError> {
@@ -5570,7 +5570,7 @@ pub fn modify_energy_cost_in_combat(
 
 pub fn modify_star_cost_in_combat_unchecked_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     original_cost: Dec,
 ) -> Result<(Dec, bool), KernelError> {
@@ -5602,7 +5602,7 @@ pub fn modify_star_cost_in_combat_unchecked_active(
 
 pub fn modify_star_cost_in_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     original_cost: Dec,
 ) -> Result<(Dec, bool), KernelError> {
@@ -5615,7 +5615,7 @@ pub fn modify_star_cost_in_combat(
 
 pub fn modify_keywords_in_combat_unchecked_active(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     keywords: CardKeywords,
 ) -> Result<CardKeywords, KernelError> {
@@ -5643,7 +5643,7 @@ pub fn modify_keywords_in_combat_unchecked_active(
 
 pub fn modify_keywords_in_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     keywords: CardKeywords,
 ) -> Result<CardKeywords, KernelError> {
@@ -5656,7 +5656,7 @@ pub fn modify_keywords_in_combat(
 
 pub fn after_card_changed_piles(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     old_pile: PileType,
 ) -> Result<(), KernelError> {
@@ -5696,7 +5696,7 @@ pub fn after_card_changed_piles(
 
 pub fn after_card_drawn(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     from_hand_draw: bool,
 ) -> Result<(), KernelError> {
@@ -5734,7 +5734,7 @@ pub fn after_card_drawn(
 
 pub fn after_card_discarded(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -5748,7 +5748,7 @@ pub fn after_card_discarded(
 
 pub fn after_card_exhausted(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     caused_by_ethereal: bool,
 ) -> Result<(), KernelError> {
@@ -5768,7 +5768,7 @@ pub fn after_card_exhausted(
 #[inline(never)]
 fn dispatch_after_card_entered_with_self_affliction_cold(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     if (!state.is_in_progress && !state.is_starting)
@@ -5807,7 +5807,7 @@ fn dispatch_after_card_entered_with_self_affliction_cold(
 
 pub fn after_card_entered_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     let tables_opt = state
@@ -5845,7 +5845,7 @@ pub fn after_card_entered_combat(
 
 pub fn after_card_generated(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     creator: Option<CreatureHandle>,
 ) -> Result<(), KernelError> {
@@ -5860,7 +5860,7 @@ pub fn after_card_generated(
 
 pub fn after_card_generated_for_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     creator: Option<CreatureHandle>,
 ) -> Result<(), KernelError> {
@@ -5875,7 +5875,7 @@ pub fn after_card_generated_for_combat(
 
 pub fn after_hand_emptied(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
         state,
@@ -5888,7 +5888,7 @@ pub fn after_hand_emptied(
 
 pub fn after_shuffle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<Option<(Box<crate::continuation::ChoiceRequest>, HookListener, Vec<HookListener>)>, KernelError> {
     let listeners = collect_combat_hook_listeners_checked_for_mask(
         state,
@@ -5900,7 +5900,7 @@ pub fn after_shuffle(
 
 pub fn continue_after_shuffle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     remaining: &[HookListener],
 ) -> Result<Option<(Box<crate::continuation::ChoiceRequest>, HookListener, Vec<HookListener>)>, KernelError> {
     for (idx, &listener) in remaining.iter().enumerate() {
@@ -5922,7 +5922,7 @@ pub fn continue_after_shuffle(
 
 pub fn after_energy_spent(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     amount: i32,
 ) -> Result<(), KernelError> {
@@ -5940,7 +5940,7 @@ pub fn after_energy_spent(
 
 pub fn should_gain_stars(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldGainStars);
     if skip_combat_hook_mask_checked(state, content, MASK)? {
@@ -5960,7 +5960,7 @@ pub fn should_gain_stars(
 
 pub fn after_stars_gained(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: i32,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -5976,7 +5976,7 @@ pub fn after_stars_gained(
 
 pub fn after_stars_spent(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: i32,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -5992,7 +5992,7 @@ pub fn after_stars_spent(
 
 pub fn modify_orb_value(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     orb: OrbId,
     amount: Dec,
 ) -> Result<Dec, KernelError> {
@@ -6022,7 +6022,7 @@ pub fn modify_orb_value(
 
 pub fn modify_orb_passive_trigger_count(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     orb: OrbId,
     orb_idx: usize,
     trigger_count: i32,
@@ -6063,7 +6063,7 @@ pub fn modify_orb_passive_trigger_count(
 
 pub fn after_modifying_orb_passive_trigger_count(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     modifiers: &[HookListener],
 ) -> Result<(), KernelError> {
     dispatch_void_list(
@@ -6077,7 +6077,7 @@ pub fn after_modifying_orb_passive_trigger_count(
 
 pub fn after_orb_channeled(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     orb: OrbId,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -6094,7 +6094,7 @@ pub fn after_orb_channeled(
 
 pub fn after_orb_evoked(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     orb: OrbId,
     targets: &[CreatureHandle],
 ) -> Result<(), KernelError> {
@@ -6109,7 +6109,7 @@ pub fn after_orb_evoked(
 
 pub fn after_arrow_shot(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     arrow_idx: Option<usize>,
     card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
@@ -6127,7 +6127,7 @@ pub fn after_arrow_shot(
 
 pub fn after_arrow_impaled(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
@@ -6146,7 +6146,7 @@ pub fn after_arrow_impaled(
 
 pub fn after_arrow_dislodged(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     card_source: Option<CardHandle>,
 ) -> Result<(), KernelError> {
@@ -6165,7 +6165,7 @@ pub fn after_arrow_dislodged(
 
 pub fn modify_summon_amount(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<Dec, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ModifySummonAmount);
@@ -6196,7 +6196,7 @@ pub fn modify_summon_amount(
 
 pub fn after_summon(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -6210,7 +6210,7 @@ pub fn after_summon(
 
 pub fn after_osty_revived(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     osty: CreatureHandle,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -6224,7 +6224,7 @@ pub fn after_osty_revived(
 
 pub fn after_creature_added_to_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
     if !state.static_ctx.has_murderous_modifier {
@@ -6281,7 +6281,7 @@ pub fn after_creature_added_to_combat(
 
 pub fn after_died_to_doom(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(
@@ -6295,7 +6295,7 @@ pub fn after_died_to_doom(
 
 pub fn should_disappear_from_doom(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldDisappearFromDoom);
@@ -6327,7 +6327,7 @@ pub fn should_disappear_from_doom(
 
 pub fn modify_gold_gained(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<Dec, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ModifyGoldGained);
@@ -6358,14 +6358,14 @@ pub fn modify_gold_gained(
 
 pub fn after_gold_gained(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(state, content, HookSlot::AfterGoldGained, &HookArgs::Player)
 }
 
 pub fn modify_energy_gain(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<Dec, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ModifyEnergyGain);
@@ -6412,7 +6412,7 @@ pub fn modify_energy_gain(
 
 pub fn should_procure_potion(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: sts2_types::PotionId,
 ) -> Result<bool, KernelError> {
     const MASK: HookMask = HookMask::EMPTY.with(HookSlot::ShouldProcurePotion);
@@ -6447,7 +6447,7 @@ pub fn should_procure_potion(
 
 pub fn before_potion_used(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: sts2_types::PotionId,
     target: Option<CreatureHandle>,
 ) -> Result<(), KernelError> {
@@ -6461,7 +6461,7 @@ pub fn before_potion_used(
 
 pub fn after_potion_used(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: sts2_types::PotionId,
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(
@@ -6477,7 +6477,7 @@ pub fn after_potion_used(
 
 pub fn after_potion_procured(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: sts2_types::PotionId,
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(
@@ -6493,7 +6493,7 @@ pub fn after_potion_procured(
 
 pub fn after_potion_discarded(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     potion_id: sts2_types::PotionId,
 ) -> Result<(), KernelError> {
     dispatch_void_run_combat_slot(
@@ -6509,7 +6509,7 @@ pub fn after_potion_discarded(
 
 pub fn after_forge(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<(), KernelError> {
     dispatch_void_combat_slot(

@@ -37,7 +37,7 @@ fn collect_sovereign_blades_single_pass(
 
 pub fn forge(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     amount: Dec,
 ) -> Result<(), KernelError> {
     if hooks::is_over_or_ending_checked(state, content)? {

@@ -74,7 +74,7 @@ pub fn clear_affliction(state: &mut BattleState, card: CardHandle) {
 
 pub fn downgrade(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     if hooks::is_ending_checked(state, content)? {
@@ -85,7 +85,7 @@ pub fn downgrade(
 
 pub fn downgrade_unchecked_not_ending(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     #[cfg(debug_assertions)]
@@ -110,7 +110,7 @@ pub fn downgrade_unchecked_not_ending(
 
 pub fn transform(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original: CardHandle,
     replacement_id: CardId,
 ) -> Result<Option<CardHandle>, KernelError> {
@@ -119,7 +119,7 @@ pub fn transform(
 
 pub fn transform_with_upgrade(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original: CardHandle,
     replacement_id: CardId,
     upgrade_levels: i32,
@@ -132,7 +132,7 @@ pub fn transform_with_upgrade(
 
 fn transform_with_upgrade_checked(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original: CardHandle,
     replacement_id: CardId,
     upgrade_levels: i32,
@@ -179,7 +179,7 @@ fn transform_with_upgrade_checked(
 
 pub fn transform_with_clone(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original: CardHandle,
     source_to_clone: CardHandle,
 ) -> Result<Option<CardHandle>, KernelError> {
@@ -253,7 +253,7 @@ fn clone_card_instance(
 
 fn finish_transform_in_place(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     _original: CardHandle,
     rep: CardHandle,
     pile: PileType,
@@ -303,7 +303,7 @@ fn finish_transform_in_place(
 
 pub fn transform_to_random(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     original: CardHandle,
     rng_type: RunRngType,
 ) -> Result<Option<CardHandle>, KernelError> {
@@ -321,7 +321,7 @@ pub fn transform_to_random(
 
 pub fn upgrade(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     if hooks::is_ending_checked(state, content)? {
@@ -332,7 +332,7 @@ pub fn upgrade(
 
 pub fn upgrade_unchecked_not_ending(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     #[cfg(debug_assertions)]
@@ -400,7 +400,7 @@ pub fn apply_single_turn_sly(state: &mut BattleState, card: CardHandle) {
 
 pub fn discard_single(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     discard_batch(state, content, &[card])
@@ -408,7 +408,7 @@ pub fn discard_single(
 
 pub fn discard_batch(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
 ) -> Result<(), KernelError> {
     if cards.is_empty() {

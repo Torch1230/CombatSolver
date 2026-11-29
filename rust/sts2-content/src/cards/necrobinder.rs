@@ -228,7 +228,7 @@ fn require_target(ctx: &CardPlayContext, card_name: &str) -> Result<CreatureHand
 
 fn hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     let enemies: SmallVec<[CreatureHandle; 8]> = SmallVec::from_slice(&state.enemy_handles);
     let mut out = SmallVec::new();
@@ -416,7 +416,7 @@ fn clone_card_in_combat(
 }
 
 fn generate_existing_card_into_pile(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     handle: CardHandle,
     pile: PileType,
@@ -429,7 +429,7 @@ fn generate_existing_card_into_pile(
 }
 
 fn create_and_generate_souls(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     count: usize,
     upgrade_souls: bool,
@@ -497,7 +497,7 @@ fn power_type_for_amount(meta: &PowerMeta, amount: i32) -> PowerType {
 
 fn sorted_draw_candidates(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     min_count: usize,
     max_count: usize,
 ) -> Result<SmallVec<[CardHandle; 16]>, KernelError> {
@@ -534,7 +534,7 @@ fn select_from_hand(
 
 fn select_from_pile(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     pile: PileType,
     count: usize,
     source_id: &'static str,
@@ -566,7 +566,7 @@ fn select_from_pile(
 }
 
 fn apply_self_power(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     power_id: PowerId,
@@ -592,7 +592,7 @@ fn get_power_amount(state: &BattleState, creature: CreatureHandle, power_id: Pow
 }
 
 pub fn on_play(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     choice_queue: &mut SmallVec<[Vec<usize>; 2]>,
@@ -1931,7 +1931,7 @@ pub fn on_play(
 }
 
 pub fn on_play_resume(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     ctx: &CardPlayContext,
     selected: &[CardHandle],
@@ -2079,7 +2079,7 @@ pub fn comparison_base_values(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
     slot: HookSlot,
@@ -2182,7 +2182,7 @@ pub fn dispatch_hook(
 }
 
 pub fn on_turn_end_in_hand(
-    _content: &dyn ContentDispatcher,
+    _content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     card: CardHandle,
 ) -> Result<(), KernelError> {

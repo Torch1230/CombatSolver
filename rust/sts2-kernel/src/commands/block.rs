@@ -7,7 +7,7 @@ use sts2_types::{Dec, HookMask, HookSlot, PowerId, ValueProp};
 
 pub fn gain_block(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     creature: CreatureHandle,
     amount: Dec,
     props: ValueProp,
@@ -102,7 +102,7 @@ pub fn gain_block(
 
 pub fn lose_block(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
 ) -> Result<(), KernelError> {
@@ -111,7 +111,7 @@ pub fn lose_block(
 
 pub fn lose_block_by(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     target: CreatureHandle,
     amount: Dec,
     remover: Option<CreatureHandle>,

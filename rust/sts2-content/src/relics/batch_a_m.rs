@@ -497,7 +497,7 @@ fn set_card_handle(state: &mut BattleState, id: RelicId, key: &'static str, val:
 
 fn collect_hittable_enemies(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<SmallVec<[CreatureHandle; 8]>, KernelError> {
     super::hittable_enemies_fast(state, content)
 }
@@ -505,7 +505,7 @@ fn collect_hittable_enemies(
 #[inline]
 fn is_card_type(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     expected: CardType,
 ) -> Result<bool, KernelError> {
@@ -517,7 +517,7 @@ fn is_card_type(
 
 fn card_has_tag(
     state: &BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     tag: CardTags,
 ) -> bool {
@@ -580,7 +580,7 @@ fn create_offer_card_instance(
 }
 
 fn enter_generated_into_hand_with_creator(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     handle: CardHandle,
     creator: Option<CreatureHandle>,
@@ -730,7 +730,7 @@ fn create_dupe(state: &mut BattleState, orig_handle: CardHandle) -> Result<CardH
 
 /// Core `BathTowel.AfterPlayerTurnStartLate` logic (ready for `HookSlot::AfterPlayerTurnStartLate`).
 pub fn bath_towel_after_player_turn_start_late(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     if state.player.turn_number <= 1 {
@@ -742,7 +742,7 @@ pub fn bath_towel_after_player_turn_start_late(
 
 /// Core `BloodVial.AfterPlayerTurnStartLate` logic (ready for `HookSlot::AfterPlayerTurnStartLate`).
 pub fn blood_vial_after_player_turn_start_late(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     if state.player.turn_number == 1 {
@@ -754,7 +754,7 @@ pub fn blood_vial_after_player_turn_start_late(
 
 /// Core `FakeBloodVial.AfterPlayerTurnStartLate` logic (ready for `HookSlot::AfterPlayerTurnStartLate`).
 pub fn fake_blood_vial_after_player_turn_start_late(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     if state.player.turn_number == 1 {
@@ -771,7 +771,7 @@ pub const fn chemical_x_modify_x_value(original_value: i32) -> i32 {
 
 /// Core `HandDrill.AfterBlockBroken` logic (ready once `AfterBlockBroken` carries `breaker`).
 pub fn hand_drill_on_block_broken(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     target: CreatureHandle,
     breaker: Option<CreatureHandle>,
@@ -804,7 +804,7 @@ fn gain_energy_direct(state: &mut BattleState, amount: i32) {
 }
 
 fn reconcile_belt_buckle(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     if !state.is_live_combat() {
@@ -845,7 +845,7 @@ fn reconcile_belt_buckle(
 }
 
 fn joss_paper_draw_if_threshold_met(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
 ) -> Result<(), KernelError> {
     let exhausted = get_i32(state, RelicId::JossPaper, "JossPaper._cardsExhausted", 0);
@@ -864,7 +864,7 @@ fn joss_paper_draw_if_threshold_met(
 }
 
 fn summon_pet_monster(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     monster_id: MonsterId,
 ) -> Result<(), KernelError> {
@@ -896,7 +896,7 @@ fn fur_coat_is_marked_current_point(state: &BattleState) -> bool {
 
 fn mummified_hand_pick_card(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<Option<CardHandle>, KernelError> {
     let hand: SmallVec<[CardHandle; 16]> = state.player.hand.iter().copied().collect();
     if hand.is_empty() {
@@ -942,7 +942,7 @@ fn mummified_hand_pick_card(
 }
 
 pub fn dispatch_hook(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: RelicId,
     slot: HookSlot,
@@ -952,7 +952,7 @@ pub fn dispatch_hook(
 }
 
 pub(crate) fn dispatch_hook_at(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: RelicId,
     relic_idx: Option<usize>,
@@ -3475,7 +3475,7 @@ pub(crate) fn dispatch_hook_at(
 }
 
 pub fn resume_hook_choice(
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     state: &mut BattleState,
     id: RelicId,
     slot: HookSlot,

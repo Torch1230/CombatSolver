@@ -155,7 +155,7 @@ pub fn add_sync(
 
 pub fn add_and_notify(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     cards: &[CardHandle],
     pile: PileType,
     pos: CardPilePosition,
@@ -244,7 +244,7 @@ pub fn remove(state: &mut BattleState, card: CardHandle) {
 
 pub fn exhaust(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     caused_by_ethereal: bool,
 ) -> Result<(), KernelError> {
@@ -263,7 +263,7 @@ pub fn exhaust(
 
 pub fn move_to_result_pile_without_playing(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
 ) -> Result<(), KernelError> {
     crate::engine::CombatEngine::move_to_result_pile_without_playing(state, content, card)
@@ -271,7 +271,7 @@ pub fn move_to_result_pile_without_playing(
 
 pub fn notify_hand_departure(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     departed_hand: bool,
 ) -> Result<(), KernelError> {
     if departed_hand {
@@ -282,7 +282,7 @@ pub fn notify_hand_departure(
 
 pub fn check_for_empty_hand(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     if state.is_live_combat()
         && state.player.card_or_potion_effect_depth == 0
@@ -296,7 +296,7 @@ pub fn check_for_empty_hand(
 
 pub fn shuffle_if_necessary(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     if state.player.draw.is_empty() && !state.player.discard.is_empty() {
         shuffle(state, content)?;
@@ -306,7 +306,7 @@ pub fn shuffle_if_necessary(
 
 pub fn create_card_in_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_id: CardId,
     upgrade_level: i32,
 ) -> Result<CardHandle, KernelError> {
@@ -354,7 +354,7 @@ pub fn create_card_in_combat(
 
 pub(crate) fn enter_combat_at_index_unchecked_not_ending_new(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     pile: PileType,
     index: usize,
@@ -375,7 +375,7 @@ pub(crate) fn enter_combat_at_index_unchecked_not_ending_new(
 
 pub fn enter_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     pile: PileType,
     pos: CardPilePosition,
@@ -396,7 +396,7 @@ pub fn enter_combat(
 
 pub fn enter_combat_at_index(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     pile: PileType,
     index: usize,
@@ -418,7 +418,7 @@ pub fn enter_combat_at_index(
 #[allow(clippy::too_many_arguments)]
 fn enter_combat_internal(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_handle: CardHandle,
     mut pile: PileType,
     pos: CardPilePosition,
@@ -490,7 +490,7 @@ fn enter_combat_internal(
 
 pub fn add_generated_card_to_combat(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card_id: CardId,
     pile: PileType,
     pos: CardPilePosition,
@@ -506,7 +506,7 @@ pub fn add_generated_card_to_combat(
 
 pub fn shuffle(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<(), KernelError> {
     if hooks::is_over_or_ending_checked(state, content)? {
         return Ok(());
@@ -580,7 +580,7 @@ pub fn shuffle(
 
 pub fn draw(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     count: i32,
     from_hand_draw: bool,
 ) -> Result<SmallVec<[CardHandle; 10]>, KernelError> {
@@ -852,7 +852,7 @@ fn card_has_known_combat_keyword(
 
 pub fn card_has_keyword(
     state: &mut BattleState,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
     card: CardHandle,
     kw: CardKeywords,
 ) -> Result<bool, KernelError> {

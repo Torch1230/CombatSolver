@@ -1326,7 +1326,7 @@ fn replay_solution_trace(
     search_policy: &SearchPolicy,
     prior_battle_hp_lost: i32,
     effective_dop: i32,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<HostResultDto, String> {
     let mut sim = root.clone();
     let root_turn = root.player.turn_number.max(1);
@@ -1994,7 +1994,7 @@ fn import_live_state_with_host_meta(
     map_row: i32,
     has_murderous_modifier: bool,
     stop_before_player_turn_start: bool,
-    content: &dyn ContentDispatcher,
+    content: &(impl ContentDispatcher + ?Sized),
 ) -> Result<BattleState, (&'static str, Option<&'static str>, String)> {
     live_state.character_id = Some(character_id.to_owned());
     live_state.ascension = ascension;
