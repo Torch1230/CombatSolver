@@ -89,6 +89,25 @@ impl TranspositionLabel {
                 || (self.score > other.score && self.action_count <= MAX_ACTION_BYPASS_THRESHOLD))
     }
 
+    /// Sound score-independent dominance check for identical non-terminal `BattleState` entries.
+    /// When `optional_paid_potion_count == 0` or matches `other` with `potion_strategic_cost <=`,
+    /// `net_potion_cost_centi(self) <= net_potion_cost_centi(other)` holds identically on the same
+    /// state, and `action_count <= other.action_count` guarantees `self.score >= other.score`.
+    #[inline]
+    pub fn dominates_without_score(&self, other: &Self) -> bool {
+        (self.forced_used_mask & other.forced_used_mask) == other.forced_used_mask
+            && (!other.has_explicit_potion || self.has_explicit_potion)
+            && self.potion_count <= other.potion_count
+            && (self.optional_paid_potion_count == 0
+                || self.optional_paid_potion_count == other.optional_paid_potion_count)
+            && self.potion_strategic_cost <= other.potion_strategic_cost
+            && self.alchemize_count >= other.alchemize_count
+            && self.death_save_use_count <= other.death_save_use_count
+            && self.death_save_hp_restored <= other.death_save_hp_restored
+            && self.cumulative_player_hp_lost <= other.cumulative_player_hp_lost
+            && self.action_count <= other.action_count
+    }
+
     /// 链满时决定保留优先级的比较器：`Less` 表示 `self` 更值得保留，`Greater` 表示更应被淘汰。
     #[inline]
     pub fn cmp_retention_priority(&self, other: &Self) -> std::cmp::Ordering {
@@ -219,6 +238,17 @@ impl TtSlot {
     }
 }
 
+/// Outcome of probing a shard before computing heuristic evaluation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TtPreProbe {
+    /// Key is absent from the read-only wave TT; no post-eval probe is needed.
+    Miss,
+    /// Key is already strictly dominated without needing `score`; skip evaluation.
+    Dominated,
+    /// Key exists in TT, but exact `score` is required to finalize dominance.
+    NeedsScore,
+}
+
 #[derive(Debug)]
 pub struct TtShard {
     slots: Vec<TtSlot>,
@@ -287,6 +317,37 @@ impl TtShard {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = hash;
+        }
+    }
+
+    #[inline]
+    pub fn probe_pre_eval(
+        &self,
+        generation: u32,
+        hash: StateHash,
+        pre_label: &TranspositionLabel,
+    ) -> TtPreProbe {
+        let mut idx = (hash.0 as usize) & self.mask;
+        loop {
+            let slot = &self.slots[idx];
+            if slot.generation != generation {
+                return TtPreProbe::Miss;
+            }
+            if slot.hash == hash {
+                let dom = if slot.overflow_idx == u32::MAX {
+                    slot.single.dominates_without_score(pre_label)
+                } else {
+                    self.overflow[slot.overflow_idx as usize]
+                        .iter()
+                        .any(|cur| cur.dominates_without_score(pre_label))
+                };
+                return if dom {
+                    TtPreProbe::Dominated
+                } else {
+                    TtPreProbe::NeedsScore
+                };
+            }
+            idx = (idx + 1) & self.mask;
         }
     }
 
@@ -474,6 +535,16 @@ impl ShardedParetoTT {
     }
 
     /// Lock-free read-only probe against committed entries in the current generation.
+    #[inline]
+    pub fn probe_pre_eval(
+        &self,
+        hash: StateHash,
+        pre_label: &TranspositionLabel,
+    ) -> TtPreProbe {
+        let shard = &self.shards[hash.shard_index()];
+        shard.probe_pre_eval(self.generation, hash, pre_label)
+    }
+
     #[inline]
     pub fn probe_dominated(&self, hash: StateHash, label: &TranspositionLabel) -> bool {
         let shard = &self.shards[hash.shard_index()];
@@ -1209,5 +1280,55 @@ mod tests {
         assert_eq!(frontier.tail.len(), 8);
         assert!(!frontier.is_dominated_by(&low_pri));
         assert!(!tt.probe_dominated(h, &low_pri));
+    }
+
+    #[test]
+    fn probe_pre_eval_miss_dominated_and_needs_score_parity() {
+        let mut tt = ShardedParetoTT::new(1024);
+        let h_present = mk_hash(101);
+        let h_absent = mk_hash(202);
+
+        let committed = TranspositionLabel::new(0b01, 0, 1, 9, 0, 5, 6, 100.0)
+            .with_details(true, 1, 1, 0);
+        assert!(tt.try_insert_single(h_present, committed));
+
+        // Absent key -> Miss (caller skips post-eval TT probe)
+        assert_eq!(tt.probe_pre_eval(h_absent, &committed), TtPreProbe::Miss);
+
+        // Worse or equal non-score dims with matching paid potion count -> Dominated pre-eval
+        let dominated = TranspositionLabel::new(0b01, 0, 1, 14, 0, 6, 7, 0.0)
+            .with_details(true, 1, 1, 0);
+        assert_eq!(
+            tt.probe_pre_eval(h_present, &dominated),
+            TtPreProbe::Dominated
+        );
+
+        // Faster action_count -> NeedsScore (cannot conclude without score comparison)
+        let faster = TranspositionLabel::new(0b01, 0, 1, 9, 0, 5, 5, 0.0)
+            .with_details(true, 1, 1, 0);
+        assert_eq!(
+            tt.probe_pre_eval(h_present, &faster),
+            TtPreProbe::NeedsScore
+        );
+
+        // Different nonzero optional_paid_potion_count (1 vs 2) -> NeedsScore to guard Alchemize refill credit
+        let diff_paid_cnt = TranspositionLabel::new(0b01, 0, 2, 18, 0, 5, 7, 0.0)
+            .with_details(true, 2, 1, 0);
+        assert_eq!(
+            tt.probe_pre_eval(h_present, &diff_paid_cnt),
+            TtPreProbe::NeedsScore
+        );
+
+        // Zero-paid committed entry unconditionally dominates higher paid count when other dims <=
+        let h_zero = mk_hash(303);
+        let zero_paid = TranspositionLabel::new(0, 0, 0, 0, 0, 4, 5, 200.0)
+            .with_details(false, 0, 1, 0);
+        assert!(tt.try_insert_single(h_zero, zero_paid));
+        let paid_worse = TranspositionLabel::new(0, 0, 2, 18, 0, 5, 6, 0.0)
+            .with_details(false, 2, 1, 0);
+        assert_eq!(
+            tt.probe_pre_eval(h_zero, &paid_worse),
+            TtPreProbe::Dominated
+        );
     }
 }

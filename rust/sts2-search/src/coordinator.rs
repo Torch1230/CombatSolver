@@ -54,7 +54,7 @@ use crate::rollout::{
     ChoiceProbeResult, ChoiceProbeWorkspace, ProbeCacheAccess, RolloutResult, TurnRolloutCache,
 };
 use crate::spin_pool::SpinPool;
-use crate::tt::{ShardedParetoTT, TranspositionLabel, TT_SHARD_COUNT};
+use crate::tt::{ShardedParetoTT, TranspositionLabel, TtPreProbe, TT_SHARD_COUNT};
 use crate::{InCombatSolveResponse, PlannedAction, SearchPolicy, SearchProgress, SearchStatistics};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -2845,22 +2845,23 @@ fn prepare_staged_candidate(
         || all_enemies_dead_raw
         || turn - root_baseline.start_turn_number >= policy.max_turns;
 
+    let mut skip_post_tt_probe = false;
     let (fast_eval, is_terminal, state_hash, full_eval) = if !likely_terminal {
+        let p_hp = pc.map_or(scratch.state.player.current_hp, |c| c.current_hp);
+        let p_max_hp = pc.map_or(scratch.state.player.max_hp, |c| c.max_hp);
+        let cum_hp_lost = pc.map_or(scratch.state.player.cumulative_hp_lost, |c| {
+            c.cumulative_hp_lost
+        });
+        let ds_use = i32::from(scratch.state.player.death_save_use_count);
+        let ds_hp = scratch
+            .state
+            .player
+            .death_save_relic_hp_restored
+            .saturating_add(scratch.state.player.death_save_potion_hp_restored);
         if policy.accelerations.enable_closure_pruning
             && (frozen_incumbent.has_certified_zero_potion_bound
                 || frozen_incumbent.has_certified_overall_bound)
         {
-            let p_hp = pc.map_or(scratch.state.player.current_hp, |c| c.current_hp);
-            let p_max_hp = pc.map_or(scratch.state.player.max_hp, |c| c.max_hp);
-            let cum_hp_lost = pc.map_or(scratch.state.player.cumulative_hp_lost, |c| {
-                c.cumulative_hp_lost
-            });
-            let ds_use = i32::from(scratch.state.player.death_save_use_count);
-            let ds_hp = scratch
-                .state
-                .player
-                .death_save_relic_hp_restored
-                .saturating_add(scratch.state.player.death_save_potion_hp_restored);
             let feed_cnt = scratch
                 .state
                 .semantic_history
@@ -2893,7 +2894,67 @@ fn prepare_staged_candidate(
         if check_local_choice_tt && !scratch.try_insert_local_choice_tt(state_hash) {
             return None;
         }
-        tt.prefetch(state_hash);
+        let pre_label = TranspositionLabel::new(
+            forced_used_mask,
+            ds_use,
+            potion_count,
+            optional_paid_potion_cost,
+            0,
+            cum_hp_lost,
+            action_count,
+            0.0,
+        )
+        .with_details(
+            explicit_potion_count > 0,
+            optional_paid_potion_count.min(u8::MAX as u16) as u8,
+            alchemize_count_raw as u8,
+            ds_hp.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+        match tt.probe_pre_eval(state_hash, &pre_label) {
+            TtPreProbe::Dominated => {
+                #[cfg(debug_assertions)]
+                {
+                    let (dbg_fast, mut dbg_full, _) = evaluate_fast_and_full_fused(
+                        &scratch.state,
+                        content,
+                        root_baseline,
+                        action_count,
+                        potion_count.min(u8::MAX as u16) as u8,
+                        None,
+                        None,
+                    );
+                    let dbg_term = !scratch.state.is_in_progress
+                        || dbg_fast.won
+                        || dbg_fast.player_dead
+                        || dbg_fast.is_event_defeat
+                        || turn - root_baseline.start_turn_number >= policy.max_turns;
+                    debug_assert!(!dbg_term, "pre-eval TT hit on terminal state");
+                    dbg_full.beam_rank_score = compute_beam_rank_score_with_centi(
+                        &dbg_fast,
+                        &dbg_full,
+                        root_baseline,
+                        profile.base_score_only,
+                        profile.boss_tempo_hp_pricing,
+                        profile.beam_weight_perturbation,
+                        eval_mode,
+                        net_potion_cost_centi,
+                        action_count,
+                    );
+                    let mut dbg_label = pre_label;
+                    dbg_label.score = dbg_full.beam_rank_score;
+                    debug_assert!(
+                        tt.probe_dominated(state_hash, &dbg_label),
+                        "pre-eval TT domination diverged from full-eval TT probe"
+                    );
+                }
+                scratch.tt_probe_pruned += 1;
+                return None;
+            }
+            TtPreProbe::Miss => {
+                skip_post_tt_probe = true;
+            }
+            TtPreProbe::NeedsScore => {}
+        }
         let (fast_eval, mut full, _) = evaluate_fast_and_full_fused(
             &scratch.state,
             content,
@@ -3030,7 +3091,7 @@ fn prepare_staged_candidate(
             .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
     );
 
-    if !is_terminal && tt.probe_dominated(state_hash, &label) {
+    if !is_terminal && !skip_post_tt_probe && tt.probe_dominated(state_hash, &label) {
         scratch.tt_probe_pruned += 1;
         return None;
     }
@@ -5697,6 +5758,49 @@ fn execute_action_from_parent(
     eval_mode: EvalMode,
 ) -> bool {
     clone_battle_state_into(parent_state, &mut scratch.state);
+    execute_action_in_scratch(
+        scratch,
+        task,
+        task_idx,
+        defer_large_choice_probes,
+        defer_mid_turn_pack,
+        turn_boundary_rollouts_enabled,
+        static_ctx,
+        content,
+        root_baseline,
+        policy,
+        profile,
+        cert,
+        frozen_incumbent,
+        tt,
+        probe_cache,
+        sensitivity,
+        allow_paid_optional_potions,
+        eval_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_in_scratch(
+    scratch: &mut WorkerScratch,
+    task: &ActionTask,
+    task_idx: usize,
+    defer_large_choice_probes: bool,
+    defer_mid_turn_pack: bool,
+    turn_boundary_rollouts_enabled: bool,
+    static_ctx: &Arc<RootStaticContext>,
+    content: &dyn ContentDispatcher,
+    root_baseline: &RootEvalBaseline,
+    policy: &SearchPolicy,
+    profile: &SolverSearchProfile,
+    cert: &ClosureCertificate,
+    frozen_incumbent: &FrozenIncumbentBound,
+    tt: &ShardedParetoTT,
+    probe_cache: &mut ProbeCacheAccess<'_>,
+    sensitivity: &CombatOrderSensitivity,
+    allow_paid_optional_potions: bool,
+    eval_mode: EvalMode,
+) -> bool {
 
     let (action, por_key) = match task.spec {
         ActionSpec::TurnSetup => CompactAction::new(
@@ -6011,13 +6115,18 @@ fn expand_wave_tasks(
                 &mut scratch.branch_truncations,
             );
             let c_start = scratch.candidates.len();
-            for task in &local_tasks {
+            let last_task_idx = local_tasks.len().saturating_sub(1);
+            for (task_i, task) in local_tasks.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
                     break;
                 }
-                let _ = execute_action_from_parent(
+                if task_i == last_task_idx {
+                    std::mem::swap(parent_state, &mut scratch.state);
+                } else {
+                    clone_battle_state_into(parent_state, &mut scratch.state);
+                }
+                let _ = execute_action_in_scratch(
                     scratch,
-                    parent_state,
                     task,
                     0,
                     false,
@@ -6133,13 +6242,18 @@ fn expand_wave_tasks(
                 }
                 let c_start = scratch.candidates.len();
                 let mut parent_deferred = false;
-                for task in &local_tasks {
+                let last_task_idx = local_tasks.len().saturating_sub(1);
+                for (task_i, task) in local_tasks.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) || abort.is_tripped() {
                         break;
                     }
-                    let deferred = execute_action_from_parent(
+                    if task_i == last_task_idx {
+                        std::mem::swap(parent_state, &mut scratch.state);
+                    } else {
+                        clone_battle_state_into(parent_state, &mut scratch.state);
+                    }
+                    let deferred = execute_action_in_scratch(
                         scratch,
-                        parent_state,
                         task,
                         0,
                         true,
@@ -8572,10 +8686,12 @@ fn flush_stand_pat_end_turn(
                 let pnode = arena_ref.get(nid);
                 let pbytes = sp_parent_source.get(pnode.state_handle);
                 // SAFETY: `pbytes` was committed from `pack_state` output in this process.
-                if unsafe { unpack_state(pbytes, static_ctx, parent_state) }.is_err() {
+                if unsafe { unpack_state(pbytes, static_ctx, &mut scratch.state) }.is_err() {
                     continue;
                 }
-                let filled = parent_state
+                let _ = parent_state;
+                let filled = scratch
+                    .state
                     .player
                     .potion_slots
                     .iter()
@@ -8584,9 +8700,8 @@ fn flush_stand_pat_end_turn(
                     .min(u8::MAX as usize) as u8;
                 let task = make_stand_pat_task(rank as u32, nid, pnode, filled, 0);
                 let c_start = scratch.candidates.len();
-                let deferred = execute_action_from_parent(
+                let deferred = execute_action_in_scratch(
                     scratch,
-                    parent_state,
                     &task,
                     rank,
                     true,
@@ -8646,10 +8761,11 @@ fn flush_stand_pat_end_turn(
             let pnode = arena.get(nid).clone();
             let pbytes = sp_parent_source.get(pnode.state_handle);
             // SAFETY: `pbytes` was committed from `pack_state` output in this process.
-            if unsafe { unpack_state(pbytes, static_ctx, &mut parent_states[0]) }.is_err() {
+            if unsafe { unpack_state(pbytes, static_ctx, &mut scratches[0].state) }.is_err() {
                 continue;
             }
-            let filled = parent_states[0]
+            let filled = scratches[0]
+                .state
                 .player
                 .potion_slots
                 .iter()
@@ -8658,9 +8774,8 @@ fn flush_stand_pat_end_turn(
                 .min(u8::MAX as usize) as u8;
             let task = make_stand_pat_task(rank as u32, nid, &pnode, filled, 0);
             let c_start = scratches[0].candidates.len();
-            let _ = execute_action_from_parent(
+            let _ = execute_action_in_scratch(
                 &mut scratches[0],
-                &parent_states[0],
                 &task,
                 rank,
                 false,
