@@ -100,6 +100,9 @@ internal sealed class HotExecScratch
     // specific AttackCommand instance across nested attacks and remove themselves in AfterAttack.
     public int NextAttackCommandSeq;
     public int ActiveAttackCommandSeq;
+    // Non-null only inside WhisperingEarring's Turn-1 Vakuu auto-play loop so RequestChoice* resolves
+    // deterministically via VakuuCardSelector order (first matching option) without pausing search.
+    public HotRules? VakuuAutoSelectRules;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void BeginChoiceGroup(HotChoiceGroupFlags flags = HotChoiceGroupFlags.None)
@@ -149,5 +152,6 @@ internal sealed class HotExecScratch
         DeferredDeathCleanupSlotMask = 0;
         NextAttackCommandSeq = 0;
         ActiveAttackCommandSeq = 0;
+        VakuuAutoSelectRules = null;
     }
 }

@@ -973,16 +973,13 @@ internal static class HotRelics
                     {
                         ushort uid = s.Cards[args.CardIdx].CardUid;
                         if (rs.PreviousOrAux == 0 || rs.PreviousOrAux == uid)
-                        {
                             args.DecimalMultiplier *= 2m;
-                            rs.PreviousOrAux = uid;
-                        }
                     }
                 }
                 break;
 
             case HotRelicId.PaelsLegion:
-                if (hasState && args.IsCardBlock && args.DecimalValue > 0m && args.CardIdx >= 0 && args.CardIdx < s.TotalCardCount)
+                if (hasState && args.IsCardBlock && args.CardIdx >= 0 && args.CardIdx < s.TotalCardCount)
                 {
                     ref HotRelicState rs = ref s.RelicStates[stateSlot];
                     if (rs.Current <= 0)
@@ -991,13 +988,51 @@ internal static class HotRelics
                         ushort affectedUid = (ushort)(rs.PreviousOrAux >> 2);
                         ushort uid = s.Cards[args.CardIdx].CardUid;
                         if (!hasAffected || affectedUid == 0 || affectedUid == uid)
-                        {
                             args.DecimalMultiplier *= 2m;
-                            rs.PreviousOrAux = (rs.PreviousOrAux & 1) | 2 | ((int)uid << 2);
-                        }
                     }
                 }
                 break;
+        }
+    }
+
+    internal static void NotifyAfterModifyingBlockAmount(
+        ref CombatHotState s,
+        HotRules rules,
+        int cardIdx,
+        decimal modifiedAmount)
+    {
+        if (modifiedAmount <= 0m || (uint)cardIdx >= (uint)s.TotalCardCount)
+            return;
+
+        ushort uid = s.Cards[cardIdx].CardUid;
+        HotActiveRelic[] activeRelics = rules.ActiveRelics;
+        for (int i = 0; i < activeRelics.Length; i++)
+        {
+            HotActiveRelic ar = activeRelics[i];
+            if (ar.StateSlot >= s.RelicStateCount || ar.RelicDefId == 0 || ar.RelicDefId >= rules.Relics.Length)
+                continue;
+
+            HotRelicDef def = rules.Relics[ar.RelicDefId];
+            HotRelicId relicId = def.RelicId != HotRelicId.None
+                ? def.RelicId
+                : HotRelicCatalog.FindByEntry(def.Entry);
+            if (relicId == HotRelicId.Vambrace)
+            {
+                ref HotRelicState rs = ref s.RelicStates[ar.StateSlot];
+                if (rs.Current == 0 && (rs.PreviousOrAux == 0 || rs.PreviousOrAux == uid))
+                    rs.PreviousOrAux = uid;
+            }
+            else if (relicId == HotRelicId.PaelsLegion)
+            {
+                ref HotRelicState rs = ref s.RelicStates[ar.StateSlot];
+                if (rs.Current <= 0)
+                {
+                    bool hasAffected = (rs.PreviousOrAux & 2) != 0;
+                    ushort affectedUid = (ushort)(rs.PreviousOrAux >> 2);
+                    if (!hasAffected || affectedUid == 0 || affectedUid == uid)
+                        rs.PreviousOrAux = (rs.PreviousOrAux & 1) | 2 | ((int)uid << 2);
+                }
+            }
         }
     }
 
@@ -1489,15 +1524,17 @@ internal static class HotRelics
             return;
 
         HotPowerDef pDef = rules.Powers[args.PowerDefId];
+        bool isMultiplicativePass = args.PlayIndex != 0;
         switch (relicId)
         {
             case HotRelicId.SneckoSkull:
-                if (args.ActorSlot == 0 && pDef.PowerId == HotPowerId.PoisonPower && args.Amount > 0)
+                if (!isMultiplicativePass && args.ActorSlot == 0 && pDef.PowerId == HotPowerId.PoisonPower && args.Amount > 0)
                     args.Amount += 1;
                 break;
 
             case HotRelicId.RuinedHelmet:
-                if (hasState
+                if (isMultiplicativePass
+                    && hasState
                     && s.RelicStates[stateSlot].Current == 0
                     && args.TargetSlot == 0
                     && pDef.PowerId == HotPowerId.StrengthPower
@@ -1509,7 +1546,8 @@ internal static class HotRelics
                 break;
 
             case HotRelicId.UnsettlingLamp:
-                if (hasState
+                if (isMultiplicativePass
+                    && hasState
                     && s.RelicStates[stateSlot].Current == 0
                     && args.IsCardBlock // carries isCardSource from ApplyPowerRaw
                     && args.ActorSlot == 0

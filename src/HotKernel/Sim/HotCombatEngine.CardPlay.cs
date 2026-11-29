@@ -24,6 +24,9 @@ internal static partial class HotCombatEngine
         HotRegentNecro.ClearPendingEndTurnRequest();
     }
 
+    internal static bool IsPlayerTurnEndRequested()
+        => t_requestEndPlayerTurn || HotRegentNecro.HasPendingEndTurnRequest();
+
     internal static bool ConsumePlayerTurnEndRequest()
     {
         bool requested = t_requestEndPlayerTurn | HotRegentNecro.ConsumePendingEndTurnRequest();
@@ -186,6 +189,89 @@ internal static partial class HotCombatEngine
         return played;
     }
 
+    /// <summary>
+    /// STS2 0.114.0 <c>WhisperingEarring.AfterAutoPrePlayPhaseEnteredLate</c> (lines 80-81):
+    /// spends the card's resources (<c>SpendResources</c>) and then invokes <c>CardCmd.AutoPlay(..., skipXCapture: true)</c>
+    /// so X-cost cards retain their pre-spend captured energy/stars and <c>PaelsEye</c> sees an auto-play.
+    /// </summary>
+    internal static bool AutoPlayCardWithSpendResources(
+        ref CombatHotState s,
+        ref HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch,
+        int handIdx,
+        int targetEnemySlot)
+    {
+        if (IsOverOrEnding(in s) || (s.Player.Flags & HotCreatureFlags.Alive) == 0 || scratch.NeedsChoice)
+            return false;
+        if ((uint)handIdx >= (uint)s.HandCount)
+            return false;
+
+        ushort cardUid = EnsureCardUid(ref s, handIdx);
+        ref HotCard handCard = ref s.Cards[handIdx];
+        ushort cardDefId = handCard.CardDefId;
+        bool costsX = (handCard.Flags & HotCardFlags.CostsX) != 0;
+        bool starCostsX = (handCard.Flags & HotCardFlags.HasStarCostX) != 0;
+        int energyValue = costsX ? s.Energy : GetEffectiveEnergyCost(in s, in handCard, cold, rules, isInPlayablePile: true);
+        int starValue = starCostsX ? s.Stars : GetEffectiveStarCost(in s, in handCard, cold, rules, isInPlayablePile: true);
+
+        if (costsX)
+            handCard.CapturedEnergy = (short)energyValue;
+        scratch.LastStarsSpent = starValue;
+
+        if (energyValue > 0)
+        {
+            s.Counters[(int)HotCounterSlot.EnergySpentThisTurn] += energyValue;
+            s.Energy -= energyValue;
+        }
+        if (starValue > 0)
+            s.Stars -= starValue;
+
+        if (energyValue > 0 && (s.ActiveHookMask & (ulong)HotHookMask.AfterEnergySpent) != 0)
+        {
+            HotHookArgs eArgs = new()
+            {
+                ActorSlot = 0,
+                CardIdx = FindCardIndexByUidAnyPile(in s, cardUid),
+                CardUid = cardUid,
+                CardDefId = cardDefId,
+                EnergySpent = energyValue,
+            };
+            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.AfterEnergySpent, ref eArgs);
+            if (scratch.NeedsChoice || IsOverOrEnding(in s))
+                return false;
+        }
+
+        if (starValue > 0 && (s.ActiveHookMask & (ulong)HotHookMask.AfterStarsSpent) != 0)
+        {
+            HotHookArgs sArgs = new()
+            {
+                ActorSlot = 0,
+                CardIdx = FindCardIndexByUidAnyPile(in s, cardUid),
+                CardUid = cardUid,
+                CardDefId = cardDefId,
+                StarsSpent = starValue,
+            };
+            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.AfterStarsSpent, ref sArgs);
+            if (scratch.NeedsChoice || IsOverOrEnding(in s))
+                return false;
+        }
+
+        int liveIdx = FindCardIndexByUidAnyPile(in s, cardUid);
+        if (liveIdx < 0)
+            return false;
+
+        return AutoPlayCard(
+            ref s,
+            ref cold,
+            rules,
+            scratch,
+            liveIdx,
+            targetEnemySlot: targetEnemySlot,
+            forceExhaust: false,
+            skipXCapture: true);
+    }
+
     internal static bool AutoPlayCard(
         ref CombatHotState s,
         ref HotColdSidecar? cold,
@@ -193,7 +279,8 @@ internal static partial class HotCombatEngine
         HotExecScratch scratch,
         int cardIdx,
         int targetEnemySlot = -1,
-        bool forceExhaust = false)
+        bool forceExhaust = false,
+        bool skipXCapture = false)
     {
         if (IsOverOrEnding(in s) || (s.Player.Flags & HotCreatureFlags.Alive) == 0 || scratch.NeedsChoice)
             return false;
@@ -229,18 +316,22 @@ internal static partial class HotCombatEngine
         ref HotCard autoCard = ref s.Cards[cardIdx];
         bool costsX = (autoCard.Flags & HotCardFlags.CostsX) != 0;
         bool starCostsX = (autoCard.Flags & HotCardFlags.HasStarCostX) != 0;
-        if (costsX)
+        if (costsX && !skipXCapture)
             autoCard.CapturedEnergy = (short)s.Energy;
 
         bool alreadyInPlay = cardIdx >= s.PlayStart && cardIdx < s.PlayStart + s.PlayCount;
         bool isInPlayablePile = cardIdx < s.HandCount || alreadyInPlay;
+        // STS2 0.114.0 CardCmd.AutoPlay (lines 99-129): skipXCapture preserves pre-spend CapturedXValue
+        // / LastStarsSpent for the card's X effect, while ResourceInfo.EnergyValue / StarValue always read
+        // current CardEnergyCost.GetAmountToSpend() / GetStarCostWithModifiers() (post-spend remaining energy/stars).
         int energyValue = costsX
             ? s.Energy
             : GetEffectiveEnergyCost(in s, in autoCard, cold, rules, isInPlayablePile: isInPlayablePile);
         int starValue = starCostsX
             ? s.Stars
             : GetEffectiveStarCost(in s, in autoCard, cold, rules, isInPlayablePile: isInPlayablePile);
-        scratch.LastStarsSpent = starValue;
+        if (!skipXCapture)
+            scratch.LastStarsSpent = starValue;
 
         int playIdx = alreadyInPlay ? cardIdx : HotPiles.MoveCard(ref s, cardIdx, HotPileKind.Play, s.PlayCount);
         EnsureCardUid(ref s, playIdx);
@@ -1537,7 +1628,7 @@ internal static partial class HotCombatEngine
                 if ((s.Enemies[eSlot].Vital.Flags & HotCreatureFlags.Alive) == 0)
                     continue;
                 ushort mDefId = s.Enemies[eSlot].MonsterDefId;
-                if (mDefId > 0 && mDefId < rules.Monsters.Length && rules.Monsters[mDefId].MonsterId == HotMonsterId.Aeonglass)
+                if (mDefId > 0 && mDefId < rules.Monsters.Length && HotMonsters.ResolveMonsterId(rules.Monsters[mDefId]) == HotMonsterId.Aeonglass)
                     expectedUpgrade += s.Enemies[eSlot].AiRegs[1];
             }
             if (expectedUpgrade > s.Cards[addedIdx].CardPrivate)

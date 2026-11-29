@@ -612,10 +612,14 @@ internal static class RealCombatDriver
                 if (CombatManager.Instance.IsInProgress || CombatManager.Instance.IsStarting || CombatManager.Instance.IsEnding)
                     sawActiveCombat = true;
 
-                if (sawActiveCombat
-                    && !CombatManager.Instance.IsInProgress
+                if (!CombatManager.Instance.IsInProgress
                     && !CombatManager.Instance.IsEnding
-                    && !CombatManager.Instance.IsStarting)
+                    && !CombatManager.Instance.IsStarting
+                    && (sawActiveCombat
+                        || CombatManager.Instance.IsOverOrEnding
+                        || player?.Creature?.IsDead == true
+                        || (state.Enemies.Count > 0 && state.Enemies.All(static e => e.IsDead))
+                        || player?.PlayerCombatState?.Phase == PlayerTurnPhase.End))
                 {
                     return state;
                 }

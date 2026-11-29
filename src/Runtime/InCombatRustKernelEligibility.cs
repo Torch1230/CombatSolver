@@ -129,6 +129,13 @@ internal static class InCombatRustKernelEligibility
                 $"Encounter '{state.Encounter?.Id.Entry ?? "null"}' is outside mapped vanilla combat rooms.");
         }
 
+        if (TheftEncounterStrategy.IsApplicable(state))
+        {
+            return RustKernelEligibilityResult.Ineligible(
+                "theft_encounter_unsupported",
+                $"Theft encounter '{state.Encounter.Id.Entry}' routes to HotKernel for authoritative escape/theft preservation.");
+        }
+
         if (state.Dominion is not null && state.Dominion.GetType().Assembly != VanillaGameAssembly)
         {
             return RustKernelEligibilityResult.Ineligible(
@@ -246,6 +253,13 @@ internal static class InCombatRustKernelEligibility
             return RustKernelEligibilityResult.Ineligible(
                 "policy_unsupported",
                 "ShowOff or third-party GrowthBudgets are nonzero and not supported by Rust combat kernel.");
+        }
+
+        if (searchPolicy.TheftPolicy is not null)
+        {
+            return RustKernelEligibilityResult.Ineligible(
+                "policy_unsupported",
+                $"TheftPolicy '{searchPolicy.TheftPolicy}' routes to HotKernel for authoritative escape/theft preservation.");
         }
 
         return RustKernelEligibilityResult.Eligible();

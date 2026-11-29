@@ -586,7 +586,8 @@ internal static class HotSearchCoordinator
                 bool hasCleanSurvivalBest = hasBestPass
                     && bestPass.HasVictory
                     && bestPassKey.Survives
-                    && bestPassKey.DeathSaveUseCount == 0;
+                    && bestPassKey.DeathSaveUseCount == 0
+                    && IsCleanTheftRecovery(in bestPassKey, in hotPolicy);
 
                 // Avoid micro-fragmenting Stage 2B and Stage 3B into tiny slices when Stage 1B timed out
                 // or bestPass still takes heavy damage (>=20 HP) while a clean survival victory already exists
@@ -649,7 +650,8 @@ internal static class HotSearchCoordinator
                 bool phaseAHasCleanWin = hasBaselineKey
                     && baselineKey.Won
                     && baselineKey.Survives
-                    && baselineKey.DeathSaveUseCount == 0;
+                    && baselineKey.DeathSaveUseCount == 0
+                    && IsCleanTheftRecovery(in baselineKey, in hotPolicy);
                 retention.RelaxZeroPotionReserve = !phaseAHasCleanWin;
                 retention.MinZeroPotionReservePercent = phaseAHasCleanWin ? 0 : 25;
                 bool phaseBAllowDeathSaveRescue = allowDeathSaveRescue
@@ -832,12 +834,16 @@ internal static class HotSearchCoordinator
                     stage2Budget = new HotSearchBudget(requestClock, stage2NodeCeiling, stage2DeadlineMs, cancellationToken);
                 }
 
+                HotEvalMode stage2EvalMode = (hotPolicy.TheftPolicy == SolverTheftPolicy.PreserveResources && !stage1CleanSurvival)
+                    ? HotEvalMode.Offense
+                    : HotEvalMode.SetupAndSurvival;
+
                 bool stage2LosslesslyExhausted = RunAdaptiveStage(
                     stageNumber: 2,
                     stageWidth: stage2Width,
                     stageNodeCeiling: stage2NodeCeiling,
                     rolloutHorizonTurns: Stage2RolloutHorizon,
-                    stageEvalMode: HotEvalMode.SetupAndSurvival,
+                    stageEvalMode: stage2EvalMode,
                     mainPhaseLabel: "正在深化搜索路线",
                     potionPhaseLabel: "正在深化评估药水路线",
                     stageBudget: stage2Budget,
@@ -925,10 +931,13 @@ internal static class HotSearchCoordinator
 
                         bool stage3aCleanSurvivalVictory = bestPass.HasVictory
                             && bestPassKey.Survives
-                            && bestPassKey.DeathSaveUseCount == 0;
+                            && bestPassKey.DeathSaveUseCount == 0
+                            && IsCleanTheftRecovery(in bestPassKey, in hotPolicy);
 
                         if (!stage3aCleanSurvivalVictory
-                            && (!bestPass.HasVictory || bestPassKey.DeathSaveUseCount > 0)
+                            && (!bestPass.HasVictory
+                                || bestPassKey.DeathSaveUseCount > 0
+                                || !IsCleanTheftRecovery(in bestPassKey, in hotPolicy))
                             && !fullBudget.IsCanceled
                             && fullBudget.RemainingMilliseconds >= 400L)
                         {
@@ -1134,6 +1143,12 @@ internal static class HotSearchCoordinator
             out HotEvalFeatures rootEval);
 
         HotNodeFlags rootFlags = HotNodeFlags.IsRoot;
+        if (rootSummary.DeathSaveUseCount > 0)
+            rootFlags |= HotNodeFlags.HasDeathSave;
+        if (rootSummary.ForfeitsGold)
+            rootFlags |= HotNodeFlags.ForfeitsGold;
+        if (rootEval.HasTheftEscaped || rootSummary.ForfeitsGold)
+            rootFlags |= HotNodeFlags.TheftEscaped;
         if (rootSummary.AllGrowthTargetsSatisfied)
             rootFlags |= HotNodeFlags.AllGrowthTargetsSatisfied;
         if (rootSummary.AllRelicTargetsSatisfied)
@@ -1503,6 +1518,7 @@ internal static class HotSearchCoordinator
                         || bestVictoryKey.StrategicHpDeficit > 0
                         || bestVictoryKey.OptionalPaidPotionCount > 0
                         || bestVictoryKey.DeathSaveUseCount > 0
+                        || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
                         || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied));
                 int perTurnNodeCap = (hasVictory && !keepPostVictoryTurnCap)
                     ? remainingPassNodes
@@ -1795,6 +1811,7 @@ internal static class HotSearchCoordinator
                 bool needsTurnBoundaryPrune = turnBoundaryInput.Length > effectiveTurnBoundaryWidth;
                 bool victoryHasUpside = KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy);
                 bool runNonPruneRollout = !hasVictory
+                    || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
                     || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied)
                     || (preferPotionBuckets && victoryHasUpside);
 
@@ -2797,6 +2814,10 @@ internal static class HotSearchCoordinator
             && bestPassKey.RawPotionStrategicCost <= hotPolicy.MinPaidOptionalRawHpCost
             && !HotPotionPolicy.CanAnyPaidPotionImproveOn(in bestPassKey, in hotPolicy, rootPotionCosts, in rootState, rules);
 
+    private static bool IsCleanTheftRecovery(in HotRouteKey key, in HotSearchPolicy policy)
+        => policy.TheftPolicy != SolverTheftPolicy.PreserveResources
+            || (key.OutstandingStolen == 0 && !key.ForfeitsGold);
+
     private static bool KeepEarlyBeamWidth(
         bool hasVictory,
         in HotRouteKey bestVictoryKey,
@@ -2806,6 +2827,7 @@ internal static class HotSearchCoordinator
             || bestVictoryKey.StrategicHpDeficit > 0
             || bestVictoryKey.OptionalPaidPotionCount > 0
             || bestVictoryKey.DeathSaveUseCount > 0
+            || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
             || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied);
 
     private static int ResolveEffectiveMaxCardBranches(int configuredMaxCardBranches)

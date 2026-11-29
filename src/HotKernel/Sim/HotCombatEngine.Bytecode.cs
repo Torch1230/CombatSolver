@@ -203,8 +203,9 @@ internal static partial class HotCombatEngine
                     else if (applied != 0 && cardDef != null && cardDef.CardId == HotCustomCardId.ToricToughness)
                     {
                         decimal blockDec = t_lastGainBlockDecimal;
-                        int blockFloor = (int)blockDec;
-                        int blockHundredths = (int)Math.Round(blockDec * 100m, MidpointRounding.AwayFromZero);
+                        int blockFloor = (int)Math.Clamp(blockDec, 0m, int.MaxValue);
+                        decimal scaled = Math.Round(blockDec * 100m, MidpointRounding.AwayFromZero);
+                        int blockHundredths = scaled >= 0m && scaled <= int.MaxValue ? (int)scaled : 0;
                         for (int pIdx = s.PowerCount - 1; pIdx >= 0; pIdx--)
                         {
                             if (s.Powers[pIdx].OwnerSlot == 0 && s.Powers[pIdx].PowerDefId == powerDefId)

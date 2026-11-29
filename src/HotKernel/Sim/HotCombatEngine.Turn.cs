@@ -1196,6 +1196,15 @@ internal static partial class HotCombatEngine
                 }
             }
 
+            // 4. WhisperingEarring (AfterAutoPrePlayPhaseEnteredLate, Turn 1 only):
+            // Vakuu auto-plays up to 13 leftmost playable cards using VakuuCardSelector order.
+            if (s.PlayerTurnNumber <= 1 && rules.HasRelic(HotRelicId.WhisperingEarring) && !IsOverOrEnding(in s))
+            {
+                RunWhisperingEarringVakuuLoop(ref s, ref cold, rules, scratch);
+                if (scratch.NeedsChoice || CheckWinCondition(ref s, rules))
+                    return;
+            }
+
             completedAutoPrePlay = true;
         }
         finally
@@ -1214,6 +1223,66 @@ internal static partial class HotCombatEngine
             && !IsOverOrEnding(in s))
         {
             ExecuteEndTurn(ref s, ref cold, rules, scratch);
+        }
+    }
+
+    private static void RunWhisperingEarringVakuuLoop(
+        ref CombatHotState s,
+        ref HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch)
+    {
+        HotRules? prevVakuuRules = scratch.VakuuAutoSelectRules;
+        scratch.VakuuAutoSelectRules = rules;
+        try
+        {
+            int startTurn = s.PlayerTurnNumber;
+            for (int cardsPlayed = 0; cardsPlayed < 13; cardsPlayed++)
+            {
+                if (IsOverOrEnding(in s) || (s.Player.Flags & HotCreatureFlags.Alive) == 0)
+                    break;
+                if (IsPlayerTurnEndRequested())
+                    break;
+                if (s.PlayerTurnNumber != startTurn)
+                    break;
+
+                int playableHandIdx = -1;
+                int handCount = s.HandCount;
+                for (int h = 0; h < handCount; h++)
+                {
+                    if (CanPlayCardIgnoringSetup(in s, cold, rules, h))
+                    {
+                        playableHandIdx = h;
+                        break;
+                    }
+                }
+                if (playableHandIdx < 0)
+                    break;
+
+                ref readonly HotCard card = ref s.Cards[playableHandIdx];
+                HotCardDef cardDef = rules.Cards[card.CardDefId];
+                int targetSlot = -1;
+                if (GetEffectiveCardTargetType(in s, in card, cardDef, rules) == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy)
+                {
+                    for (int r = 0; r < s.RosterCount; r++)
+                    {
+                        byte eSlot = s.ActiveEnemyRoster[r];
+                        if ((s.Enemies[eSlot].Vital.Flags & HotCreatureFlags.Alive) != 0)
+                        {
+                            targetSlot = eSlot;
+                            break;
+                        }
+                    }
+                }
+
+                AutoPlayCardWithSpendResources(ref s, ref cold, rules, scratch, playableHandIdx, targetSlot);
+                if (scratch.NeedsChoice)
+                    break;
+            }
+        }
+        finally
+        {
+            scratch.VakuuAutoSelectRules = prevVakuuRules;
         }
     }
 
@@ -1364,13 +1433,17 @@ internal static partial class HotCombatEngine
             }
         }
 
-        ushort toricId = rules.GetPowerDefId(HotPowerId.ToricToughnessPower);
-        if (toricId != 0)
+        // Match by canonical HotPowerId rather than single PowerDefId so pre-existing ToricToughnessPower
+        // instances (e.g. auto-played by WhisperingEarring on Turn 1) are never skipped.
         {
             int i = 0;
             while (i < s.PowerCount)
             {
-                if (s.Powers[i].OwnerSlot == 0 && s.Powers[i].PowerDefId == toricId && s.Powers[i].Amount > 0)
+                ushort pDefId = s.Powers[i].PowerDefId;
+                if (s.Powers[i].OwnerSlot == 0
+                    && pDefId < rules.Powers.Length
+                    && rules.Powers[pDefId].PowerId == HotPowerId.ToricToughnessPower
+                    && s.Powers[i].Amount > 0)
                 {
                     int blk = s.Powers[i].Aux0 > 0
                         ? s.Powers[i].Aux0

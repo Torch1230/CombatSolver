@@ -199,6 +199,11 @@ internal static partial class HotCombatEngine
         if (decimalResult <= 0m)
             return 0;
 
+        // STS2 0.114.0 Hook.ModifyBlock -> AfterModifyingBlockAmount (PaelsLegion.cs:159-175, Vambrace.cs:82-96):
+        // latch block-doubling relics ONLY after final modified block > 0 (not under NoBlockPower / PanicButton).
+        if (isCardBlock && targetSlot == 0 && cardIdx >= 0 && cardIdx < s.TotalCardCount)
+            HotRelics.NotifyAfterModifyingBlockAmount(ref s, rules, cardIdx, decimalResult);
+
         decimal floored = Math.Floor(decimalResult);
         if (floored <= 0m)
             return 0;
@@ -844,9 +849,8 @@ internal static partial class HotCombatEngine
         bool alive = (s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0;
         if (alive)
         {
-            // Revived mid-death (e.g. WaterfallGiant SteamEruptionPower) while IsPerformingMove/IsAttacking was active.
-            HotMonsters.RemovePowersAfterDeath(ref s, rules, slot, removeAllBecauseDeparted: false);
-            s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
+            // STS2 0.114.0 MonsterModel.cs:458 / AttackCommand.cs:552 guard deferred RemoveAllPowersAfterDeath
+            // on Creature.IsDead; a creature revived mid-move (e.g. WaterfallGiant SteamEruptionPower) keeps its powers.
             return;
         }
 
@@ -1288,13 +1292,16 @@ internal static partial class HotCombatEngine
         ref HotCreature c = ref GetCreatureRef(ref s, targetSlot);
         if ((c.Flags & HotCreatureFlags.Alive) == 0)
             return;
-        int newMax = Math.Max(1, c.MaxHp - amount);
-        if (c.CurrentHp > newMax)
+        // STS2 0.114.0 CreatureCmd.cs:1076-1086: compute unclamped newMaxHp first and deal CurrentHp - newMaxHp
+        // unblockable damage (which can be lethal and trigger FairyInABottle/LizardTail) BEFORE clamping MaxHp >= 1.
+        int unclampedMax = c.MaxHp - amount;
+        if (c.CurrentHp > unclampedMax)
         {
-            DealDamageInternal(ref s, ref cold, rules, scratch, dealerSlot: 0xFF, targetSlot: targetSlot, baseDamage: c.CurrentHp - newMax, isPoweredAttack: false, isUnblockable: true, -1, cardDefId);
+            DealDamageInternal(ref s, ref cold, rules, scratch, dealerSlot: 0xFF, targetSlot: targetSlot, baseDamage: c.CurrentHp - unclampedMax, isPoweredAttack: false, isUnblockable: true, -1, cardDefId);
             if (scratch.NeedsChoice)
                 return;
         }
+        int newMax = Math.Max(1, unclampedMax);
         ref HotCreature target = ref GetCreatureRef(ref s, targetSlot);
         target.MaxHp = newMax;
         if (target.CurrentHp > newMax)
@@ -1511,7 +1518,8 @@ internal static partial class HotCombatEngine
         int amount,
         bool isCardSource)
     {
-        // BeforePowerAmountChanged hook (SneckoSkull +1 Poison, UnsettlingLamp, RuinedHelmet, etc.)
+        // STS2 0.114.0 Hook.cs:1963-1987 (ModifyPowerAmountGiven): run Pass 1 ALL additive modifiers
+        // (SneckoSkull +1) BEFORE Pass 2 ALL multiplicative modifiers (UnsettlingLamp x2, RuinedHelmet x2).
         if (scratch != null && (s.ActiveHookMask & (ulong)HotHookMask.BeforePowerAmountChanged) != 0)
         {
             HotHookArgs preArgs = new()
@@ -1522,7 +1530,13 @@ internal static partial class HotCombatEngine
                 Amount = amount,
                 BoolFlag = true,
                 IsCardBlock = isCardSource,
+                PlayIndex = 0, // Pass 1: additive
             };
+            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.BeforePowerAmountChanged, ref preArgs);
+            if (!preArgs.BoolFlag || preArgs.Amount == 0)
+                return 0;
+
+            preArgs.PlayIndex = 1; // Pass 2: multiplicative
             DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.BeforePowerAmountChanged, ref preArgs);
             if (!preArgs.BoolFlag || preArgs.Amount == 0)
                 return 0;
@@ -2015,39 +2029,98 @@ internal static partial class HotCombatEngine
         byte enemySlot = (byte)(targetSlot - 3);
         if (enemySlot >= s.EnemyCount)
             return;
+        if (s.Enemies[enemySlot].DeathPhase != HotDeathPhase.None)
+            return;
 
         bool deferEnemyCleanup = IsDeferredDeathCleanupActive(scratch, targetSlot);
         s.Enemies[enemySlot].Vital.CurrentHp = 0;
         s.Enemies[enemySlot].Vital.Flags &= ~HotCreatureFlags.Alive;
 
-        // Dispatch enemy-specific death effects (Reattach, Adaptable, Infested, Surprise, Stock,
-        // SteamEruption, Explosive, Minion, Queen/Amalgam, Dampen cleanup, roster update).
-        HotMonsters.HandleEnemyDeathEffect(ref s, ref cold, rules, scratch, enemySlot);
+        // STS2 0.114.0 CreatureCmd.cs:738-776 + CombatState.cs:426-490 (IterateHookListeners):
+        // Snapshot ShouldCreatureBeRemovedFromCombatAfterDeath and IsPrimaryEnemy first, then run
+        // Phase 1 Player-side AfterDeath (Player Powers including DampenPower -> Player Relics ->
+        // Player Cards e.g. Melancholy) BEFORE Phase 2 Non-Player AfterDeath (Pets -> Enemies in
+        // roster order with each enemy's Powers in exact s.Powers[] order so e.g. StockPower spawns
+        // before ImpaledPower dislodges arrows -> Monster hooks e.g. Queen -> Dominion), and finally
+        // perform roster removal, power removal, minion cascade kill, and win check.
+        bool shouldRemoveFromCombat = HotMonsters.ShouldEnemyBeRemovedFromCombatAfterDeath(in s, rules, targetSlot);
+        bool isPrimaryEnemy = GetPowerAmountById(in s, rules, targetSlot, HotPowerId.MinionPower) <= 0;
+        ushort deadMonsterDefId = s.Enemies[enemySlot].MonsterDefId;
+        if (HotMonsters.HasPendingDeathContinuationPower(in s, rules, enemySlot))
+            s.Enemies[enemySlot].DeathPhase = HotDeathPhase.PendingDeathContinuation;
 
-        // WaterfallGiant SteamEruptionPower revives the enemy into AboutToBlow (still Alive,
-        // preventing removal and combat end) — Vanilla CreatureCmd.cs:749-770 still fires
-        // Hook.AfterDeath (Melancholy, ImpaledPower, ShowOffPower, CompostPower, GremlinHorn, etc.)
-        // BEFORE RemoveAllPowersAfterDeath() for both SteamEruption and reviving (Reattach/Adaptable) enemies.
-        bool deathPrevented = (s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0;
+        // Phase 1: Player-side AfterDeath (Player Powers -> Player Relics -> Player Cards).
+        HotMonsters.RemoveDampenCaster(ref s, ref cold, rules, enemySlot);
+
+        HotHookArgs deathArgs = new()
+        {
+            TargetSlot = targetSlot,
+            ActorSlot = 0,
+            CardIdx = -1,
+            CardDefId = sourceCardDefId,
+            CardUid = sourceCardUid,
+        };
+        if ((s.ActiveHookMask & (ulong)HotHookMask.AfterDeath) != 0 && !scratch.NeedsChoice)
+            DispatchAfterDeathPlayerSide(ref s, ref cold, rules, scratch, ref deathArgs);
+
+        if (scratch.NeedsChoice)
+        {
+            // Choice pause (e.g. GremlinHorn draw -> shuffle -> Stratagem): clear transient marker
+            // and exit cleanly without falling through into post-AfterDeath cleanup.
+            if (s.Enemies[enemySlot].DeathPhase == HotDeathPhase.PendingDeathContinuation)
+                s.Enemies[enemySlot].DeathPhase = HotDeathPhase.None;
+            return;
+        }
 
         // Card-level AfterDeath (Melancholy: -1 cost on any creature death where !wasRemovalPrevented).
-        if (!scratch.NeedsChoice)
-            HotRegentNecro.OnAnyCreatureDeath(ref s, ref cold, rules);
+        HotRegentNecro.OnAnyCreatureDeath(ref s, ref cold, rules);
 
-        // Dispatch AfterDeath hooks for player relics (e.g. GremlinHorn, BookRepairKnife) and powers
-        // while dead/reviving/SteamEruption enemy powers (e.g. ImpaledPower) are still readable.
-        if ((s.ActiveHookMask & (ulong)HotHookMask.AfterDeath) != 0 && !scratch.NeedsChoice)
+        // Phase 2: Non-player AfterDeath in exact CombatState.IterateHookListeners order
+        // (Pets -> ActiveEnemyRoster powers in s.Powers[] order -> Monster hooks -> Dominion).
+        DispatchAfterDeathNonPlayerAndDominion(ref s, ref cold, rules, scratch, ref deathArgs, deadMonsterDefId);
+
+        if (scratch.NeedsChoice)
         {
-            HotHookArgs deathArgs = new()
-            {
-                TargetSlot = targetSlot,
-                ActorSlot = 0,
-                CardIdx = -1,
-                CardDefId = sourceCardDefId,
-                CardUid = sourceCardUid,
-            };
-            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.AfterDeath, ref deathArgs);
+            if (s.Enemies[enemySlot].DeathPhase == HotDeathPhase.PendingDeathContinuation)
+                s.Enemies[enemySlot].DeathPhase = HotDeathPhase.None;
+            return;
         }
+
+        if (s.Enemies[enemySlot].DeathPhase == HotDeathPhase.PendingDeathContinuation)
+            s.Enemies[enemySlot].DeathPhase = HotDeathPhase.None;
+
+        // WaterfallGiant SteamEruptionPower revives the enemy into AboutToBlow (still Alive,
+        // preventing removal and combat end).
+        bool deathPrevented = (s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0;
+
+        if (deathPrevented)
+        {
+            if (deferEnemyCleanup)
+            {
+                if (targetSlot < 32)
+                    scratch.DeferredDeathCleanupSlotMask |= 1u << targetSlot;
+            }
+            else
+            {
+                HotMonsters.RemovePowersAfterDeath(ref s, rules, targetSlot, removeAllBecauseDeparted: false);
+            }
+            s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
+            return;
+        }
+
+        // Idempotent cleanup for any applier-linked debuffs whose applier just died.
+        HotMonsters.CleanupApplierLinkedDebuffs(ref s, rules, targetSlot);
+
+        bool isNowReviving = s.Enemies[enemySlot].DeathPhase == HotDeathPhase.Reviving;
+        bool removeFromRoster = shouldRemoveFromCombat && !isNowReviving;
+        if (removeFromRoster && !deferEnemyCleanup)
+        {
+            s.Enemies[enemySlot].Vital.Flags &= ~(HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster);
+            HotMonsters.RemoveFromActiveEnemyRoster(ref s, enemySlot);
+        }
+
+        if (!isNowReviving)
+            s.Enemies[enemySlot].DeathPhase = HotDeathPhase.PermanentlyDead;
 
         if (deferEnemyCleanup)
         {
@@ -2055,40 +2128,54 @@ internal static partial class HotCombatEngine
             // defer roster removal and RemoveAllPowersAfterDeath until AttackCommand.Execute / PerformMove completes.
             if (targetSlot < 32)
                 scratch.DeferredDeathCleanupSlotMask |= 1u << targetSlot;
-            s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
-            if (!deathPrevented
-                && !HasAnyPrimaryEnemyAliveOrReviving(in s, rules)
-                && (s.Player.Flags & HotCreatureFlags.Alive) != 0
-                && (s.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0)
-            {
-                s.TerminalOutcome = HotCombatOutcome.Victory;
-                s.TerminalTurn = (byte)Math.Clamp(s.PlayerTurnNumber, 0, byte.MaxValue);
-            }
-            return;
         }
-
-        if (deathPrevented)
-        {
-            HotMonsters.RemovePowersAfterDeath(ref s, rules, targetSlot, removeAllBecauseDeparted: false);
-            s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
-            return;
-        }
-
-        // Remove dead/reviving enemy's removable powers AFTER AfterDeath finishes (CreatureCmd.cs:763-770).
-        // Per 0.114.0 AfterRemoved semantics: only clear Tainted if VitalSparkPower was actually removed from this dead enemy.
-        // GalvanicPower has NO AfterRemoved (Galvanized persists), and SmoggyPower clears Smog only at player AfterSideTurnEnd.
-        if (s.Enemies[enemySlot].DeathPhase == HotDeathPhase.Reviving)
+        else if (isNowReviving)
         {
             HotMonsters.RemovePowersAfterDeath(ref s, rules, targetSlot, removeAllBecauseDeparted: false);
         }
         else
         {
+            // Remove dead enemy's removable powers AFTER AfterDeath finishes (CreatureCmd.cs:763-770).
+            // Per 0.114.0 AfterRemoved semantics: only clear Tainted if VitalSparkPower was actually removed.
             bool removedVitalSpark = RemoveDeadEnemyPowers(ref s, rules, enemySlot, targetSlot);
             if (removedVitalSpark)
                 HotMonsters.ClearCardAffliction(ref s, rules, HotAfflictionId.Tainted);
         }
 
         s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
+
+        // MinionPower cascade kill (CreatureCmd.cs:771-776): if a primary enemy died and only living
+        // minions remain (no living or reviving primary enemy).
+        if (isPrimaryEnemy && !HasAnyLivingOrRevivingPrimaryEnemy(in s, rules))
+        {
+            for (int e = 0; e < s.EnemyCount; e++)
+            {
+                if (e != enemySlot && s.Enemies[e].DeathPhase == HotDeathPhase.Reviving)
+                    s.Enemies[e].DeathPhase = HotDeathPhase.PermanentlyDead;
+            }
+
+            Span<byte> minionsToKill = stackalloc byte[HotLimits.MaxEnemies];
+            int minionCount = 0;
+            for (int r = 0; r < s.RosterCount; r++)
+            {
+                byte other = s.ActiveEnemyRoster[r];
+                if (other == enemySlot)
+                    continue;
+                if ((s.Enemies[other].Vital.Flags & HotCreatureFlags.Alive) != 0)
+                    minionsToKill[minionCount++] = other;
+            }
+
+            for (int m = 0; m < minionCount; m++)
+            {
+                byte mSlot = minionsToKill[m];
+                if ((s.Enemies[mSlot].Vital.Flags & HotCreatureFlags.Alive) != 0)
+                {
+                    KillCreature(ref s, ref cold, rules, scratch, (byte)(3 + mSlot), force: false, sourceCardDefId: sourceCardDefId, sourceCardUid: sourceCardUid);
+                    if (scratch.NeedsChoice)
+                        return;
+                }
+            }
+        }
 
         if (!HasAnyPrimaryEnemyAliveOrReviving(in s, rules)
             && (s.Player.Flags & HotCreatureFlags.Alive) != 0
@@ -2108,7 +2195,7 @@ internal static partial class HotCombatEngine
             HotCreatureFlags flags = s.Enemies[e].Vital.Flags;
             bool aliveInRoster = (flags & (HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster))
                 == (HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster);
-            bool reviving = s.Enemies[e].DeathPhase == HotDeathPhase.Reviving;
+            bool reviving = s.Enemies[e].DeathPhase is HotDeathPhase.Reviving or HotDeathPhase.PendingDeathContinuation;
             if (!aliveInRoster && !reviving)
                 continue;
             if (minionDefId == 0 || GetPowerAmount(in s, (byte)(3 + e), minionDefId) <= 0)

@@ -72,9 +72,18 @@ internal static partial class HotCombatEngine
         HotRules rules,
         int handIdx)
     {
-        if (!IsInProgress(in s) || s.TerminalOutcome != HotCombatOutcome.Ongoing)
-            return false;
         if (HasPendingTurnSetup(in s))
+            return false;
+        return CanPlayCardIgnoringSetup(in s, cold, rules, handIdx);
+    }
+
+    internal static bool CanPlayCardIgnoringSetup(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        int handIdx)
+    {
+        if (!IsInProgress(in s) || s.TerminalOutcome != HotCombatOutcome.Ongoing)
             return false;
         if (s.CurrentSide != HotCombatSide.Player)
             return false;
@@ -795,7 +804,7 @@ internal static partial class HotCombatEngine
         for (int i = 0; i < rosterCount; i++)
         {
             byte enemySlot = s.ActiveEnemyRoster[i];
-            if (s.Enemies[enemySlot].DeathPhase == HotDeathPhase.Reviving)
+            if (s.Enemies[enemySlot].DeathPhase is HotDeathPhase.Reviving or HotDeathPhase.PendingDeathContinuation)
                 return true;
         }
         return false;
@@ -810,7 +819,7 @@ internal static partial class HotCombatEngine
         {
             byte enemySlot = s.ActiveEnemyRoster[i];
             bool aliveOrReviving = (s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0
-                || s.Enemies[enemySlot].DeathPhase == HotDeathPhase.Reviving;
+                || s.Enemies[enemySlot].DeathPhase is HotDeathPhase.Reviving or HotDeathPhase.PendingDeathContinuation;
             if (!aliveOrReviving)
                 continue;
             if (minionDefId == 0 || GetPowerAmount(in s, (byte)(3 + enemySlot), minionDefId) <= 0)

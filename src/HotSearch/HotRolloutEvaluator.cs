@@ -31,6 +31,8 @@ internal readonly struct HotMiniRolloutResult
     public readonly bool IsVictory;
     public readonly bool IsDefeat;
     public readonly bool IsEventDefeat;
+    public readonly bool HasTheftLoss;
+    public readonly byte DeathSaveUseCount;
     public readonly int StepsExecuted;
 
     public HotMiniRolloutResult(
@@ -43,7 +45,9 @@ internal readonly struct HotMiniRolloutResult
         int stepsExecuted,
         int setupScore = 0,
         int strategyGoalHpCredit = 0,
-        int strategyGoalCount = 0)
+        int strategyGoalCount = 0,
+        bool hasTheftLoss = false,
+        byte deathSaveUseCount = 0)
     {
         Score = score;
         HpLost = hpLost;
@@ -54,6 +58,8 @@ internal readonly struct HotMiniRolloutResult
         IsVictory = isVictory;
         IsDefeat = isDefeat;
         IsEventDefeat = isEventDefeat;
+        HasTheftLoss = hasTheftLoss;
+        DeathSaveUseCount = deathSaveUseCount;
         StepsExecuted = stepsExecuted;
     }
 }
@@ -131,6 +137,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public bool HasRetainHand;
         public bool PreservesExcessBlock;
         public bool HasStratagemPower;
+        public ushort LiveThiefMask;
+        public ushort LiveHopperFlutterMask;
+        public bool HasLiveEscapingThief;
     }
 
     private struct RolloutStrategyContext
@@ -487,19 +496,27 @@ internal sealed class HotRolloutEvaluator : IDisposable
             evalMode,
             out HotEvalFeatures features);
 
+        bool probeIsVictory = summary.IsVictory
+            && probeState.TerminalOutcome == HotCombatOutcome.Victory
+            && (probeState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0;
+        bool probeTheftLost = policy.TheftPolicy == SolverTheftPolicy.PreserveResources
+            && (probeIsVictory
+                ? (summary.OutstandingStolen > 0 || summary.ForfeitsGold || features.HasTheftEscaped)
+                : (features.HasTheftEscaped || summary.ForfeitsGold));
+
         return new HotMiniRolloutResult(
             score: features.Score,
             hpLost: summary.HpLost,
             boardInvestment: features.BoardInvestment,
-            isVictory: summary.IsVictory
-                && probeState.TerminalOutcome == HotCombatOutcome.Victory
-                && (probeState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0,
+            isVictory: probeIsVictory,
             isDefeat: summary.IsDefeat,
             isEventDefeat: summary.IsEventDefeat,
             stepsExecuted: stepsExecuted,
             setupScore: features.SetupScore,
             strategyGoalHpCredit: policy.HasAnyStrategyTargets ? summary.StrategyGoalHpCredit : 0,
-            strategyGoalCount: policy.HasAnyStrategyTargets ? summary.StrategyGoalCount : 0);
+            strategyGoalCount: policy.HasAnyStrategyTargets ? summary.StrategyGoalCount : 0,
+            hasTheftLoss: probeTheftLost,
+            deathSaveUseCount: summary.DeathSaveUseCount);
     }
 
     private static void EvaluateCandidate(
@@ -530,8 +547,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
         HotParallelExpander.AssignDeterministicCardUids(ref ws.BaseState);
 
         bool parentSatisfiesHardPotions = CanPromotePotionFreeSuffix(in parent, in policy);
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
 
-        // Pilot A: Defensive / Tempo
+        // Pilot A: Defensive / Tempo (shifts to non-lethal Thief-Kill Offense under PreserveResources)
         bool okA = RunPilotFromBase(
             ws,
             in parent,
@@ -549,6 +567,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
             out bool defeatA,
             out bool eventDefeatA,
             out byte deathSavesA,
+            out int stolenA,
+            out bool forfeitsA,
+            out bool theftLostA,
+            out bool ongoingIrrecoverableTheftA,
             out long vCentiA,
             out int goalCreditA,
             out int goalCountA,
@@ -558,11 +580,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
             out bool cleanWinA);
 
         // RO-02: Smart Pilot B skip when Pilot A already achieved a clean zero-loss, zero-death-save,
-        // all-strategy-targets-satisfied victory, or when no setup/power/engine/debuff/retain cards exist
-        // in live piles (and no strategy targets require SetupFirst stalling).
+        // zero-theft-loss, all-strategy-targets-satisfied victory, or when no setup/power/engine/debuff/retain
+        // cards exist in live piles (and neither strategy targets nor PreserveResources require Pilot B).
         bool skipPilotB = okA
             && (cleanWinA
                 || (!policy.HasAnyStrategyTargets
+                    && !preserveTheft
                     && !HasSetupFirstRelevantCards(in ws.BaseState, rules, in evalLookup)));
 
         bool okB = false;
@@ -571,6 +594,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
         bool defeatB = false;
         bool eventDefeatB = false;
         byte deathSavesB = 0;
+        int stolenB = 0;
+        bool forfeitsB = false;
+        bool theftLostB = false;
+        bool ongoingIrrecoverableTheftB = false;
         long vCentiB = 0;
         int goalCreditB = 0;
         int goalCountB = 0;
@@ -598,6 +625,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 out defeatB,
                 out eventDefeatB,
                 out deathSavesB,
+                out stolenB,
+                out forfeitsB,
+                out theftLostB,
+                out ongoingIrrecoverableTheftB,
                 out vCentiB,
                 out goalCreditB,
                 out goalCountB,
@@ -623,14 +654,15 @@ internal sealed class HotRolloutEvaluator : IDisposable
         }
         else
         {
-            int rankA = GetPilotOutcomeRank(victoryA, defeatA, eventDefeatA);
-            int rankB = GetPilotOutcomeRank(victoryB, defeatB, eventDefeatB);
+            int rankA = GetPilotOutcomeRank(preserveTheft, victoryA, defeatA, eventDefeatA, deathSavesA, theftLostA, ongoingIrrecoverableTheftA);
+            int rankB = GetPilotOutcomeRank(preserveTheft, victoryB, defeatB, eventDefeatB, deathSavesB, theftLostB, ongoingIrrecoverableTheftB);
             if (rankA != rankB)
                 chooseB = rankB > rankA;
             else if (victoryA && victoryB)
                 chooseB = IsBetterVictory(
-                    deathSavesB, vCentiB, goalCreditB, goalCountB, endTurnB, scoreB,
-                    deathSavesA, vCentiA, goalCreditA, goalCountA, endTurnA, scoreA);
+                    preserveTheft,
+                    deathSavesB, stolenB, forfeitsB, vCentiB, goalCreditB, goalCountB, endTurnB, scoreB,
+                    deathSavesA, stolenA, forfeitsA, vCentiA, goalCreditA, goalCountA, endTurnA, scoreA);
             else
                 chooseB = scoreB > scoreA;
         }
@@ -646,11 +678,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
         if (foundVictory && parentSatisfiesHardPotions)
         {
-            // When both pilots win, rank strictly by (DeathSaveUseCount ASC, vCenti DESC, StrategyGoalHpCredit DESC, StrategyGoalCount DESC, Turn ASC).
+            // When both pilots win, rank strictly by (DeathSaveUseCount ASC, [PreserveResources: TheftLoss ASC],
+            // vCenti DESC, StrategyGoalHpCredit DESC, StrategyGoalCount DESC, Turn ASC).
             bool promoteB = victoryB
                 && (!victoryA || IsBetterVictory(
-                    deathSavesB, vCentiB, goalCreditB, goalCountB, endTurnB, scoreB,
-                    deathSavesA, vCentiA, goalCreditA, goalCountA, endTurnA, scoreA));
+                    preserveTheft,
+                    deathSavesB, stolenB, forfeitsB, vCentiB, goalCreditB, goalCountB, endTurnB, scoreB,
+                    deathSavesA, stolenA, forfeitsA, vCentiA, goalCreditA, goalCountA, endTurnA, scoreA));
             if (promoteB && traceLenB <= 0 && victoryA && traceLenA > 0)
                 promoteB = false;
             else if (!promoteB && traceLenA <= 0 && victoryB && traceLenB > 0)
@@ -680,19 +714,59 @@ internal sealed class HotRolloutEvaluator : IDisposable
         };
     }
 
+    /// <summary>
+    /// Strict total-order pilot outcome rank aligned 1:1 with <see cref="HotRouteQuality.Compare"/>
+    /// (exact <c>DeathSaveUseCount</c> BEFORE <c>TheftLoss</c>) and with non-overlapping rollout score bands.
+    /// On ordinary / <see cref="SolverTheftPolicy.LetEscape"/> fights, preserves original priority where any
+    /// confirmed victory outranks an unconfirmed ongoing pilot; under <see cref="SolverTheftPolicy.PreserveResources"/>,
+    /// keeps Escape Victory (0 DS) strictly below Ongoing Clean so chase lines are never crushed by escape wins.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int GetPilotOutcomeRank(bool isVictory, bool isDefeat, bool isEventDefeat)
-        => isVictory ? 3 : (!isDefeat && !isEventDefeat ? 2 : (isEventDefeat ? 1 : 0));
+    private static int GetPilotOutcomeRank(
+        bool preserveTheft,
+        bool isVictory,
+        bool isDefeat,
+        bool isEventDefeat,
+        byte deathSaveUseCount,
+        bool theftLost,
+        bool ongoingIrrecoverableTheft)
+    {
+        if (isDefeat)
+            return -1;
+        if (isEventDefeat)
+            return 0;
+
+        int ds = Math.Min((int)deathSaveUseCount, 100);
+        if (!preserveTheft)
+            return isVictory ? (2000 - ds) : (1000 - ds);
+
+        if (ds == 0)
+        {
+            if (isVictory)
+                return theftLost ? 1800 : 2000;
+            return ongoingIrrecoverableTheft ? 1700 : 1900;
+        }
+
+        int dsBase = 1600 - (ds - 1) * 10;
+        if (isVictory)
+            return theftLost ? (dsBase - 4) : dsBase;
+        return ongoingIrrecoverableTheft ? (dsBase - 6) : (dsBase - 2);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsBetterVictory(
+        bool preserveTheft,
         byte deathSavesB,
+        int stolenB,
+        bool forfeitsB,
         long vCentiB,
         int goalCreditB,
         int goalCountB,
         int turnB,
         long scoreB,
         byte deathSavesA,
+        int stolenA,
+        bool forfeitsA,
         long vCentiA,
         int goalCreditA,
         int goalCountA,
@@ -701,6 +775,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
     {
         if (deathSavesB != deathSavesA)
             return deathSavesB < deathSavesA;
+        if (preserveTheft)
+        {
+            if (stolenB != stolenA)
+                return stolenB < stolenA;
+            if (forfeitsB != forfeitsA)
+                return !forfeitsB;
+        }
         if (vCentiB != vCentiA)
             return vCentiB > vCentiA;
         if (goalCreditB != goalCreditA)
@@ -808,6 +889,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
         out bool isDefeat,
         out bool isEventDefeat,
         out byte deathSaveUseCount,
+        out int outstandingStolen,
+        out bool forfeitsGold,
+        out bool theftLost,
+        out bool ongoingIrrecoverableTheft,
         out long victoryVCenti,
         out int strategyGoalHpCredit,
         out int strategyGoalCount,
@@ -880,6 +965,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
             isDefeat = false;
             isEventDefeat = false;
             deathSaveUseCount = 0;
+            outstandingStolen = 0;
+            forfeitsGold = false;
+            theftLost = false;
+            ongoingIrrecoverableTheft = false;
             victoryVCenti = 0;
             strategyGoalHpCredit = 0;
             strategyGoalCount = 0;
@@ -903,11 +992,34 @@ internal sealed class HotRolloutEvaluator : IDisposable
         isDefeat = !isRealVictory && summary.IsDefeat;
         isEventDefeat = !isRealVictory && !isDefeat && summary.IsEventDefeat;
         deathSaveUseCount = summary.DeathSaveUseCount;
+        outstandingStolen = summary.OutstandingStolen;
+        forfeitsGold = summary.ForfeitsGold;
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
+        theftLost = preserveTheft
+            && (summary.OutstandingStolen > 0 || summary.ForfeitsGold);
+        ongoingIrrecoverableTheft = false;
         victoryVCenti = 0;
         strategyGoalHpCredit = summary.StrategyGoalHpCredit;
         strategyGoalCount = summary.StrategyGoalCount;
         endTurn = ws.RolloutState.PlayerTurnNumber;
 
+        // Mathematically non-overlapping Int64 rollout score bands across ALL outcome tiers
+        // (respecting exact DeathSaveUseCount 1..100 BEFORE TheftLoss, matching HotRouteQuality.Compare
+        // & GetPilotOutcomeRank; every adjacent tier gap is >= 20M so 0.65 * 20M = 13M > 10.5M max
+        // static swing from EffectiveTurnBoundaryScore's [-15M, +15M] clamp):
+        //   0-DS Clean Victory (Full / no-strategy):           [+5_300M, +5_400M]
+        //   0-DS Clean Victory (Partial strategy progress):    [+5_100M, +5_200M]
+        //   Ordinary/LetEscape DS Victory (ds = 1..100):       [+4_900M - (ds-1)*40M ± 5M] ([+935M, +4_905M])
+        //   0-DS Clean Victory (0-progress strategy, EV-04):   [+200k, +1.5M] (below healthy ongoing farming)
+        //   0-DS Ongoing Clean (!escaped):                     [ -50M, +100M]
+        //   0-DS Escape Victory (PreserveResources):           [-150M, -100M]
+        //   0-DS Ongoing Escaped (PreserveResources):          [-200M, -180M]
+        //   DS > 0 PreserveResources & Ongoing DS (ds=1..100): dsBase = -250M - (ds-1)*160M, ±10M per sub-band
+        //     WinDS(ds, clean):     dsBase         | OngoingDS(ds, clean): dsBase - 40M
+        //     WinDS(ds, theft):     dsBase - 80M   | OngoingDS(ds, theft): dsBase - 120M
+        //     Lowest at ds = 100:   -16_220M
+        //   EventDefeat:                                       [-18_100M, -18_000M]
+        //   Defeat (player died):                              [-18_300M, -18_200M]
         if (isRealVictory)
         {
             int postCombatHeal = HotRouteQuality.RankedPostCombatRelicHeal(
@@ -930,31 +1042,82 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 feedMaxHpExcluded: summary.FeedCount * policy.FeedMaxHpPerKill);
             victoryVCenti = (long)netPersistentHpDeltaCenti - netPotionCostCenti;
 
-            if (!policy.HasAnyStrategyTargets)
+            if (summary.DeathSaveUseCount > 0)
             {
-                long rawWin = 25_000_000L
-                    + victoryVCenti * 390L
-                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L
-                    - (long)summary.DeathSaveUseCount * 4_000_000L;
-                finalScore = Math.Max(summary.DeathSaveUseCount == 0 ? 12_000_000L : 8_000_000L, rawWin);
+                int ds = Math.Min((int)summary.DeathSaveUseCount, 100);
+                bool zeroProgressUnsatisfiedStrategy = policy.HasAnyStrategyTargets
+                    && !summary.AllStrategyTargetsSatisfied
+                    && summary.StrategyGoalCount == 0
+                    && summary.StrategyGoalHpCredit == 0;
+                if (!preserveTheft && !zeroProgressUnsatisfiedStrategy)
+                {
+                    // Ordinary / LetEscape: confirmed death-save victory sits strictly below ALL 0-DS
+                    // Full/Partial victories ([+5_100M, +5_400M]) and strictly above Ongoing ([-50M, +100M]),
+                    // with 30M clear separation between consecutive ds counts (safe against 35/65 static blend).
+                    long ordBase = 4_900_000_000L - (long)(ds - 1) * 40_000_000L;
+                    long off = Math.Clamp(
+                        victoryVCenti * 390L
+                        + (long)summary.StrategyGoalCount * 25_000L
+                        - (long)ws.RolloutState.PlayerTurnNumber * 5_000L,
+                        -5_000_000L,
+                        5_000_000L);
+                    finalScore = ordBase + off;
+                }
+                else
+                {
+                    // PreserveResources (or 0-progress unsatisfied strategy win with DS): each exact
+                    // DeathSaveUseCount (1..100) occupies its own 160M stride so (ds + Escape) strictly
+                    // beats (ds + 1 + Clean) even after 35/65 EffectiveTurnBoundaryScore blend.
+                    long dsBase = -250_000_000L - (long)(ds - 1) * 160_000_000L;
+                    if (theftLost)
+                    {
+                        long off = Math.Clamp(
+                            victoryVCenti * 390L
+                            - Math.Min((long)summary.OutstandingStolen, 1_000L) * 1_000L
+                            - (summary.ForfeitsGold ? 200_000L : 0L)
+                            - (long)ws.RolloutState.PlayerTurnNumber * 5_000L,
+                            -10_000_000L,
+                            10_000_000L);
+                        finalScore = (dsBase - 80_000_000L) + off;
+                    }
+                    else
+                    {
+                        long off = Math.Clamp(
+                            victoryVCenti * 390L
+                            + (long)summary.StrategyGoalCount * 25_000L
+                            - (long)ws.RolloutState.PlayerTurnNumber * 5_000L,
+                            -10_000_000L,
+                            10_000_000L);
+                        finalScore = dsBase + off;
+                    }
+                }
             }
-            else if (summary.AllStrategyTargetsSatisfied)
+            else if (theftLost)
             {
-                long rawWin = 25_000_000L
+                // PreserveResources (0 death saves): keep escape-with-loot wins strictly below ongoing
+                // recoverable fight states ([-50M, +100M]) and strictly above Death-Save wins and Defeats.
+                long rawEscapeWin = -125_000_000L
                     + victoryVCenti * 390L
-                    + (long)summary.StrategyGoalCount * 25_000L
-                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L
-                    - (long)summary.DeathSaveUseCount * 4_000_000L;
-                finalScore = Math.Max(summary.DeathSaveUseCount == 0 ? 12_000_000L : 8_000_000L, rawWin);
+                    - Math.Min((long)summary.OutstandingStolen, 1_000L) * 1_000L
+                    - (summary.ForfeitsGold ? 200_000L : 0L)
+                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L;
+                finalScore = Math.Clamp(rawEscapeWin, -150_000_000L, -100_000_000L);
+            }
+            else if (!policy.HasAnyStrategyTargets || summary.AllStrategyTargetsSatisfied)
+            {
+                long rawWin = 5_350_000_000L
+                    + victoryVCenti * 390L
+                    + (policy.HasAnyStrategyTargets ? (long)summary.StrategyGoalCount * 25_000L : 0L)
+                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L;
+                finalScore = Math.Clamp(rawWin, 5_300_000_000L, 5_400_000_000L);
             }
             else if (summary.StrategyGoalCount > 0 || summary.StrategyGoalHpCredit > 0)
             {
-                long rawWin = 16_000_000L
+                long rawWin = 5_150_000_000L
                     + victoryVCenti * 390L
                     + (long)summary.StrategyGoalCount * 25_000L
-                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L
-                    - (long)summary.DeathSaveUseCount * 4_000_000L;
-                finalScore = Math.Max(summary.DeathSaveUseCount == 0 ? 7_000_000L : 4_000_000L, rawWin);
+                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L;
+                finalScore = Math.Clamp(rawWin, 5_100_000_000L, 5_200_000_000L);
             }
             else
             {
@@ -962,24 +1125,32 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 // ongoing farming states so stalling/farming lines aren't crushed at turn boundaries.
                 long rawWin = 800_000L
                     + victoryVCenti * 390L
-                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L
-                    - (long)summary.DeathSaveUseCount * 4_000_000L;
-                finalScore = Math.Max(summary.DeathSaveUseCount == 0 ? 200_000L : 100_000L, rawWin);
+                    - (long)ws.RolloutState.PlayerTurnNumber * 5_000L;
+                finalScore = Math.Clamp(rawWin, 200_000L, 1_500_000L);
             }
         }
         else if (isDefeat || isEventDefeat)
         {
-            bool hasUnusedPaidPotions = policy.EffectivePotionPolicy != SolverPotionPolicy.Disabled
-                && policy.PaidOptionalPotionCount > 0
-                && (policy.PaidOptionalSlotMask & ~parent.PotionMask) != 0;
-            long defeatBase = (evalMode == HotEvalMode.DesperateRescue || hasUnusedPaidPotions)
-                ? -12_000_000L
-                : -20_000_000L;
             if (isEventDefeat)
-                defeatBase += 2_000_000L;
-            finalScore = defeatBase
-                + (long)Math.Min((int)ws.RolloutState.PlayerTurnNumber, 30) * 60_000L
-                - (long)Math.Min(summary.EnemyHpSum, 2000) * 10_000L;
+            {
+                long rawEventDefeat = -18_050_000_000L
+                    + (long)Math.Min((int)ws.RolloutState.PlayerTurnNumber, 30) * 60_000L
+                    - (long)Math.Min(summary.EnemyHpSum, 2000) * 10_000L;
+                finalScore = Math.Clamp(rawEventDefeat, -18_100_000_000L, -18_000_000_000L);
+            }
+            else
+            {
+                bool hasUnusedPaidPotions = policy.EffectivePotionPolicy != SolverPotionPolicy.Disabled
+                    && policy.PaidOptionalPotionCount > 0
+                    && (policy.PaidOptionalSlotMask & ~parent.PotionMask) != 0;
+                long defeatBase = (evalMode == HotEvalMode.DesperateRescue || hasUnusedPaidPotions)
+                    ? -18_230_000_000L
+                    : -18_250_000_000L;
+                long rawDefeat = defeatBase
+                    + (long)Math.Min((int)ws.RolloutState.PlayerTurnNumber, 30) * 60_000L
+                    - (long)Math.Min(summary.EnemyHpSum, 2000) * 10_000L;
+                finalScore = Math.Clamp(rawDefeat, -18_300_000_000L, -18_200_000_000L);
+            }
         }
         else
         {
@@ -994,13 +1165,38 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 parent.ActionCount + stepsExecuted,
                 evalMode,
                 out HotEvalFeatures features);
-            finalScore = features.Score;
+            ongoingIrrecoverableTheft = preserveTheft && features.HasTheftEscaped;
+            if (summary.DeathSaveUseCount == 0 && !ongoingIrrecoverableTheft)
+            {
+                finalScore = Math.Clamp(features.Score, -50_000_000L, 100_000_000L);
+            }
+            else
+            {
+                long degradedOffset = Math.Clamp(
+                    (long)(summary.PlayerHp - policy.InitialPlayerHp) * 39_000L
+                    - (long)summary.EnemyHpSum * 10_000L
+                    - (long)netPotionCostCenti * 390L,
+                    -10_000_000L,
+                    10_000_000L);
+                if (summary.DeathSaveUseCount == 0)
+                {
+                    finalScore = -190_000_000L + degradedOffset;
+                }
+                else
+                {
+                    int ds = Math.Min((int)summary.DeathSaveUseCount, 100);
+                    long dsBase = -250_000_000L - (long)(ds - 1) * 160_000_000L;
+                    finalScore = (!ongoingIrrecoverableTheft ? (dsBase - 40_000_000L) : (dsBase - 120_000_000L))
+                        + degradedOffset;
+                }
+            }
         }
 
         if (!isRealVictory || traceOverflowed || traceStepCount <= 0)
             traceStepCount = 0;
 
         isCleanPerfectVictory = isRealVictory
+            && !theftLost
             && summary.DeathSaveUseCount == 0
             && summary.HpLost == 0
             && summary.PlayerHp >= policy.InitialPlayerMaxHp
@@ -2082,6 +2278,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         Span<byte> enemyWeak = stackalloc byte[HotLimits.MaxEnemies];
         Span<int> enemyPoison = stackalloc int[HotLimits.MaxEnemies];
         Span<byte> enemyHasDamageCap = stackalloc byte[HotLimits.MaxEnemies];
+        Span<byte> enemyFlutter = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyHasReattach = stackalloc byte[HotLimits.MaxEnemies];
 
         int powerCount = s.PowerCount;
@@ -2135,6 +2332,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 {
                     enemyHasDamageCap[eSlot] = 1;
                 }
+                else if (defId == lookup.FlutterDefId && p.Amount > 0)
+                {
+                    enemyFlutter[eSlot] = 1;
+                }
             }
         }
 
@@ -2154,6 +2355,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         int totalIncoming = 0;
         int aliveCount = 0;
         int revivingCount = 0;
+        ushort liveThiefMask = 0;
+        ushort liveHopperFlutterMask = 0;
         int rosterCount = s.RosterCount;
 
         for (int r = 0; r < rosterCount; r++)
@@ -2183,6 +2386,20 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 && poisonTickDmg >= hp
                 && enemyHasReattach[eSlot] == 0
                 && enemyHasDamageCap[eSlot] == 0;
+
+            if (!poisonLethal && hp > 0)
+            {
+                ushort mDefId = enemy.MonsterDefId;
+                if (mDefId != 0
+                    && (mDefId == lookup.ThievingHopperMonsterDefId
+                        || (!rules.RulesSnapshot.IsBlitz
+                            && (mDefId == lookup.FatGremlinMonsterDefId || mDefId == lookup.GremlinMercMonsterDefId))))
+                {
+                    liveThiefMask |= (ushort)(1 << eSlot);
+                    if (mDefId == lookup.ThievingHopperMonsterDefId && enemyFlutter[eSlot] != 0)
+                        liveHopperFlutterMask |= (ushort)(1 << eSlot);
+                }
+            }
 
             if ((enemy.Flags & HotEnemyFlags.SkipNextMove) != 0 || poisonLethal)
                 continue;
@@ -2218,6 +2435,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
             HasRetainHand = hasRetainHand,
             PreservesExcessBlock = preservesExcessBlock,
             HasStratagemPower = hasStratagemPower,
+            LiveThiefMask = liveThiefMask,
+            LiveHopperFlutterMask = liveHopperFlutterMask,
+            HasLiveEscapingThief = liveThiefMask != 0,
         };
     }
 
@@ -3068,21 +3288,45 @@ internal sealed class HotRolloutEvaluator : IDisposable
             prio += Math.Min(missingHp, 20) * 35;
 
         int usefulBlock = ctx.UnblockedIncoming > 0 ? Math.Min(estBlock, ctx.UnblockedIncoming) : 0;
+        bool preserveLiveThief = policy.TheftPolicy == SolverTheftPolicy.PreserveResources && ctx.HasLiveEscapingThief;
+        bool targetsLiveThief = preserveLiveThief
+            && (effTarget == TargetType.AllEnemies
+                || (effTarget == TargetType.AnyEnemy
+                    && (uint)targetSlot < HotLimits.MaxEnemies
+                    && (ctx.LiveThiefMask & (1 << targetSlot)) != 0));
+        bool targetsFlutterHopper = preserveLiveThief
+            && ctx.LiveHopperFlutterMask != 0
+            && (effTarget == TargetType.AllEnemies
+                || (effTarget == TargetType.AnyEnemy
+                    && (uint)targetSlot < HotLimits.MaxEnemies
+                    && (ctx.LiveHopperFlutterMask & (1 << targetSlot)) != 0));
 
         if (pilot == RolloutPilotKind.DefensiveTempo)
         {
             // Pilot A (Defensive / Tempo): block lethal or critical (<25% MaxHp) incoming first,
             // otherwise scale Power priority by catalog SetupWeight so scaling engines get played!
+            // Under PreserveResources with a live escaping thief, trade non-lethal HP aggressively
+            // to kill the thief before escape while keeping full lethal/desperate survival guards.
             int postHitHp = s.Player.CurrentHp - ctx.UnblockedIncoming;
             bool criticalDanger = lethalThreat
                 || (ctx.UnblockedIncoming > 0 && postHitHp * 4 < Math.Max(1, s.Player.MaxHp));
+            bool thiefRaceOffense = preserveLiveThief
+                && !lethalThreat
+                && !(ctx.UnblockedIncoming > 0 && postHitHp <= Math.Max(4, s.Player.MaxHp / 8));
 
             if (ctx.UnblockedIncoming > 0)
             {
                 if (usefulBlock > 0)
-                    prio += usefulBlock * (lethalThreat ? 260 : criticalDanger ? 185 : 135) + 450;
+                {
+                    if (thiefRaceOffense)
+                        prio += usefulBlock * 25 + 60;
+                    else
+                        prio += usefulBlock * (lethalThreat ? 260 : criticalDanger ? 185 : 135) + 450;
+                }
                 else if (estBlock > 0)
+                {
                     prio += estBlock * 15;
+                }
 
                 if (hasEnemyDebuff)
                 {
@@ -3095,7 +3339,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                             : ((uint)targetSlot < HotLimits.MaxEnemies ? enemyIncoming[targetSlot] : 0);
                         int weakMitigation = Math.Min(ctx.UnblockedIncoming, Math.Max(0, targetIncoming / 4));
                         if (weakMitigation > 0)
-                            prio += weakMitigation * (lethalThreat ? 220 : 120);
+                            prio += weakMitigation * (lethalThreat ? 220 : thiefRaceOffense ? 40 : 120);
                     }
                 }
             }
@@ -3111,7 +3355,14 @@ internal sealed class HotRolloutEvaluator : IDisposable
             }
 
             if (estTotalDmg > 0)
-                prio += estTotalDmg * 45;
+                prio += estTotalDmg * (thiefRaceOffense ? 135 : 45);
+
+            if (thiefRaceOffense && hasAttackOp && targetsLiveThief)
+            {
+                prio += 600;
+                if (targetsFlutterHopper)
+                    prio += estHits * 150;
+            }
 
             if (def.Type == CardType.Power)
             {
@@ -3137,9 +3388,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
             if (ctx.UnblockedIncoming == 0 && energyCost > 0)
                 prio += energyCost * 90;
 
-            // Target tie-breaker for AnyEnemy attacks: focus lowest HP (and prioritize attackers).
+            // Target tie-breaker for AnyEnemy attacks: focus escaping thieves first under PreserveResources
+            // (strictly gated off under lethalThreat so survival always dominates), then lowest HP & attackers.
             if (effTarget == TargetType.AnyEnemy && (uint)targetSlot < HotLimits.MaxEnemies && enemyHp[targetSlot] > 0)
             {
+                if (!lethalThreat && targetsLiveThief)
+                    prio += 400;
                 prio += Math.Max(0, 200 - Math.Min(enemyHp[targetSlot], 200));
                 if (enemyIncoming[targetSlot] > 0)
                     prio += 60;
@@ -3169,20 +3423,31 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
             if (estTotalDmg > 0)
             {
-                prio += estTotalDmg * 32;
+                bool thiefOffenseB = preserveLiveThief && !lethalThreat;
+                prio += estTotalDmg * (thiefOffenseB ? 55 : 32);
+                if (thiefOffenseB && hasAttackOp && targetsLiveThief)
+                {
+                    prio += 350;
+                    if (targetsFlutterHopper)
+                        prio += estHits * 100;
+                }
                 // Natural non-hardcoded retention awareness: when a Retained Attack is NOT lethal right now
                 // and other non-retained plays or active scaling exist, let Setup-First defer it to cook!
                 if (isRetained && killsCount == 0 && (hasNonRetainedCardOption || ctx.HasActiveScaling))
                     prio -= 420;
             }
 
-            // Target tie-breaker: debuffs prefer highest HP enemy; attacks focus lowest HP enemy.
+            // Target tie-breaker: debuffs prefer highest HP enemy; attacks focus escaping thieves (non-lethal only) then lowest HP enemy.
             if (effTarget == TargetType.AnyEnemy && (uint)targetSlot < HotLimits.MaxEnemies && enemyHp[targetSlot] > 0)
             {
                 if (hasEnemyDebuff && !hasAttackOp)
                     prio += Math.Min(enemyHp[targetSlot], 250);
                 else
+                {
+                    if (!lethalThreat && targetsLiveThief)
+                        prio += 300;
                     prio += Math.Max(0, 200 - Math.Min(enemyHp[targetSlot], 200));
+                }
             }
         }
 
@@ -3310,6 +3575,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     if (step.ChoiceCount > 0) flags |= HotNodeFlags.HasChoice;
                     if (summary.DeathSaveUseCount > 0) flags |= HotNodeFlags.HasDeathSave;
                     if (summary.ForfeitsGold) flags |= HotNodeFlags.ForfeitsGold;
+                    if (eval.HasTheftEscaped || summary.ForfeitsGold) flags |= HotNodeFlags.TheftEscaped;
                     if (summary.AllGrowthTargetsSatisfied) flags |= HotNodeFlags.AllGrowthTargetsSatisfied;
                     if (summary.AllRelicTargetsSatisfied) flags |= HotNodeFlags.AllRelicTargetsSatisfied;
 

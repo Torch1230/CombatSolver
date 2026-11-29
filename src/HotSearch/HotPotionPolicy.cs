@@ -470,6 +470,11 @@ internal static class HotPotionPolicy
             return false;
         if (!key.Won || !key.Survives || key.DeathSaveUseCount > 0)
             return true;
+        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources
+            && (key.OutstandingStolen > 0 || key.ForfeitsGold))
+        {
+            return true;
+        }
 
         int hpScale = HotRouteQuality.PersistentHpScale(policy.StrategicBossHpRelief);
 

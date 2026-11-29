@@ -83,6 +83,17 @@ internal static class OfflineCombat
             CombatState? state = CombatManager.Instance.DebugOnlyGetState();
             Player? player = state == null ? null : LocalContext.GetMe(state);
             if (state != null
+                && !CombatManager.Instance.IsInProgress
+                && !CombatManager.Instance.IsEnding
+                && !CombatManager.Instance.IsStarting
+                && (CombatManager.Instance.IsOverOrEnding
+                    || player?.Creature?.IsDead == true
+                    || (state.Enemies.Count > 0 && state.Enemies.All(static e => e.IsDead))
+                    || player?.PlayerCombatState?.Phase == PlayerTurnPhase.End))
+            {
+                return state;
+            }
+            if (state != null
                 && CombatManager.Instance.IsInProgress
                 && state.CurrentSide == CombatSide.Player
                 && player?.PlayerCombatState?.Phase == PlayerTurnPhase.Play)

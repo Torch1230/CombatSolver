@@ -100,6 +100,207 @@ internal static partial class HotCombatEngine
         }
     }
 
+    private static bool TryResolveVakuuAutoChoice(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotExecScratch scratch,
+        HotChoiceKind kind,
+        ushort sourceCardDefId,
+        byte maxCount,
+        ReadOnlySpan<ushort> allowedUids,
+        ReadOnlySpan<ushort> excludedUids,
+        out HotChoiceSelection selected)
+    {
+        if (scratch.VakuuAutoSelectRules is not { } rules)
+        {
+            selected = default;
+            return false;
+        }
+
+        // STS2 0.114.0 VakuuCardSelector.cs:16-27: picks options.Take(maxSelect) in row-major order
+        // (or options.FirstOrDefault() for reward/generated choices).
+        if (kind == HotChoiceKind.GeneratedCard)
+        {
+            ushort[]? opts = t_generatedChoiceOptions;
+            int optCount = t_generatedChoiceOptionCount;
+            if (opts != null && optCount > 0 && opts[0] != 0)
+            {
+                selected = new HotChoiceSelection(HotChoiceKind.GeneratedCard, 0, opts[0]);
+                return true;
+            }
+            selected = new HotChoiceSelection(HotChoiceKind.None, 0, 0);
+            return true;
+        }
+
+        HotPileKind pile;
+        switch (kind)
+        {
+            case HotChoiceKind.HandCard: pile = HotPileKind.Hand; break;
+            case HotChoiceKind.DrawPile: pile = HotPileKind.Draw; break;
+            case HotChoiceKind.DiscardPile: pile = HotPileKind.Discard; break;
+            case HotChoiceKind.ExhaustPile: pile = HotPileKind.Exhaust; break;
+            default:
+                selected = new HotChoiceSelection(HotChoiceKind.None, 0, 0);
+                return true;
+        }
+
+        HotCustomCardId sourceCardId = sourceCardDefId > 0 && sourceCardDefId < rules.Cards.Length
+            ? rules.Cards[sourceCardDefId].CardId
+            : HotCustomCardId.None;
+
+        int zoneStart = HotPiles.ZoneStart(in s, pile);
+        int zoneCount = HotPiles.ZoneCount(in s, pile);
+        if (sourceCardId == HotCustomCardId.KiChant && pile == HotPileKind.Draw)
+        {
+            int topLimit = maxCount > 0 ? maxCount : 3;
+            if (zoneCount > topLimit)
+                zoneCount = topLimit;
+        }
+
+        if (pile == HotPileKind.Draw)
+        {
+            // STS2 0.114.0 CardSelectCmd.FromCombatPile (lines 316-322): DrawPile options passed to a
+            // selector are stably ordered by (x.Rarity, x) via CardModel.CompareTo before Take(maxSelect).
+            int bestIdx = -1;
+            for (int offset = 0; offset < zoneCount; offset++)
+            {
+                int idx = zoneStart + offset;
+                ref readonly HotCard candidate = ref s.Cards[idx];
+                if (!allowedUids.IsEmpty && !ContainsUid(allowedUids, candidate.CardUid))
+                    continue;
+                if (!excludedUids.IsEmpty && ContainsUid(excludedUids, candidate.CardUid))
+                    continue;
+                if (!MatchesChoiceFilter(in s, in candidate, rules, sourceCardId))
+                    continue;
+
+                if (bestIdx < 0 || CompareDrawPileCardsForSelector(in s, in candidate, in s.Cards[bestIdx], cold, rules) < 0)
+                    bestIdx = idx;
+            }
+
+            if (bestIdx >= 0)
+            {
+                ref readonly HotCard best = ref s.Cards[bestIdx];
+                selected = new HotChoiceSelection(kind, best.CardUid, best.CardDefId);
+                return true;
+            }
+
+            selected = new HotChoiceSelection(HotChoiceKind.None, 0, 0);
+            return true;
+        }
+
+        for (int offset = 0; offset < zoneCount; offset++)
+        {
+            ref readonly HotCard candidate = ref s.Cards[zoneStart + offset];
+            if (!allowedUids.IsEmpty && !ContainsUid(allowedUids, candidate.CardUid))
+                continue;
+            if (!excludedUids.IsEmpty && ContainsUid(excludedUids, candidate.CardUid))
+                continue;
+            if (!MatchesChoiceFilter(in s, in candidate, rules, sourceCardId))
+                continue;
+
+            selected = new HotChoiceSelection(kind, candidate.CardUid, candidate.CardDefId);
+            return true;
+        }
+
+        selected = new HotChoiceSelection(HotChoiceKind.None, 0, 0);
+        return true;
+    }
+
+    /// <summary>
+    /// Exact STS2 0.114.0 <c>CardSelectCmd.FromCombatPile</c> DrawPile selector ordering:
+    /// <c>orderby x.Rarity, x</c> using <c>CardModel.CompareTo</c> (<c>CardModel.cs:2491-2544</c>).
+    /// </summary>
+    private static int CompareDrawPileCardsForSelector(
+        in CombatHotState s,
+        in HotCard a,
+        in HotCard b,
+        HotColdSidecar? cold,
+        HotRules rules)
+    {
+        HotCardDef defA = rules.Cards[a.CardDefId];
+        HotCardDef defB = rules.Cards[b.CardDefId];
+
+        int cmp = defA.Rarity.CompareTo(defB.Rarity);
+        if (cmp != 0)
+            return cmp;
+
+        cmp = string.CompareOrdinal(defA.Entry, defB.Entry);
+        if (cmp != 0)
+            return cmp;
+
+        cmp = a.UpgradeLevel.CompareTo(b.UpgradeLevel);
+        if (cmp != 0)
+            return cmp;
+
+        if (a.EnchId != b.EnchId)
+        {
+            if (a.EnchId == 0)
+                return -1;
+            if (b.EnchId == 0)
+                return 1;
+            cmp = string.CompareOrdinal(rules.Enchantments[a.EnchId].Entry, rules.Enchantments[b.EnchId].Entry);
+            if (cmp != 0)
+                return cmp;
+        }
+
+        if (a.AfflId != b.AfflId)
+        {
+            if (a.AfflId == 0)
+                return -1;
+            if (b.AfflId == 0)
+                return 1;
+            cmp = string.CompareOrdinal(rules.Afflictions[a.AfflId].Entry, rules.Afflictions[b.AfflId].Entry);
+            if (cmp != 0)
+                return cmp;
+        }
+
+        int costA = (a.Flags & HotCardFlags.CostsX) != 0
+            ? a.CapturedEnergy
+            : Math.Max(0, GetEffectiveEnergyCost(in s, in a, cold, rules, isInPlayablePile: false));
+        int costB = (b.Flags & HotCardFlags.CostsX) != 0
+            ? b.CapturedEnergy
+            : Math.Max(0, GetEffectiveEnergyCost(in s, in b, cold, rules, isInPlayablePile: false));
+        cmp = costA.CompareTo(costB);
+        if (cmp != 0)
+            return cmp;
+
+        cmp = a.BaseReplayCount.CompareTo(b.BaseReplayCount);
+        if (cmp != 0)
+            return cmp;
+
+        string[] namesA = defA.OrderedVarNames;
+        if (namesA.Length == 0)
+            return 0;
+
+        string[] namesB = defB.OrderedVarNames;
+        if (ReferenceEquals(namesA, namesB))
+        {
+            for (int i = 0; i < namesA.Length; i++)
+            {
+                decimal valA = HotRules.GetCardVarValue(in a, defA, i, cold);
+                decimal valB = HotRules.GetCardVarValue(in b, defB, i, cold);
+                cmp = valA.CompareTo(valB);
+                if (cmp != 0)
+                    return cmp;
+            }
+            return 0;
+        }
+
+        for (int i = 0; i < namesA.Length; i++)
+        {
+            int idxB = Array.BinarySearch(namesB, namesA[i], StringComparer.Ordinal);
+            if (idxB < 0)
+                continue;
+            decimal valA = HotRules.GetCardVarValue(in a, defA, i, cold);
+            decimal valB = HotRules.GetCardVarValue(in b, defB, idxB, cold);
+            cmp = valA.CompareTo(valB);
+            if (cmp != 0)
+                return cmp;
+        }
+
+        return 0;
+    }
+
     /// <summary>
     /// Restart-from-parent choice protocol: if a caller-supplied choice exists at
     /// <c>scratch.ChoiceCursor</c>, consumes and returns it immediately (<c>true</c>);
@@ -115,8 +316,12 @@ internal static partial class HotCombatEngine
         ushort sourceCardDefId,
         byte minCount,
         byte maxCount,
-        out HotChoiceSelection selected)
+        out HotChoiceSelection selected,
+        HotColdSidecar? cold = null)
     {
+        if (TryResolveVakuuAutoChoice(in s, cold, scratch, kind, sourceCardDefId, maxCount, ReadOnlySpan<ushort>.Empty, ReadOnlySpan<ushort>.Empty, out selected))
+            return true;
+
         if (scratch.ChoiceCursor < scratch.ChoiceCount)
         {
             if (scratch.ActiveChoiceGroupSeq == 0)
@@ -148,8 +353,12 @@ internal static partial class HotCombatEngine
         byte minCount,
         byte maxCount,
         ReadOnlySpan<ushort> allowedUids,
-        out HotChoiceSelection selected)
+        out HotChoiceSelection selected,
+        HotColdSidecar? cold = null)
     {
+        if (TryResolveVakuuAutoChoice(in s, cold, scratch, kind, sourceCardDefId, maxCount, allowedUids, ReadOnlySpan<ushort>.Empty, out selected))
+            return true;
+
         if (scratch.ChoiceCursor < scratch.ChoiceCount)
         {
             if (scratch.ActiveChoiceGroupSeq == 0)
@@ -181,8 +390,12 @@ internal static partial class HotCombatEngine
         byte minCount,
         byte maxCount,
         ReadOnlySpan<ushort> excludedUids,
-        out HotChoiceSelection selected)
+        out HotChoiceSelection selected,
+        HotColdSidecar? cold = null)
     {
+        if (TryResolveVakuuAutoChoice(in s, cold, scratch, kind, sourceCardDefId, maxCount, ReadOnlySpan<ushort>.Empty, excludedUids, out selected))
+            return true;
+
         if (scratch.ChoiceCursor < scratch.ChoiceCount)
         {
             if (scratch.ActiveChoiceGroupSeq == 0)

@@ -149,6 +149,7 @@ internal readonly struct HotEvalFeatures
     public readonly short EffectiveDefense;
     public readonly short OptionalityScore;
     public readonly byte PlayableHandCount;
+    public readonly bool HasTheftEscaped;
 
     public HotEvalFeatures(
         long score,
@@ -158,7 +159,8 @@ internal readonly struct HotEvalFeatures
         int totalPoisonAndDoom,
         short effectiveDefense,
         short optionalityScore,
-        byte playableHandCount)
+        byte playableHandCount,
+        bool hasTheftEscaped = false)
     {
         Score = score;
         SetupScore = setupScore;
@@ -168,6 +170,7 @@ internal readonly struct HotEvalFeatures
         EffectiveDefense = effectiveDefense;
         OptionalityScore = optionalityScore;
         PlayableHandCount = playableHandCount;
+        HasTheftEscaped = hasTheftEscaped;
     }
 }
 
@@ -274,6 +277,16 @@ internal readonly struct HotEvalLookup
     public readonly ushort ConstrictDefId;
     public readonly ushort DemiseDefId;
     public readonly ushort MinionDefId;
+    public readonly ushort ThieveryDefId;
+    public readonly ushort HeistDefId;
+    public readonly ushort SwipeDefId;
+    public readonly ushort EscapeArtistDefId;
+    public readonly ushort FlutterDefId;
+    public readonly ushort ThievingHopperMonsterDefId;
+    public readonly ushort GremlinMercMonsterDefId;
+    public readonly ushort FatGremlinMonsterDefId;
+    public readonly short ThievingHopperEscapeMoveNode;
+    public readonly short FatGremlinFleeMoveNode;
     public readonly ushort SovereignBladeDefId;
     public readonly ushort TheHuntCardDefId;
     public readonly ushort TheHuntPowerDefId;
@@ -349,6 +362,20 @@ internal readonly struct HotEvalLookup
         ConstrictDefId = rules.GetPowerDefId(HotPowerId.ConstrictPower);
         DemiseDefId = rules.GetPowerDefId(HotPowerId.DemisePower);
         MinionDefId = HotEvaluator.TryGetPowerDefIdByName(rules, "MinionPower");
+        ThieveryDefId = rules.GetPowerDefId(HotPowerId.ThieveryPower);
+        HeistDefId = rules.GetPowerDefId(HotPowerId.HeistPower);
+        SwipeDefId = rules.GetPowerDefId(HotPowerId.SwipePower);
+        EscapeArtistDefId = rules.GetPowerDefId(HotPowerId.EscapeArtistPower);
+        FlutterDefId = rules.GetPowerDefId(HotPowerId.FlutterPower);
+        ThievingHopperMonsterDefId = rules.GetMonsterDefId(HotMonsterId.ThievingHopper);
+        GremlinMercMonsterDefId = rules.GetMonsterDefId(HotMonsterId.GremlinMerc);
+        FatGremlinMonsterDefId = rules.GetMonsterDefId(HotMonsterId.FatGremlin);
+        ThievingHopperEscapeMoveNode = ThievingHopperMonsterDefId != 0
+            ? rules.GetMonsterMachine(ThievingHopperMonsterDefId)?.FindNode("ESCAPE_MOVE") ?? (short)-1
+            : (short)-1;
+        FatGremlinFleeMoveNode = FatGremlinMonsterDefId != 0
+            ? rules.GetMonsterMachine(FatGremlinMonsterDefId)?.FindNode("FLEE_MOVE") ?? (short)-1
+            : (short)-1;
         SovereignBladeDefId = rules.GetCardDefId(HotCustomCardId.SovereignBlade);
         TheHuntCardDefId = rules.GetCardDefId(HotCustomCardId.TheHunt);
         TheHuntPowerDefId = rules.GetPowerDefId(HotPowerId.TheHuntPower);
@@ -383,6 +410,7 @@ internal static class HotEvaluator
     private const long EventDefeatBaseScore = -500_000_000_000L;
     private const long VictoryBaseScore = 10_000_000_000L;
     private const long DeathSavePenaltyScore = 500_000_000L;
+    private const long TheftLossVictoryPenaltyScore = 150_000_000L;
     private const long HpWeightPerCenti = 390L;       // 39_000L per 1.00 Persistent HP
     private const long EnemyHpWeight = 10_000L;
     private const long EnemyBlockWeight = 2_000L;
@@ -948,7 +976,8 @@ internal static class HotEvaluator
                 totalPoisonAndDoom: 0,
                 effectiveDefense: 0,
                 optionalityScore: 0,
-                playableHandCount: 0);
+                playableHandCount: 0,
+                hasTheftEscaped: summary.ForfeitsGold || summary.OutstandingStolen > 0);
             return;
         }
 
@@ -968,7 +997,8 @@ internal static class HotEvaluator
                 totalPoisonAndDoom: 0,
                 effectiveDefense: 0,
                 optionalityScore: 0,
-                playableHandCount: 0);
+                playableHandCount: 0,
+                hasTheftEscaped: summary.ForfeitsGold || summary.OutstandingStolen > 0);
             return;
         }
 
@@ -1017,11 +1047,13 @@ internal static class HotEvaluator
                     summary.RelicDistance);
             }
 
-            if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources)
+            if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources
+                && (summary.OutstandingStolen > 0 || summary.ForfeitsGold))
             {
-                victoryScore -= (long)summary.OutstandingStolen * 1_000_000L;
+                victoryScore -= TheftLossVictoryPenaltyScore;
+                victoryScore -= Math.Min((long)summary.OutstandingStolen, 10_000L) * 10_000L;
                 if (summary.ForfeitsGold)
-                    victoryScore -= 2_000_000L;
+                    victoryScore -= 20_000_000L;
             }
 
             features = new HotEvalFeatures(
@@ -1032,7 +1064,8 @@ internal static class HotEvaluator
                 totalPoisonAndDoom: 0,
                 effectiveDefense: (short)Math.Clamp(summary.PlayerBlock, 0, short.MaxValue),
                 optionalityScore: 0,
-                playableHandCount: 0);
+                playableHandCount: 0,
+                hasTheftEscaped: summary.ForfeitsGold || summary.OutstandingStolen > 0);
             return;
         }
 
@@ -1135,6 +1168,11 @@ internal static class HotEvaluator
         Span<byte> enemyHasDamageCap = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyCanRevive = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyIsMinion = stackalloc byte[HotLimits.MaxEnemies];
+        Span<byte> enemyEscapeArtist = stackalloc byte[HotLimits.MaxEnemies];
+        Span<byte> enemyFlutter = stackalloc byte[HotLimits.MaxEnemies];
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
+        int aliveRecoverableGold = 0;
+        int aliveRecoverableCards = 0;
 
         int powerCount = s.PowerCount;
         for (int i = 0; i < powerCount; i++)
@@ -1287,6 +1325,20 @@ internal static class HotEvaluator
                 {
                     enemyCanRevive[eSlot] = 1;
                 }
+
+                if (preserveTheft || summary.OutstandingStolen > 0)
+                {
+                    if (defId == lookup.ThieveryDefId && p.Aux0 > 0)
+                        aliveRecoverableGold += p.Aux0;
+                    else if (defId == lookup.HeistDefId && p.Amount > 0)
+                        aliveRecoverableGold += p.Amount;
+                    else if (defId == lookup.SwipeDefId && (p.Amount > 0 || p.AuxCardUid != 0))
+                        aliveRecoverableCards++;
+                    else if (preserveTheft && defId == lookup.EscapeArtistDefId && p.Amount > 0)
+                        enemyEscapeArtist[eSlot] = (byte)Math.Min(p.Amount, byte.MaxValue);
+                    else if (preserveTheft && defId == lookup.FlutterDefId && p.Amount > 0)
+                        enemyFlutter[eSlot] = (byte)Math.Min(p.Amount, byte.MaxValue);
+                }
             }
         }
 
@@ -1400,6 +1452,7 @@ internal static class HotEvaluator
         int effectiveDoomValue = 0;
         int aliveNonMinionEnemies = 0;
         long enemyPoisonScore = 0;
+        long aliveThiefUrgencyPenalty = 0;
         long poisonWeight = Math.Min(4_800L, (enemyHpWeight * 48L) / 100L);
         int clampedAccelerant = Math.Clamp(playerAccelerant, 0, 16);
         int rosterCount = s.RosterCount;
@@ -1465,10 +1518,11 @@ internal static class HotEvaluator
                 }
             }
 
+            long expectedPoisonDmg = 0;
             if (poison > 0 && curHp > 0 && !doomLethal)
             {
                 int expectedTicks = Math.Min(poison, 2 + clampedAccelerant);
-                long expectedPoisonDmg = ((long)expectedTicks * (2L * poison - expectedTicks + 1L)) / 2L;
+                expectedPoisonDmg = ((long)expectedTicks * (2L * poison - expectedTicks + 1L)) / 2L;
                 long effectivePoisonHp = Math.Min((long)curHp, expectedPoisonDmg);
                 long enemyPoisonWeight = isRevivingEnemy ? (poisonWeight / 2L) : poisonWeight;
                 enemyPoisonScore += effectivePoisonHp * enemyPoisonWeight;
@@ -1478,6 +1532,42 @@ internal static class HotEvaluator
             int effectiveEnemyHp = Math.Max(0, curHp - effectivePoisonReduction - enemyDoom[eSlot]);
             if (effectiveEnemyHp < lowestEnemyHp)
                 lowestEnemyHp = effectiveEnemyHp;
+
+            if (preserveTheft && curHp > 0)
+            {
+                ushort mDefId = enemy.MonsterDefId;
+                if (mDefId != 0 && mDefId == lookup.ThievingHopperMonsterDefId)
+                {
+                    bool isEscapingNow = lookup.ThievingHopperEscapeMoveNode >= 0
+                        && enemy.CurrentMoveNode == lookup.ThievingHopperEscapeMoveNode;
+                    int turnsLeft = isEscapingNow ? 1 : (enemyEscapeArtist[eSlot] > 0 ? enemyEscapeArtist[eSlot] : 5);
+                    int poisonCredit = isEscapingNow
+                        ? effectivePoisonReduction
+                        : (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
+                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - (isEscapingNow ? 0 : enemyDoom[eSlot]));
+                    long perHpUrgency = turnsLeft <= 2 ? 50_000L : 35_000L;
+                    aliveThiefUrgencyPenalty += (long)thiefRemHp * perHpUrgency;
+                    if (enemyFlutter[eSlot] > 0)
+                        aliveThiefUrgencyPenalty += (long)enemyFlutter[eSlot] * 40_000L;
+                }
+                else if (!rules.RulesSnapshot.IsBlitz && mDefId != 0 && mDefId == lookup.FatGremlinMonsterDefId)
+                {
+                    bool isFleeingNow = lookup.FatGremlinFleeMoveNode >= 0
+                        && enemy.CurrentMoveNode == lookup.FatGremlinFleeMoveNode;
+                    int poisonCredit = isFleeingNow
+                        ? effectivePoisonReduction
+                        : (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
+                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - (isFleeingNow ? 0 : enemyDoom[eSlot]));
+                    long perHpUrgency = isFleeingNow ? 60_000L : 45_000L;
+                    aliveThiefUrgencyPenalty += (long)thiefRemHp * perHpUrgency + (isFleeingNow ? 250_000L : 120_000L);
+                }
+                else if (!rules.RulesSnapshot.IsBlitz && mDefId != 0 && mDefId == lookup.GremlinMercMonsterDefId)
+                {
+                    int poisonCredit = (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
+                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - enemyDoom[eSlot]);
+                    aliveThiefUrgencyPenalty += (long)thiefRemHp * 22_000L;
+                }
+            }
 
             if (!doomLethal && enemyIsMinion[eSlot] == 0)
                 aliveNonMinionEnemies++;
@@ -2046,11 +2136,29 @@ internal static class HotEvaluator
         runningScore -= (long)Math.Max(0, s.AngerCopiesGenerated - 2) * 2_000L;
         runningScore -= (long)actionCount * 5L;
 
-        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources)
+        int irrecoverableTotal = 0;
+        if (summary.OutstandingStolen > 0)
         {
-            runningScore -= (long)summary.OutstandingStolen * 1_000_000L;
-            if (summary.ForfeitsGold)
-                runningScore -= 2_000_000L;
+            int irrecoverableGold = Math.Max(0, s.OutstandingStolenGold - aliveRecoverableGold);
+            int irrecoverableCards = Math.Max(0, s.OutstandingStolenCards - aliveRecoverableCards);
+            irrecoverableTotal = irrecoverableGold + irrecoverableCards;
+        }
+        bool hasTheftEscaped = summary.ForfeitsGold || irrecoverableTotal > 0;
+
+        if (preserveTheft)
+        {
+            if (hasTheftEscaped)
+            {
+                runningScore -= 5_000_000L + Math.Min((long)irrecoverableTotal, 1_000L) * 5_000L;
+                if (summary.ForfeitsGold)
+                    runningScore -= 1_000_000L;
+            }
+
+            int recoverableTotal = Math.Max(0, summary.OutstandingStolen - irrecoverableTotal);
+            if (recoverableTotal > 0)
+                runningScore -= Math.Min((long)recoverableTotal, 100L) * 8_000L;
+
+            runningScore -= aliveThiefUrgencyPenalty;
         }
 
         // Niche 4 (Generic Persistent Board Investment — UNCLAMPED):
@@ -2085,7 +2193,8 @@ internal static class HotEvaluator
             totalPoisonAndDoom: totalPoisonAndDoom,
             effectiveDefense: (short)Math.Clamp(effectiveDefense, 0, short.MaxValue),
             optionalityScore: (short)Math.Clamp(rawOptionality, 0, short.MaxValue),
-            playableHandCount: playableHandCount);
+            playableHandCount: playableHandCount,
+            hasTheftEscaped: hasTheftEscaped);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

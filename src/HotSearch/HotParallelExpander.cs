@@ -537,6 +537,7 @@ internal sealed class HotParallelExpander : IDisposable
                 if (staged.ChoiceCount > 0) flags |= HotNodeFlags.HasChoice;
                 if (staged.Summary.DeathSaveUseCount > 0) flags |= HotNodeFlags.HasDeathSave;
                 if (staged.Summary.ForfeitsGold) flags |= HotNodeFlags.ForfeitsGold;
+                if (staged.Eval.HasTheftEscaped || staged.Summary.ForfeitsGold) flags |= HotNodeFlags.TheftEscaped;
                 if (!isOngoing) flags |= HotNodeFlags.IsTerminal;
                 if (staged.Summary.AllGrowthTargetsSatisfied) flags |= HotNodeFlags.AllGrowthTargetsSatisfied;
                 else flags &= ~HotNodeFlags.AllGrowthTargetsSatisfied;
@@ -868,6 +869,7 @@ internal sealed class HotParallelExpander : IDisposable
                 | (!isOngoing ? HotNodeFlags.IsTerminal : HotNodeFlags.None);
             if (summary.DeathSaveUseCount > 0) standPatFlags |= HotNodeFlags.HasDeathSave;
             if (summary.ForfeitsGold) standPatFlags |= HotNodeFlags.ForfeitsGold;
+            if (eval.HasTheftEscaped || summary.ForfeitsGold) standPatFlags |= HotNodeFlags.TheftEscaped;
             if (summary.AllGrowthTargetsSatisfied) standPatFlags |= HotNodeFlags.AllGrowthTargetsSatisfied;
             if (summary.AllRelicTargetsSatisfied) standPatFlags |= HotNodeFlags.AllRelicTargetsSatisfied;
 
@@ -2818,7 +2820,10 @@ internal sealed class HotParallelExpander : IDisposable
             LookaheadBoardInvestment = eval.BoardInvestment,
             LookaheadSetupScore = eval.SetupScore,
             HasLookahead = false,
-            LookaheadVictory = summary.IsVictory,
+            LookaheadVictory = summary.IsVictory
+                && summary.DeathSaveUseCount == 0
+                && (policy.TheftPolicy != SolverTheftPolicy.PreserveResources
+                    || (summary.OutstandingStolen == 0 && !summary.ForfeitsGold)),
         };
     }
 
@@ -2915,6 +2920,7 @@ internal sealed class HotParallelExpander : IDisposable
                     ws.ChoiceResolved,
                     resolvedCount,
                     probeBudget,
+                    policy.TheftPolicy == SolverTheftPolicy.PreserveResources,
                     preFilterMarks,
                     probeIndices,
                     out probeCount);
@@ -3054,7 +3060,9 @@ internal sealed class HotParallelExpander : IDisposable
         cand.LookaheadHpLost = probe.HpLost;
         cand.LookaheadBoardInvestment = probe.BoardInvestment;
         cand.LookaheadSetupScore = probe.SetupScore;
-        cand.LookaheadVictory = probe.IsVictory;
+        cand.LookaheadVictory = probe.IsVictory
+            && probe.DeathSaveUseCount == 0
+            && !probe.HasTheftLoss;
         cand.HasLookahead = true;
     }
 
@@ -3062,6 +3070,7 @@ internal sealed class HotParallelExpander : IDisposable
         HotResolvedChoice[] resolved,
         int resolvedCount,
         int probeBudget,
+        bool preserveTheft,
         Span<byte> marks,
         Span<int> probeIndices,
         out int probeCount)
@@ -3073,7 +3082,7 @@ internal sealed class HotParallelExpander : IDisposable
         Span<int> orderedSlice = staticOrder[..resolvedCount];
         for (int i = 0; i < resolvedCount; i++)
             orderedSlice[i] = i;
-        SortResolvedIndicesByStatic(orderedSlice, resolved);
+        SortResolvedIndicesByStatic(orderedSlice, resolved, preserveTheft);
 
         // 1) Guarantee at least 1 best static representative per distinct Depth-0 option while reserving
         //    at least ~35% (min 6) of probeBudget for immediate Eval, Survival, and BoardInvestment+Setup.
@@ -3095,12 +3104,12 @@ internal sealed class HotParallelExpander : IDisposable
             int invQuota = remaining >= 2 ? Math.Max(1, (remaining * 25 + 50) / 100) : 0;
             int evalQuota = Math.Max(0, remaining - survQuota - invQuota);
 
-            SelectResolvedStaticTopK(resolved, resolvedCount, marks, evalQuota, 0, probeIndices, ref probeCount);
-            SelectResolvedStaticTopK(resolved, resolvedCount, marks, survQuota, 1, probeIndices, ref probeCount);
-            SelectResolvedStaticTopK(resolved, resolvedCount, marks, invQuota, 2, probeIndices, ref probeCount);
+            SelectResolvedStaticTopK(resolved, resolvedCount, marks, evalQuota, 0, preserveTheft, probeIndices, ref probeCount);
+            SelectResolvedStaticTopK(resolved, resolvedCount, marks, survQuota, 1, preserveTheft, probeIndices, ref probeCount);
+            SelectResolvedStaticTopK(resolved, resolvedCount, marks, invQuota, 2, preserveTheft, probeIndices, ref probeCount);
 
             if (probeCount < probeBudget)
-                SelectResolvedStaticTopK(resolved, resolvedCount, marks, probeBudget - probeCount, 0, probeIndices, ref probeCount);
+                SelectResolvedStaticTopK(resolved, resolvedCount, marks, probeBudget - probeCount, 0, preserveTheft, probeIndices, ref probeCount);
         }
     }
 
@@ -3140,6 +3149,7 @@ internal sealed class HotParallelExpander : IDisposable
         Span<byte> marks,
         int take,
         int staticCriterion,
+        bool preserveTheft,
         Span<int> dst,
         ref int dstCount)
     {
@@ -3150,7 +3160,7 @@ internal sealed class HotParallelExpander : IDisposable
             {
                 if (marks[i] != 0)
                     continue;
-                if (bestIdx < 0 || CompareResolvedStatic(in resolved[i], in resolved[bestIdx], staticCriterion) < 0)
+                if (bestIdx < 0 || CompareResolvedStatic(in resolved[i], in resolved[bestIdx], staticCriterion, preserveTheft) < 0)
                     bestIdx = i;
             }
             if (bestIdx < 0)
@@ -3160,13 +3170,13 @@ internal sealed class HotParallelExpander : IDisposable
         }
     }
 
-    private static void SortResolvedIndicesByStatic(Span<int> indices, HotResolvedChoice[] resolved)
+    private static void SortResolvedIndicesByStatic(Span<int> indices, HotResolvedChoice[] resolved, bool preserveTheft)
     {
         for (int i = 1; i < indices.Length; i++)
         {
             int key = indices[i];
             int j = i - 1;
-            while (j >= 0 && CompareResolvedStatic(in resolved[key], in resolved[indices[j]], staticCriterion: 0) < 0)
+            while (j >= 0 && CompareResolvedStatic(in resolved[key], in resolved[indices[j]], staticCriterion: 0, preserveTheft) < 0)
             {
                 indices[j + 1] = indices[j];
                 j--;
@@ -3176,10 +3186,32 @@ internal sealed class HotParallelExpander : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareResolvedStatic(in HotResolvedChoice a, in HotResolvedChoice b, int staticCriterion)
+    private static int CompareResolvedStatic(in HotResolvedChoice a, in HotResolvedChoice b, int staticCriterion, bool preserveTheft)
     {
-        int cmp = b.Summary.IsVictory.CompareTo(a.Summary.IsVictory);
+        bool aCleanWin = a.Summary.IsVictory && (!preserveTheft
+            || (a.Summary.DeathSaveUseCount == 0 && !a.Eval.HasTheftEscaped && a.Summary.OutstandingStolen == 0 && !a.Summary.ForfeitsGold));
+        bool bCleanWin = b.Summary.IsVictory && (!preserveTheft
+            || (b.Summary.DeathSaveUseCount == 0 && !b.Eval.HasTheftEscaped && b.Summary.OutstandingStolen == 0 && !b.Summary.ForfeitsGold));
+        int cmp = bCleanWin.CompareTo(aCleanWin);
         if (cmp != 0) return cmp;
+
+        if (preserveTheft)
+        {
+            cmp = a.Summary.IsDefeat.CompareTo(b.Summary.IsDefeat);
+            if (cmp != 0) return cmp;
+            cmp = a.Summary.IsEventDefeat.CompareTo(b.Summary.IsEventDefeat);
+            if (cmp != 0) return cmp;
+            cmp = a.Summary.DeathSaveUseCount.CompareTo(b.Summary.DeathSaveUseCount);
+            if (cmp != 0) return cmp;
+            bool aIrrecoverable = a.Summary.IsVictory
+                ? (a.Eval.HasTheftEscaped || a.Summary.OutstandingStolen > 0 || a.Summary.ForfeitsGold)
+                : (a.Eval.HasTheftEscaped || a.Summary.ForfeitsGold);
+            bool bIrrecoverable = b.Summary.IsVictory
+                ? (b.Eval.HasTheftEscaped || b.Summary.OutstandingStolen > 0 || b.Summary.ForfeitsGold)
+                : (b.Eval.HasTheftEscaped || b.Summary.ForfeitsGold);
+            cmp = aIrrecoverable.CompareTo(bIrrecoverable);
+            if (cmp != 0) return cmp;
+        }
 
         switch (staticCriterion)
         {
@@ -3327,22 +3359,61 @@ internal sealed class HotParallelExpander : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long EncodeProbeRankScore(in HotMiniRolloutResult probe, in HotSearchPolicy policy)
     {
-        long s = Math.Clamp(probe.Score, -1_000_000_000_000_000L, 1_000_000_000_000_000L);
-        if (probe.IsVictory)
-        {
-            long rank = 2_000_000_000_000_000L + s - (long)probe.HpLost * 100_000L;
-            if (policy.HasAnyStrategyTargets)
-            {
-                rank += (long)probe.StrategyGoalHpCredit * 100_000L
-                    + (long)probe.StrategyGoalCount * 25_000L;
-            }
-            return rank;
-        }
+        long s = Math.Clamp(probe.Score, -20_000_000_000_000L, 20_000_000_000_000L);
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
+        bool theftLoss = preserveTheft && probe.HasTheftLoss;
+        int ds = Math.Min((int)probe.DeathSaveUseCount, 15);
+
         if (probe.IsDefeat)
-            return -2_000_000_000_000_000L + s;
+            return -8_000_000_000_000_000L + s;
         if (probe.IsEventDefeat)
-            return -1_500_000_000_000_000L + s;
-        return s;
+            return -7_000_000_000_000_000L + s;
+
+        if (!preserveTheft)
+        {
+            if (probe.IsVictory)
+            {
+                long rank = (ds == 0 ? 2_000_000_000_000_000L : 1_500_000_000_000_000L - (long)(ds - 1) * 50_000_000_000_000L)
+                    + s - (long)probe.HpLost * 100_000L;
+                if (policy.HasAnyStrategyTargets)
+                {
+                    rank += (long)probe.StrategyGoalHpCredit * 100_000L
+                        + (long)probe.StrategyGoalCount * 25_000L;
+                }
+                return rank;
+            }
+            return ds == 0 ? s : -400_000_000_000_000L - (long)(ds - 1) * 50_000_000_000_000L + s;
+        }
+
+        // PreserveResources: strict non-overlapping tiers ordering exact DeathSaveUseCount BEFORE TheftLoss,
+        // and keeping Escape Victory strictly below Ongoing Clean (0 DS, !theftLoss).
+        if (ds == 0)
+        {
+            if (probe.IsVictory && !theftLoss)
+            {
+                long rank = 2_000_000_000_000_000L + s - (long)probe.HpLost * 100_000L;
+                if (policy.HasAnyStrategyTargets)
+                {
+                    rank += (long)probe.StrategyGoalHpCredit * 100_000L
+                        + (long)probe.StrategyGoalCount * 25_000L;
+                }
+                return rank;
+            }
+            if (!probe.IsVictory && !theftLoss)
+                return s;
+            if (probe.IsVictory)
+                return -200_000_000_000_000L + s;
+            return -300_000_000_000_000L + s;
+        }
+
+        long dsBase = -400_000_000_000_000L - (long)(ds - 1) * 400_000_000_000_000L;
+        if (probe.IsVictory && !theftLoss)
+            return dsBase + s;
+        if (!probe.IsVictory && !theftLoss)
+            return dsBase - 100_000_000_000_000L + s;
+        if (probe.IsVictory)
+            return dsBase - 200_000_000_000_000L + s;
+        return dsBase - 300_000_000_000_000L + s;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

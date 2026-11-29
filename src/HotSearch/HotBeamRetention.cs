@@ -640,7 +640,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(5 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[5],
-                new PureRolloutComparer(useRolloutScores));
+                new PureRolloutComparer(useRolloutScores, preserveTheft));
         }
         else if (hasChoiceLookaheadCandidates && (choiceLookaheadQuota > 0 || paretoQuota > 0) && selectedCount < quota)
         {
@@ -659,7 +659,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(5 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[5],
-                new ChoiceLookaheadComparer(useRolloutScores));
+                new ChoiceLookaheadComparer(useRolloutScores, preserveTheft));
         }
 
         // Carved Strategy Niche (ONLY when policy.HasAnyStrategyTargets; zero overhead otherwise).
@@ -1034,18 +1034,18 @@ internal sealed class HotBeamRetention : IDisposable
             => CompareOptionality(in a, in b, useRolloutScores, isTurnBoundary, allowDeathSaveRescue, preserveTheft, in _hpCtx);
     }
 
-    private readonly struct PureRolloutComparer(bool useRolloutScores) : INodeRankComparer
+    private readonly struct PureRolloutComparer(bool useRolloutScores, bool preserveTheft) : INodeRankComparer
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => ComparePureRollout(in a, in b, useRolloutScores);
+            => ComparePureRollout(in a, in b, useRolloutScores, preserveTheft);
     }
 
-    private readonly struct ChoiceLookaheadComparer(bool useRolloutScores) : INodeRankComparer
+    private readonly struct ChoiceLookaheadComparer(bool useRolloutScores, bool preserveTheft) : INodeRankComparer
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareChoiceLookahead(in a, in b, useRolloutScores);
+            => CompareChoiceLookahead(in a, in b, useRolloutScores, preserveTheft);
     }
 
     /// <summary>
@@ -1403,13 +1403,28 @@ internal sealed class HotBeamRetention : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsIrrecoverableTheftNode(in HotSearchNode n)
+        => (n.Flags & (HotNodeFlags.TheftEscaped | HotNodeFlags.ForfeitsGold)) != 0
+            || (n.IsVictory && n.OutstandingStolen > 0);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CompareTheft(in HotSearchNode a, in HotSearchNode b)
     {
-        int cmp = a.OutstandingStolen.CompareTo(b.OutstandingStolen);
+        bool aEscaped = IsIrrecoverableTheftNode(in a);
+        bool bEscaped = IsIrrecoverableTheftNode(in b);
+        int cmp = aEscaped.CompareTo(bEscaped);
         if (cmp != 0) return cmp;
+
         bool aForfeit = (a.Flags & HotNodeFlags.ForfeitsGold) != 0;
         bool bForfeit = (b.Flags & HotNodeFlags.ForfeitsGold) != 0;
-        return aForfeit.CompareTo(bForfeit);
+        cmp = aForfeit.CompareTo(bForfeit);
+        if (cmp != 0) return cmp;
+
+        // Only compare OutstandingStolen when theft loss is already permanent (escaped or terminal victory).
+        // Two ongoing non-escaped live branches still have recoverable loot and must rank on kill/HP progress.
+        int aPermStolen = aEscaped ? a.OutstandingStolen : 0;
+        int bPermStolen = bEscaped ? b.OutstandingStolen : 0;
+        return aPermStolen.CompareTo(bPermStolen);
     }
 
     /// <summary>
@@ -1676,7 +1691,7 @@ internal sealed class HotBeamRetention : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ComparePureRollout(in HotSearchNode a, in HotSearchNode b, bool useRolloutScores)
+    private static int ComparePureRollout(in HotSearchNode a, in HotSearchNode b, bool useRolloutScores, bool preserveTheft)
     {
         bool aHas = a.HasRolloutScore;
         bool bHas = b.HasRolloutScore;
@@ -1684,14 +1699,21 @@ internal sealed class HotBeamRetention : IDisposable
             return bHas.CompareTo(aHas);
         if (aHas)
         {
+            // RolloutScore already strictly encodes DeathSaveUseCount ASC before TheftLoss ASC
+            // across disjoint bands, so compare it before turn-boundary CompareTheft.
             int cmp = b.RolloutScore.CompareTo(a.RolloutScore);
             if (cmp != 0) return cmp;
+        }
+        if (preserveTheft)
+        {
+            int theftCmp = CompareTheft(in a, in b);
+            if (theftCmp != 0) return theftCmp;
         }
         return PrimaryScore(in b, useRolloutScores).CompareTo(PrimaryScore(in a, useRolloutScores));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareChoiceLookahead(in HotSearchNode a, in HotSearchNode b, bool useRolloutScores)
+    private static int CompareChoiceLookahead(in HotSearchNode a, in HotSearchNode b, bool useRolloutScores, bool preserveTheft)
     {
         bool aHas = a.HasChoiceLookahead;
         bool bHas = b.HasChoiceLookahead;
@@ -1699,8 +1721,15 @@ internal sealed class HotBeamRetention : IDisposable
             return bHas.CompareTo(aHas);
         if (aHas)
         {
+            // Choice-lookahead RolloutScore (EncodeProbeRankScore) strictly encodes DeathSaveUseCount ASC
+            // before TheftLoss ASC across disjoint bands, so compare it before turn-boundary CompareTheft.
             int cmp = b.RolloutScore.CompareTo(a.RolloutScore);
             if (cmp != 0) return cmp;
+        }
+        if (preserveTheft)
+        {
+            int theftCmp = CompareTheft(in a, in b);
+            if (theftCmp != 0) return theftCmp;
         }
         return PrimaryScore(in b, useRolloutScores).CompareTo(PrimaryScore(in a, useRolloutScores));
     }
@@ -1804,15 +1833,22 @@ internal sealed class HotBeamRetention : IDisposable
 
         if (preserveTheft)
         {
+            bool otherEscaped = IsIrrecoverableTheftNode(in other);
+            bool candEscaped = IsIrrecoverableTheftNode(in candidate);
             bool otherForfeit = (other.Flags & HotNodeFlags.ForfeitsGold) != 0;
             bool candForfeit = (candidate.Flags & HotNodeFlags.ForfeitsGold) != 0;
-            if (other.OutstandingStolen > candidate.OutstandingStolen
-                || (otherForfeit && !candForfeit))
+            int otherPermStolen = otherEscaped ? other.OutstandingStolen : 0;
+            int candPermStolen = candEscaped ? candidate.OutstandingStolen : 0;
+            if ((otherEscaped && !candEscaped)
+                || (otherForfeit && !candForfeit)
+                || otherPermStolen > candPermStolen
+                || other.OutstandingStolen > candidate.OutstandingStolen)
             {
                 return false;
             }
-            if (other.OutstandingStolen < candidate.OutstandingStolen
-                || (!otherForfeit && candForfeit))
+            if ((!otherEscaped && candEscaped)
+                || (!otherForfeit && candForfeit)
+                || otherPermStolen < candPermStolen)
             {
                 strictlyBetterSpecial = true;
             }
@@ -1956,7 +1992,8 @@ internal sealed class HotBeamRetention : IDisposable
             if (preserveTheft)
             {
                 ulong wTheft = (ulong)(ushort)n.OutstandingStolen
-                    | ((n.Flags & HotNodeFlags.ForfeitsGold) != 0 ? (1UL << 16) : 0UL);
+                    | ((n.Flags & HotNodeFlags.ForfeitsGold) != 0 ? (1UL << 16) : 0UL)
+                    | (IsIrrecoverableTheftNode(in n) ? (1UL << 17) : 0UL);
                 h = SplitMix64(h ^ wTheft);
             }
             if (hasPureGrowthTargets)

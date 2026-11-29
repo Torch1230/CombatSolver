@@ -95,6 +95,7 @@ internal sealed class HotRules
 
     public required string[] EnemySlotNames { get; init; }
     public required string[] EnemyMonsterEntries { get; init; }
+    public uint[] RootEnemyCombatIds { get; init; } = [];
     public required HotRootPetSnapshot[] RootPets { get; init; }
     public required byte[] RootAllyOwnerSlots { get; init; }
     public required HotCoverageManifest CoverageManifest { get; init; }
@@ -125,6 +126,12 @@ internal sealed class HotRules
     public bool HasPaperFrog { get; init; }
     public bool HasPaperPhrog => HasPaperFrog || HasRelic(HotRelicId.PaperPhrog);
     public bool HasPaperKrane => HasRelic(HotRelicId.PaperKrane);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public bool IsRootEnemySlot(byte enemySlot, uint combatId)
+        => enemySlot < EnemySlotNames.Length
+            && (RootEnemyCombatIds.Length == 0
+                || (enemySlot < RootEnemyCombatIds.Length && RootEnemyCombatIds[enemySlot] == combatId));
 
     public ReadOnlySpan<HotCardEffectOp> GetCardOps(ushort cardDefId)
     {
