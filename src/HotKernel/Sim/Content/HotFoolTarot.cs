@@ -457,7 +457,7 @@ internal static class HotFoolTarot
                     int calcBase = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", def.GetDamage(card.UpgradeLevel, card.Var0Delta));
                     int extra = HotRegentNecro.GetVarInt(in card, def, "ExtraDamage", HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", 6));
                     int sadnessCount = s.Counters[(int)HotCounterSlot.SadnessGeneratedBefore];
-                    int dmg = calcBase + extra * sadnessCount + card.Var0Delta;
+                    int dmg = calcBase + extra * sadnessCount;
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg);
                 }
                 return Complete(in s, scratch, out result);
@@ -707,7 +707,7 @@ internal static class HotFoolTarot
             {
                 int calcBase = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", card.UpgradeLevel > 0 ? 6 : 4);
                 int calcExtra = HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", card.UpgradeLevel > 0 ? 6 : 4);
-                int blk = calcBase + calcExtra * CountMelodies(in s) + card.Var1Delta;
+                int blk = calcBase + calcExtra * CountMelodies(in s);
                 GainPlayedCardBlock(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, blk);
                 return Complete(in s, scratch, out result);
             }
@@ -1222,7 +1222,7 @@ internal static class HotFoolTarot
                 int calcBase = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", def.GetDamage(card.UpgradeLevel, card.Var0Delta));
                 int extra = HotRegentNecro.GetVarInt(in card, def, "ExtraDamage", HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", 4));
                 int melodyCards = CountMelodyCardsInCombat(in s, rules);
-                int dmg = calcBase + extra * melodyCards + card.Var0Delta;
+                int dmg = calcBase + extra * melodyCards;
                 ExecutePlayedCardAllEnemiesAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, dmg);
                 return Complete(in s, scratch, out result);
             }
@@ -1471,7 +1471,7 @@ internal static class HotFoolTarot
                 {
                     int calcBase = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", 0);
                     int extra = HotRegentNecro.GetVarInt(in card, def, "ExtraDamage", HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", card.UpgradeLevel > 0 ? 2 : 1));
-                    int dmg = calcBase + extra * rules.TotalFloor + card.Var0Delta;
+                    int dmg = calcBase + extra * rules.TotalFloor;
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg);
                 }
                 return Complete(in s, scratch, out result);

@@ -301,7 +301,7 @@ internal static class HotRegentNecro
                     int calcBase = GetVarInt(in card, def, "CalculationBase", def.GetDamage(card.UpgradeLevel, card.Var0Delta));
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 2));
                     int starCardCount = CountCardsWithStarCost(in s, rules);
-                    int dmg = calcBase + extra * starCardCount + card.Var0Delta;
+                    int dmg = calcBase + extra * starCardCount;
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -761,7 +761,7 @@ internal static class HotRegentNecro
                 {
                     int calcBase = GetVarInt(in card, def, "CalculationBase", def.GetDamage(card.UpgradeLevel, card.Var0Delta));
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 3));
-                    int dmg = calcBase + extra * s.HistoryCardsGenerated + card.Var0Delta;
+                    int dmg = calcBase + extra * s.HistoryCardsGenerated;
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -946,7 +946,7 @@ internal static class HotRegentNecro
                 {
                     int calcBase = GetVarInt(in card, def, "CalculationBase", def.GetDamage(card.UpgradeLevel, card.Var0Delta));
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 4));
-                    int dmg = calcBase + extra * s.Counters[(int)HotCounterSlot.NonHandDrawsThisTurn] + card.Var0Delta;
+                    int dmg = calcBase + extra * s.Counters[(int)HotCounterSlot.NonHandDrawsThisTurn];
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -1317,7 +1317,7 @@ internal static class HotRegentNecro
                 {
                     int calcBase = GetVarInt(in card, def, "CalculationBase", 10);
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 1));
-                    int dmg = calcBase + extra * s.Osty.MaxHp + card.Var0Delta;
+                    int dmg = calcBase + extra * s.Osty.MaxHp;
                     ExecutePlayedCardOstySingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -1545,7 +1545,7 @@ internal static class HotRegentNecro
                 {
                     int calcBase = GetVarInt(in card, def, "CalculationBase", def.GetDamage(card.UpgradeLevel, card.Var0Delta));
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 4));
-                    int dmg = calcBase + extra * CountSoulsInExhaust(in s, rules) + card.Var0Delta;
+                    int dmg = calcBase + extra * CountSoulsInExhaust(in s, rules);
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -1569,7 +1569,7 @@ internal static class HotRegentNecro
                     int calcBase = GetVarInt(in card, def, "CalculationBase", 25);
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 5));
                     int otherOstyCards = CountOtherOstyAttackCards(in s, rules, card.CardUid);
-                    int dmg = calcBase + extra * otherOstyCards + card.Var0Delta;
+                    int dmg = calcBase + extra * otherOstyCards;
                     ExecutePlayedCardOstySingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -1608,7 +1608,7 @@ internal static class HotRegentNecro
                     int calcBase = GetVarInt(in card, def, "CalculationBase", 0);
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 1));
                     int enemyDoom = HotCombatEngine.GetPowerAmountById(in s, rules, targetSlot, HotPowerId.DoomPower);
-                    int dmg = calcBase + extra * enemyDoom + card.Var0Delta;
+                    int dmg = calcBase + extra * enemyDoom;
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);
@@ -1655,7 +1655,7 @@ internal static class HotRegentNecro
                 {
                     int calcBase = GetVarInt(in card, def, "CalculationBase", 6);
                     int extra = GetVarInt(in card, def, "ExtraDamage", GetVarInt(in card, def, "CalculationExtra", 1));
-                    int dmg = calcBase + extra * s.Osty.CurrentHp + card.Var0Delta;
+                    int dmg = calcBase + extra * s.Osty.CurrentHp;
                     ExecutePlayedCardOstySingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
                 }
                 return Complete(in s, scratch, out result);

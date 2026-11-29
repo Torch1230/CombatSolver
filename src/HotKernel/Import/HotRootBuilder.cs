@@ -2499,7 +2499,7 @@ internal static partial class HotRootBuilder
                         if (whole >= short.MinValue && whole <= short.MaxValue
                             && (frac != 0m
                                 ? (cardUid != 0 && DecimalScaleMatches(expected + (short)whole + frac, actual))
-                                : DecimalScaleMatches(expected, actual)))
+                                : DecimalScaleMatches(expected + (short)whole, actual)))
                         {
                             d0 = (short)whole;
                             d0Frac = frac;

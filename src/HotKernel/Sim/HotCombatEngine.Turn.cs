@@ -1366,7 +1366,7 @@ internal static partial class HotCombatEngine
                 break;
             case HotCustomCardId.Wither:
             {
-                int dmg = Math.Max(0, 3 + c.Var0Delta);
+                int dmg = Math.Max(0, def.GetDamage(c.UpgradeLevel, c.Var0Delta));
                 DealDamage(ref s, ref cold, rules, scratch, 0xFF, 0, dmg, isPoweredAttack: false);
                 break;
             }

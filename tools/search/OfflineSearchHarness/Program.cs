@@ -27,6 +27,8 @@ internal static class Program
             return HotKernelChecks.RunLayoutChecks();
         if (rawArgs.Length >= 1 && rawArgs[0] == "--verify-hot-parity")
             return HotKernelChecks.RunParityChecks(rawArgs.Skip(1).ToArray());
+        if (rawArgs.Length >= 1 && rawArgs[0] == "--verify-hot-import")
+            return HotImportRegressionChecks.Run(rawArgs.Skip(1).ToArray());
         if (rawArgs.Length >= 1 && rawArgs[0] == "--verify-strategy-policies")
             return StrategyPolicyVerifier.Run(rawArgs.Skip(1).ToArray());
         if (rawArgs.Length >= 1 && rawArgs[0] == "--audit-hot-coverage")
