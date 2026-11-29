@@ -202,16 +202,20 @@ else
     fi
 
     if [[ "$train_mode" == "rust" || "$train_mode" == "both" ]]; then
-        echo "[rust-train] Running instrumented bench_throughput and ffi_smoke..."
-        RUSTFLAGS="$gen_rustflags" cargo test \
+        echo "[rust-train] Building uninstrumented pgo_train driver and instrumented sts2-ffi cdylib..."
+        cargo build \
             --manifest-path "$manifest_path" \
-            --release \
-            -p sts2-search --test bench_throughput \
-            -- --test-threads=1 >/dev/null
-        RUSTFLAGS="$gen_rustflags" cargo test \
+            -p sts2-ffi \
+            --example pgo_train \
+            --release
+        driver_bin="$pgo_dir/pgo_train"
+        cp "$repository_root/rust/target/release/examples/pgo_train" "$driver_bin"
+
+        RUSTFLAGS="$gen_rustflags" cargo build \
             --manifest-path "$manifest_path" \
-            --release \
-            -p sts2-ffi --test ffi_smoke >/dev/null
+            -p sts2-ffi \
+            --release
+        "$driver_bin" "$repository_root/rust/target/release/libsts2_combat_rs.so" "$dop"
     fi
 
     shopt -s nullglob

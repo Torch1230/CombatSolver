@@ -1,0 +1,136 @@
+name: Build Rust PGO Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      dop:
+        description: 'Parallelism for PGO training workload'
+        required: false
+        default: '4'
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'tools/build/build-rust-pgo.sh'
+      - '.github/workflows/build-rust-pgo.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-pgo:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: sts2-combat-rs-pgo-windows-x86_64
+            lib_file: sts2_combat_rs.dll
+            exe_ext: '.exe'
+          - os: ubuntu-latest
+            artifact_name: sts2-combat-rs-pgo-linux-x86_64
+            lib_file: libsts2_combat_rs.so
+            exe_ext: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Build native PGO sts2-ffi library
+        shell: bash
+        env:
+          PGO_DOP: ${{ github.event.inputs.dop || '4' }}
+          LIB_FILE: ${{ matrix.lib_file }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+          CARGO_TERM_COLOR: always
+        run: |
+          set -Eeuo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            REPO_ROOT="$(pwd -W)"
+          else
+            REPO_ROOT="$(pwd)"
+          fi
+          PGO_DIR="$REPO_ROOT/.local/tool-tasks/ci-pgo"
+          DIST_DIR="$REPO_ROOT/.local/tool-tasks/ci-pgo-dist"
+          rm -rf "$PGO_DIR" "$DIST_DIR"
+          mkdir -p "$PGO_DIR" "$DIST_DIR"
+
+          SYSROOT="$(rustc --print sysroot | tr '\\' '/')"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/llvm-profdata${EXE_EXT}"
+          if [[ ! -f "$LLVM_PROFDATA" ]]; then
+            echo "missing llvm-profdata at $LLVM_PROFDATA" >&2
+            exit 1
+          fi
+
+          echo "=== [1/5] Build uninstrumented pgo_train driver ==="
+          RUSTFLAGS="-D warnings" cargo build \
+            --manifest-path rust/Cargo.toml \
+            -p sts2-ffi \
+            --example pgo_train \
+            --release
+          DRIVER_BIN="$PGO_DIR/pgo_train${EXE_EXT}"
+          cp "rust/target/release/examples/pgo_train${EXE_EXT}" "$DRIVER_BIN"
+
+          echo "=== [2/5] Build instrumented sts2-ffi cdylib ==="
+          RUSTFLAGS="-Cprofile-generate=$PGO_DIR" cargo build \
+            --manifest-path rust/Cargo.toml \
+            -p sts2-ffi \
+            --release
+
+          echo "=== [3/5] Collect native PGO profile via cdylib C ABI ==="
+          LLVM_PROFILE_FILE="$PGO_DIR/cdylib-%p-%m.profraw" \
+            "$DRIVER_BIN" "$REPO_ROOT/rust/target/release/$LIB_FILE" "$PGO_DOP"
+
+          shopt -s nullglob
+          PROFRAW_FILES=("$PGO_DIR"/*.profraw)
+          shopt -u nullglob
+          if ((${#PROFRAW_FILES[@]} == 0)); then
+            echo "no .profraw files generated in $PGO_DIR" >&2
+            exit 1
+          fi
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "${PROFRAW_FILES[@]}"
+          ls -lh "$PGO_DIR/merged.profdata"
+
+          echo "=== [4/5] Build PGO-optimized sts2-ffi cdylib ==="
+          RUSTFLAGS="-Cprofile-use=$PGO_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function=false" \
+            cargo build \
+            --manifest-path rust/Cargo.toml \
+            -p sts2-ffi \
+            --release
+
+          echo "=== [5/5] Smoke-verify final PGO cdylib and compute SHA256 ==="
+          "$DRIVER_BIN" "$REPO_ROOT/rust/target/release/$LIB_FILE" "$PGO_DOP"
+          cp "rust/target/release/$LIB_FILE" "$DIST_DIR/$LIB_FILE"
+          (
+            cd "$DIST_DIR"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$LIB_FILE" > SHA256SUMS.txt
+            else
+              shasum -a 256 "$LIB_FILE" > SHA256SUMS.txt
+            fi
+            cat SHA256SUMS.txt
+            ls -lh "$LIB_FILE"
+          )
+
+      - name: Upload PGO native library artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: .local/tool-tasks/ci-pgo-dist/
+          if-no-files-found: error
+          retention-days: 30
