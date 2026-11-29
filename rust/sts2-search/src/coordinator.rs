@@ -1624,10 +1624,13 @@ fn clone_semantic_history_into(src: &SemanticHistory, dst: &mut SemanticHistory)
         }
     } else {
         let keep = dst.actor_events.len().min(src.actor_events.len());
-        for i in 0..keep {
-            clone_cow_str_into(&src.actor_events[i].0, &mut dst.actor_events[i].0);
-            dst.actor_events[i].1 = src.actor_events[i].1;
-            dst.actor_events[i].2 = src.actor_events[i].2;
+        for (de, se) in dst.actor_events[..keep]
+            .iter_mut()
+            .zip(src.actor_events[..keep].iter())
+        {
+            clone_cow_str_into(&se.0, &mut de.0);
+            de.1 = se.1;
+            de.2 = se.2;
         }
         if src.actor_events.len() > keep {
             dst.actor_events.reserve(src.actor_events.len() - keep);

@@ -6784,11 +6784,38 @@ fn hash_canonical_pile(
     dirty_words: &[u64; 8],
     pile: &[CardHandle],
 ) {
-    let len = pile.len();
-    h.mix_u32(len as u32);
-    if len == 0 {
+    if pile.is_empty() {
+        h.mix_u32(0);
         return;
     }
+    hash_canonical_pile_nonempty(
+        h,
+        state,
+        cards_slice,
+        cards_contiguous,
+        delta_len,
+        any_card_meta_dirty,
+        root_fast_hash,
+        dirty_words,
+        pile,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn hash_canonical_pile_nonempty(
+    h: &mut WordHasher128,
+    state: &BattleState,
+    cards_slice: &[CardInst],
+    cards_contiguous: bool,
+    delta_len: usize,
+    any_card_meta_dirty: bool,
+    root_fast_hash: &[u64],
+    dirty_words: &[u64; 8],
+    pile: &[CardHandle],
+) {
+    let len = pile.len();
+    h.mix_u32(len as u32);
     let mut pending_buf = [0u64; 4];
     let mut pending_len = 0usize;
     let mut i = 0usize;
@@ -7315,248 +7342,16 @@ pub fn hash_canonical_key(state: &BattleState) -> crate::hash::StateHash {
         let total_exhausts = sh.prior_exhaust_count as u32;
         h.mix_u64x4(total_exhausts as u64, 0, 0, 0);
     } else {
-        let cur_tk = state.current_turn_key();
-        let (ex_cur, cbg_cur, oc_cur, cur_energy_spent, cd_cur, ae_start) =
-            if sh.turn_cache.matches(&cur_tk, sh) {
-                (
-                    sh.turn_cache.ex_cur as usize,
-                    sh.turn_cache.cbg_cur as usize,
-                    sh.turn_cache.oc_cur as usize,
-                    sh.turn_cache.es_cur_sum,
-                    sh.turn_cache.cd_cur as usize,
-                    sh.turn_cache.ae_start as usize,
-                )
-            } else {
-                let ex_cur = if sh.exhausts.is_empty()
-                    || sh.exhausts[sh.exhausts.len() - 1].0 != cur_tk
-                {
-                    0
-                } else if sh.exhausts[0].0 == cur_tk {
-                    sh.exhausts.len()
-                } else {
-                    let mut n = sh.exhausts.len();
-                    while n > 0 && sh.exhausts[n - 1].0 == cur_tk {
-                        n -= 1;
-                    }
-                    sh.exhausts.len() - n
-                };
-                let cbg_cur = if sh.card_block_gains.is_empty()
-                    || sh.card_block_gains[sh.card_block_gains.len() - 1].0 != cur_tk
-                {
-                    0
-                } else if sh.card_block_gains[0].0 == cur_tk {
-                    sh.card_block_gains.len()
-                } else {
-                    let mut n = sh.card_block_gains.len();
-                    while n > 0 && sh.card_block_gains[n - 1].0 == cur_tk {
-                        n -= 1;
-                    }
-                    sh.card_block_gains.len() - n
-                };
-                let oc_cur = if sh.orb_channels.is_empty()
-                    || sh.orb_channels[sh.orb_channels.len() - 1].0 != cur_tk
-                {
-                    0
-                } else if sh.orb_channels[0].0 == cur_tk {
-                    sh.orb_channels.len()
-                } else {
-                    let mut n = sh.orb_channels.len();
-                    while n > 0 && sh.orb_channels[n - 1].0 == cur_tk {
-                        n -= 1;
-                    }
-                    sh.orb_channels.len() - n
-                };
-                let cur_energy_spent: i32 = if sh.energy_spent.is_empty()
-                    || sh.energy_spent[sh.energy_spent.len() - 1].0 != cur_tk
-                {
-                    0
-                } else if sh.energy_spent[0].0 == cur_tk {
-                    sh.energy_spent.iter().map(|e| e.2).sum()
-                } else {
-                    let mut sum = 0i32;
-                    let mut n = sh.energy_spent.len();
-                    while n > 0 && sh.energy_spent[n - 1].0 == cur_tk {
-                        n -= 1;
-                        sum += sh.energy_spent[n].2;
-                    }
-                    sum
-                };
-                let cd_cur = if sh.card_drawn.is_empty()
-                    || sh.card_drawn[sh.card_drawn.len() - 1].0 != cur_tk
-                {
-                    0
-                } else if sh.card_drawn[0].0 == cur_tk {
-                    sh.card_drawn.len()
-                } else {
-                    let mut n = sh.card_drawn.len();
-                    while n > 0 && sh.card_drawn[n - 1].0 == cur_tk {
-                        n -= 1;
-                    }
-                    sh.card_drawn.len() - n
-                };
-                let ae_start = if sh.actor_events.is_empty()
-                    || sh.actor_events[sh.actor_events.len() - 1].1 != cur_tk
-                {
-                    sh.actor_events.len()
-                } else if sh.actor_events[0].1 == cur_tk {
-                    0
-                } else {
-                    let mut n = sh.actor_events.len();
-                    while n > 0 && sh.actor_events[n - 1].1 == cur_tk {
-                        n -= 1;
-                    }
-                    n
-                };
-                (ex_cur, cbg_cur, oc_cur, cur_energy_spent, cd_cur, ae_start)
-            };
-        #[cfg(debug_assertions)]
-        {
-            debug_assert_eq!(ex_cur, sh.exhausts.iter().filter(|(tk, _)| *tk == cur_tk).count());
-            debug_assert_eq!(
-                cbg_cur,
-                sh.card_block_gains.iter().filter(|(tk, _, _)| *tk == cur_tk).count()
-            );
-            debug_assert_eq!(
-                oc_cur,
-                sh.orb_channels.iter().filter(|(tk, _, _)| *tk == cur_tk).count()
-            );
-            debug_assert_eq!(
-                cur_energy_spent,
-                sh.energy_spent
-                    .iter()
-                    .filter(|(tk, _, _)| *tk == cur_tk)
-                    .map(|(_, _, amt)| *amt)
-                    .sum::<i32>()
-            );
-            debug_assert_eq!(
-                cd_cur,
-                sh.card_drawn.iter().filter(|(tk, _, _, _)| *tk == cur_tk).count()
-            );
-            debug_assert!(sh.actor_events[..ae_start].iter().all(|(_, tk, _)| *tk != cur_tk));
-        }
-        let total_exhausts = (sh.prior_exhaust_count as u32).saturating_add(sh.exhausts.len() as u32);
-        h.mix_u64x4(
-            (total_exhausts as u64) | ((ex_cur as u64) << 32),
-            ((cbg_cur as u64) << 32) | (sh.orb_channels.len() as u32 as u64),
-            (oc_cur as u64) | ((cur_energy_spent as u32 as u64) << 32),
-            (cd_cur as u64) | ((sh.actor_events.len() as u64) << 32),
-        );
-        if !sh.orb_channels.is_empty() {
-            let mut orb_totals = [0u16; 8];
-            let mut orb_cur = [0u16; 8];
-            let cur_start = sh.orb_channels.len().saturating_sub(oc_cur);
-            for (idx, &(_, _, oid)) in sh.orb_channels.iter().enumerate() {
-                let slot = (oid as usize) & 7;
-                orb_totals[slot] = orb_totals[slot].saturating_add(1);
-                if idx >= cur_start {
-                    orb_cur[slot] = orb_cur[slot].saturating_add(1);
-                }
-            }
-            let ot_lo = (orb_totals[0] as u64)
-                | ((orb_totals[1] as u64) << 16)
-                | ((orb_totals[2] as u64) << 32)
-                | ((orb_totals[3] as u64) << 48);
-            let ot_hi = (orb_totals[4] as u64)
-                | ((orb_totals[5] as u64) << 16)
-                | ((orb_totals[6] as u64) << 32)
-                | ((orb_totals[7] as u64) << 48);
-            let oc_lo = (orb_cur[0] as u64)
-                | ((orb_cur[1] as u64) << 16)
-                | ((orb_cur[2] as u64) << 32)
-                | ((orb_cur[3] as u64) << 48);
-            let oc_hi = (orb_cur[4] as u64)
-                | ((orb_cur[5] as u64) << 16)
-                | ((orb_cur[6] as u64) << 32)
-                | ((orb_cur[7] as u64) << 48);
-            h.mix_u64x4(ot_lo, ot_hi, oc_lo, oc_hi);
-        }
-        if cd_cur > 0 {
-            let mut draw_counts = [0u16; 12];
-            let cur_start = sh.card_drawn.len().saturating_sub(cd_cur);
-            for &(_, _, ctype, fh) in &sh.card_drawn[cur_start..] {
-                let slot = ((ctype as usize).min(5) * 2) + usize::from(fh);
-                draw_counts[slot] = draw_counts[slot].saturating_add(1);
-            }
-            let d0 = (draw_counts[0] as u64)
-                | ((draw_counts[1] as u64) << 16)
-                | ((draw_counts[2] as u64) << 32)
-                | ((draw_counts[3] as u64) << 48);
-            let d1 = (draw_counts[4] as u64)
-                | ((draw_counts[5] as u64) << 16)
-                | ((draw_counts[6] as u64) << 32)
-                | ((draw_counts[7] as u64) << 48);
-            let d2 = (draw_counts[8] as u64)
-                | ((draw_counts[9] as u64) << 16)
-                | ((draw_counts[10] as u64) << 32)
-                | ((draw_counts[11] as u64) << 48);
-            h.mix_u64x2(d0, d1);
-            h.mix_u64(d2);
-        }
-        if ae_start < sh.actor_events.len() {
-            let mut ae_sum = 0u64;
-            let mut ae_xor = 0u64;
-            for (kind, _, idx) in &sh.actor_events[ae_start..] {
-                let kh = xxhash_rust::xxh64::xxh64(kind.as_bytes(), (*idx as u64) ^ 0xAE01_5EED);
-                ae_sum = ae_sum.wrapping_add(kh);
-                ae_xor ^= kh;
-            }
-            h.mix_u64x2(ae_sum, ae_xor);
-        }
+        hash_semantic_history_nonempty(&mut h, state, sh);
     }
 
     let dh = &state.damage_history;
     let prev_turn = state.player.turn_number - 1;
     let mut prev_turn_player_damaged = sh.prior_player_damaged_turn == prev_turn;
-    let mut dh_sum = 0u64;
-    let mut dh_xor = 0u64;
-    let (cur_player_unblocked_hits, player_turn_damage_count) = if dh.is_empty() {
-        (0u32, 0u32)
+    let (cur_player_unblocked_hits, player_turn_damage_count, dh_sum, dh_xor) = if dh.is_empty() {
+        (0u32, 0u32, 0u64, 0u64)
     } else {
-        let mut hits = 0u32;
-        let mut turn_dmg = 0u32;
-        let pc_handle = state.player.creature_handle;
-        for e in dh {
-            if e.receiver_creature_handle == pc_handle {
-                if e.unblocked_damage > 0 {
-                    hits += 1;
-                }
-                if !e.was_fully_blocked && e.player_turn_numbers.first() == Some(&prev_turn) {
-                    prev_turn_player_damaged = true;
-                }
-            }
-            if e.round_number == state.round_number && e.current_side == state.current_side {
-                turn_dmg += 1;
-            }
-            let (rt, rv) = resolve_canonical_creature_ref(state, e.receiver_creature_handle.0 as i32);
-            let (dt, dv) = match e.dealer_creature_handle {
-                None => (255u8, 0u32),
-                Some(d) => resolve_canonical_creature_ref(state, d.0 as i32),
-            };
-            let (ot, ov) =
-                resolve_canonical_creature_ref(state, e.original_target_creature_handle.0 as i32);
-            let w0 = ((rv as u64) & 0xFFFF)
-                | (((dv as u64) & 0xFFFF) << 16)
-                | (((ov as u64) & 0xFFFF) << 32)
-                | ((u64::from(rt) & 3) << 48)
-                | ((u64::from(dt) & 3) << 50)
-                | ((u64::from(ot) & 3) << 52)
-                | (u64::from(dt == 255) << 54)
-                | (u64::from(e.was_target_killed) << 55)
-                | (u64::from(e.was_block_broken) << 56)
-                | (u64::from(e.was_fully_blocked) << 57)
-                | (u64::from(
-                    e.current_side == state.current_side && e.round_number == state.round_number,
-                ) << 58)
-                | (u64::from(e.props.bits()) << 59);
-            let w1 = ((e.intended_hp_loss as u32 as u64) & 0xFFFF)
-                | (((e.unblocked_damage as u32 as u64) & 0xFFFF) << 16)
-                | (((e.blocked_damage as u32 as u64) & 0xFFFF) << 32)
-                | (((e.round_number as u32 as u64) & 0xFFFF) << 48);
-            let tok = splitmix64(w0) ^ splitmix64(w1.rotate_left(17));
-            dh_sum = dh_sum.wrapping_add(tok);
-            dh_xor ^= tok;
-        }
-        (hits, turn_dmg)
+        hash_damage_history_nonempty(state, dh, prev_turn, &mut prev_turn_player_damaged)
     };
     let total_player_unblocked_hits =
         (sh.prior_player_unblocked_hits as u32).saturating_add(cur_player_unblocked_hits);
@@ -7570,6 +7365,271 @@ pub fn hash_canonical_key(state: &BattleState) -> crate::hash::StateHash {
         h.mix_u64x2(dh_sum, dh_xor);
     }
     h.finish()
+}
+
+#[inline(never)]
+fn hash_semantic_history_nonempty(
+    h: &mut WordHasher128,
+    state: &BattleState,
+    sh: &SemanticHistory,
+) {
+    let cur_tk = state.current_turn_key();
+    let (ex_cur, cbg_cur, oc_cur, cur_energy_spent, cd_cur, ae_start) =
+        if sh.turn_cache.matches(&cur_tk, sh) {
+            (
+                sh.turn_cache.ex_cur as usize,
+                sh.turn_cache.cbg_cur as usize,
+                sh.turn_cache.oc_cur as usize,
+                sh.turn_cache.es_cur_sum,
+                sh.turn_cache.cd_cur as usize,
+                sh.turn_cache.ae_start as usize,
+            )
+        } else {
+            let ex_cur = if sh.exhausts.is_empty()
+                || sh.exhausts[sh.exhausts.len() - 1].0 != cur_tk
+            {
+                0
+            } else if sh.exhausts[0].0 == cur_tk {
+                sh.exhausts.len()
+            } else {
+                let mut n = sh.exhausts.len();
+                while n > 0 && sh.exhausts[n - 1].0 == cur_tk {
+                    n -= 1;
+                }
+                sh.exhausts.len() - n
+            };
+            let cbg_cur = if sh.card_block_gains.is_empty()
+                || sh.card_block_gains[sh.card_block_gains.len() - 1].0 != cur_tk
+            {
+                0
+            } else if sh.card_block_gains[0].0 == cur_tk {
+                sh.card_block_gains.len()
+            } else {
+                let mut n = sh.card_block_gains.len();
+                while n > 0 && sh.card_block_gains[n - 1].0 == cur_tk {
+                    n -= 1;
+                }
+                sh.card_block_gains.len() - n
+            };
+            let oc_cur = if sh.orb_channels.is_empty()
+                || sh.orb_channels[sh.orb_channels.len() - 1].0 != cur_tk
+            {
+                0
+            } else if sh.orb_channels[0].0 == cur_tk {
+                sh.orb_channels.len()
+            } else {
+                let mut n = sh.orb_channels.len();
+                while n > 0 && sh.orb_channels[n - 1].0 == cur_tk {
+                    n -= 1;
+                }
+                sh.orb_channels.len() - n
+            };
+            let cur_energy_spent: i32 = if sh.energy_spent.is_empty()
+                || sh.energy_spent[sh.energy_spent.len() - 1].0 != cur_tk
+            {
+                0
+            } else if sh.energy_spent[0].0 == cur_tk {
+                sh.energy_spent.iter().map(|e| e.2).sum()
+            } else {
+                let mut sum = 0i32;
+                let mut n = sh.energy_spent.len();
+                while n > 0 && sh.energy_spent[n - 1].0 == cur_tk {
+                    n -= 1;
+                    sum += sh.energy_spent[n].2;
+                }
+                sum
+            };
+            let cd_cur = if sh.card_drawn.is_empty()
+                || sh.card_drawn[sh.card_drawn.len() - 1].0 != cur_tk
+            {
+                0
+            } else if sh.card_drawn[0].0 == cur_tk {
+                sh.card_drawn.len()
+            } else {
+                let mut n = sh.card_drawn.len();
+                while n > 0 && sh.card_drawn[n - 1].0 == cur_tk {
+                    n -= 1;
+                }
+                sh.card_drawn.len() - n
+            };
+            let ae_start = if sh.actor_events.is_empty()
+                || sh.actor_events[sh.actor_events.len() - 1].1 != cur_tk
+            {
+                sh.actor_events.len()
+            } else if sh.actor_events[0].1 == cur_tk {
+                0
+            } else {
+                let mut n = sh.actor_events.len();
+                while n > 0 && sh.actor_events[n - 1].1 == cur_tk {
+                    n -= 1;
+                }
+                n
+            };
+            (ex_cur, cbg_cur, oc_cur, cur_energy_spent, cd_cur, ae_start)
+        };
+    #[cfg(debug_assertions)]
+    {
+        debug_assert_eq!(ex_cur, sh.exhausts.iter().filter(|(tk, _)| *tk == cur_tk).count());
+        debug_assert_eq!(
+            cbg_cur,
+            sh.card_block_gains.iter().filter(|(tk, _, _)| *tk == cur_tk).count()
+        );
+        debug_assert_eq!(
+            oc_cur,
+            sh.orb_channels.iter().filter(|(tk, _, _)| *tk == cur_tk).count()
+        );
+        debug_assert_eq!(
+            cur_energy_spent,
+            sh.energy_spent
+                .iter()
+                .filter(|(tk, _, _)| *tk == cur_tk)
+                .map(|(_, _, amt)| *amt)
+                .sum::<i32>()
+        );
+        debug_assert_eq!(
+            cd_cur,
+            sh.card_drawn.iter().filter(|(tk, _, _, _)| *tk == cur_tk).count()
+        );
+        debug_assert!(sh.actor_events[..ae_start].iter().all(|(_, tk, _)| *tk != cur_tk));
+    }
+    let total_exhausts = (sh.prior_exhaust_count as u32).saturating_add(sh.exhausts.len() as u32);
+    h.mix_u64x4(
+        (total_exhausts as u64) | ((ex_cur as u64) << 32),
+        ((cbg_cur as u64) << 32) | (sh.orb_channels.len() as u32 as u64),
+        (oc_cur as u64) | ((cur_energy_spent as u32 as u64) << 32),
+        (cd_cur as u64) | ((sh.actor_events.len() as u64) << 32),
+    );
+    if !sh.orb_channels.is_empty() {
+        let mut orb_totals = [0u16; 8];
+        let mut orb_cur = [0u16; 8];
+        let cur_start = sh.orb_channels.len().saturating_sub(oc_cur);
+        for (idx, &(_, _, oid)) in sh.orb_channels.iter().enumerate() {
+            let slot = (oid as usize) & 7;
+            // SAFETY: `slot` is masked with `& 7`, guaranteed in `0..8`.
+            unsafe {
+                let t = orb_totals.get_unchecked_mut(slot);
+                *t = t.saturating_add(1);
+                if idx >= cur_start {
+                    let c = orb_cur.get_unchecked_mut(slot);
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+        let ot_lo = (orb_totals[0] as u64)
+            | ((orb_totals[1] as u64) << 16)
+            | ((orb_totals[2] as u64) << 32)
+            | ((orb_totals[3] as u64) << 48);
+        let ot_hi = (orb_totals[4] as u64)
+            | ((orb_totals[5] as u64) << 16)
+            | ((orb_totals[6] as u64) << 32)
+            | ((orb_totals[7] as u64) << 48);
+        let oc_lo = (orb_cur[0] as u64)
+            | ((orb_cur[1] as u64) << 16)
+            | ((orb_cur[2] as u64) << 32)
+            | ((orb_cur[3] as u64) << 48);
+        let oc_hi = (orb_cur[4] as u64)
+            | ((orb_cur[5] as u64) << 16)
+            | ((orb_cur[6] as u64) << 32)
+            | ((orb_cur[7] as u64) << 48);
+        h.mix_u64x4(ot_lo, ot_hi, oc_lo, oc_hi);
+    }
+    if cd_cur > 0 {
+        let mut draw_counts = [0u16; 12];
+        let cur_start = sh.card_drawn.len().saturating_sub(cd_cur);
+        for &(_, _, ctype, fh) in &sh.card_drawn[cur_start..] {
+            let slot = ((ctype as usize).min(5) * 2) + usize::from(fh);
+            // SAFETY: `min(5) * 2 + (0 | 1)` is guaranteed in `0..12`.
+            unsafe {
+                let d = draw_counts.get_unchecked_mut(slot);
+                *d = d.saturating_add(1);
+            }
+        }
+        let d0 = (draw_counts[0] as u64)
+            | ((draw_counts[1] as u64) << 16)
+            | ((draw_counts[2] as u64) << 32)
+            | ((draw_counts[3] as u64) << 48);
+        let d1 = (draw_counts[4] as u64)
+            | ((draw_counts[5] as u64) << 16)
+            | ((draw_counts[6] as u64) << 32)
+            | ((draw_counts[7] as u64) << 48);
+        let d2 = (draw_counts[8] as u64)
+            | ((draw_counts[9] as u64) << 16)
+            | ((draw_counts[10] as u64) << 32)
+            | ((draw_counts[11] as u64) << 48);
+        h.mix_u64x2(d0, d1);
+        h.mix_u64(d2);
+    }
+    if ae_start < sh.actor_events.len() {
+        let mut ae_sum = 0u64;
+        let mut ae_xor = 0u64;
+        for (kind, _, idx) in &sh.actor_events[ae_start..] {
+            let kh = xxhash_rust::xxh64::xxh64(kind.as_bytes(), (*idx as u64) ^ 0xAE01_5EED);
+            ae_sum = ae_sum.wrapping_add(kh);
+            ae_xor ^= kh;
+        }
+        h.mix_u64x2(ae_sum, ae_xor);
+    }
+}
+
+#[inline(never)]
+fn hash_damage_history_nonempty(
+    state: &BattleState,
+    dh: &[DamageHistoryEntry],
+    prev_turn: i32,
+    prev_turn_player_damaged: &mut bool,
+) -> (u32, u32, u64, u64) {
+    let mut hits = 0u32;
+    let mut turn_dmg = 0u32;
+    let mut dh_sum = 0u64;
+    let mut dh_xor = 0u64;
+    let pc_handle = state.player.creature_handle;
+    let cur_round = state.round_number;
+    let cur_side = state.current_side;
+    for e in dh {
+        if e.receiver_creature_handle == pc_handle {
+            if e.unblocked_damage > 0 {
+                hits += 1;
+            }
+            if !e.was_fully_blocked && e.player_turn_numbers.first() == Some(&prev_turn) {
+                *prev_turn_player_damaged = true;
+            }
+        }
+        let is_cur_turn = e.round_number == cur_round && e.current_side == cur_side;
+        if is_cur_turn {
+            turn_dmg += 1;
+        }
+        let (rt, rv) = resolve_canonical_creature_ref(state, e.receiver_creature_handle.0 as i32);
+        let (dt, dv) = match e.dealer_creature_handle {
+            None => (255u8, 0u32),
+            Some(d) if d == e.receiver_creature_handle => (rt, rv),
+            Some(d) => resolve_canonical_creature_ref(state, d.0 as i32),
+        };
+        let (ot, ov) = if e.original_target_creature_handle == e.receiver_creature_handle {
+            (rt, rv)
+        } else {
+            resolve_canonical_creature_ref(state, e.original_target_creature_handle.0 as i32)
+        };
+        let w0 = ((rv as u64) & 0xFFFF)
+            | (((dv as u64) & 0xFFFF) << 16)
+            | (((ov as u64) & 0xFFFF) << 32)
+            | ((u64::from(rt) & 3) << 48)
+            | ((u64::from(dt) & 3) << 50)
+            | ((u64::from(ot) & 3) << 52)
+            | (u64::from(dt == 255) << 54)
+            | (u64::from(e.was_target_killed) << 55)
+            | (u64::from(e.was_block_broken) << 56)
+            | (u64::from(e.was_fully_blocked) << 57)
+            | (u64::from(is_cur_turn) << 58)
+            | (u64::from(e.props.bits()) << 59);
+        let w1 = ((e.intended_hp_loss as u32 as u64) & 0xFFFF)
+            | (((e.unblocked_damage as u32 as u64) & 0xFFFF) << 16)
+            | (((e.blocked_damage as u32 as u64) & 0xFFFF) << 32)
+            | (((e.round_number as u32 as u64) & 0xFFFF) << 48);
+        let tok = splitmix64(w0) ^ splitmix64(w1.rotate_left(17));
+        dh_sum = dh_sum.wrapping_add(tok);
+        dh_xor ^= tok;
+    }
+    (hits, turn_dmg, dh_sum, dh_xor)
 }
 
 #[cfg(test)]
