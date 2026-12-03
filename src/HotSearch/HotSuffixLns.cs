@@ -201,6 +201,60 @@ internal static class HotSuffixLns
     }
 
     /// <summary>
+    /// Computes a deterministic 64-bit structural fingerprint of the first two turns' actions + choices
+    /// (up to and including the 2nd <see cref="HotActionKind.EndTurn"/>, or the 1st if the trace has only one).
+    /// Used to retain a distinct winning alternative anchor that diverges at either Turn 1 or Turn 2.
+    /// </summary>
+    public static ulong ComputeTwoTurnPrefixSignature(in HotStepTrace trace, out byte twoTurnExplicitPotions)
+    {
+        twoTurnExplicitPotions = 0;
+        if (trace.IsEmpty)
+            return 0UL;
+
+        int endCount = 0;
+        int endTurnsSeen = 0;
+        for (int i = 0; i < trace.Length; i++)
+        {
+            if (trace.Actions[i].Kind == HotActionKind.EndTurn)
+            {
+                endTurnsSeen++;
+                endCount = i + 1;
+                if (endTurnsSeen >= 2)
+                    break;
+            }
+        }
+
+        if (endCount <= 0)
+            return 0UL;
+
+        ulong hash = 14695981039346656037UL;
+        for (int i = 0; i < endCount; i++)
+        {
+            HotAction a = trace.Actions[i];
+            if (a.Kind == HotActionKind.UsePotion && twoTurnExplicitPotions < byte.MaxValue)
+                twoTurnExplicitPotions++;
+
+            hash ^= (ulong)a.Kind;
+            hash *= 1099511628211UL;
+            hash ^= (uint)(a.SlotOrHandIdx + 128);
+            hash *= 1099511628211UL;
+            hash ^= (uint)(a.TargetEnemySlot + 128);
+            hash *= 1099511628211UL;
+
+            HotChoiceSelection[] ch = trace.Choices[i];
+            hash ^= (uint)ch.Length;
+            hash *= 1099511628211UL;
+            for (int c = 0; c < ch.Length; c++)
+            {
+                hash ^= ((ulong)ch[c].Kind << 32) | ((ulong)ch[c].CardUidOrIndex << 16) | ch[c].CardDefId;
+                hash *= 1099511628211UL;
+            }
+        }
+
+        return hash == 0UL ? 1UL : hash;
+    }
+
+    /// <summary>
     /// Deterministically replays <paramref name="trace"/> from original T0 <paramref name="rootBundle"/>
     /// and collects all clean ongoing turn-start checkpoint step counts (after each turn boundary).
     /// Safe for TurnSetup roots and mid-turn roots: returns 0 boundaries if no clean ongoing turn-start exists.
