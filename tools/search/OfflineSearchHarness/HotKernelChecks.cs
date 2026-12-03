@@ -162,6 +162,9 @@ internal static class HotKernelChecks
         VerifySearchRetention();
         Console.WriteLine("[PASS] 8. Packed relocation (dynamic index + empty-handle guard), TT dominance, and WidenAfter prefix monotonicity");
 
+        VerifySuffixLnsContracts();
+        Console.WriteLine("[PASS] 9. Wave 4D Suffix LNS trace concat & first-turn signature determinism");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -437,6 +440,54 @@ internal static class HotKernelChecks
         lenB = HotStatePacker.Pack(ref b, ref detachedCold, bufB, canonicalize: true);
         Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), detachedCold) != hBase,
             "StructuralHash ignored Cold sidecar.");
+    }
+
+    private static void VerifySuffixLnsContracts()
+    {
+        HotAction play0 = new(HotActionKind.PlayCard, 0, -1);
+        HotAction pot1 = new(HotActionKind.UsePotion, 1, -1);
+        HotAction endTurn = new(HotActionKind.EndTurn, 0, -1);
+        HotAction play2 = new(HotActionKind.PlayCard, 2, 0);
+
+        HotStepTrace empty = default;
+        Check(HotSuffixLns.ComputeFirstTurnPrefixSignature(in empty, out byte emptyPot) == 0UL && emptyPot == 0,
+            "Empty HotStepTrace must yield zero first-turn signature.");
+
+        HotStepTrace midTurnOnly = new([play0, play2], [[], []], firstTurnBoundaryStepCount: 0);
+        Check(HotSuffixLns.ComputeFirstTurnPrefixSignature(in midTurnOnly, out _) == 0UL,
+            "Mid-turn trace without EndTurn must yield zero first-turn signature.");
+
+        HotStepTrace tA = new(
+            [play0, pot1, endTurn, play2],
+            [[], [new HotChoiceSelection(HotChoiceKind.HandCard, 3, 10)], [], []],
+            firstTurnBoundaryStepCount: 3);
+        HotStepTrace tB = new(
+            [play0, pot1, endTurn, play0],
+            [[], [new HotChoiceSelection(HotChoiceKind.HandCard, 3, 10)], [], []],
+            firstTurnBoundaryStepCount: 3);
+        HotStepTrace tC = new(
+            [play0, endTurn, play2],
+            [[], [], []],
+            firstTurnBoundaryStepCount: 2);
+
+        ulong sigA = HotSuffixLns.ComputeFirstTurnPrefixSignature(in tA, out byte potA);
+        ulong sigB = HotSuffixLns.ComputeFirstTurnPrefixSignature(in tB, out byte potB);
+        ulong sigC = HotSuffixLns.ComputeFirstTurnPrefixSignature(in tC, out byte potC);
+        Check(sigA != 0UL && sigA == sigB && potA == 1 && potB == 1,
+            "Identical T1 prefixes with different T2 suffixes must produce identical T1 signatures and potion counts.");
+        Check(sigC != 0UL && sigC != sigA && potC == 0,
+            "Distinct T1 prefixes must produce distinct T1 signatures.");
+
+        HotStepTrace suffix = new([play2, endTurn], [[], []], firstTurnBoundaryStepCount: 2);
+        HotStepTrace joined = HotStepTrace.Concat(in tA, 3, in suffix);
+        Check(joined.Length == 5
+            && joined.FirstTurnBoundaryStepCount == 3
+            && joined.Actions[2].Kind == HotActionKind.EndTurn
+            && joined.Actions[3].Kind == HotActionKind.PlayCard
+            && joined.Actions[3].SlotOrHandIdx == 2
+            && joined.Choices[1].Length == 1
+            && joined.Choices[1][0].CardUidOrIndex == 3,
+            "HotStepTrace.Concat did not preserve exact prefix + suffix actions/choices/T1 boundary.");
     }
 
     private static void VerifyPackedRelocation()
@@ -1654,6 +1705,8 @@ internal static class HotKernelChecks
                             $"[PASS] Gate B2 {label} (CoordinatorStage4): DOP=1 == DOP={parallelDop} exact " +
                             $"(stage=4, w960=True, hpLost={r1.ProjectedBattleHpLost}, pot={r1.PotionCount}, nodes={r1.TotalExpandedNodes}, stop={r1.StopReason})");
                     }
+
+                    failures += VerifySuffixLnsGate(label, root, names, damage, basePolicy, parallelDop);
                 }
             }
             catch (Exception ex)
@@ -1669,6 +1722,184 @@ internal static class HotKernelChecks
         }
 
         Console.WriteLine($"Gate B2 Summary: {failures} failure(s)");
+        return failures;
+    }
+
+    private static int VerifySuffixLnsGate(
+        string label,
+        CombatRootSnapshot root,
+        SolverDisplayNames names,
+        BattleDamageSnapshot damage,
+        SearchPolicySnapshot basePolicy,
+        int parallelDop)
+    {
+        int failures = 0;
+
+        // 1. Economic baseline parity with non-zero prior BattleDamageSnapshot + DOP=1 == DOP=N suffix pass
+        BattleDamageSnapshot priorDamage = new(
+            HpLostSoFar: damage.HpLostSoFar + 7,
+            SoldHpCommitted: damage.SoldHpCommitted,
+            PotionsUsedSoFar: damage.PotionsUsedSoFar + 1,
+            PotionIdsUsedSoFar: damage.PotionIdsUsedSoFar.Concat(["BLOCK_POTION"]).ToArray(),
+            HpRecoveredOrGainedSoFar: damage.HpRecoveredOrGainedSoFar + 2);
+
+        SearchPolicySnapshot singleP1 = basePolicy with { MaxDegreeOfParallelism = 1 };
+        SearchPolicySnapshot singlePN = basePolicy with { MaxDegreeOfParallelism = parallelDop };
+
+        _ = HotSearchCoordinator.SolveSingleBeamWithTrace(root, names, priorDamage, singleP1, out HotStepTrace baseTrace, out _);
+
+        HotRootBundle rootBundle = root.HotRoot;
+        CombatHotState rootState = rootBundle.RootState;
+        short[] rootCosts = HotPotionPolicy.BuildRootSlotCosts(root, in rootState, rootBundle.Rules, singleP1.PotionStrategy.Thresholds);
+        HotSearchPolicy hotPolicy = new(root, priorDamage, singleP1, rootBundle.Rules, in rootState, rootCosts);
+        HotEvalLookup evalLookup = new(rootBundle.Rules);
+
+        Span<int> boundaries = stackalloc int[HotSuffixLns.MaxExtractedBoundaries];
+        int boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(rootBundle, in hotPolicy, rootCosts, in baseTrace, boundaries);
+        if (boundaryCount < 1)
+        {
+            Console.WriteLine($"[FAIL] Gate B2 {label} (SuffixLNS): expected >= 1 clean turn boundary from multi-turn trace, got {boundaryCount}.");
+            return 1;
+        }
+
+        // Verify mid-turn truncation is safely rejected (never re-roots mid-turn)
+        int midTurnLen = boundaries[0] - 1;
+        if (midTurnLen > 0)
+        {
+            HotStepTrace midOnly = new(baseTrace.Actions[..midTurnLen], baseTrace.Choices[..midTurnLen], firstTurnBoundaryStepCount: 0);
+            Span<int> midBounds = stackalloc int[4];
+            int midBoundCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(rootBundle, in hotPolicy, rootCosts, in midOnly, midBounds);
+            bool midAccepted = HotSuffixLns.TryReplayPrefixCheckpoint(rootBundle, in hotPolicy, rootCosts, in baseTrace, midTurnLen, 1, out _);
+            if (midBoundCount != 0 || midAccepted)
+            {
+                Console.WriteLine($"[FAIL] Gate B2 {label} (SuffixLNS MidTurnSafety): mid-turn prefix was not rejected (bounds={midBoundCount}, accepted={midAccepted}).");
+                failures++;
+            }
+        }
+
+        bool ok1 = HotSearchCoordinator.TrySolveSuffixFromPrefixForTest(
+            root, names, priorDamage, singleP1, in baseTrace, boundaries[0], allowAdditionalPaidPotions: true,
+            out HotSuffixCheckpointSeed seed1, out HotRouteKey suffixKey1, out HotRouteKey verifiedKey1,
+            out HotStepTrace joined1, out SolverResult? mat1);
+        bool okN = HotSearchCoordinator.TrySolveSuffixFromPrefixForTest(
+            root, names, priorDamage, singlePN, in baseTrace, boundaries[0], allowAdditionalPaidPotions: true,
+            out HotSuffixCheckpointSeed seedN, out HotRouteKey suffixKeyN, out HotRouteKey verifiedKeyN,
+            out HotStepTrace joinedN, out SolverResult? matN);
+
+        bool economicParity = ok1 && okN
+            && mat1 != null && matN != null
+            && seed1.StateHash == seedN.StateHash
+            && seed1.CheckpointTurn == root.StartTurnNumber + 1
+            && seed1.ActionsThisTurn == 0
+            && seed1.ActionCount == boundaries[0]
+            && verifiedKey1.NetPersistentHpDeltaCenti == suffixKey1.NetPersistentHpDeltaCenti
+            && verifiedKey1.NetPotionOpportunityCostCenti == suffixKey1.NetPotionOpportunityCostCenti
+            && verifiedKey1.ProjectedBattleHpLost == suffixKey1.ProjectedBattleHpLost
+            && verifiedKey1.ProjectedBattlePotionCount == suffixKey1.ProjectedBattlePotionCount
+            && verifiedKey1.PotionMask == suffixKey1.PotionMask
+            && mat1.BattleHpLostSoFar == priorDamage.HpLostSoFar
+            && mat1.BattlePotionsUsedSoFar == priorDamage.PotionsUsedSoFar
+            && mat1.StartTurnNumber == root.StartTurnNumber
+            && mat1.ProjectedBattleHpLost == verifiedKey1.ProjectedBattleHpLost
+            && verifiedKey1 == verifiedKeyN
+            && joined1.Length == joinedN.Length
+            && RouteSignature(mat1) == RouteSignature(matN)
+            && mat1.Continuations.SequenceEqual(matN.Continuations)
+            && mat1.ExactTerminalRouteKey == matN.ExactTerminalRouteKey;
+        if (!economicParity)
+        {
+            Console.WriteLine(
+                $"[FAIL] Gate B2 {label} (SuffixLNS EconomicParity): ok=({ok1},{okN}), cpTurn={seed1.CheckpointTurn}, " +
+                $"vKey1=({verifiedKey1.NetPersistentHpDeltaCenti},{verifiedKey1.NetPotionOpportunityCostCenti},{verifiedKey1.ProjectedBattleHpLost}), " +
+                $"sKey1=({suffixKey1.NetPersistentHpDeltaCenti},{suffixKey1.NetPotionOpportunityCostCenti},{suffixKey1.ProjectedBattleHpLost})");
+            failures++;
+        }
+        else
+        {
+            Console.WriteLine(
+                $"[PASS] Gate B2 {label} (SuffixLNS EconomicParity+DOP): exact T0 economic baseline & DOP=1==DOP={parallelDop} " +
+                $"(cpTurn={seed1.CheckpointTurn}, priorHp={priorDamage.HpLostSoFar}, projHp={mat1!.ProjectedBattleHpLost}, potMask=0x{verifiedKey1.PotionMask:X})");
+        }
+
+        // 2. Full T0 replay verification negative gates (tampered economic key + illegal action rejection)
+        if (ok1 && !joined1.IsEmpty)
+        {
+            HotRouteKey tamperedKey = suffixKey1 with { NetPersistentHpDeltaCenti = suffixKey1.NetPersistentHpDeltaCenti + 500 };
+            bool acceptedTampered = HotSuffixLns.TryVerifyJoinedRouteFromRoot(
+                rootBundle, in hotPolicy, in evalLookup, rootCosts, in joined1, HotEvalMode.Balanced, in tamperedKey, out _);
+
+            HotAction[] illegalActions = (HotAction[])joined1.Actions.Clone();
+            illegalActions[^1] = new HotAction(HotActionKind.PlayCard, 120, -1);
+            HotStepTrace illegalTrace = new(illegalActions, joined1.Choices, joined1.FirstTurnBoundaryStepCount);
+            bool acceptedIllegal = HotSuffixLns.TryVerifyJoinedRouteFromRoot(
+                rootBundle, in hotPolicy, in evalLookup, rootCosts, in illegalTrace, HotEvalMode.Balanced, in suffixKey1, out _);
+
+            if (acceptedTampered || acceptedIllegal)
+            {
+                Console.WriteLine(
+                    $"[FAIL] Gate B2 {label} (SuffixLNS VerifyGate): failed to reject tampered/illegal route " +
+                    $"(tampered={acceptedTampered}, illegal={acceptedIllegal}).");
+                failures++;
+            }
+            else
+            {
+                Console.WriteLine($"[PASS] Gate B2 {label} (SuffixLNS VerifyGate): rejected tampered economic key & illegal action trace");
+            }
+        }
+
+        // 3. End-to-end Coordinator Stage 4 (Suffix LNS active, node-capped) DOP=1 == DOP=N exact parity
+        bool sawSuffix1 = false;
+        bool sawSuffixN = false;
+        SearchPolicySnapshot lnsBase = basePolicy with
+        {
+            EnableAnytimePortfolio = true,
+            BudgetOverrideMilliseconds = 600_000,
+            PortfolioMaxTotalExpandedNodes = 450_000,
+            MeasurePhasePerformance = true,
+        };
+        SearchPolicySnapshot lnsP1 = lnsBase with
+        {
+            MaxDegreeOfParallelism = 1,
+            Diagnostics = new SearchDiagnosticsSink(
+                line => { if (line.Contains("[HotSearchSuffixLns]")) sawSuffix1 = true; },
+                _ => { }),
+        };
+        SearchPolicySnapshot lnsPN = lnsBase with
+        {
+            MaxDegreeOfParallelism = parallelDop,
+            Diagnostics = new SearchDiagnosticsSink(
+                line => { if (line.Contains("[HotSearchSuffixLns]")) sawSuffixN = true; },
+                _ => { }),
+        };
+
+        SolverResult c1 = HotSearchCoordinator.Solve(root, names, damage, lnsP1, CancellationToken.None, null);
+        SolverResult cN = HotSearchCoordinator.Solve(root, names, damage, lnsPN, CancellationToken.None, null);
+        bool coordExact = sawSuffix1 && sawSuffixN
+            && RouteSignature(c1) == RouteSignature(cN)
+            && c1.Continuations.SequenceEqual(cN.Continuations)
+            && c1.ExactTerminalRouteKey == cN.ExactTerminalRouteKey
+            && c1.TotalExpandedNodes == cN.TotalExpandedNodes
+            && c1.TotalTransitionCount == cN.TotalTransitionCount
+            && c1.TotalChoiceBranchesEvaluated == cN.TotalChoiceBranchesEvaluated
+            && c1.StopReason == cN.StopReason
+            && c1.ProjectedBattleHpLost == cN.ProjectedBattleHpLost
+            && c1.PotionCount == cN.PotionCount
+            && c1.BestNode.Score == cN.BestNode.Score;
+        if (!coordExact)
+        {
+            Console.WriteLine(
+                $"[FAIL] Gate B2 {label} (CoordinatorSuffixLNS): DOP=1 vs DOP={parallelDop} diverged or missed Suffix LNS: " +
+                $"dop1=(lns={sawSuffix1},hp={c1.ProjectedBattleHpLost},pot={c1.PotionCount},nodes={c1.TotalExpandedNodes},stop={c1.StopReason}) " +
+                $"dop{parallelDop}=(lns={sawSuffixN},hp={cN.ProjectedBattleHpLost},pot={cN.PotionCount},nodes={cN.TotalExpandedNodes},stop={cN.StopReason})");
+            failures++;
+        }
+        else
+        {
+            Console.WriteLine(
+                $"[PASS] Gate B2 {label} (CoordinatorSuffixLNS): DOP=1 == DOP={parallelDop} exact with Suffix LNS active " +
+                $"(hpLost={c1.ProjectedBattleHpLost}, pot={c1.PotionCount}, nodes={c1.TotalExpandedNodes}, stop={c1.StopReason})");
+        }
+
         return failures;
     }
 
