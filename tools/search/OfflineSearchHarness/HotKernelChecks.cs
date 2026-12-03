@@ -169,8 +169,274 @@ internal static class HotKernelChecks
     private static void VerifySearchRetention()
     {
         VerifyPackedRelocation();
+        VerifyStructuralHash();
+        VerifyExtraTurnSeatProtection();
+        VerifyStructuralSpilloverPreference();
         VerifyTtDominance();
         VerifyWidenAfterPrefixMonotonicity();
+        VerifyCoordinatorGuards();
+        Check(HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.Smart, 0, false, 1)
+            && !HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.Smart, 0, false, 0)
+            && !HotSearchCoordinator.CanWidenZeroPaid(false, SolverPotionPolicy.Smart, 0, false, 1)
+            && !HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.RequireAtLeastOne, 0, false, 1)
+            && !HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.Smart, 2, false, 1)
+            && !HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.Smart, 0, true, 1),
+            "Zero-paid portfolio eligibility disagrees with the potion ledger or root constraints.");
+    }
+
+    private static void VerifyExtraTurnSeatProtection()
+    {
+        // Case A: ExtraTurn candidate's (bucket=0, ds=false) partition has only 1 seat and it is Top-1.
+        // Fallback MUST NOT evict Bucket 1's sole survivor or Top-1.
+        using (HotNodeArena arena = new())
+        using (HotBeamRetention retention = new())
+        {
+            int b0Top1 = arena.AddNode(new HotSearchNode { Score = 1000, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 50, EnemyHp = 30, Hash = new HotHash128(1, 0) });
+            int b0Extra = arena.AddNode(new HotSearchNode { Score = 900, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 50, EnemyHp = 30, Flags = HotNodeFlags.TookExtraTurn, Hash = new HotHash128(2, 0) });
+            int b1Best = arena.AddNode(new HotSearchNode { Score = 500, ExplicitPotionCount = 1, DeathSaveUseCount = 0, PlayerHp = 50, EnemyHp = 30, Hash = new HotHash128(3, 0) });
+            int b1Other = arena.AddNode(new HotSearchNode { Score = 400, ExplicitPotionCount = 1, DeathSaveUseCount = 0, PlayerHp = 50, EnemyHp = 30, Hash = new HotHash128(4, 0) });
+
+            ReadOnlySpan<int> cands = [b0Top1, b0Extra, b1Best, b1Other];
+            Span<int> output = stackalloc int[2];
+            int kept = retention.PruneLayer(cands, arena, beamWidth: 2, output, isTurnBoundary: true);
+            Check(kept == 2 && output[0] == b0Top1 && output[1] == b1Best,
+                $"ExtraTurn fallback violated Top-1 or cross-bucket quota: kept={kept}, out=[{output[0]}, {output[1]}].");
+        }
+
+        // Case B: Death-save ExtraTurn candidate when only clean seats exist (rescueQuota == 0) MUST NOT leak into clean seats.
+        using (HotNodeArena arena = new())
+        using (HotBeamRetention retention = new())
+        {
+            int c1 = arena.AddNode(new HotSearchNode { Score = 1000, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 50, EnemyHp = 30, Hash = new HotHash128(11, 0) });
+            int c2 = arena.AddNode(new HotSearchNode { Score = 800, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 45, EnemyHp = 35, Hash = new HotHash128(12, 0) });
+            int c3 = arena.AddNode(new HotSearchNode { Score = 700, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 40, EnemyHp = 40, Hash = new HotHash128(13, 0) });
+            int dsExtra = arena.AddNode(new HotSearchNode { Score = 100, ExplicitPotionCount = 0, DeathSaveUseCount = 1, PlayerHp = 20, EnemyHp = 30, Flags = HotNodeFlags.TookExtraTurn, Hash = new HotHash128(14, 0) });
+
+            ReadOnlySpan<int> cands = [c1, c2, c3, dsExtra];
+            Span<int> output = stackalloc int[2];
+            int kept = retention.PruneLayer(cands, arena, beamWidth: 2, output, isTurnBoundary: true);
+            Check(kept == 2 && arena.GetRef(output[0]).DeathSaveUseCount == 0 && arena.GetRef(output[1]).DeathSaveUseCount == 0,
+                $"Death-save ExtraTurn leaked into clean beam seats: out=[{output[0]}, {output[1]}].");
+        }
+
+        // Case C: Same (bucket, deathSave) partition has a non-Top-1 seat -> replace worst non-Top-1 seat in that partition.
+        using (HotNodeArena arena = new())
+        using (HotBeamRetention retention = new())
+        {
+            int n1 = arena.AddNode(new HotSearchNode { Score = 1000, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 50, EnemyHp = 20, Hash = new HotHash128(21, 0) });
+            int n2 = arena.AddNode(new HotSearchNode { Score = 900, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 49, EnemyHp = 21, Hash = new HotHash128(22, 0) });
+            int n3 = arena.AddNode(new HotSearchNode { Score = 800, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 48, EnemyHp = 22, Hash = new HotHash128(23, 0) });
+            int extra = arena.AddNode(new HotSearchNode { Score = 700, ExplicitPotionCount = 0, DeathSaveUseCount = 0, PlayerHp = 47, EnemyHp = 23, Flags = HotNodeFlags.TookExtraTurn, Hash = new HotHash128(24, 0) });
+
+            ReadOnlySpan<int> cands = [n1, n2, n3, extra];
+            Span<int> output = stackalloc int[3];
+            int kept = retention.PruneLayer(cands, arena, beamWidth: 3, output, isTurnBoundary: true);
+            Check(kept == 3 && output[0] == n1 && output[1] == n2 && output[2] == extra,
+                $"ExtraTurn same-partition replacement failed: kept={kept}, out=[{output[0]}, {output[1]}, {output[2]}].");
+        }
+    }
+
+    private static void VerifyStructuralSpilloverPreference()
+    {
+        using HotNodeArena arena = new();
+        using HotBeamRetention retention = new();
+
+        // All candidates share identical coarse tactical signature fields; only StructuralHash and Score differ.
+        int a1 = arena.AddNode(new HotSearchNode { Score = 600, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0x1111_0000_0000_0001UL, Hash = new HotHash128(1, 0) });
+        int a2 = arena.AddNode(new HotSearchNode { Score = 500, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0x1111_0000_0000_0001UL, Hash = new HotHash128(2, 0) });
+        int b1 = arena.AddNode(new HotSearchNode { Score = 400, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0x2222_0000_0000_0002UL, Hash = new HotHash128(3, 0) });
+        int c1 = arena.AddNode(new HotSearchNode { Score = 300, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0x3333_0000_0000_0003UL, Hash = new HotHash128(4, 0) });
+        int c2 = arena.AddNode(new HotSearchNode { Score = 200, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0x3333_0000_0000_0003UL, Hash = new HotHash128(5, 0) });
+        int d1 = arena.AddNode(new HotSearchNode { Score = 100, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0x4444_0000_0000_0004UL, Hash = new HotHash128(6, 0) });
+
+        // Quota 3 over [A1, A2, B1, C1] MUST pick [A1, B1, C1] rather than duplicating A2 over unseen C1.
+        ReadOnlySpan<int> four = [a1, a2, b1, c1];
+        Span<int> out3 = stackalloc int[3];
+        int kept3 = retention.PruneLayer(four, arena, beamWidth: 3, out3, isTurnBoundary: true);
+        Check(kept3 == 3 && out3[0] == a1 && out3[1] == b1 && out3[2] == c1,
+            $"Spillover selected duplicate A2 ahead of unseen C1: out=[{out3[0]}, {out3[1]}, {out3[2]}].");
+
+        // Quota 4 over [A1, A2, B1, C1, C2, D1] MUST pick all 4 distinct structures [A1, B1, C1, D1] with 0 extra heap alloc.
+        ReadOnlySpan<int> six = [a1, a2, b1, c1, c2, d1];
+        Span<int> out4 = stackalloc int[4];
+        int z1 = arena.AddNode(new HotSearchNode { Score = 600, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0UL, Hash = new HotHash128(11, 0) });
+        int z2 = arena.AddNode(new HotSearchNode { Score = 500, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0UL, Hash = new HotHash128(12, 0) });
+        int z3 = arena.AddNode(new HotSearchNode { Score = 400, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0UL, Hash = new HotHash128(13, 0) });
+        int z4 = arena.AddNode(new HotSearchNode { Score = 300, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0UL, Hash = new HotHash128(14, 0) });
+        int z5 = arena.AddNode(new HotSearchNode { Score = 200, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0UL, Hash = new HotHash128(15, 0) });
+        int z6 = arena.AddNode(new HotSearchNode { Score = 100, Turn = 1, PlayerHp = 50, EnemyHp = 40, StructuralHash = 0UL, Hash = new HotHash128(16, 0) });
+        ReadOnlySpan<int> sixNoStruct = [z1, z2, z3, z4, z5, z6];
+        retention.PrepareMember(6, 6);
+        _ = retention.PruneLayer(sixNoStruct, arena, beamWidth: 4, out4, isTurnBoundary: true);
+        long baseBefore = GC.GetAllocatedBytesForCurrentThread();
+        _ = retention.PruneLayer(sixNoStruct, arena, beamWidth: 4, out4, isTurnBoundary: true);
+        long baseAlloc = GC.GetAllocatedBytesForCurrentThread() - baseBefore;
+
+        _ = retention.PruneLayer(six, arena, beamWidth: 4, out4, isTurnBoundary: true);
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        int kept4 = retention.PruneLayer(six, arena, beamWidth: 4, out4, isTurnBoundary: true);
+        long structAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        Check(structAlloc <= baseAlloc, $"Structural spillover added {structAlloc - baseAlloc} managed bytes (base={baseAlloc}, struct={structAlloc}).");
+        Check(kept4 == 4 && out4[0] == a1 && out4[1] == b1 && out4[2] == c1 && out4[3] == d1,
+            $"Multi-slot spillover failed to prefer unseen StructuralHash D1 over duplicate C2: out=[{out4[0]}, {out4[1]}, {out4[2]}, {out4[3]}].");
+
+        // Quota 4 over [A1, A2, B1, C1, C2] (only 3 distinct structures) MUST still fill all 4 slots (no wasted slots).
+        ReadOnlySpan<int> fiveDup = [a1, a2, b1, c1, c2];
+        Span<int> out5 = stackalloc int[5];
+        int kept5 = retention.PruneLayer(fiveDup, arena, beamWidth: 4, out5, isTurnBoundary: true);
+        Check(kept5 == 4 && out5[0] == a1 && out5[1] == a2 && out5[2] == b1 && out5[3] == c1,
+            $"Spillover fallback failed to backfill duplicate A2 after exhausting distinct structures: out=[{out5[0]}, {out5[1]}, {out5[2]}, {out5[3]}].");
+    }
+
+    private static void VerifyCoordinatorGuards()
+    {
+        // P1-3: 0-paid portfolio member MUST NOT certify when portfolio allows paid potions (even when paidPotions == false).
+        Check(!HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: true, paidPotions: false, portfolioAllowsPaid: true, allowPaid: false),
+            "0-paid member falsely certified a non-Smart portfolio that allows paid potions.");
+        Check(!HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: true, paidPotions: true, portfolioAllowsPaid: true, allowPaid: false),
+            "0-paid member falsely certified a Smart portfolio that allows paid potions.");
+        Check(!HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: true, paidPotions: true, portfolioAllowsPaid: false, allowPaid: false),
+            "Unverified Smart 0-potion pass falsely certified when root has searchable potions.");
+        Check(HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: true, paidPotions: false, portfolioAllowsPaid: true, allowPaid: true)
+            && HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: true, paidPotions: true, portfolioAllowsPaid: true, allowPaid: true)
+            && HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: true, paidPotions: false, portfolioAllowsPaid: false, allowPaid: false)
+            && !HotSearchCoordinator.CanCertifyPortfolioPass(wasLosslesslyExhausted: false, paidPotions: false, portfolioAllowsPaid: false, allowPaid: false),
+            "Portfolio certification guard disagreed on full-space or non-exhausted passes.");
+
+        // P1-4: Stage 3 widen hitting TimeLimit MUST NOT mark PracticalCompletion.
+        Check(!HotSearchCoordinator.ShouldMarkPracticalAfterStage3Widen(SearchStopReason.TimeLimit, smallTreeWin: true)
+            && HotSearchCoordinator.ShouldMarkPracticalAfterStage3Widen(SearchStopReason.PrunedFrontierExhausted, smallTreeWin: true)
+            && HotSearchCoordinator.ShouldMarkPracticalAfterStage3Widen(SearchStopReason.PostVictoryTurnLimit, smallTreeWin: true)
+            && !HotSearchCoordinator.ShouldMarkPracticalAfterStage3Widen(SearchStopReason.PrunedFrontierExhausted, smallTreeWin: false),
+            "Stage 3 widen PracticalCompletion guard failed to reject TimeLimit or honor deterministic completion.");
+
+        // UX clean zero-loss W640 stop: deterministic, honors BurningBlood full-HP cap, protects wounded/growth/paid/loss fights.
+        PostCombatRelicHealProfile noHeal = default;
+        PostCombatRelicHealProfile burningBlood = new(6, 0, 0);
+        HotRouteKey cleanZero = new(
+            Won: true, Survives: true, DeathSaveUseCount: 0, OutstandingStolen: 0, ForfeitsGold: false,
+            StrategicHpDeficit: 0, OptionalPotionStrategicCost: 0, RawPotionStrategicCost: 0,
+            GrowthHpCredit: 0, GrowthRewardCount: 0, CombatEndedTurn: 4, ProjectedBattleHpLost: 0,
+            ProjectedBattlePotionCount: 0, ExplicitPotionCount: 0, PlayerHp: 52, EnemyHp: 0, Score: 0,
+            PotionMask: 0, AmbergrisCount: 0)
+        {
+            HasCentiPrecision = true,
+            NetPersistentHpDeltaCenti = 0,
+            OptionalPaidPotionCount = 0,
+            EndPlayerMaxHp = 76,
+            AllGrowthTargetsSatisfied = true,
+            AllRelicTargetsSatisfied = true,
+        };
+        Check(HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in cleanZero, true, true, false, 0, 76, BossHpRelief.None, noHeal),
+            "Clean 0h/0p V=0 victory should stop widening after W640.");
+
+        // dev-10-style Ironclad: 4h raw loss absorbed by Burning Blood (+6) back to 80/80 MaxHP -> no persistent upside left.
+        HotRouteKey burningBloodCapped = cleanZero with { ProjectedBattleHpLost = 4, PlayerHp = 76, EndPlayerMaxHp = 80 };
+        Check(HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in burningBloodCapped, true, true, false, 0, 80, BossHpRelief.None, burningBlood),
+            "BurningBlood-capped 80/80 V=0 victory should stop widening after W640.");
+
+        // PB-061-style wounded Ironclad: 2h raw loss with Burning Blood ends at 78/108 (< MaxHP) -> still has HP upside!
+        HotRouteKey woundedHeadroom = cleanZero with { ProjectedBattleHpLost = 2, PlayerHp = 72, EndPlayerMaxHp = 108, NetPersistentHpDeltaCenti = 1000, StrategicHpDeficit = -10 };
+        Check(!HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in woundedHeadroom, true, true, false, 0, 104, BossHpRelief.None, burningBlood),
+            "Wounded fight with raw HP loss below MaxHP must keep widening.");
+
+        // Paid potion, persistent loss, growth card, or Alchemize must keep widening.
+        HotRouteKey paidWin = cleanZero with { OptionalPaidPotionCount = 1 };
+        HotRouteKey centiLoss = cleanZero with { NetPersistentHpDeltaCenti = -35 };
+        HotRouteKey withGrowth = cleanZero with { GrowthRewardCount = 1 };
+        Check(!HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in paidWin, true, true, false, 0, 76, BossHpRelief.None, noHeal)
+            && !HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in centiLoss, true, true, false, 0, 76, BossHpRelief.None, noHeal)
+            && !HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in withGrowth, true, true, false, 0, 76, BossHpRelief.None, noHeal)
+            && !HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in cleanZero, true, true, true, 0, 76, BossHpRelief.None, noHeal),
+            "Paid-potion, centi-loss, growth, or Alchemize win must not stop widening early.");
+    }
+
+    private static void VerifyStructuralHash()
+    {
+        CombatHotState baseState = BuildPopulated30CardState(uidOffset: 0, dirtyPadding: false);
+        HotColdSidecar? baseCold = null;
+        byte[] bufA = new byte[HotLimits.MaxPackedStateBytes];
+        byte[] bufB = new byte[HotLimits.MaxPackedStateBytes];
+
+        CombatHotState a = baseState;
+        int lenA = HotStatePacker.Pack(ref a, ref baseCold, bufA, canonicalize: true);
+        ulong hBase = HotHash.ComputeStructuralHash(bufA.AsSpan(0, lenA), baseCold);
+        Check(hBase != 0UL, "StructuralHash returned sentinel 0.");
+
+        // 1. Zero-RNG invariance: mutating RNG streams must not alter StructuralHash.
+        CombatHotState b = baseState;
+        b.Rng[0].S0 ^= 0x123456789ABCDEF0UL;
+        b.Rng[0].Counter += 7;
+        b.Rng[3].S2 ^= 0xFEDCBA9876543210UL;
+        b.NextCreatureId += 5;
+        HotColdSidecar? coldB = null;
+        int lenB = HotStatePacker.Pack(ref b, ref coldB, bufB, canonicalize: true);
+        Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), coldB) == hBase,
+            "StructuralHash leaked RNG or NextCreatureId.");
+
+        // 2. Order-invariance on DiscardPile, Hand, ExhaustPile, and Powers.
+        b = baseState;
+        if (b.DiscardCount >= 2)
+        {
+            int d0 = b.DiscardStart;
+            (b.Cards[d0], b.Cards[d0 + 1]) = (b.Cards[d0 + 1], b.Cards[d0]);
+        }
+        if (b.HandCount >= 2)
+            (b.Cards[0], b.Cards[1]) = (b.Cards[1], b.Cards[0]);
+        if (b.PowerCount >= 2)
+            (b.Powers[0], b.Powers[1]) = (b.Powers[1], b.Powers[0]);
+        coldB = null;
+        lenB = HotStatePacker.Pack(ref b, ref coldB, bufB, canonicalize: true);
+        Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), coldB) == hBase,
+            "StructuralHash failed permutation invariance on Hand/Discard/Powers.");
+
+        // 3. Order-sensitivity on DrawPile.
+        b = baseState;
+        if (b.DrawCount >= 2)
+        {
+            int dr0 = b.DrawStart;
+            (b.Cards[dr0], b.Cards[dr0 + 1]) = (b.Cards[dr0 + 1], b.Cards[dr0]);
+            coldB = null;
+            lenB = HotStatePacker.Pack(ref b, ref coldB, bufB, canonicalize: true);
+            Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), coldB) != hBase,
+                "StructuralHash ignored DrawPile order.");
+        }
+
+        // 4. Semantic sensitivity: Enemy split HP, Fool arrows, Orbs, Stars, Powers, Cold DetachedCards.
+        b = baseState;
+        if (b.EnemyCount >= 2)
+        {
+            b.Enemies[0].Vital.CurrentHp -= 5;
+            b.Enemies[1].Vital.CurrentHp += 5;
+        }
+        else if (b.EnemyCount == 1)
+        {
+            b.Enemies[0].Vital.Block += 5;
+        }
+        coldB = null;
+        lenB = HotStatePacker.Pack(ref b, ref coldB, bufB, canonicalize: true);
+        Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), coldB) != hBase,
+            "StructuralHash ignored Enemy state.");
+
+        b = baseState;
+        b.Stars += 1;
+        coldB = null;
+        lenB = HotStatePacker.Pack(ref b, ref coldB, bufB, canonicalize: true);
+        Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), coldB) != hBase,
+            "StructuralHash ignored Stars.");
+
+        b = baseState;
+        b.Fool.MelodyCardsFinished += 1;
+        coldB = null;
+        lenB = HotStatePacker.Pack(ref b, ref coldB, bufB, canonicalize: true);
+        Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), coldB) != hBase,
+            "StructuralHash ignored Fool state.");
+
+        b = baseState;
+        HotColdSidecar? detachedCold = new(DetachedCards: [new HotCard { CardDefId = 42 }]);
+        lenB = HotStatePacker.Pack(ref b, ref detachedCold, bufB, canonicalize: true);
+        Check(HotHash.ComputeStructuralHash(bufB.AsSpan(0, lenB), detachedCold) != hBase,
+            "StructuralHash ignored Cold sidecar.");
     }
 
     private static void VerifyPackedRelocation()
@@ -289,6 +555,89 @@ internal static class HotKernelChecks
         SolverSearchProfile? rung60 = HotSearchCoordinator.WidenAfter(next60!, in beamOnly, widthCeiling: 1_280, victoryHasUpside: true);
         Check(rung30 is null && rung60 is { BeamWidth: 1_280, MaxPileChoiceBranchesPerAction: 44 },
             $"WidenAfter failed beam-rung gating after same-width retry: 30s={rung30}, 60s={rung60}");
+
+        foreach ((int budget, int ceiling) in new[] { (5, 640), (15, 1920), (30, 1920), (60, 1920), (180, 1920), (600, 1920) })
+        {
+            Check(HotSearchCoordinator.PortfolioWidthCeiling(1000L * budget) == ceiling, $"Wrong {budget}s ceiling.");
+            SolverSearchProfile current = SolverSearchProfile.Wide(640, 520_000);
+            while (HotSearchCoordinator.WidenAfter(current, in beamOnly, ceiling, true) is { } wider)
+            {
+                Check(wider.BeamWidth == current.BeamWidth + 320, $"Skipped a breadth rung at {current.BeamWidth}.");
+                current = wider;
+            }
+            Check(current.BeamWidth == ceiling, $"{budget}s ended at W{current.BeamWidth}.");
+        }
+        Check(HotSearchCoordinator.EarlyWidths(640) == (640, 640)
+            && HotSearchCoordinator.EarlyWidths(960) == (1200, 1200), "Stage 4 early-width prefix changed.");
+    }
+
+    private static void VerifyStagedRelocation(CombatRootSnapshot root, BattleDamageSnapshot damage, SearchPolicySnapshot snapshot)
+    {
+        HotRootBundle bundle = root.HotRoot;
+        CombatHotState state = bundle.RootState;
+        short[] costs = HotPotionPolicy.BuildRootSlotCosts(root, in state, bundle.Rules);
+        HotSearchPolicy policy = new(root, damage, snapshot, bundle.Rules, in state, costs);
+        HotEvalLookup lookup = new(bundle.Rules);
+        using HotParallelExpander expander = new(4);
+        using HotNodeArena nodes = new();
+        using HotTranspositionTable tt = new();
+        using PackedStateArena source = new();
+        using PackedStateArena destination = new();
+        PackedStateArena main = source, compact = destination;
+        main.Reserve(37).Fill(0x55);
+        main.CommitReserved(37);
+        HotColdSidecar? cold = new(MonsterLogs: [new(0, [1, 2])]);
+        Span<int> parents = stackalloc int[8];
+        for (int i = 0; i < parents.Length; i++)
+        {
+            state.Gold++;
+            int length = HotStatePacker.ComputePackedSize(in state);
+            int written = HotStatePacker.Pack(ref state, ref cold, main.Reserve(length), canonicalize: true);
+            HotStateHandle handle = main.CommitReserved(written);
+            parents[i] = nodes.AddNode(new HotSearchNode { ParentId = -1, StateHandle = handle,
+                Hash = HotHash.ComputeHash(main.GetSpan(handle), cold), Cold = cold, Turn = (byte)state.PlayerTurnNumber });
+        }
+        HotWaveStats stats = default;
+        int peakTt = 0, peakCache = 0, fallback = -1;
+        bool hasFallback = false;
+        HotRouteKey key = default;
+        List<int> step = new(3), turn = new(4), victories = new(3);
+        expander.RunStandPatBatch(parents[..1], nodes, main, bundle.Rules, in policy, in lookup, HotEvalMode.Balanced,
+            turn, victories, ref fallback, ref key, ref hasFallback, ref stats, CancellationToken.None, 0, tt);
+        Check(turn.Count == 1 && tt.ActiveEntryCount == 1 && expander.StandPatCacheCount == 1, "Expected a cached stand-pat.");
+        HotWaveExpansionConfig config = new(false, false, false, 0, 0, 16, 16, endTurnOnly: true);
+        var batch = expander.StageWave(parents[..3], nodes, main, bundle.Rules, in policy, in lookup,
+            costs, in config, HotIncumbentBound.None, ref stats, CancellationToken.None);
+        long full = main.TotalCommittedBytes + batch.Bytes;
+        Check(batch.Nodes == 3 && batch.Bytes > 0 && stats.PeakBatchStagedBytes == batch.Bytes
+            && !HotSearchCoordinator.ExceedsPackedBudget(main, batch.Bytes, full)
+            && HotSearchCoordinator.ExceedsPackedBudget(main, batch.Bytes, full - 1), "Exact staged-byte admission failed.");
+
+        int completed = turn[0];
+        turn.Clear();
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        bool moved = HotSearchCoordinator.CompactPackedStates(nodes, ref main, ref compact, tt, expander, ref stats,
+            ref peakTt, ref peakCache, parents[..4], [completed], parents[4..5], parents[5..6], parents[6], parents[7..],
+            skipWithoutReclaim: true);
+        expander.CommitWave(batch, main, tt, true, step, turn, victories, ref fallback, ref key, ref hasFallback, ref stats);
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Check(moved && main == destination && source.TotalCommittedBytes == 0 && turn.Count == 3
+            && peakTt == 1 && peakCache == 1 && tt.ActiveEntryCount == 0 && expander.StandPatCacheCount == 0
+            && stats.CompactionBytesReclaimed == 40 && main.TotalCommittedBytes == full - 40
+            && main.TotalCommittedBytes == stats.CompactionLiveBytesCopied + batch.Bytes, "Staged batch lost across arena swap.");
+        foreach (int id in parents)
+            Check(HotHash.ComputeHash(main.GetSpan(nodes.GetRef(id).StateHandle), nodes.GetRef(id).Cold) == nodes.GetRef(id).Hash,
+                "Relocation lost a live parent.");
+        Check(nodes.GetRef(completed).Hash == nodes.GetRef(turn[0]).Hash, "Stand-pat completion changed across relocation.");
+        for (int i = 0; i < turn.Count; i++)
+        {
+            ref readonly HotSearchNode child = ref nodes.GetRef(turn[i]);
+            Check(child.ParentId == parents[i] && child.Cold?.MonsterLogs is { Length: 1 }
+                && HotHash.ComputeHash(main.GetSpan(child.StateHandle), child.Cold) == child.Hash,
+                "Ordered commit changed staged state bytes, sidecar, or parent.");
+        }
+        Check(allocated == 0, $"Staged relocation and ordered commit allocated {allocated} coordinator bytes.");
+        Console.WriteLine($"[PASS] Staged relocation: {batch.Nodes} parents, {batch.Bytes} aligned bytes, {allocated} B coordinator allocation.");
     }
 
     private static CombatHotState BuildPopulated30CardState(ushort uidOffset, bool dirtyPadding)
@@ -1199,6 +1548,9 @@ internal static class HotKernelChecks
                     }
                 }
 
+                if (label == "dev-00-ironclad-elite")
+                    VerifyStagedRelocation(root, damage, basePolicy);
+
                 if (label == "dev-01-silent-elite")
                 {
                     // Regression test for parent-tail buffer sizing: at W=96, earlyTurnBoundaryWidth (144) > maxMidTurnWidth (120).
@@ -1214,7 +1566,12 @@ internal static class HotKernelChecks
                     }
 
                     bool sawWidened1 = false;
-                    bool sawWidenedParallel = false;
+                    List<string> referenceMembers = [];
+                    static void CaptureMember(List<string> members, string line)
+                    {
+                        if (line.StartsWith("[HotSearchMember]", StringComparison.Ordinal))
+                            members.Add(line[..line.IndexOf(" peakRssBytes=", StringComparison.Ordinal)]);
+                    }
                     SearchPolicySnapshot stage4Base = basePolicy with
                     {
                         EnableAnytimePortfolio = true,
@@ -1233,11 +1590,40 @@ internal static class HotKernelChecks
                     {
                         MaxDegreeOfParallelism = parallelDop,
                         Diagnostics = new SearchDiagnosticsSink(
-                            line => { if (line.Contains("stage=4 ") && line.Contains("width=960 ")) sawWidenedParallel = true; },
+                            line => CaptureMember(referenceMembers, line),
                             _ => { }),
                     };
                     SolverResult r1 = HotSearchCoordinator.Solve(root, names, damage, s4p1, CancellationToken.None, null);
                     SolverResult parallel = HotSearchCoordinator.Solve(root, names, damage, s4pN, CancellationToken.None, null);
+                    bool sawWidenedParallel = referenceMembers.Any(line => line.Contains("stage=4 ") && line.Contains("width=960 "));
+                    foreach (int seconds in new[] { 15, 30, 60, 180 })
+                    {
+                        List<string> members = [];
+                        SearchPolicySnapshot shorter = s4pN with
+                        {
+                            BudgetOverrideMilliseconds = seconds * 1000,
+                            Diagnostics = new SearchDiagnosticsSink(line => CaptureMember(members, line), _ => { }),
+                        };
+                        SolverResult result = HotSearchCoordinator.Solve(root, names, damage, shorter, CancellationToken.None, null);
+                        Check(members.Count > 0 && members.Count <= referenceMembers.Count, $"Unexpected member count at {seconds}s.");
+                        for (int i = 0; i < members.Count; i++)
+                        {
+                            string actual = members[i];
+                            string expected = referenceMembers[i];
+                            bool memberTimedOut = actual.Contains(" stop=TimeLimit ", StringComparison.Ordinal);
+                            if (i == members.Count - 1 && memberTimedOut)
+                            {
+                                Check(result.StopReason == SearchStopReason.TimeLimit,
+                                    $"{seconds}s last member hit TimeLimit but aggregate stop was {result.StopReason}.");
+                                actual = actual[..actual.IndexOf(" stop=", StringComparison.Ordinal)];
+                                expected = expected[..expected.IndexOf(" stop=", StringComparison.Ordinal)];
+                            }
+                            Check(actual == expected, $"{seconds}s member {i} diverged from the 600s prefix: {actual} / {expected}");
+                        }
+                        Check(result.StopReason == SearchStopReason.TimeLimit || members.Count == referenceMembers.Count,
+                            $"{seconds}s left work before the common W960 fixed-work endpoint.");
+                        Console.WriteLine($"[PASS] {seconds}s / 600s portfolio prefix: {members.Count} members, stop={result.StopReason}.");
+                    }
 
                     bool exact = r1.EscalationStage == 4
                         && parallel.EscalationStage == 4

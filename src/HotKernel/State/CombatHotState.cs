@@ -130,13 +130,20 @@ internal struct CombatHotState
         AssertEq(sizeof(HotFoolState), 80, nameof(HotFoolState));
 
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(ActiveHookMask)), 0, "Offset.ActiveHookMask");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(NextCreatureId)), 8, "Offset.NextCreatureId");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(RoundNumber)), 12, "Offset.RoundNumber");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(Player)), 80, "Offset.Player");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(CombatFlags)), 140, "Offset.CombatFlags");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(HistoryFinishedPlays)), 144, "Offset.HistoryFinishedPlays");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(HandCount)), 168, "Offset.HandCount");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(NextCardUid)), 178, "Offset.NextCardUid");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(HistoryCourseUid)), 180, "Offset.HistoryCourseUid");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(CombatGeneratedPotionMask)), 182, "Offset.CombatGeneratedPotionMask");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(Growth)), 184, "Offset.Growth");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(CurrentSide)), 208, "Offset.CurrentSide");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(EnemyCount)), 213, "Offset.EnemyCount");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(PowerCount)), 215, "Offset.PowerCount");
+        AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(RelicStateCount)), 216, "Offset.RelicStateCount");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(Counters)), 224, "Offset.Counters");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(Rng)), 480, "Offset.Rng");
         AssertEq((int)Marshal.OffsetOf<CombatHotState>(nameof(Potions)), 880, "Offset.Potions");

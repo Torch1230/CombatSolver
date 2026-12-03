@@ -34,6 +34,8 @@ internal sealed class HotBeamRetention : IDisposable
     private ulong[] _nodeSigs;
     private ulong[] _sigKeys;
     private byte[] _sigCounts;
+    private ulong[] _sigFirstStruct;
+    private ulong[] _sigSecondStruct;
     private ulong[] _heapSigKeys;
     private byte[] _heapSigCounts;
     private int[] _heapSigWorstIdx;
@@ -76,6 +78,8 @@ internal sealed class HotBeamRetention : IDisposable
         _sigCapacity = sigCap;
         _sigKeys = ArrayPool<ulong>.Shared.Rent(sigCap);
         _sigCounts = ArrayPool<byte>.Shared.Rent(sigCap);
+        _sigFirstStruct = ArrayPool<ulong>.Shared.Rent(sigCap);
+        _sigSecondStruct = ArrayPool<ulong>.Shared.Rent(sigCap);
         _heapSigKeys = ArrayPool<ulong>.Shared.Rent(sigCap);
         _heapSigCounts = ArrayPool<byte>.Shared.Rent(sigCap);
         _heapSigWorstIdx = ArrayPool<int>.Shared.Rent(sigCap);
@@ -217,6 +221,60 @@ internal sealed class HotBeamRetention : IDisposable
 
         // 4. Deterministic final sort so subsequent expansion wave order is invariant.
         SortByPrimaryScoreDeterministic(output[..totalSelected], arena, useRolloutScores, preserveTheft);
+
+        // 5. Structural ExtraTurn micro-seat protection (1 replacement seat total at turn boundaries,
+        //    covering both pre-rollout shortlist and final boundary without multiplying per-bucket reserves).
+        if (isTurnBoundary && totalSelected >= 2 && !BaseScoreOnly)
+        {
+            bool hasExtraTurn = false;
+            for (int i = 0; i < totalSelected; i++)
+            {
+                if ((arena.GetRef(output[i]).Flags & HotNodeFlags.TookExtraTurn) != 0)
+                {
+                    hasExtraTurn = true;
+                    break;
+                }
+            }
+
+            if (!hasExtraTurn)
+            {
+                int bestExtraId = -1;
+                PrimaryScoreNodeComparer cmp = new(arena, useRolloutScores, preserveTheft);
+                for (int i = 0; i < n; i++)
+                {
+                    int id = candidates[i];
+                    if ((arena.GetRef(id).Flags & HotNodeFlags.TookExtraTurn) == 0)
+                        continue;
+                    if (bestExtraId < 0 || cmp.Compare(id, bestExtraId) < 0)
+                        bestExtraId = id;
+                }
+
+                if (bestExtraId >= 0)
+                {
+                    ref readonly HotSearchNode extraNode = ref arena.GetRef(bestExtraId);
+                    int extraBucket = ComputePotionBucketIndex(in extraNode);
+                    bool extraHasDs = extraNode.DeathSaveUseCount != 0;
+                    int replaceIdx = -1;
+                    for (int i = totalSelected - 1; i >= 1; i--)
+                    {
+                        ref readonly HotSearchNode existing = ref arena.GetRef(output[i]);
+                        if (ComputePotionBucketIndex(in existing) == extraBucket
+                            && (existing.DeathSaveUseCount != 0) == extraHasDs)
+                        {
+                            replaceIdx = i;
+                            break;
+                        }
+                    }
+
+                    if (replaceIdx >= 0)
+                    {
+                        output[replaceIdx] = bestExtraId;
+                        SortByPrimaryScoreDeterministic(output[..totalSelected], arena, useRolloutScores, preserveTheft);
+                    }
+                }
+            }
+        }
+
         return totalSelected;
     }
 
@@ -443,6 +501,8 @@ internal sealed class HotBeamRetention : IDisposable
         int sigMask = sigTableSize - 1;
         Span<ulong> sigKeys = _sigKeys.AsSpan(0, sigTableSize);
         Span<byte> sigCounts = _sigCounts.AsSpan(0, sigTableSize);
+        Span<ulong> sigFirstStruct = _sigFirstStruct.AsSpan(0, sigTableSize);
+        Span<ulong> sigSecondStruct = _sigSecondStruct.AsSpan(0, sigTableSize);
         sigKeys.Clear();
         sigCounts.Clear();
         byte maxClonesPerSig = isTurnBoundary ? (byte)2 : (byte)3;
@@ -459,10 +519,11 @@ internal sealed class HotBeamRetention : IDisposable
             int progressQuota = Math.Max(1, quota / 4);
             for (int i = 0; i < count && selectedCount < progressQuota; i++)
             {
-                int completed = BitOperations.PopCount((uint)(arena.GetRef(bucketNodes[i]).PotionMask & forcedPotionSlotMask));
+                ref readonly HotSearchNode forcedCand = ref arena.GetRef(bucketNodes[i]);
+                int completed = BitOperations.PopCount((uint)(forcedCand.PotionMask & forcedPotionSlotMask));
                 uint progress = 1u << completed;
                 if ((progressSeen & progress) != 0
-                    || !TryConsumeSig(nodeSigs[i], sigKeys, sigCounts, sigMask, maxClonesPerSig))
+                    || !TryConsumeSig(nodeSigs[i], forcedCand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig))
                     continue;
                 progressSeen |= progress;
                 marks[i] = 1;
@@ -473,7 +534,7 @@ internal sealed class HotBeamRetention : IDisposable
         if (protectBossOffense && quota >= 4 && selectedCount < quota)
         {
             selectedCount += SelectTopKUnmarked(
-                bucketNodes, marks, nodeSigs, sigKeys, sigCounts, sigMask, maxClonesPerSig, arena,
+                bucketNodes, marks, nodeSigs, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig, arena,
                 take: Math.Min(quota - selectedCount, Math.Min(4, Math.Max(1, quota / 8))), paretoExtra: 0, dst[selectedCount..], Span<int>.Empty, out _,
                 new TempoComparer(false, preserveTheft, hpCtx));
         }
@@ -512,7 +573,7 @@ internal sealed class HotBeamRetention : IDisposable
                 }
                 if (seen)
                     continue;
-                if (!TryConsumeSig(nodeSigs[i], sigKeys, sigCounts, sigMask, maxClonesPerSig))
+                if (!TryConsumeSig(nodeSigs[i], node.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig))
                     continue;
 
                 seenKeys[seenCount++] = sig;
@@ -532,7 +593,7 @@ internal sealed class HotBeamRetention : IDisposable
                             continue;
                         ref readonly HotSearchNode cand = ref arena.GetRef(bucketNodes[i]);
                         ulong sig = ((ulong)cand.PotionMask << 32) | (uint)cand.PotionStrategicCost;
-                        if (sig == targetSig && TryConsumeSig(nodeSigs[i], sigKeys, sigCounts, sigMask, maxClonesPerSig))
+                        if (sig == targetSig && TryConsumeSig(nodeSigs[i], cand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig))
                         {
                             marks[i] = 1;
                             dst[selectedCount++] = bucketNodes[i];
@@ -633,7 +694,7 @@ internal sealed class HotBeamRetention : IDisposable
             ulong sig = nodeSigs[i];
             if (primaryAdded < blendedPrimaryQuota && selectedCount < quota)
             {
-                if (!TryConsumeSig(sig, sigKeys, sigCounts, sigMask, maxClonesPerSig))
+                if (!TryConsumeSig(sig, arena.GetRef(bucketNodes[i]).StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig))
                     continue;
                 marks[i] = 1;
                 dst[selectedCount++] = bucketNodes[i];
@@ -670,6 +731,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -689,6 +752,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -710,6 +775,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -732,6 +799,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -753,6 +822,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -774,6 +845,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -795,6 +868,8 @@ internal sealed class HotBeamRetention : IDisposable
                 nodeSigs,
                 sigKeys,
                 sigCounts,
+                sigFirstStruct,
+                sigSecondStruct,
                 sigMask,
                 maxClonesPerSig,
                 arena,
@@ -872,7 +947,7 @@ internal sealed class HotBeamRetention : IDisposable
                     continue;
                 }
 
-                if (!TryConsumeSig(candSig, sigKeys, sigCounts, sigMask, maxClonesPerSig))
+                if (!TryConsumeSig(candSig, cand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig))
                     continue;
 
                 marks[candIdx] = 1;
@@ -886,20 +961,71 @@ internal sealed class HotBeamRetention : IDisposable
         {
             if (marks[i] == 1)
                 continue;
-            if (!TryConsumeSig(nodeSigs[i], sigKeys, sigCounts, sigMask, maxClonesPerSig))
+            if (!TryConsumeSig(nodeSigs[i], arena.GetRef(bucketNodes[i]).StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig))
                 continue;
             marks[i] = 1;
             dst[selectedCount++] = bucketNodes[i];
         }
 
-        // Pass 2 spillover (narrow-tree fallback): if distinct tactical signatures are exhausted before reaching
-        // quota, fill remaining slots in deterministic PrimaryScore order ignoring the cap so zero beam slots are wasted.
-        for (int i = 0; i < count && selectedCount < quota; i++)
+        if (selectedCount < quota)
         {
-            if (marks[i] == 1)
-                continue;
-            marks[i] = 1;
-            dst[selectedCount++] = bucketNodes[i];
+            // Pass 2a spillover (structural diversity before duplicates): when StructuralHash is populated,
+            // relax the coarse tactical signature cap while still preferring unseen StructuralHash values
+            // (0 heap allocations by reusing the idle _heapSigKeys buffer; load factor <= 0.25).
+            bool anyStructHash = false;
+            for (int s = 0; s < selectedCount; s++)
+            {
+                if (arena.GetRef(dst[s]).StructuralHash != 0UL)
+                {
+                    anyStructHash = true;
+                    break;
+                }
+            }
+            if (!anyStructHash)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (marks[i] != 1 && arena.GetRef(bucketNodes[i]).StructuralHash != 0UL)
+                    {
+                        anyStructHash = true;
+                        break;
+                    }
+                }
+            }
+
+            if (anyStructHash)
+            {
+                Span<ulong> seenStructs = _heapSigKeys.AsSpan(0, sigTableSize);
+                seenStructs.Clear();
+                for (int s = 0; s < selectedCount; s++)
+                {
+                    ulong h = arena.GetRef(dst[s]).StructuralHash;
+                    if (h != 0UL)
+                        TryInsertUniqueHash(h, seenStructs, sigMask);
+                }
+
+                for (int i = 0; i < count && selectedCount < quota; i++)
+                {
+                    if (marks[i] == 1)
+                        continue;
+                    ulong h = arena.GetRef(bucketNodes[i]).StructuralHash;
+                    if (h == 0UL || !TryInsertUniqueHash(h, seenStructs, sigMask))
+                        continue;
+                    marks[i] = 1;
+                    dst[selectedCount++] = bucketNodes[i];
+                }
+            }
+
+            // Pass 2b spillover (narrow-tree fallback): if distinct tactical signatures and structures are
+            // exhausted before reaching quota, fill remaining slots in deterministic PrimaryScore order
+            // so zero beam slots are wasted.
+            for (int i = 0; i < count && selectedCount < quota; i++)
+            {
+                if (marks[i] == 1)
+                    continue;
+                marks[i] = 1;
+                dst[selectedCount++] = bucketNodes[i];
+            }
         }
 
         return selectedCount;
@@ -1098,6 +1224,8 @@ internal sealed class HotBeamRetention : IDisposable
         ReadOnlySpan<ulong> nodeSigs,
         Span<ulong> sigKeys,
         Span<byte> sigCounts,
+        Span<ulong> sigFirstStruct,
+        Span<ulong> sigSecondStruct,
         int sigMask,
         byte maxClonesPerSig,
         HotNodeArena arena,
@@ -1137,6 +1265,10 @@ internal sealed class HotBeamRetention : IDisposable
             if (rem <= 0)
                 continue;
 
+            ulong candStruct = arena.GetRef(bucketNodes[i]).StructuralHash;
+            if (candStruct != 0UL && IsStructuralDuplicateInSelected(sig, candStruct, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask))
+                continue;
+
             int slot = (int)sig & heapSigMask;
             int inHeap = 0;
             while (true)
@@ -1150,6 +1282,31 @@ internal sealed class HotBeamRetention : IDisposable
                     break;
                 }
                 slot = (slot + 1) & heapSigMask;
+            }
+
+            // Dedup identical StructuralHash within heap when structural dedup is enabled (8-byte compare, zero arena reads).
+            if (inHeap > 0 && candStruct != 0UL)
+            {
+                int dupPos = -1;
+                for (int h = 0; h < heapSize; h++)
+                {
+                    if (nodeSigs[heap[h]] == sig && arena.GetRef(bucketNodes[heap[h]]).StructuralHash == candStruct)
+                    {
+                        dupPos = h;
+                        break;
+                    }
+                }
+
+                if (dupPos >= 0)
+                {
+                    if (IsBetter(i, heap[dupPos], bucketNodes, arena, comparer))
+                    {
+                        heap[dupPos] = i;
+                        SiftDownHeap(heap, heapSize, dupPos, bucketNodes, arena, comparer);
+                        heapSigWorstIdx[slot] = -1;
+                    }
+                    continue;
+                }
             }
 
             if (inHeap < rem)
@@ -1265,7 +1422,7 @@ internal sealed class HotBeamRetention : IDisposable
             int idx = heap[i];
             marks[idx] = 1;
             dst[i] = bucketNodes[idx];
-            TryConsumeSig(nodeSigs[idx], sigKeys, sigCounts, sigMask, maxClonesPerSig);
+            TryConsumeSig(nodeSigs[idx], arena.GetRef(bucketNodes[idx]).StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask, maxClonesPerSig);
         }
 
         int extraLimit = Math.Min(paretoExtra, Math.Min(heapSize - added, paretoOut.Length));
@@ -2082,7 +2239,42 @@ internal sealed class HotBeamRetention : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TryConsumeSig(ulong sig, Span<ulong> keys, Span<byte> counts, int mask, byte maxClones)
+    private static bool IsStructuralDuplicateInSelected(
+        ulong sig,
+        ulong structHash,
+        ReadOnlySpan<ulong> keys,
+        ReadOnlySpan<byte> counts,
+        ReadOnlySpan<ulong> firstStruct,
+        ReadOnlySpan<ulong> secondStruct,
+        int mask)
+    {
+        int slot = (int)sig & mask;
+        while (true)
+        {
+            ulong k = keys[slot];
+            if (k == 0UL)
+                return false;
+            if (k == sig)
+            {
+                byte c = counts[slot];
+                if (c == 0)
+                    return false;
+                return firstStruct[slot] == structHash || (c >= 2 && secondStruct[slot] == structHash);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryConsumeSig(
+        ulong sig,
+        ulong structHash,
+        Span<ulong> keys,
+        Span<byte> counts,
+        Span<ulong> firstStruct,
+        Span<ulong> secondStruct,
+        int mask,
+        byte maxClones)
     {
         int slot = (int)sig & mask;
         while (true)
@@ -2092,6 +2284,8 @@ internal sealed class HotBeamRetention : IDisposable
             {
                 keys[slot] = sig;
                 counts[slot] = 1;
+                firstStruct[slot] = structHash;
+                secondStruct[slot] = 0UL;
                 return true;
             }
             if (k == sig)
@@ -2099,9 +2293,34 @@ internal sealed class HotBeamRetention : IDisposable
                 byte c = counts[slot];
                 if (c >= maxClones)
                     return false;
+                if (structHash != 0UL)
+                {
+                    if (firstStruct[slot] == structHash || (c >= 2 && secondStruct[slot] == structHash))
+                        return false;
+                    if (c == 1)
+                        secondStruct[slot] = structHash;
+                }
                 counts[slot] = (byte)(c + 1);
                 return true;
             }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryInsertUniqueHash(ulong hash, Span<ulong> keys, int mask)
+    {
+        int slot = (int)hash & mask;
+        while (true)
+        {
+            ulong k = keys[slot];
+            if (k == 0UL)
+            {
+                keys[slot] = hash;
+                return true;
+            }
+            if (k == hash)
+                return false;
             slot = (slot + 1) & mask;
         }
     }
@@ -2194,6 +2413,10 @@ internal sealed class HotBeamRetention : IDisposable
                 ArrayPool<ulong>.Shared.Return(_sigKeys, clearArray: false);
             if (_sigCounts.Length > 0)
                 ArrayPool<byte>.Shared.Return(_sigCounts, clearArray: false);
+            if (_sigFirstStruct.Length > 0)
+                ArrayPool<ulong>.Shared.Return(_sigFirstStruct, clearArray: false);
+            if (_sigSecondStruct.Length > 0)
+                ArrayPool<ulong>.Shared.Return(_sigSecondStruct, clearArray: false);
             if (_heapSigKeys.Length > 0)
                 ArrayPool<ulong>.Shared.Return(_heapSigKeys, clearArray: false);
             if (_heapSigCounts.Length > 0)
@@ -2203,6 +2426,8 @@ internal sealed class HotBeamRetention : IDisposable
 
             _sigKeys = ArrayPool<ulong>.Shared.Rent(requiredSigTable);
             _sigCounts = ArrayPool<byte>.Shared.Rent(requiredSigTable);
+            _sigFirstStruct = ArrayPool<ulong>.Shared.Rent(requiredSigTable);
+            _sigSecondStruct = ArrayPool<ulong>.Shared.Rent(requiredSigTable);
             _heapSigKeys = ArrayPool<ulong>.Shared.Rent(requiredSigTable);
             _heapSigCounts = ArrayPool<byte>.Shared.Rent(requiredSigTable);
             _heapSigWorstIdx = ArrayPool<int>.Shared.Rent(requiredSigTable);
@@ -2245,6 +2470,16 @@ internal sealed class HotBeamRetention : IDisposable
         {
             ArrayPool<byte>.Shared.Return(_sigCounts, clearArray: false);
             _sigCounts = [];
+        }
+        if (_sigFirstStruct.Length > 0)
+        {
+            ArrayPool<ulong>.Shared.Return(_sigFirstStruct, clearArray: false);
+            _sigFirstStruct = [];
+        }
+        if (_sigSecondStruct.Length > 0)
+        {
+            ArrayPool<ulong>.Shared.Return(_sigSecondStruct, clearArray: false);
+            _sigSecondStruct = [];
         }
         if (_heapSigKeys.Length > 0)
         {

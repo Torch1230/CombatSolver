@@ -24,6 +24,7 @@ internal enum HotNodeFlags : ushort
     AllRelicTargetsSatisfied = 1 << 12,
     TheftEscaped = 1 << 13,
     LivePackedState = 1 << 14,
+    TookExtraTurn = 1 << 15,
 }
 
 /// <summary>
@@ -48,6 +49,7 @@ internal static class HotOutcomeRank
 internal struct HotSearchNode
 {
     public HotHash128 Hash;             // 16 B
+    public ulong StructuralHash;        // 8 B (complete zero-RNG order-invariant structural hash when enabled; 0 when disabled)
     public long Score;                  // 8 B
     public ushort RolloutRank;
     public long RolloutScore;           // 8 B (valid iff HasRolloutScore is set; reserved for P1 rollouts)

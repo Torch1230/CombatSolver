@@ -12,6 +12,7 @@ internal struct HotStagedChild
     public HotStateHandle StagedHandle;
     public HotColdSidecar? Cold;
     public HotHash128 Hash;
+    public ulong StructuralHash;
     public HotFastSummary Summary;
     public HotEvalFeatures Eval;
     public long RolloutScore;
@@ -55,6 +56,7 @@ internal struct HotResolvedChoice
     public HotStateHandle StagedHandle;
     public HotColdSidecar? Cold;
     public HotHash128 Hash;
+    public ulong StructuralHash;
     public HotFastSummary Summary;
     public HotEvalFeatures Eval;
     public long LookaheadScore;
@@ -62,6 +64,7 @@ internal struct HotResolvedChoice
     public int LookaheadBoardInvestment;
     public int LookaheadSetupScore;
     public bool HasLookahead;
+    public bool TookExtraTurn;
     public ushort LookaheadRank;
 }
 
@@ -72,7 +75,9 @@ internal readonly record struct HotStandPatResult(
     int CachedNetPotionCostCenti,
     HotStateHandle CommittedHandle,
     HotColdSidecar? Cold,
-    HotHash128 Hash);
+    HotHash128 Hash,
+    ulong StructuralHash,
+    bool TookExtraTurn);
 
 /// <summary>
 /// Thread-private lock-free expansion workspace owning reusable <see cref="CombatHotState"/> buffers,
@@ -247,6 +252,7 @@ internal readonly struct HotWaveExpansionConfig
     public readonly bool EnableTurnBoundaryRollouts;
     public readonly bool EndTurnOnly;
     public readonly bool EnableChoiceLookahead;
+    public readonly bool EnableStructuralDedup;
 
     public bool AllowAnyPotions => AllowPaidOptionalPotions || AllowZeroCostOptionalPotions || AllowForcedPotions;
 
@@ -262,7 +268,8 @@ internal readonly struct HotWaveExpansionConfig
         bool allowEndTurn = true,
         bool enableTurnBoundaryRollouts = true,
         bool endTurnOnly = false,
-        bool enableChoiceLookahead = true)
+        bool enableChoiceLookahead = true,
+        bool enableStructuralDedup = false)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
@@ -276,6 +283,7 @@ internal readonly struct HotWaveExpansionConfig
         EnableTurnBoundaryRollouts = enableTurnBoundaryRollouts;
         EndTurnOnly = endTurnOnly;
         EnableChoiceLookahead = enableChoiceLookahead;
+        EnableStructuralDedup = enableStructuralDedup;
     }
 }
 
@@ -296,6 +304,10 @@ internal struct HotWaveStats
     public readonly bool HardCapacityLimitReached => PackedStateLimitReached || NodeArenaLimitReached;
     public int MidTurnCompactions;
     public int BetweenBatchCompactions;
+    public int PeakNextTurnCandidates;
+    public long PeakBatchStagedBytes;
+    public long CompactionLiveBytesCopied;
+    public long CompactionBytesReclaimed;
     public bool HitBeamLimit;
     public int EmittedByteDrops;
     public int BranchTruncations;
@@ -365,6 +377,7 @@ internal sealed class HotParallelExpander : IDisposable
     private HotWaveExpansionConfig _jobConfig;
     private HotIncumbentBound _jobIncumbent;
     private HotEvalMode _jobEvalMode;
+    private bool _jobEnableStructuralDedup;
     private CancellationToken _jobCancellation;
     private int _jobCount;
     private int _jobWorkers;
@@ -384,7 +397,7 @@ internal sealed class HotParallelExpander : IDisposable
     public HotParallelExpander(int maxDegreeOfParallelism)
     {
         _maxWorkers = Math.Clamp(maxDegreeOfParallelism, 1, HotSearchConstants.MaximumSearchMaxDegreeOfParallelism);
-        // ExpandAndCommitWave and RunStandPatBatch never execute concurrently, so 1 workspace per worker suffices!
+        // Expansion and stand-pat share one workspace per worker.
         _workspaces = new HotExpansionWorkspace[_maxWorkers];
         for (int i = 0; i < _maxWorkers; i++)
             _workspaces[i] = new HotExpansionWorkspace();
@@ -404,34 +417,24 @@ internal sealed class HotParallelExpander : IDisposable
     public void ClearStandPatCache() => _standPatCache.Clear();
 
     /// <summary>
-    /// Expands <paramref name="parentIds"/> across <c>1..DOP</c> lock-free workspaces, then commits all
-    /// surviving children in strict <c>0..parentIds.Length-1</c> order into <paramref name="nodeArena"/>,
-    /// <paramref name="mainStateArena"/>, and <paramref name="tt"/>.
+    /// Staged children remain in their worker arenas until the next expansion or stand-pat batch.
     /// </summary>
-    public void ExpandAndCommitWave(
+    public (int Nodes, int Choices, long Bytes) StageWave(
         ReadOnlySpan<int> parentIds,
         HotNodeArena nodeArena,
         PackedStateArena mainStateArena,
-        HotTranspositionTable tt,
         HotRules rules,
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
         short[] rootPotionCosts,
         in HotWaveExpansionConfig config,
         in HotIncumbentBound frozenIncumbent,
-        bool disableTranspositionPruning,
-        List<int> nextStepOut,
-        List<int> nextTurnOut,
-        List<int> victoriesOut,
-        ref int bestFallbackNodeId,
-        ref HotRouteKey bestFallbackKey,
-        ref bool hasBestFallback,
         ref HotWaveStats stats,
         CancellationToken cancellationToken)
     {
         int parentCount = parentIds.Length;
         if (parentCount == 0)
-            return;
+            return default;
 
         EnsureParentMapCapacity(parentCount);
 
@@ -464,13 +467,13 @@ internal sealed class HotParallelExpander : IDisposable
         if (config.EndTurnOnly)
             stats.StandPatProbes += parentCount;
         int stagedNodes = 0, stagedChoices = 0;
-        long totalStagedBytes = 0;
+        long actualStagedBytes = 0;
         for (int w = 0; w < workerCount; w++)
         {
             HotExpansionWorkspace ws = _workspaces[w];
             stagedNodes += ws.StagedChildCount;
             stagedChoices += ws.StagedChoiceCount;
-            totalStagedBytes += ws.StagingArena.TotalCommittedBytes;
+            actualStagedBytes += ws.StagingArena.TotalCommittedBytes;
             stats.Transitions += ws.WaveTransitions;
             stats.DuplicateCardsPruned += ws.WaveDuplicateCardsPruned;
             stats.ChoiceBranches += ws.WaveChoiceBranches;
@@ -487,22 +490,37 @@ internal sealed class HotParallelExpander : IDisposable
             stats.WorkerAllocatedBytes += ws.WaveAllocatedBytes;
         }
 
-        if (!nodeArena.TryPrepareBatch(stagedNodes, stagedChoices))
+        stats.PeakBatchStagedBytes = Math.Max(stats.PeakBatchStagedBytes, actualStagedBytes);
+        return (stagedNodes, stagedChoices, actualStagedBytes);
+    }
+
+    public void CommitWave(
+        (int Nodes, int Choices, long Bytes) batch, PackedStateArena mainStateArena,
+        HotTranspositionTable tt, bool disableTranspositionPruning, List<int> nextStepOut,
+        List<int> nextTurnOut, List<int> victoriesOut, ref int bestFallbackNodeId,
+        ref HotRouteKey bestFallbackKey, ref bool hasBestFallback, ref HotWaveStats stats)
+    {
+        if (batch.Nodes == 0)
+            return;
+        HotNodeArena nodeArena = _jobNodes;
+        ref readonly HotSearchPolicy policy = ref _jobPolicy;
+        ref readonly HotWaveExpansionConfig config = ref _jobConfig;
+        if (!nodeArena.TryPrepareBatch(batch.Nodes, batch.Choices))
         {
             stats.NodeArenaLimitReached = true;
             return;
         }
-        mainStateArena.PrepareAdditionalBytes(Math.Min(totalStagedBytes, PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
+        mainStateArena.PrepareAdditionalBytes(Math.Min(batch.Bytes, PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
         if (!disableTranspositionPruning)
-            tt.PrepareBatch(stagedNodes);
-        nextStepOut.EnsureCapacity(nextStepOut.Count + stagedNodes);
-        nextTurnOut.EnsureCapacity(nextTurnOut.Count + stagedNodes);
-        victoriesOut.EnsureCapacity(victoriesOut.Count + stagedNodes);
+            tt.PrepareBatch(batch.Nodes);
+        nextStepOut.EnsureCapacity(nextStepOut.Count + batch.Nodes);
+        nextTurnOut.EnsureCapacity(nextTurnOut.Count + batch.Nodes);
+        victoriesOut.EnsureCapacity(victoriesOut.Count + batch.Nodes);
 
         // Strict deterministic ordered commit: iterate p = 0 .. parentCount - 1!
-        for (int p = 0; p < parentCount; p++)
+        for (int p = 0; p < _jobCount; p++)
         {
-            int parentNodeId = parentIds[p];
+            int parentNodeId = _jobParents[p];
             ref readonly HotSearchNode parentNode = ref nodeArena.GetRef(parentNodeId);
 
             int parentTurn = parentNode.Turn;
@@ -611,6 +629,7 @@ internal sealed class HotParallelExpander : IDisposable
                 HotSearchNode childNode = new()
                 {
                     Hash = staged.Hash,
+                    StructuralHash = staged.StructuralHash,
                     Score = staged.Eval.Score,
                     RolloutScore = (flags & HotNodeFlags.HasChoiceLookahead) != 0 ? staged.RolloutScore : 0,
                     Cold = staged.Cold,
@@ -714,7 +733,8 @@ internal sealed class HotParallelExpander : IDisposable
         CancellationToken cancellationToken,
         int maxPotionUses,
         HotTranspositionTable? tt = null,
-        bool disableTranspositionPruning = false)
+        bool disableTranspositionPruning = false,
+        bool enableStructuralDedup = false)
     {
         int count = candidateIds.Length;
         if (count == 0)
@@ -776,6 +796,7 @@ internal sealed class HotParallelExpander : IDisposable
 
             SetJob(nodeArena, mainStateArena, rules, in policy, in evalLookup, missCount, workers, cancellationToken);
             _jobEvalMode = evalMode;
+            _jobEnableStructuralDedup = enableStructuralDedup;
             Workers.Run(workers, _standPatWorker);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -811,7 +832,9 @@ internal sealed class HotParallelExpander : IDisposable
                     CachedNetPotionCostCenti: missNetPotionCostCenti,
                     CommittedHandle: default,
                     Cold: staged.Cold,
-                    Hash: staged.Hash);
+                    Hash: staged.Hash,
+                    StructuralHash: staged.StructuralHash,
+                    TookExtraTurn: (staged.Flags & HotNodeFlags.TookExtraTurn) != 0);
             }
         }
 
@@ -909,6 +932,7 @@ internal sealed class HotParallelExpander : IDisposable
             }
 
             HotNodeFlags standPatFlags = HotNodeFlags.EndedTurn | HotNodeFlags.StandPat
+                | (cached.TookExtraTurn ? HotNodeFlags.TookExtraTurn : HotNodeFlags.None)
                 | (!isOngoing ? HotNodeFlags.IsTerminal : HotNodeFlags.None);
             if (summary.DeathSaveUseCount > 0) standPatFlags |= HotNodeFlags.HasDeathSave;
             if (summary.ForfeitsGold) standPatFlags |= HotNodeFlags.ForfeitsGold;
@@ -919,6 +943,7 @@ internal sealed class HotParallelExpander : IDisposable
             HotSearchNode childNode = new()
             {
                 Hash = cached.Hash,
+                StructuralHash = cached.StructuralHash,
                 Score = eval.Score,
                 RolloutScore = 0,
                 Cold = cached.Cold,
@@ -1019,11 +1044,14 @@ internal sealed class HotParallelExpander : IDisposable
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
         HotEvalMode evalMode,
+        bool enableStructuralDedup,
         out HotStagedChild staged)
     {
         ref readonly HotSearchNode parent = ref nodeArena.GetRef(parentNodeId);
         HotStatePacker.Unpack(mainStateArena.GetSpan(parent.StateHandle), ref ws.WorkingState);
         AssignDeterministicCardUids(ref ws.WorkingState);
+        int parentPlayerTurn = ws.WorkingState.PlayerTurnNumber;
+        int parentRound = ws.WorkingState.RoundNumber;
         HotColdSidecar? cold = parent.Cold;
 
         HotStepResult res;
@@ -1061,7 +1089,9 @@ internal sealed class HotParallelExpander : IDisposable
         Span<byte> dst = ws.StagingArena.Reserve(packedSize);
         int written = HotStatePacker.Pack(ref ws.WorkingState, ref cold, dst, canonicalize: true);
         HotStateHandle handle = ws.StagingArena.CommitReserved(written);
-        HotHash128 hash = HotHash.ComputeHash(ws.StagingArena.GetSpan(handle), cold);
+        ReadOnlySpan<byte> packedSpan = ws.StagingArena.GetSpan(handle);
+        HotHash128 hash = HotHash.ComputeHash(packedSpan, cold);
+        ulong structHash = enableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, cold) : 0UL;
 
         HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy);
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
@@ -1081,17 +1111,21 @@ internal sealed class HotParallelExpander : IDisposable
             evalMode,
             out HotEvalFeatures eval);
 
+        bool tookExtraTurn = ws.WorkingState.PlayerTurnNumber > parentPlayerTurn
+            && ws.WorkingState.RoundNumber == parentRound;
         staged = new HotStagedChild
         {
             StagedHandle = handle,
             Cold = cold,
             Hash = hash,
+            StructuralHash = structHash,
             Summary = summary,
             Eval = eval,
             ChoiceOffset = -1,
             Action = HotAction.EndTurn(),
             ChoiceCount = 0,
-            Flags = HotNodeFlags.EndedTurn | HotNodeFlags.StandPat,
+            Flags = HotNodeFlags.EndedTurn | HotNodeFlags.StandPat
+                | (tookExtraTurn ? HotNodeFlags.TookExtraTurn : HotNodeFlags.None),
         };
         return true;
     }
@@ -2871,7 +2905,8 @@ internal sealed class HotParallelExpander : IDisposable
         int packedSize = HotStatePacker.ComputePackedSize(in ws.WorkingState);
         Span<byte> buf = ws.ChoiceArena.Reserve(packedSize);
         int written = HotStatePacker.Pack(ref ws.WorkingState, ref branchCold, buf, canonicalize: true);
-        HotHash128 hash = HotHash.ComputeHash(buf[..written], branchCold);
+        ReadOnlySpan<byte> packedSpan = buf[..written];
+        HotHash128 hash = HotHash.ComputeHash(packedSpan, branchCold);
 
         // Local per-action TT deduplicates equivalent completed post-choice states (e.g. {A,B} == {B,A}).
         if (!TryInsertLocalChoiceTt(ws, hash))
@@ -2880,6 +2915,7 @@ internal sealed class HotParallelExpander : IDisposable
             ws.WaveUnverifiedChoicePrunes++;
             return;
         }
+        ulong structHash = config.EnableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, branchCold) : 0UL;
         HotStateHandle stagedHandle = ws.ChoiceArena.CommitReserved(written);
 
         HotEvaluator.EvaluateState(
@@ -2894,12 +2930,15 @@ internal sealed class HotParallelExpander : IDisposable
             config.EvalMode,
             out HotEvalFeatures eval);
 
+        bool tookExtraTurn = ws.WorkingState.PlayerTurnNumber > ws.ParentState.PlayerTurnNumber
+            && ws.WorkingState.RoundNumber == ws.ParentState.RoundNumber;
         ws.ChoiceResolved[resolvedCount++] = new HotResolvedChoice
         {
             Prefix = pfx,
             StagedHandle = stagedHandle,
             Cold = branchCold,
             Hash = hash,
+            StructuralHash = structHash,
             Summary = summary,
             Eval = eval,
             LookaheadScore = 0,
@@ -2907,6 +2946,7 @@ internal sealed class HotParallelExpander : IDisposable
             LookaheadBoardInvestment = eval.BoardInvestment,
             LookaheadSetupScore = eval.SetupScore,
             HasLookahead = false,
+            TookExtraTurn = tookExtraTurn,
             LookaheadRank = ChoiceOutcomeRank(in summary, in eval, policy.TheftPolicy == SolverTheftPolicy.PreserveResources),
         };
     }
@@ -3109,6 +3149,7 @@ internal sealed class HotParallelExpander : IDisposable
                 StagedHandle = emitted,
                 Cold = cand.Cold,
                 Hash = cand.Hash,
+                StructuralHash = cand.StructuralHash,
                 Summary = cand.Summary,
                 Eval = cand.Eval,
                 RolloutScore = cand.HasLookahead ? cand.LookaheadScore : 0,
@@ -3121,7 +3162,8 @@ internal sealed class HotParallelExpander : IDisposable
                 ExplicitPotionDelta = explicitPotionDelta,
                 OptionalPaidCountDelta = optionalPaidCountDelta,
                 AmbergrisDelta = ambergrisDelta,
-                Flags = cand.HasLookahead ? HotNodeFlags.HasChoiceLookahead : HotNodeFlags.None,
+                Flags = (cand.HasLookahead ? HotNodeFlags.HasChoiceLookahead : HotNodeFlags.None)
+                    | (cand.TookExtraTurn ? HotNodeFlags.TookExtraTurn : HotNodeFlags.None),
             });
         }
     }
@@ -3604,7 +3646,9 @@ internal sealed class HotParallelExpander : IDisposable
         Span<byte> buf = ws.StagingArena.Reserve(packedSize);
         int written = HotStatePacker.Pack(ref ws.WorkingState, ref childCold, buf, canonicalize: true);
         HotStateHandle stagedHandle = ws.StagingArena.CommitReserved(written);
-        HotHash128 hash = HotHash.ComputeHash(ws.StagingArena.GetSpan(stagedHandle), childCold);
+        ReadOnlySpan<byte> packedSpan = ws.StagingArena.GetSpan(stagedHandle);
+        HotHash128 hash = HotHash.ComputeHash(packedSpan, childCold);
+        ulong structHash = config.EnableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, childCold) : 0UL;
 
         HotEvaluator.EvaluateState(
             in ws.WorkingState,
@@ -3627,11 +3671,14 @@ internal sealed class HotParallelExpander : IDisposable
             && action.Kind != HotActionKind.TurnSetup
             && parent.HasChoiceLookahead;
 
+        bool tookExtraTurn = ws.WorkingState.PlayerTurnNumber > ws.ParentState.PlayerTurnNumber
+            && ws.WorkingState.RoundNumber == ws.ParentState.RoundNumber;
         ws.AddStagedChild(new HotStagedChild
         {
             StagedHandle = stagedHandle,
             Cold = childCold,
             Hash = hash,
+            StructuralHash = structHash,
             Summary = summary,
             Eval = eval,
             RolloutScore = inheritLookahead ? parent.RolloutScore : 0,
@@ -3644,7 +3691,8 @@ internal sealed class HotParallelExpander : IDisposable
             ExplicitPotionDelta = explicitPotionDelta,
             OptionalPaidCountDelta = optionalPaidCountDelta,
             AmbergrisDelta = ambergrisDelta,
-            Flags = inheritLookahead ? HotNodeFlags.HasChoiceLookahead : HotNodeFlags.None,
+            Flags = (inheritLookahead ? HotNodeFlags.HasChoiceLookahead : HotNodeFlags.None)
+                | (tookExtraTurn ? HotNodeFlags.TookExtraTurn : HotNodeFlags.None),
         });
     }
 
@@ -3781,7 +3829,7 @@ internal sealed class HotParallelExpander : IDisposable
         {
             _standPatOwnerWs[p] = index;
             _standPatExecuted[p] = RunSingleStandPat(ws, _standPatMissNodeIds[p], _jobNodes,
-                _jobStates, _jobRules, in _jobPolicy, in _jobLookup, _jobEvalMode, out _standPatResults[p]);
+                _jobStates, _jobRules, in _jobPolicy, in _jobLookup, _jobEvalMode, _jobEnableStructuralDedup, out _standPatResults[p]);
         }
         ws.WaveAllocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
     }
