@@ -226,7 +226,7 @@ internal static class HotSearchCoordinator
                 ((long)profile.MaxExpandedNodes * width + profile.BeamWidth - 1) / profile.BeamWidth),
         };
 
-    private const int Stage3bRescueWidth = 384;
+    private const int Stage3bRescueWidth = 160;
     private const int Stage3bRescueNodes = 650_000;
 
     /// <summary>
@@ -778,7 +778,7 @@ internal static class HotSearchCoordinator
                 defeatProven = exhaustive && pass.OnlyDeathRoutes;
             }
 
-            SearchStopReason RunStage(int number, int width, int ceiling, HotEvalMode mode, bool rescue, bool singleMember = false, bool enableStructuralDedup = false)
+            SearchStopReason RunStage(int number, int width, int ceiling, HotEvalMode mode, bool rescue, bool singleMember = false, bool enableStructuralDedup = false, bool disableTurnBoundaryRollouts = false)
             {
                 int available = (int)(ceiling - totalExpanded);
                 if (available <= 0)
@@ -828,7 +828,8 @@ internal static class HotSearchCoordinator
                     HotPassOutcome phaseA = RunMember(phaseAProfile with { BeamWidth = phaseAWidth, MaxExpandedNodes = quota },
                         mode, !strictZero && !smart && optional, !strictZero && optional, forced, rescue, horizon, ref bound,
                         "正在搜索路线", maxPotionUses: strictZero ? 0 : -1, trackBaseline: strictZero,
-                        enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier);
+                        enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier,
+                        disableTurnBoundaryRollouts: disableTurnBoundaryRollouts);
                     phaseAExhausted = phaseA.WasLosslesslyExhausted;
                     if (strictZero && phaseA.IsNoVictoryExhausted)
                     {
@@ -860,7 +861,8 @@ internal static class HotSearchCoordinator
                 HotPassOutcome phaseB = RunMember(
                     phaseBProfile with { BeamWidth = ResolveStagePotionBeamWidth(width), MaxExpandedNodes = available },
                     paidMode, true, true, forced, rescue && !cleanWin, horizon, ref bound, "正在评估药水路线",
-                    paidPhase: true, enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier);
+                    paidPhase: true, enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier,
+                    disableTurnBoundaryRollouts: disableTurnBoundaryRollouts);
                 SetCertification(phaseAExhausted && phaseB.WasLosslesslyExhausted, in phaseB);
                 return phaseB.StopReason;
             }
@@ -916,8 +918,12 @@ internal static class HotSearchCoordinator
                         RunStage(3, s3OffWidth, offenseCeiling, HotEvalMode.Offense, rescue: !bestPass.HasVictory,
                             enableStructuralDedup: rootHasWaterfallGiant);
                         if (CanContinue() && !CleanWin())
+                        {
+                            bool skipStage3bRollouts = totalRolloutStats.RolloutCandidates > 0
+                                && totalRolloutStats.RolloutVictoriesFound == 0;
                             RunStage(3, s3ResWidth, maxTotalNodes, HotEvalMode.DesperateRescue, rescue: !bestPass.HasVictory,
-                                enableStructuralDedup: rootHasWaterfallGiant);
+                                enableStructuralDedup: rootHasWaterfallGiant, disableTurnBoundaryRollouts: skipStage3bRollouts);
+                        }
                     }
                 }
             }
@@ -1943,7 +1949,29 @@ internal static class HotSearchCoordinator
                 bool ranWave5Bal480 = false;
                 bool ranWave5Setup480 = false;
                 bool ranWave5Bal640 = false;
+                bool ranEarlyZeroRolloutW640 = false;
                 bool balanced480Won;
+
+                // Adaptive choice-bound escalation: when Stages 1-3 (pile<=18, hand<=24) still have no clean
+                // win, 0 rollout victories across evaluated candidates, and >= 3.5M choice branches explored,
+                // immediately run a wider-choice-cap (pile=36, hand=48) pure-evaluator W640 Balanced pass
+                // before narrow-choice-cap W240/W480 rollout passes can starve it out of a 15s budget.
+                if (!CleanWin()
+                    && !rootHasWaterfallGiant
+                    && totalRolloutStats.RolloutCandidates > 0
+                    && totalRolloutStats.RolloutVictoriesFound == 0
+                    && totalChoices >= 3_500_000L
+                    && PortfolioModeAvailable(HotEvalMode.Balanced)
+                    && CanContinueWidening())
+                {
+                    ranEarlyZeroRolloutW640 = true;
+                    RunPortfolioMember(
+                        SolverSearchProfile.Wide(640, 520_000),
+                        HotEvalMode.Balanced,
+                        enableEnhancedRetention: false,
+                        disableTurnBoundaryRollouts: true);
+                    if (!CanContinuePortfolio()) return;
+                }
 
                 if (!CleanWin() && !rootHasWaterfallGiant)
                 {
@@ -2147,14 +2175,40 @@ internal static class HotSearchCoordinator
                 }
                 else if (!CleanWin() && CanContinueWidening() && PortfolioModeAvailable(HotEvalMode.Balanced))
                 {
+                    // When all Stage 1-4 rollout evaluations so far found 0 wins and we still have no clean win,
+                    // run a pure evaluator-guided W640 Balanced pass (disableTurnBoundaryRollouts: true) before
+                    // Wave5/W640 rollout passes so choice-heavy curse/infested fights get an unbiased wide pass
+                    // inside 15s (zero cost to fights with rollout wins or prior clean wins).
+                    if (!ranEarlyZeroRolloutW640 && totalRolloutStats.RolloutCandidates > 0 && totalRolloutStats.RolloutVictoriesFound == 0)
+                    {
+                        ranEarlyZeroRolloutW640 = true;
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(640, 520_000),
+                            HotEvalMode.Balanced,
+                            enableEnhancedRetention: false,
+                            disableTurnBoundaryRollouts: true);
+                        if (!CanContinueWidening())
+                            return;
+                        if (CleanWin())
+                        {
+                            RunSuffixLns(CanContinueWidening, SuffixPhaseBaseline);
+                            ranPrimarySuffixLns = true;
+                            if (!CanContinueWidening())
+                                return;
+                        }
+                    }
+
                     // Early unwon Wave 5 Enhanced probe (zero cost to already-won fights):
                     // Unlocks two-level structural SigCap + turn-aware Floor+Merit buckets at W480 before W640/4A
                     // can exhaust 15s budget on long unwon boss fights (e.g. Waterfall Giant).
-                    ranWave5Bal480 = true;
-                    RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000),
-                        HotEvalMode.Balanced, enableEnhancedRetention: true);
-                    if (!CanContinueWidening())
-                        return;
+                    if (!CleanWin() && CanContinueWidening())
+                    {
+                        ranWave5Bal480 = true;
+                        RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000),
+                            HotEvalMode.Balanced, enableEnhancedRetention: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
                 }
 
                 bool priorPaidUse = HasPriorPaidUse(battleDamage.PotionIdsUsedSoFar, rootBundle.Rules);
@@ -2236,6 +2290,60 @@ internal static class HotSearchCoordinator
                         enableStructuralDedup: true);
                     if (!CanContinueWidening())
                         return;
+                }
+
+                // Dedicated no-rollout rescue passes when still without a clean win after W640 + rescues
+                // (zero cost to fights that already won cleanly): pure evaluator-guided Offense / DesperateRescue /
+                // Balanced passes recover lines misled by zero-win turn-boundary rollouts (e.g. Infested / Curse bosses).
+                if (!CleanWin() && CanContinueWidening())
+                {
+                    if (!zeroPaidProvenDead && PortfolioModeAvailable(HotEvalMode.Offense))
+                    {
+                        RunPortfolioMember(
+                            SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 240_000 },
+                            HotEvalMode.Offense,
+                            zeroPaid: true,
+                            disableTurnBoundaryRollouts: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (!CleanWin() && PortfolioModeAvailable(HotEvalMode.Offense))
+                    {
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 320_000),
+                            HotEvalMode.Offense,
+                            paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                            disableTurnBoundaryRollouts: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (!CleanWin() && PortfolioModeAvailable(HotEvalMode.DesperateRescue))
+                    {
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 320_000),
+                            HotEvalMode.DesperateRescue,
+                            paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                            disableTurnBoundaryRollouts: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (!CleanWin() && !ranEarlyZeroRolloutW640 && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    {
+                        RunPortfolioMember(
+                            balanced,
+                            HotEvalMode.Balanced,
+                            paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                            disableTurnBoundaryRollouts: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (CleanWin() && !ranPrimarySuffixLns && CanContinueWidening())
+                    {
+                        RunSuffixLns(CanContinueWidening, SuffixPhaseBaseline);
+                        ranPrimarySuffixLns = true;
+                        if (!CanContinueWidening())
+                            return;
+                    }
                 }
 
                 // Isolated Stage-4 RunEnding non-lethal HP relief pass (zero interference with Stage 1-3, W480,
