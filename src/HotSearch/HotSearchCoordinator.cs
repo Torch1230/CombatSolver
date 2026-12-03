@@ -1042,6 +1042,7 @@ internal static class HotSearchCoordinator
             const int SuffixPhaseExtraTurnT1 = 4;
             const int SuffixPhaseTabuRefine = 5;
             const int SuffixPhaseDelayedRefine = 6;
+            const int SuffixPhaseHighDeficitBossRefine = 7;
 
             void RunSuffixLns(
                 Func<bool> canContinuePortfolio,
@@ -1617,6 +1618,50 @@ internal static class HotSearchCoordinator
                             jobTag: $"delayed-T{earlierIdx + 1}-bal480-enh",
                             enableEnhancedRetention: true,
                             minPaidPotionTurn: delayedWinMinPotTurn);
+                    }
+                    return;
+                }
+
+                if (suffixPhase == SuffixPhaseHighDeficitBossRefine)
+                {
+                    Span<int> hBounds = stackalloc int[HotSuffixLns.MaxExtractedBoundaries];
+                    int hCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, hBounds);
+                    bool allowPaidSuffix = bestKey.OptionalPaidPotionCount > 0;
+                    bool RefineAt(Span<int> curBounds, int idx, SolverSearchProfile prof, HotEvalMode m, bool noRoll, string tag)
+                    {
+                        if (idx < 0 || idx >= hCount || !canContinuePortfolio() || !HasSuffixLnsUpside())
+                            return false;
+                        HotStepTrace snap = bestTrace;
+                        if (RunSuffixJob(
+                                in snap, curBounds[idx], idx + 1,
+                                prof, m,
+                                allowAdditionalPaidPotions: allowPaidSuffix,
+                                jobTag: tag,
+                                enableEnhancedRetention: false,
+                                disableTurnBoundaryRollouts: noRoll,
+                                forceRelaxZeroPotion: promotedRelaxZeroPotion))
+                        {
+                            hCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, curBounds);
+                            allowPaidSuffix = bestKey.OptionalPaidPotionCount > 0;
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    // Focused early-to-mid mode-matched pure-evaluator suffix sweep (T2..T6) for high-deficit
+                    // bosses where Balanced W480 failed to win, so DesperateRescue/Offense openings get early
+                    // turn refinement before Stage 4 returns to Balanced passes.
+                    int earlyEnd = Math.Min(hCount, 6);
+                    for (int idx = 1; idx < earlyEnd && canContinuePortfolio() && HasSuffixLnsUpside(); idx++)
+                    {
+                        if (RefineAt(hBounds, idx, SolverSearchProfile.Default with { BeamWidth = 480, MaxExpandedNodes = 220_000 },
+                                promotedRefineMode, noRoll: true,
+                                $"hdBoss-T{idx + 1}-{promotedRefineMode}-480"))
+                        {
+                            earlyEnd = Math.Min(hCount, 6);
+                        }
                     }
                     return;
                 }
@@ -2428,6 +2473,22 @@ internal static class HotSearchCoordinator
                     }
                     if (!CanContinueWidening())
                         return;
+
+                    // On non-WaterfallGiant high-strategic-loss bosses where Balanced W480 could not win,
+                    // refine the DesperateRescue/Offense opening across early-mid boundaries (T2..T6)
+                    // before Stage 4 returns to Balanced suffix/widening passes.
+                    if (!rootHasWaterfallGiant && bestKey.StrategicHpDeficit >= 15 && CanContinueWidening())
+                    {
+                        RunSuffixLns(
+                            CanContinueWidening,
+                            SuffixPhaseHighDeficitBossRefine,
+                            promotedRefineMode: bestTraceMode is HotEvalMode.Offense or HotEvalMode.DesperateRescue
+                                ? bestTraceMode
+                                : HotEvalMode.DesperateRescue,
+                            promotedRelaxZeroPotion: bestKey.OptionalPaidPotionCount > 0);
+                        if (!CanContinueWidening())
+                            return;
+                    }
                 }
 
                 // Wave 4D Phase 1 (Checkpoint Re-Rooting / Suffix LNS):
