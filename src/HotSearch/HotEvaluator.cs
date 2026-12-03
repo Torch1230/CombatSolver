@@ -28,6 +28,7 @@ internal enum HotCardRoleFlags : ushort
     HasBlock = 1 << 6,
     HasSelfHpLoss = 1 << 7,
     UpgradesHand = 1 << 8,
+    CarryoverDefense = 1 << 9,
 }
 
 /// <summary>
@@ -272,6 +273,7 @@ internal readonly struct HotEvalLookup
     public readonly ushort AdaptableDefId;
     public readonly ushort IllusionDefId;
     public readonly ushort SandpitDefId;
+    public readonly ushort SteamEruptionDefId;
     public readonly ushort FurnaceDefId;
     public readonly ushort SelfFormingClayDefId;
     public readonly ushort ToricToughnessDefId;
@@ -357,6 +359,7 @@ internal readonly struct HotEvalLookup
         AdaptableDefId = rules.GetPowerDefId(HotPowerId.AdaptablePower);
         IllusionDefId = rules.GetPowerDefId(HotPowerId.IllusionPower);
         SandpitDefId = rules.GetPowerDefId(HotPowerId.SandpitPower);
+        SteamEruptionDefId = rules.GetPowerDefId(HotPowerId.SteamEruptionPower);
         FurnaceDefId = rules.GetPowerDefId(HotPowerId.FurnacePower);
         SelfFormingClayDefId = rules.GetPowerDefId(HotPowerId.SelfFormingClayPower);
         ToricToughnessDefId = rules.GetPowerDefId(HotPowerId.ToricToughnessPower);
@@ -520,6 +523,16 @@ internal static class HotEvaluator
                             hasNextTurnEnergyOp = true;
                         else if (pDef.PowerId == HotPowerId.DrawCardsNextTurnPower)
                             hasNextTurnDrawOp = true;
+                        if (pDef.PowerId is HotPowerId.BlurPower
+                            or HotPowerId.BarricadePower
+                            or HotPowerId.BlockNextTurnPower
+                            or HotPowerId.BufferPower
+                            or HotPowerId.IntangiblePower
+                            or HotPowerId.SelfFormingClayPower
+                            or HotPowerId.ToricToughnessPower)
+                        {
+                            flags |= HotCardRoleFlags.CarryoverDefense;
+                        }
                     }
                     else
                     {
@@ -611,7 +624,7 @@ internal static class HotEvaluator
                             flags |= HotCardRoleFlags.HasBlock;
                             break;
                         case "BlockNextTurn":
-                            flags |= HotCardRoleFlags.HasSelfBuff;
+                            flags |= HotCardRoleFlags.HasSelfBuff | HotCardRoleFlags.CarryoverDefense;
                             break;
                         case "HpLoss":
                             flags |= HotCardRoleFlags.HasSelfHpLoss;
@@ -650,9 +663,20 @@ internal static class HotEvaluator
                                     or HotPowerId.BlockNextTurnPower)
                                 {
                                     flags |= HotCardRoleFlags.HasSelfBuff;
+                                    if (powerId == HotPowerId.BlockNextTurnPower)
+                                        flags |= HotCardRoleFlags.CarryoverDefense;
                                 }
                                 else
                                 {
+                                    if (powerId is HotPowerId.BlurPower
+                                        or HotPowerId.BarricadePower
+                                        or HotPowerId.BufferPower
+                                        or HotPowerId.IntangiblePower
+                                        or HotPowerId.SelfFormingClayPower
+                                        or HotPowerId.ToricToughnessPower)
+                                    {
+                                        flags |= HotCardRoleFlags.CarryoverDefense;
+                                    }
                                     PowerType pType = HotPowerCatalog.Get(powerId).Type;
                                     if (pType == PowerType.Debuff)
                                     {
@@ -741,7 +765,7 @@ internal static class HotEvaluator
                     break;
                 case HotCustomCardId.DodgeAndRoll:
                 case HotCustomCardId.Prolong:
-                    flags |= HotCardRoleFlags.HasSelfBuff;
+                    flags |= HotCardRoleFlags.HasSelfBuff | HotCardRoleFlags.CarryoverDefense;
                     break;
                 case HotCustomCardId.Entrench:
                     flags |= HotCardRoleFlags.HasBlock;
@@ -1190,6 +1214,7 @@ internal static class HotEvaluator
         Span<int> enemyWeak = stackalloc int[HotLimits.MaxEnemies];
         Span<int> enemyPoison = stackalloc int[HotLimits.MaxEnemies];
         Span<int> enemyDoom = stackalloc int[HotLimits.MaxEnemies];
+        Span<int> enemySteamEruption = stackalloc int[HotLimits.MaxEnemies];
         Span<int> enemyReattachHp = stackalloc int[HotLimits.MaxEnemies];
         Span<byte> enemyHasDamageCap = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyCanRevive = stackalloc byte[HotLimits.MaxEnemies];
@@ -1353,6 +1378,10 @@ internal static class HotEvaluator
                     if (p.Amount < minSandpitTurns)
                         minSandpitTurns = p.Amount;
                 }
+                else if (defId == lookup.SteamEruptionDefId && p.Amount > 0)
+                {
+                    enemySteamEruption[eSlot] += p.Amount;
+                }
                 else if (p.Amount > 0
                     && (defId == lookup.IntangibleDefId
                         || defId == lookup.BufferDefId
@@ -1495,6 +1524,10 @@ internal static class HotEvaluator
         int enragePhaseThreatDmg = 0;
         int steamPreparing = 0;
         int steamNextTurnDamage = 0;
+        int steamPhase0Count = 0;
+        int steamPhase0BaseThreat = 0;
+        int steamPhase0MaxThreat = 0;
+        int steamPhase0RemShellHp = 0;
         int lowestEnemyHp = int.MaxValue;
         int highestAliveEnemyHp = 0;
         int revivingHpPenalty = 0;
@@ -1521,6 +1554,7 @@ internal static class HotEvaluator
             {
                 int enemyBlkForSig = enemyAlive ? Math.Max(0, enemy.Vital.Block) : 0;
                 ulong enemySigWord = ((ulong)eSlot << 56)
+                    | ((ulong)enemy.SteamPhase << 52)
                     | ((ulong)(byte)enemy.DeathPhase << 48)
                     | ((ulong)(ushort)Math.Min(enemyBlkForSig, ushort.MaxValue) << 32)
                     | (uint)Math.Max(0, curHp);
@@ -1656,12 +1690,37 @@ internal static class HotEvaluator
             if (enemy.SteamPhase == 1)
             {
                 steamPreparing++;
-                int eruption = Math.Max(0,
-                    HotCombatEngine.GetPowerAmountById(in s, rules, (byte)(3 + eSlot), HotPowerId.SteamEruptionPower));
+                int eruption = enemySteamEruption[eSlot];
                 steamNextTurnDamage += ScaleEnemyHit(
                     eruption, permanentEnemyStr + enemyVigor[eSlot], enemyWeak[eSlot] > 1,
                     playerVuln > 1, playerIntangible > 1, in lookup);
                 continue;
+            }
+
+            if (enemy.SteamPhase == 0
+                && (enemySteamEruption[eSlot] > 0
+                    || (policy.WaterfallGiantDefId != 0 && enemy.MonsterDefId == policy.WaterfallGiantDefId)))
+            {
+                int steam = enemySteamEruption[eSlot];
+                int pressureGun = Math.Max(0, enemy.AiRegs[0]);
+                int steamThreat = steam + pressureGun;
+                if (steam > 0)
+                {
+                    steamPhase0Count++;
+                    steamPhase0BaseThreat += ScaleEnemyHit(
+                        steam, permanentEnemyStr + enemyVigor[eSlot], enemyWeak: false,
+                        playerVulnerable: false, playerIntangible > 1, in lookup);
+                }
+                if (steamThreat > steamPhase0MaxThreat)
+                    steamPhase0MaxThreat = steamThreat;
+                if (steamThreat > 0 && curHp > 0)
+                {
+                    int poisonCredit = (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
+                    int remShellHp = Math.Max(0, curHp - poisonCredit - enemyDoom[eSlot]);
+                    steamPhase0RemShellHp += remShellHp;
+                }
+                if (pressureGun > 0)
+                    enemyThreatPowerPenalty += Math.Min(pressureGun, 40) * 2;
             }
 
             int rawIncoming = EstimateEnemyIncomingDamage(
@@ -1733,7 +1792,10 @@ internal static class HotEvaluator
         else if (preservesExcessBlock && remainingBlock > 0)
         {
             int carriedBlock = Math.Min(remainingBlock, 60);
-            runningScore += (long)carriedBlock * 20_000L;
+            long carriedBlockWeight = (evalMode is HotEvalMode.Offense or HotEvalMode.DesperateRescue && steamPhase0Count > 0)
+                ? Math.Min(20_000L, nonLethalThreatWeight)
+                : 20_000L;
+            runningScore += (long)carriedBlock * carriedBlockWeight;
         }
 
         // Armed PaelsLegion preserved-readiness credit on 0-attack-damage turns (cooldown <= 0 and unspent).
@@ -1752,15 +1814,69 @@ internal static class HotEvaluator
             runningScore -= (long)paperCutsMaxHpThreat * maxHpLossPenaltyWeight;
         }
 
+        if (steamPhase0Count > 0 || steamPhase0RemShellHp > 0)
+        {
+            bool steamRaceMode = evalMode is HotEvalMode.Offense or HotEvalMode.DesperateRescue;
+            int postHitHp = Math.Max(1, summary.PlayerHp - unblockedIncoming);
+            if (steamRaceMode)
+            {
+                // Offense / DesperateRescue (only run when !CleanWin): calibrated Steam-Race controller with
+                // zero Phase-0 dScore/dPlayerHp drag and no Phase-0 Blur double-counting, while keeping
+                // bounded Shell-HP urgency (30%-120% -> ~17.5k-29.7k/eHP in Offense) so it races cleanly
+                // without suiciding, and smoothly matches SteamPhase==1 without a pop cliff.
+                if (steamPhase0Count > 0)
+                {
+                    int phase0Uncovered = remainingBuffer >= steamPhase0Count
+                        ? 0
+                        : Math.Max(0, steamPhase0BaseThreat - remainingOsty - remainingWuppy);
+                    if (phase0Uncovered > 0)
+                        runningScore -= (long)phase0Uncovered * ((nonLethalThreatWeight * 3L) / 4L);
+                }
+                if (steamPhase0RemShellHp > 0 && steamPhase0MaxThreat > 0)
+                {
+                    int effDefPool = Math.Max(25, policy.InitialPlayerHp) + remainingOsty + remainingWuppy;
+                    int dangerPct = Math.Clamp((steamPhase0MaxThreat * 100) / effDefPool, 30, 120);
+                    long extraPerHp = (enemyHpWeight * dangerPct) / 100L;
+                    runningScore -= (long)steamPhase0RemShellHp * extraPerHp;
+                }
+            }
+            else
+            {
+                // Balanced / SetupAndSurvival: survival-margin Steam controller preserving EXPLODE_MOVE HP headroom.
+                int phase0Block = preservesExcessBlock ? remainingBlock : 0;
+                if (steamPhase0Count > 0)
+                {
+                    int phase0Uncovered = remainingBuffer >= steamPhase0Count
+                        ? 0
+                        : Math.Max(0, steamPhase0BaseThreat - phase0Block - remainingOsty - remainingWuppy);
+                    if (phase0Uncovered > 0)
+                    {
+                        runningScore -= ComputeSteamEruptionPenalty(
+                            phase0Uncovered, postHitHp, nonLethalThreatWeight / 2L, threatWeight);
+                    }
+                }
+                if (steamPhase0RemShellHp > 0 && steamPhase0MaxThreat > 0)
+                {
+                    int effDefPool = Math.Max(15, postHitHp + phase0Block + remainingOsty + remainingWuppy);
+                    int dangerPct = Math.Clamp((steamPhase0MaxThreat * 100) / effDefPool, 0, 150);
+                    if (evalMode == HotEvalMode.SetupAndSurvival)
+                        dangerPct >>= 1;
+                    long extraPerHp = (enemyHpWeight * dangerPct) / 100L;
+                    runningScore -= (long)steamPhase0RemShellHp * extraPerHp;
+                }
+            }
+        }
+
         if (steamPreparing > 0)
         {
             int steamBlock = (preservesExcessBlock ? remainingBlock : 0) + nextTurnBlock;
+            int postHitHp = Math.Max(1, summary.PlayerHp - unblockedIncoming);
             int uncovered = remainingBuffer >= steamPreparing
                 ? 0
                 : Math.Max(0, steamNextTurnDamage - steamBlock - remainingOsty - remainingWuppy);
             runningScore += uncovered == 0
                 ? 160_000L * steamPreparing
-                : -(long)Math.Min(60, uncovered) * (nonLethalThreatWeight / 2L);
+                : -ComputeSteamEruptionPenalty(uncovered, postHitHp, nonLethalThreatWeight / 2L, threatWeight);
         }
 
         if (enragePhaseThreatDmg > 0)
@@ -2568,6 +2684,23 @@ internal static class HotEvaluator
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long ComputeSteamEruptionPenalty(
+        int uncovered,
+        int playerHp,
+        long halfThreatWeight,
+        long fullThreatWeight)
+    {
+        if (uncovered <= 0)
+            return 0L;
+        if (uncovered < playerHp)
+            return (long)uncovered * halfThreatWeight;
+        int sub = Math.Max(0, playerHp - 1);
+        int over = uncovered - sub;
+        long lethalWarning = uncovered >= playerHp + 20 ? 600_000L : 250_000L;
+        return (long)sub * halfThreatWeight + (long)over * fullThreatWeight + lethalWarning;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int EstimateEnemyIncomingDamage(
         in HotEnemy enemy,
         HotRules rules,
@@ -2651,6 +2784,10 @@ internal static class HotEvaluator
         paperCutsMaxHpLoss = 0;
         int total = 0;
         int vigorRemaining = Math.Max(0, enemyVigor);
+        int pressureBonus = enemy.AiRegs[0] != 0
+            && string.Equals(node.MoveId, "PRESSURE_GUN_MOVE", StringComparison.Ordinal)
+            ? enemy.AiRegs[0]
+            : 0;
 
         if (node.Attacks.Length > 0)
         {
@@ -2659,7 +2796,7 @@ internal static class HotEvaluator
                 HotMonsterAttack atk = node.Attacks[i];
                 if (atk.Repeats == 0)
                     continue;
-                int hit = ScaleEnemyHit(atk.BaseDamage, enemyStrength + vigorRemaining, enemyWeak, playerVulnerable, playerIntangible, in lookup);
+                int hit = ScaleEnemyHit(atk.BaseDamage + pressureBonus, enemyStrength + vigorRemaining, enemyWeak, playerVulnerable, playerIntangible, in lookup);
                 vigorRemaining = 0;
                 total += hit * atk.Repeats;
                 if (hit > 0)
@@ -2688,7 +2825,7 @@ internal static class HotEvaluator
             {
                 hits = Math.Max(1, rules.Monsters[enemy.MonsterDefId].TestSubjectBaseMultiClawCount + enemy.AiRegs[1]);
             }
-            int hit = ScaleEnemyHit(node.BaseDamage, enemyStrength + vigorRemaining, enemyWeak, playerVulnerable, playerIntangible, in lookup);
+            int hit = ScaleEnemyHit(node.BaseDamage + pressureBonus, enemyStrength + vigorRemaining, enemyWeak, playerVulnerable, playerIntangible, in lookup);
             total += hit * hits;
             if (hit > 0)
             {

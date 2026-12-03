@@ -489,6 +489,18 @@ internal static class HotSearchCoordinator
                 || (hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu));
             bool sharedZeroPrefix = !hotPolicy.HasHardPotionConstraint && (smart || !optional);
             bool eliteOrBoss = hotPolicy.IsEliteEncounter || hotPolicy.IsBossEncounter;
+            bool rootHasWaterfallGiant = false;
+            if (hotPolicy.WaterfallGiantDefId != 0)
+            {
+                for (int r = 0; r < rootState.RosterCount; r++)
+                {
+                    if (rootState.Enemies[rootState.ActiveEnemyRoster[r]].MonsterDefId == hotPolicy.WaterfallGiantDefId)
+                    {
+                        rootHasWaterfallGiant = true;
+                        break;
+                    }
+                }
+            }
             bool portfolioEnabled = canScaleAdaptiveStages && policy.EnableAnytimePortfolio;
             int portfolioWidthCeiling = PortfolioWidthCeiling(softBudgetMs);
 
@@ -820,9 +832,13 @@ internal static class HotSearchCoordinator
                         int remaining = (int)Math.Max(0, stage3NodeCeiling - spent);
                         int offenseCeiling = (int)(spent + Math.Min(remaining,
                             Math.Max(HotSearchConstants.MinimumTurnLayerExpandedNodes, remaining * 55L / 100)));
-                        RunStage(3, stage3Width, offenseCeiling, HotEvalMode.Offense, rescue: !bestPass.HasVictory);
+                        int s3OffWidth = rootHasWaterfallGiant ? Math.Min(stage3Width, 128) : stage3Width;
+                        int s3ResWidth = rootHasWaterfallGiant ? Math.Min(stage3bWidth, 160) : stage3bWidth;
+                        RunStage(3, s3OffWidth, offenseCeiling, HotEvalMode.Offense, rescue: !bestPass.HasVictory,
+                            enableStructuralDedup: rootHasWaterfallGiant);
                         if (CanContinue() && !CleanWin())
-                            RunStage(3, stage3bWidth, maxTotalNodes, HotEvalMode.DesperateRescue, rescue: !bestPass.HasVictory);
+                            RunStage(3, s3ResWidth, maxTotalNodes, HotEvalMode.DesperateRescue, rescue: !bestPass.HasVictory,
+                                enableStructuralDedup: rootHasWaterfallGiant);
                     }
                 }
             }
@@ -1700,11 +1716,44 @@ internal static class HotSearchCoordinator
                 if (!CanContinuePortfolio()) return;
                 RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000), HotEvalMode.Balanced);
                 if (!CanContinuePortfolio()) return;
+                if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.Offense))
+                {
+                    // Deep narrow Steam-Race pass after Balanced W480 (0 impact on fights that already won cleanly):
+                    // W192 / 220k reaches Turn 24-42 within ~2s instead of stalling at Turn 8-12 on W480.
+                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 192, MaxExpandedNodes = 220_000 },
+                        HotEvalMode.Offense,
+                        paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                        enableStructuralDedup: true);
+                    if (!CanContinuePortfolio()) return;
+                }
+                if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.DesperateRescue))
+                {
+                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 192, MaxExpandedNodes = 180_000 },
+                        HotEvalMode.DesperateRescue,
+                        paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                        enableStructuralDedup: true);
+                    if (!CanContinuePortfolio()) return;
+                }
                 RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000), HotEvalMode.SetupAndSurvival);
                 if (!CanContinuePortfolio()) return;
                 if (BossTempoEligible())
-                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 160_000 },
-                        HotEvalMode.Offense);
+                {
+                    if (rootHasWaterfallGiant && !CleanWin())
+                    {
+                        if (PortfolioModeAvailable(HotEvalMode.Offense))
+                        {
+                            RunPortfolioMember(SolverSearchProfile.Wide(400, 240_000),
+                                HotEvalMode.Offense,
+                                paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                                enableStructuralDedup: true);
+                        }
+                    }
+                    else
+                    {
+                        RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 160_000 },
+                            HotEvalMode.Offense);
+                    }
+                }
                 if (!CanContinuePortfolio()) return;
 
                 // Wave 4D Phase 1 (Checkpoint Re-Rooting / Suffix LNS):
@@ -2271,6 +2320,7 @@ internal static class HotSearchCoordinator
         int maxTurnsForPass = lockedEndTurn > 0
             ? Math.Max(1, lockedEndTurn - passStartTurn + 1)
             : Math.Max(1, baseMaxTurns - turnOffset);
+        int initialMaxTurnsForPass = maxTurnsForPass;
         bool waterfallGiant = false;
         for (int r = 0; r < rootState.RosterCount; r++)
         {
@@ -2870,7 +2920,7 @@ internal static class HotSearchCoordinator
                 bool ranTurnBoundaryRollout = false;
                 bool needsTurnBoundaryPrune = turnBoundaryInput.Length > effectiveTurnBoundaryWidth;
                 bool protectBossOffense = hotPolicy.IsBossEncounter && (waterfallGiant
-                    ? !hasVictory && (allowDeathSaveRescue || (turnLayer + turnOffset >= 12 && turnsWithoutProgress >= 4))
+                    ? !hasVictory
                     : turnLayer + turnOffset >= BossLateSearchStartLayer);
                 bool victoryHasUpside = KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy);
                 bool runNonPruneRollout = !hasVictory
@@ -3038,6 +3088,20 @@ internal static class HotSearchCoordinator
                     && turnsWithoutProgress >= BossExtensionStallWindow;
                 if (nextKept > 0)
                 {
+                    if (waterfallGiant && !hasVictory && turnLayer == maxTurnsForPass - 1
+                        && maxTurnsForPass < initialMaxTurnsForPass + 2)
+                    {
+                        for (int i = 0; i < nextKept; i++)
+                        {
+                            ref readonly HotSearchNode keptNode = ref nodeArena.GetRef(pruneOutBuf[i]);
+                            if (keptNode.EnemyHp == 0 && keptNode.RevivingEnemyCount == 0 && keptNode.AliveEnemyCount > 0)
+                            {
+                                maxTurnsForPass++;
+                                break;
+                            }
+                        }
+                    }
+
                     horizonStopReason = turnLayer == maxTurnsForPass - 1 ? SearchStopReason.TurnLimit
                         : bossExtendedTurnStalled ? SearchStopReason.BossStagnation
                         : lockedEndTurn == 0 && turnsWithoutProgress >= HotSearchConstants.SetupValueHorizonTurns ? SearchStopReason.ProgressStall
@@ -3758,7 +3822,7 @@ internal static class HotSearchCoordinator
 
         int target = Math.Min(pruneBuf.Length, Math.Max(tbWidth * 3, 1536));
         bool midTurnProtectBossOffense = hotPolicy.IsBossEncounter && (waterfallGiant
-            ? !hasVictory && (allowDeathSaveRescue || (turnLayer + turnOffset >= 12 && turnsWithoutProgress >= 4))
+            ? !hasVictory
             : turnLayer + turnOffset >= BossLateSearchStartLayer);
         int pruned = retention.PruneLayer(
             CollectionsMarshal.AsSpan(nextTurnCandidates),
