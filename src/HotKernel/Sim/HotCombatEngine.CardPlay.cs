@@ -974,6 +974,17 @@ internal static partial class HotCombatEngine
         int drawCount,
         bool fromHandDraw,
         out ushort lastDrawnCardDefId)
+        => DrawCards(ref s, ref cold, rules, scratch, drawCount, fromHandDraw, out lastDrawnCardDefId, default);
+
+    internal static int DrawCards(
+        ref CombatHotState s,
+        ref HotColdSidecar? cold,
+        HotRules rules,
+        HotExecScratch scratch,
+        int drawCount,
+        bool fromHandDraw,
+        out ushort lastDrawnCardDefId,
+        Span<ushort> drawnUidsOut)
     {
         lastDrawnCardDefId = 0;
         if (IsOverOrEnding(in s) || drawCount <= 0 || scratch.NeedsChoice)
@@ -1028,6 +1039,8 @@ internal static partial class HotCombatEngine
                 ushort drawnUid = s.Cards[drawnIdx].CardUid;
                 ushort drawnDefId = s.Cards[drawnIdx].CardDefId;
                 lastDrawnCardDefId = drawnDefId;
+                if (drawn < drawnUidsOut.Length)
+                    drawnUidsOut[drawn] = drawnUid;
                 HotCardDef drawnDef = rules.Cards[drawnDefId];
 
                 s.HistoryCardsDrawn++;

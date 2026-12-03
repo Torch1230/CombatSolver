@@ -2010,16 +2010,23 @@ internal static partial class HotCombatEngine
                 ExecuteSingleTargetAttack(ref s, ref cold, rules, scratch, livePlayIdx, targetEnemySlot, baseDmg, 1, powered: true);
                 if (!scratch.NeedsChoice && !IsOverOrEnding(in s))
                 {
-                    int handBefore = s.HandCount;
-                    int drawn = DrawCards(ref s, ref cold, rules, scratch, magic > 0 ? magic : 4, fromHandDraw: false);
+                    // STS2 0.114.0 Scrape.cs:32-33: only discard non-0-cost/X-cost cards directly returned by
+                    // CardPileCmd.Draw, NOT cards drawn recursively by AfterCardDrawn hooks (e.g. IterationPower).
+                    Span<ushort> directlyDrawnUids = stackalloc ushort[HotLimits.MaxStackAllocElements];
+                    int drawn = DrawCards(ref s, ref cold, rules, scratch, magic > 0 ? magic : 4, fromHandDraw: false, out _, directlyDrawnUids);
                     if (scratch.NeedsChoice)
                         return;
-                    Span<ushort> toDiscardUids = stackalloc ushort[16];
+                    Span<ushort> toDiscardUids = stackalloc ushort[HotLimits.MaxStackAllocElements];
                     int discCount = 0;
-                    for (int i = handBefore; i < s.HandCount && discCount < toDiscardUids.Length; i++)
+                    int checkCount = Math.Min(drawn, directlyDrawnUids.Length);
+                    for (int i = 0; i < checkCount && discCount < toDiscardUids.Length; i++)
                     {
-                        ref readonly HotCard c = ref s.Cards[i];
-                        if ((c.Flags & HotCardFlags.CostsX) != 0 || GetEffectiveEnergyCost(in s, in c, cold, rules) != 0)
+                        int idx = FindCardIndexByUidAnyPile(in s, directlyDrawnUids[i]);
+                        if (idx < 0)
+                            continue;
+                        ref readonly HotCard c = ref s.Cards[idx];
+                        bool isInPlayablePile = HotPiles.PileOfIndex(in s, idx) is HotPileKind.Hand or HotPileKind.Play;
+                        if ((c.Flags & HotCardFlags.CostsX) != 0 || GetEffectiveEnergyCost(in s, in c, cold, rules, isInPlayablePile) != 0)
                             toDiscardUids[discCount++] = c.CardUid;
                     }
                     if (discCount > 0)

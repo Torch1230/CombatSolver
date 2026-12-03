@@ -10,7 +10,9 @@ using MegaCrit.Sts2.Core.Entities.Relics;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace OfflineSearchHarness;
 
@@ -84,6 +86,12 @@ internal static class R5HarnessRegressionChecks
                 () => VerifyResolvedDeckFourTupleAndMadScienceVariants(loop, workspaceDir, logDir));
             RunCheck(outcomes, "7/GoopyAndImprovementPostCombatDeckMutationWriteback",
                 () => VerifyGoopyAndImprovementWriteback(loop, workspaceDir, logDir));
+            RunCheck(outcomes, "8/CrossCombatCardGrowthPersistenceTwoCopies",
+                () => VerifyCrossCombatCardGrowthPersistence(loop, workspaceDir, logDir));
+            RunCheck(outcomes, "9/DreadBossNoDominionLeakAct1AndAct2",
+                () => VerifyDreadBossNoDominionLeak(loop));
+            RunCheck(outcomes, "10/DreadKnowledgeDemonDominionSlothAtRoot",
+                () => VerifyKnowledgeDemonDominionSlothAtRoot(loop));
 
             int passed = outcomes.Count(static o => o.Passed);
             int failed = outcomes.Count - passed;
@@ -608,6 +616,292 @@ internal static class R5HarnessRegressionChecks
             Check(foundUpgrade,
                 $"7B expected ImprovementPower deck_mutation (idx=5, STRIKE_SILENT, upgrade_level=1), got: {mutations.GetRawText()}");
         }
+    }
+
+    // =========================================================================
+    // 8. Cross-combat card growth persistence with 2 copies (GA, Scythe, ShowOff)
+    // =========================================================================
+    private static void VerifyCrossCombatCardGrowthPersistence(MainLoopContext loop, string workspaceDir, string logDir)
+    {
+        // Deck = [4x BACKSTAB+ (Innate, 0E, 15 dmg), <copyA @ idx 4>, <copyB @ idx 5>].
+        // Turn 1 draws the 4 Innate BACKSTAB+ plus exactly 1 of the 2 unupgraded copies; the sibling copy stays
+        // unplayed in the draw pile. Repeating with the same seed and passing DynamicVars ONLY for the grown index
+        // verifies native [SavedProperty] restoration (Increased* + Current*) and index-matched writeback across 2 fights.
+        VerifyTwoFightGrowthCase(
+            loop, workspaceDir, logDir,
+            caseTag: "ga",
+            characterId: "DEFECT",
+            cardId: "GENETIC_ALGORITHM",
+            dynamicVarKey: "Block",
+            currentScalarKey: "CurrentBlock",
+            increasedScalarKey: "IncreasedBlock",
+            expectedFight1Current: 4,
+            expectedFight1Increased: 3,
+            expectedFight2Current: 7,
+            expectedFight2Increased: 6);
+
+        VerifyTwoFightGrowthCase(
+            loop, workspaceDir, logDir,
+            caseTag: "scythe",
+            characterId: "DEFECT",
+            cardId: "THE_SCYTHE",
+            dynamicVarKey: "Damage",
+            currentScalarKey: "CurrentDamage",
+            increasedScalarKey: "IncreasedDamage",
+            expectedFight1Current: 18,
+            expectedFight1Increased: 5,
+            expectedFight2Current: 23,
+            expectedFight2Increased: 10);
+
+        VerifyTwoFightGrowthCase(
+            loop, workspaceDir, logDir,
+            caseTag: "showoff",
+            characterId: "DEFECT",
+            cardId: "SHOW_OFF",
+            dynamicVarKey: "AimPower",
+            currentScalarKey: "CurrentAim",
+            increasedScalarKey: "IncreasedAim",
+            expectedFight1Current: 7,
+            expectedFight1Increased: 2,
+            expectedFight2Current: 9,
+            expectedFight2Increased: 4);
+    }
+
+    private static void VerifyTwoFightGrowthCase(
+        MainLoopContext loop,
+        string workspaceDir,
+        string logDir,
+        string caseTag,
+        string characterId,
+        string cardId,
+        string dynamicVarKey,
+        string currentScalarKey,
+        string increasedScalarKey,
+        int expectedFight1Current,
+        int expectedFight1Increased,
+        int expectedFight2Current,
+        int expectedFight2Increased)
+    {
+        static CardInjectionSpec[] BuildDeck(string growthCardId, int? grownIndex, string dynKey, int grownValue)
+        {
+            Dictionary<string, int>? dyn4 = grownIndex == 4
+                ? new Dictionary<string, int>(StringComparer.Ordinal) { [dynKey] = grownValue }
+                : null;
+            Dictionary<string, int>? dyn5 = grownIndex == 5
+                ? new Dictionary<string, int>(StringComparer.Ordinal) { [dynKey] = grownValue }
+                : null;
+            return
+            [
+                new CardInjectionSpec("BACKSTAB", UpgradeLevel: 1),
+                new CardInjectionSpec("BACKSTAB", UpgradeLevel: 1),
+                new CardInjectionSpec("BACKSTAB", UpgradeLevel: 1),
+                new CardInjectionSpec("BACKSTAB", UpgradeLevel: 1),
+                new CardInjectionSpec(growthCardId, UpgradeLevel: 0, DynamicVars: dyn4),
+                new CardInjectionSpec(growthCardId, UpgradeLevel: 0, DynamicVars: dyn5),
+            ];
+        }
+
+        static (int DeckIndex, int CurrentVal, int IncreasedVal) ExtractSingleGrowthMutation(
+            string json,
+            string expectedCardId,
+            string curKey,
+            string incKey,
+            string label)
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement outcome = doc.RootElement.GetProperty("outcome");
+            Check(outcome.GetProperty("hard_errors").GetInt32() == 0 && outcome.GetProperty("won").GetBoolean(),
+                $"{label}: fight did not win cleanly: {json}");
+
+            JsonElement mutations = doc.RootElement.GetProperty("post_combat_state").GetProperty("deck_mutations");
+            List<(int Idx, int Cur, int Inc)> hits = [];
+            foreach (JsonElement mut in mutations.EnumerateArray())
+            {
+                if (!string.Equals(mut.GetProperty("card_id").GetString(), expectedCardId, StringComparison.Ordinal))
+                    continue;
+                int idx = mut.GetProperty("deck_index").GetInt32();
+                JsonElement ints = mut.GetProperty("ints");
+                hits.Add((idx, ints.GetProperty(curKey).GetInt32(), ints.GetProperty(incKey).GetInt32()));
+            }
+            Check(hits.Count == 1,
+                $"{label}: expected exactly 1 {expectedCardId} deck_mutation (leaving sibling copy untouched), got {hits.Count}: {mutations.GetRawText()}");
+            return hits[0];
+        }
+
+        string seed = $"R5GROW_{caseTag.ToUpperInvariant()}";
+
+        // Fight 1: fresh unupgraded copies (indices 4 and 5).
+        // Use Ascension 10 so AcidGoop hits for 6 (> GA Fight 2's 4 block), preventing a 0-damage Turn-2 stall
+        // that would draw and play the second copy, while 4x BACKSTAB+ (60 dmg >= 59 HP) still wins cleanly on Turn 1.
+        CombatSetupSpec fight1Spec = new()
+        {
+            CharacterId = characterId,
+            EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+            Seed = seed,
+            Ascension = 10,
+            ActIndex = 0,
+            PlayerMaxHp = 75,
+            PlayerHp = 75,
+            ClearStarterDeck = true,
+            ClearStarterRelics = true,
+            Cards = BuildDeck(cardId, grownIndex: null, dynamicVarKey, 0),
+        };
+        string json1 = SpecBatchEvaluator.EvaluateSetupForVerification(
+            loop, $"r5_growth_{caseTag}_f1", fight1Spec, workspaceDir, logDir, emitPostState: true);
+        var (playedIdx, f1Cur, f1Inc) = ExtractSingleGrowthMutation(
+            json1, cardId, currentScalarKey, increasedScalarKey, $"8/{caseTag}/Fight1");
+        Check(playedIdx is 4 or 5, $"8/{caseTag}/Fight1: unexpected deck_index={playedIdx}.");
+        Check(f1Cur == expectedFight1Current && f1Inc == expectedFight1Increased,
+            $"8/{caseTag}/Fight1: expected ({expectedFight1Current}, +{expectedFight1Increased}), got ({f1Cur}, +{f1Inc}).");
+
+        // Fight 2: restore Fight 1 growth via DynamicVars ONLY on playedIdx; unplayed sibling stays untouched
+        CombatSetupSpec fight2Spec = new()
+        {
+            CharacterId = characterId,
+            EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+            Seed = seed,
+            Ascension = 10,
+            ActIndex = 0,
+            PlayerMaxHp = 75,
+            PlayerHp = 75,
+            ClearStarterDeck = true,
+            ClearStarterRelics = true,
+            Cards = BuildDeck(cardId, grownIndex: playedIdx, dynamicVarKey, f1Cur),
+        };
+        string json2 = SpecBatchEvaluator.EvaluateSetupForVerification(
+            loop, $"r5_growth_{caseTag}_f2", fight2Spec, workspaceDir, logDir, emitPostState: true);
+        var (playedIdx2, f2Cur, f2Inc) = ExtractSingleGrowthMutation(
+            json2, cardId, currentScalarKey, increasedScalarKey, $"8/{caseTag}/Fight2");
+        Check(playedIdx2 == playedIdx,
+            $"8/{caseTag}/Fight2: expected same deck_index={playedIdx}, got {playedIdx2}.");
+        Check(f2Cur == expectedFight2Current && f2Inc == expectedFight2Increased,
+            $"8/{caseTag}/Fight2: expected ({expectedFight2Current}, +{expectedFight2Increased}), got ({f2Cur}, +{f2Inc}).");
+    }
+
+    // =========================================================================
+    // 9. Dread Boss specs with DominionId=null in Act 1, Act 2, and Act 3 must have
+    //    runState.Dominion == null and combatState.Dominion == null (zero leak),
+    //    including Act 3 omitted Boss2EncounterId and Act 2/3 cross-boss swapped specs
+    // =========================================================================
+    private static void VerifyDreadBossNoDominionLeak(MainLoopContext loop)
+    {
+        // Test two distinct Act 1 bosses so at least one differs from the seed's rolled Act 1 boss,
+        // Act 2 boss with explicit/omitted/mismatched Boss1EncounterId,
+        // Act 3 Boss 2 with Boss1EncounterId supplied and Boss2EncounterId omitted (same seed across
+        // both remaining Act 3 bosses guarantees at least one misses the rolled SecondBossEncounter),
+        // and Act 3 cross-boss swapped EncounterId with mismatched Boss1EncounterId & Boss2EncounterId.
+        (string Tag, int ActIndex, string EncounterId, string? Boss1Id, string? Boss2Id, string Seed, bool ExpectSecondBoss)[] cases =
+        [
+            ("Act1_CeremonialBeast", 0, "CEREMONIAL_BEAST_BOSS", "CEREMONIAL_BEAST_BOSS", null, "R5DRB_Act1_CeremonialBeast", false),
+            ("Act1_TheKin", 0, "THE_KIN_BOSS", "THE_KIN_BOSS", null, "R5DRB_Act1_TheKin", false),
+            ("Act2_KaiserCrab_Explicit", 1, "KAISER_CRAB_BOSS", "KAISER_CRAB_BOSS", null, "R5DRB_Act2_KaiserCrab_Explicit", false),
+            ("Act2_Insatiable_Omitted", 1, "THE_INSATIABLE_BOSS", null, null, "R5DRB_Act2_Insatiable_Omitted", false),
+            ("Act2_CrossBoss_Swapped", 1, "THE_INSATIABLE_BOSS", "KAISER_CRAB_BOSS", null, "R5DRB_Act2_CrossBoss_Swapped", false),
+            ("Act3_Boss2_Omitted_TestSubject", 2, "TEST_SUBJECT_BOSS", "QUEEN_BOSS", null, "R5DRB_Act3_Boss2_Omitted", true),
+            ("Act3_Boss2_Omitted_Aeonglass", 2, "AEONGLASS_BOSS", "QUEEN_BOSS", null, "R5DRB_Act3_Boss2_Omitted", true),
+            ("Act3_CrossBoss_Swapped", 2, "AEONGLASS_BOSS", "QUEEN_BOSS", "TEST_SUBJECT_BOSS", "R5DRB_Act3_CrossBoss_Swapped", true),
+        ];
+
+        foreach (var (tag, actIndex, encounterId, boss1Id, boss2Id, seed, expectSecondBoss) in cases)
+        {
+            CombatSetupSpec spec = new()
+            {
+                CharacterId = "SILENT",
+                EncounterId = encounterId,
+                Boss1EncounterId = boss1Id,
+                Boss2EncounterId = boss2Id,
+                Seed = seed,
+                GameMode = GameMode.Dread,
+                DominionId = null,
+                Ascension = 10,
+                ActIndex = actIndex,
+                PlayerMaxHp = 70,
+                PlayerHp = 70,
+                ClearStarterDeck = true,
+                ClearStarterRelics = true,
+                Cards =
+                [
+                    new CardInjectionSpec("STRIKE_SILENT", UpgradeLevel: 0),
+                    new CardInjectionSpec("STRIKE_SILENT", UpgradeLevel: 0),
+                    new CardInjectionSpec("STRIKE_SILENT", UpgradeLevel: 0),
+                    new CardInjectionSpec("DEFEND_SILENT", UpgradeLevel: 0),
+                    new CardInjectionSpec("DEFEND_SILENT", UpgradeLevel: 0),
+                ],
+            };
+
+            CombatState combat = RealCombatDriver.StartCombat(loop, spec);
+            Check(combat.RunState.GameMode == GameMode.Dread,
+                $"9/{tag}: expected GameMode.Dread, got {combat.RunState.GameMode}.");
+            Check(combat.RunState.Dominion is null,
+                $"9/{tag}: leaked runState.Dominion={combat.RunState.Dominion?.Id.Entry} into Dread Boss fight!");
+            Check(combat.Dominion is null,
+                $"9/{tag}: leaked combatState.Dominion={combat.Dominion?.Id.Entry} into Dread Boss fight!");
+            if (expectSecondBoss)
+            {
+                Check(string.Equals(combat.RunState.Act.BossEncounter?.Id.Entry, boss1Id, StringComparison.Ordinal),
+                    $"9/{tag}: expected Act.BossEncounter preserved as {boss1Id}, got {combat.RunState.Act.BossEncounter?.Id.Entry}.");
+                Check(string.Equals(combat.RunState.Act.SecondBossEncounter?.Id.Entry, encounterId, StringComparison.Ordinal),
+                    $"9/{tag}: expected Act.SecondBossEncounter={encounterId}, got {combat.RunState.Act.SecondBossEncounter?.Id.Entry}.");
+            }
+            else
+            {
+                Check(string.Equals(combat.RunState.Act.BossEncounter?.Id.Entry, encounterId, StringComparison.Ordinal),
+                    $"9/{tag}: expected Act.BossEncounter={encounterId}, got {combat.RunState.Act.BossEncounter?.Id.Entry}.");
+            }
+            RealCombatDriver.CleanupActiveRun();
+        }
+    }
+
+    // =========================================================================
+    // 10. Dread KNOWLEDGE_DEMON_DOMINION non-boss fight applies SlothPower(3)
+    //     at the first playable root while preserving optional minSelect==0 elsewhere
+    // =========================================================================
+    private static void VerifyKnowledgeDemonDominionSlothAtRoot(MainLoopContext loop)
+    {
+        CombatSetupSpec spec = new()
+        {
+            CharacterId = "SILENT",
+            EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+            Seed = "R5DRKD01",
+            GameMode = GameMode.Dread,
+            DominionId = "KNOWLEDGE_DEMON_DOMINION",
+            Ascension = 10,
+            ActIndex = 1,
+            PlayerMaxHp = 70,
+            PlayerHp = 70,
+            ClearStarterDeck = true,
+            ClearStarterRelics = true,
+            Cards =
+            [
+                new CardInjectionSpec("STRIKE_SILENT", UpgradeLevel: 0),
+                new CardInjectionSpec("STRIKE_SILENT", UpgradeLevel: 0),
+                new CardInjectionSpec("STRIKE_SILENT", UpgradeLevel: 0),
+                new CardInjectionSpec("DEFEND_SILENT", UpgradeLevel: 0),
+                new CardInjectionSpec("DEFEND_SILENT", UpgradeLevel: 0),
+            ],
+        };
+
+        CombatState combat = RealCombatDriver.StartCombat(loop, spec);
+        Player player = LocalContext.GetMe(combat)!;
+        Check(string.Equals(combat.RunState.Dominion?.Id.Entry, "KNOWLEDGE_DEMON_DOMINION", StringComparison.Ordinal),
+            $"10: expected runState.Dominion=KNOWLEDGE_DEMON_DOMINION, got {combat.RunState.Dominion?.Id.Entry}.");
+        Check(string.Equals(combat.Dominion?.Id.Entry, "KNOWLEDGE_DEMON_DOMINION", StringComparison.Ordinal),
+            $"10: expected combatState.Dominion=KNOWLEDGE_DEMON_DOMINION, got {combat.Dominion?.Id.Entry}.");
+
+        SlothPower? slothPower = player.Creature.Powers.OfType<SlothPower>().FirstOrDefault();
+        AmnesiaPower? amnesiaPower = player.Creature.Powers.OfType<AmnesiaPower>().FirstOrDefault();
+        Check(slothPower is { Amount: 3 },
+            $"10: expected SlothPower.Amount==3 at first playable root, got {slothPower?.Amount.ToString() ?? "null"}.");
+        Check(amnesiaPower is null,
+            $"10: expected no AmnesiaPower when deterministic Sloth is chosen, got {amnesiaPower?.Amount}.");
+
+        // Verify optional minSelect==0 on ordinary cards still returns 0 cards
+        var selector = new FallbackFirstCardSelector();
+        CardModel[] ordinaryPair = player.Deck.Cards.Take(2).ToArray();
+        List<CardModel> optionalSelection = selector.GetSelectedCards(ordinaryPair, minSelect: 0, maxSelect: 1)
+            .GetAwaiter().GetResult().ToList();
+        Check(optionalSelection.Count == 0,
+            $"10: expected optional minSelect=0 on ordinary cards to return 0 cards, got {optionalSelection.Count}.");
     }
 
     private static void Check(bool condition, string message)

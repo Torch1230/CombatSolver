@@ -268,7 +268,8 @@ internal static class SpecBatchEvaluator
         [property: JsonPropertyName("relic_states_after")] EvalPostRelicState[] RelicStatesAfter,
         [property: JsonPropertyName("relic_counter_deltas")] Dictionary<string, int> RelicCounterDeltas,
         [property: JsonPropertyName("deck_mutations")] EvalDeckMutation[] DeckMutations,
-        [property: JsonPropertyName("extra_card_rewards")] int ExtraCardRewards);
+        [property: JsonPropertyName("extra_card_rewards")] int ExtraCardRewards,
+        [property: JsonPropertyName("extra_card_removal_rewards")] int ExtraCardRemovalRewards);
 
     private sealed record EvalSpecResultRecord
     {
@@ -1255,10 +1256,12 @@ internal static class SpecBatchEvaluator
         }
 
         int extraCardRewards = 0;
+        int extraCardRemovalRewards = 0;
         if (combat.RunState.CurrentRoom is MegaCrit.Sts2.Core.Rooms.CombatRoom activeRoom
             && activeRoom.ExtraRewards.TryGetValue(player, out List<MegaCrit.Sts2.Core.Rewards.Reward>? extraRewards))
         {
             extraCardRewards = extraRewards.Count(static r => r is MegaCrit.Sts2.Core.Rewards.CardReward);
+            extraCardRemovalRewards = extraRewards.Count(static r => r is MegaCrit.Sts2.Core.Rewards.CardRemovalReward);
         }
 
         return new EvalPostCombatState(
@@ -1272,7 +1275,8 @@ internal static class SpecBatchEvaluator
             RelicStatesAfter: relicStates.ToArray(),
             RelicCounterDeltas: relicDeltas,
             DeckMutations: deckMutations.ToArray(),
-            ExtraCardRewards: extraCardRewards);
+            ExtraCardRewards: extraCardRewards,
+            ExtraCardRemovalRewards: extraCardRemovalRewards);
     }
 
     private sealed class TurnAccumulator

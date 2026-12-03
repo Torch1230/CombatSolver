@@ -520,23 +520,34 @@ internal static class RealCombatDriver
                 await RunManager.Instance.SetActInternal(clampedAct);
         }
 
-        if (clampedAct == runState.Acts.Count - 1)
+        if (!string.IsNullOrWhiteSpace(spec.Boss1EncounterId))
+            runState.Act.SetBossEncounter(ResolveModel(ModelDb.All.OfType<EncounterModel>(), spec.Boss1EncounterId, "Boss 1"));
+        if (clampedAct == runState.Acts.Count - 1 && !string.IsNullOrWhiteSpace(spec.Boss2EncounterId))
+            runState.Act.SetSecondBossEncounter(ResolveModel(ModelDb.All.OfType<EncounterModel>(), spec.Boss2EncounterId, "Boss 2"));
+
+        // Dread Boss 战确保 Act.BossEncounter / Act.SecondBossEncounter 与当前 Boss 对齐，
+        // 避免 SetActInternal 清空 VisitedMapCoords 后，原版 DreadRunModel.BeforeRoomEntered 在零坐标时重挂随机 Dominion。
+        if (spec.GameMode == GameMode.Dread
+            && string.IsNullOrWhiteSpace(spec.DominionId)
+            && encounter.RoomType == RoomType.Boss
+            && encounter.Id != runState.Act.BossEncounter?.Id
+            && encounter.Id != runState.Act.SecondBossEncounter?.Id)
         {
-            if (!string.IsNullOrWhiteSpace(spec.Boss1EncounterId))
-                runState.Act.SetBossEncounter(ResolveModel(ModelDb.All.OfType<EncounterModel>(), spec.Boss1EncounterId, "Boss 1"));
-            if (!string.IsNullOrWhiteSpace(spec.Boss2EncounterId))
-                runState.Act.SetSecondBossEncounter(ResolveModel(ModelDb.All.OfType<EncounterModel>(), spec.Boss2EncounterId, "Boss 2"));
+            if (clampedAct == runState.Acts.Count - 1 && !string.IsNullOrWhiteSpace(spec.Boss1EncounterId))
+                runState.Act.SetSecondBossEncounter(encounter);
+            else
+                runState.Act.SetBossEncounter(encounter);
         }
 
         Player player = LocalContext.GetMe(runState)
             ?? throw new InvalidOperationException("创建跑局后找不到本地玩家。");
 
-        // Dread 模式：显式设置指定的 Dominion（若有）
-        if (spec.GameMode == GameMode.Dread && !string.IsNullOrWhiteSpace(spec.DominionId))
+        // Dread 模式：每次建局都显式设置或清空 Dominion，防止 EnterAct(0) 的 Act 1 Dominion 泄漏进 Boss 战
+        if (spec.GameMode == GameMode.Dread)
         {
-            DominionModel dominion = ResolveModel(
-                ModelDb.All.OfType<DominionModel>(), spec.DominionId, "Dominion");
-            runState.SetDominion(dominion);
+            runState.SetDominion(!string.IsNullOrWhiteSpace(spec.DominionId)
+                ? ResolveModel(ModelDb.All.OfType<DominionModel>(), spec.DominionId, "Dominion")
+                : null);
         }
 
         // 先移除起始遗物与起始牌组，再在安装任何获取类遗物前静默恢复既有牌组：
@@ -600,6 +611,25 @@ internal static class RealCombatDriver
             {
                 foreach ((string key, int value) in cardSpec.DynamicVars)
                 {
+                    if (card is MegaCrit.Sts2.Core.Models.Cards.GeneticAlgorithm ga && key == "Block")
+                    {
+                        ga.IncreasedBlock = Math.Max(0, value - 1);
+                        ga.CurrentBlock = value;
+                        continue;
+                    }
+                    if (card is MegaCrit.Sts2.Core.Models.Cards.TheScythe scythe && key == "Damage")
+                    {
+                        scythe.IncreasedDamage = Math.Max(0, value - 13);
+                        scythe.CurrentDamage = value;
+                        continue;
+                    }
+                    if (card is MegaCrit.Sts2.Core.Models.Cards.ShowOff showOff && key == "AimPower")
+                    {
+                        showOff.IncreasedAim = Math.Max(0, value - showOff.DynamicVars["BaseAim"].IntValue);
+                        showOff.CurrentAim = value;
+                        continue;
+                    }
+
                     if (!card.DynamicVars.TryGetValue(key, out var dynamicVar))
                         throw new InvalidOperationException($"卡牌 {card.Id.Entry} 不存在动态变量 {key}。");
                     dynamicVar.BaseValue = value;
@@ -908,8 +938,36 @@ internal sealed class FallbackFirstCardSelector : ICardSelector
     public Task<IEnumerable<CardModel>> GetSelectedCards(IEnumerable<CardModel> options, int minSelect, int maxSelect)
     {
         List<CardModel> list = options.ToList();
+        // 原版 KnowledgeDemonDominion.BeforeHandDraw 调用 FromChooseACardScreen(canSkip=false) 传入 [Sloth, Amnesia]，
+        // 测试选牌器接口收到 (minSelect=0, maxSelect=1)。此处仅针对该强制二选一确定性返回 [Sloth]，其余 minSelect==0 可选场景保持不变。
+        if (minSelect == 0 && maxSelect == 1 && TryMatchKnowledgeDemonDominionPair(list, out CardModel? sloth))
+            return Task.FromResult<IEnumerable<CardModel>>([sloth!]);
         int count = Math.Clamp(minSelect, 0, Math.Min(maxSelect, list.Count));
         return Task.FromResult<IEnumerable<CardModel>>(list.Take(count).ToList());
+    }
+
+    private static bool TryMatchKnowledgeDemonDominionPair(List<CardModel> options, out CardModel? sloth)
+    {
+        sloth = null;
+        if (options.Count != 2)
+            return false;
+
+        bool hasAmnesia = false;
+        for (int i = 0; i < options.Count; i++)
+        {
+            CardModel card = options[i];
+            if (card is MegaCrit.Sts2.Core.Models.Cards.Sloth
+                || string.Equals(card.Id.Entry, "SLOTH", StringComparison.Ordinal))
+            {
+                sloth = card;
+            }
+            else if (card is MegaCrit.Sts2.Core.Models.Cards.Amnesia
+                || string.Equals(card.Id.Entry, "AMNESIA", StringComparison.Ordinal))
+            {
+                hasAmnesia = true;
+            }
+        }
+        return sloth is not null && hasAmnesia;
     }
 
     public CardRewardSelection GetSelectedCardReward(
