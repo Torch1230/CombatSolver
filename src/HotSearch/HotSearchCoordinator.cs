@@ -2802,6 +2802,7 @@ internal static class HotSearchCoordinator
                     int avoidableHpLost = bestKey.ProjectedBattleHpLost - hotPolicy.BattleHpLostSoFar;
                     if (!ranTabuT1Opening
                         && (avoidableHpLost >= 4 || bestKey.OptionalPaidPotionCount > 0)
+                        && bestKey.CombatEndedTurn >= hotPolicy.StartTurnNumber + 3
                         && PortfolioModeAvailable(HotEvalMode.Balanced)
                         && HotSuffixLns.TryBuildTurn1TabuFilter(rootBundle, in hotPolicy, in evalLookup, rootPotionCosts, in bestTrace, out HotTurn1TabuFilter t1Tabu))
                     {
