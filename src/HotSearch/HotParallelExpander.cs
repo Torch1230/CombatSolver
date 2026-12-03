@@ -610,9 +610,6 @@ internal sealed class HotParallelExpander : IDisposable
                     Span<byte> mainDst = mainStateArena.Reserve(stagedBytes.Length);
                     stagedBytes.CopyTo(mainDst);
                     committedHandle = mainStateArena.CommitReserved(stagedBytes.Length);
-
-                    if (!disableTranspositionPruning)
-                        tt.InsertAdmitted(in probe, committedHandle, staged.Cold, mainStateArena, resolvedTtSlot);
                 }
 
                 HotNodeFlags flags = staged.Flags;
@@ -688,6 +685,8 @@ internal sealed class HotParallelExpander : IDisposable
                 };
 
                 int childNodeId = nodeArena.AddNode(in childNode);
+                if (isOngoing && !disableTranspositionPruning)
+                    tt.InsertAdmitted(in probe, committedHandle, staged.Cold, mainStateArena, resolvedTtSlot, childNodeId);
 
                 if (childNode.IsVictory)
                 {
@@ -863,6 +862,8 @@ internal sealed class HotParallelExpander : IDisposable
             ushort nextActionCount = (ushort)Math.Min(ushort.MaxValue, parent.ActionCount + 1);
             HotStateHandle committed = default;
 
+            HotTtProbeData standPatProbe = default;
+            int resolvedStandPatTtSlot = -1;
             if (isOngoing)
             {
                 ReadOnlySpan<byte> packedBytes;
@@ -901,19 +902,18 @@ internal sealed class HotParallelExpander : IDisposable
                         computeStructSigs: computeStructSigs);
                 }
 
-                HotTtProbeData probe = new(cached.Hash, BuildTtQuality(
+                standPatProbe = new(cached.Hash, BuildTtQuality(
                     in summary, in policy, eval.Score, parent.PotionStrategicCost, nextActionCount, parent.PotionMask,
                     parent.PotionCount, parent.OptionalPaidPotionCount, parent.ExplicitPotionCount, 0, maxPotionUses));
 
-                int resolvedTtSlot = -1;
                 if (tt != null && !disableTranspositionPruning)
                 {
                     HotTtResult ttResult = tt.CheckDominance(
-                        in probe,
+                        in standPatProbe,
                         packedBytes,
                         cached.Cold,
                         mainStateArena,
-                        out resolvedTtSlot);
+                        out resolvedStandPatTtSlot);
                     if (ttResult == HotTtResult.Dominated)
                     {
                         stats.TranspositionPrunes++;
@@ -935,9 +935,6 @@ internal sealed class HotParallelExpander : IDisposable
                     committed = mainStateArena.CommitReserved(packedBytes.Length);
                     _standPatCache[parent.Hash] = cached with { CommittedHandle = committed };
                 }
-
-                if (tt != null && !disableTranspositionPruning)
-                    tt.InsertAdmitted(in probe, committed, cached.Cold, mainStateArena, resolvedTtSlot);
             }
 
             HotNodeFlags standPatFlags = HotNodeFlags.EndedTurn | HotNodeFlags.StandPat
@@ -1007,6 +1004,8 @@ internal sealed class HotParallelExpander : IDisposable
             };
 
             int childId = nodeArena.AddNode(in childNode);
+            if (isOngoing && tt != null && !disableTranspositionPruning)
+                tt.InsertAdmitted(in standPatProbe, committed, cached.Cold, mainStateArena, resolvedStandPatTtSlot, childId);
             if (childNode.IsVictory)
             {
                 victoriesOut.Add(childId);

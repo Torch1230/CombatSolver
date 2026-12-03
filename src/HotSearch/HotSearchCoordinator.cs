@@ -1283,10 +1283,25 @@ internal static class HotSearchCoordinator
                 // Unresolved fights (!CleanWin) skip Phase 1 here so W640, 4A rescue & W960+ widening keep 100% of their budget.
                 bool ranPrimarySuffixLns = false;
                 bool ranDeepSuffixLns = false;
+                bool ranWave5Bal320 = false;
+                bool ranWave5Bal480 = false;
+                bool ranWave5Setup480 = false;
+                bool ranWave5Bal640 = false;
                 if (CleanWin() && CanContinueWidening())
                 {
                     RunSuffixLns(CanContinueWidening, deepPhase: false);
                     ranPrimarySuffixLns = true;
+                    if (!CanContinueWidening())
+                        return;
+                }
+                else if (!CleanWin() && CanContinueWidening() && PortfolioModeAvailable(HotEvalMode.Balanced))
+                {
+                    // Early unwon Wave 5 Enhanced probe (zero cost to already-won fights):
+                    // Unlocks two-level structural SigCap + turn-aware Floor+Merit buckets at W480 before W640/4A
+                    // can exhaust 15s budget on long unwon boss fights (e.g. Waterfall Giant).
+                    ranWave5Bal480 = true;
+                    RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000),
+                        HotEvalMode.Balanced, enableEnhancedRetention: true);
                     if (!CanContinueWidening())
                         return;
                 }
@@ -1337,27 +1352,62 @@ internal static class HotSearchCoordinator
                 // Turn-Aware Floor+Merit potion bucketing passes:
                 // - Guarded by !HasCleanZeroLossPortfolioWin (via CanContinueWidening) and zero wall-clock branching
                 //   for strict prefix monotonicity across 15s/30s/60s/180s/600s budgets.
-                // - Scheduled after 4D Phase 1 & 4A dedicated no-win rescues; fights still without a CleanWin skip
-                //   this pre-W960 slot so W960+ first-win widening keeps 100% of its budget, then run Wave 5 after W960.
+                // - Each sub-pass tracks completion individually so early unwon probes never duplicate work.
                 bool ranWave5Enhanced = false;
                 void RunWave5Enhanced()
                 {
                     ranWave5Enhanced = true;
                     if (!CanContinueWidening())
                         return;
-                    if (PortfolioModeAvailable(HotEvalMode.Balanced))
+                    if (!ranWave5Bal320 && !ranWave5Bal480 && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    {
+                        ranWave5Bal320 = true;
                         RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 240_000 },
                             HotEvalMode.Balanced, enableEnhancedRetention: true);
+                    }
                     if (!CanContinueWidening())
                         return;
-                    if (PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
+                    if (!ranWave5Setup480 && PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
+                    {
+                        ranWave5Setup480 = true;
                         RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000),
                             HotEvalMode.SetupAndSurvival, enableEnhancedRetention: true);
+                    }
                     if (!CanContinueWidening())
                         return;
-                    if (PortfolioModeAvailable(HotEvalMode.Balanced))
+                    if (!ranWave5Bal640 && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    {
+                        ranWave5Bal640 = true;
                         RunPortfolioMember(SolverSearchProfile.Wide(640, 520_000),
                             HotEvalMode.Balanced, enableEnhancedRetention: true);
+                    }
+                }
+
+                if (!CleanWin() && CanContinueWidening())
+                {
+                    if (!ranWave5Bal640 && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    {
+                        ranWave5Bal640 = true;
+                        RunPortfolioMember(SolverSearchProfile.Wide(640, 520_000),
+                            HotEvalMode.Balanced, enableEnhancedRetention: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (!CleanWin() && !ranWave5Setup480 && PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
+                    {
+                        ranWave5Setup480 = true;
+                        RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000),
+                            HotEvalMode.SetupAndSurvival, enableEnhancedRetention: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (CleanWin() && !ranPrimarySuffixLns && CanContinueWidening())
+                    {
+                        RunSuffixLns(CanContinueWidening, deepPhase: false);
+                        ranPrimarySuffixLns = true;
+                        if (!CanContinueWidening())
+                            return;
+                    }
                 }
 
                 if (CleanWin() && CanContinueWidening())
@@ -1723,14 +1773,16 @@ internal static class HotSearchCoordinator
 
         List<int> currentTurnFrontier = new(maxFrontierWidth) { rootNodeId };
         List<int> activeFrontier = new(maxFrontierWidth);
-        int candidateCapacity = Math.Max(maxMidTurnWidth * 8, maxFrontierWidth * 4);
-        retention.PrepareMember(candidateCapacity, maxFrontierWidth * 2);
+        int maxNextTurnPruneTarget = Math.Max(maxFrontierWidth * 3, 1536);
+        int candidateCapacity = Math.Max(Math.Max(maxMidTurnWidth * 8, maxFrontierWidth * 4), 4096);
+        retention.PrepareMember(candidateCapacity, maxNextTurnPruneTarget);
         List<int> nextStepCandidates = new(candidateCapacity);
         List<int> nextTurnCandidates = new(candidateCapacity);
         List<int> turnSetupEndedTurnNodes = [];
         List<int> victories = new(64);
         int[]? pruneOutBuf = null;
         int[]? shortlistBuf = null;
+        int[]? nextTurnPruneBuf = null;
         int[]? parentTailBuf = null;
         Span<int> standPatBuf = stackalloc int[StandPatTopK];
 
@@ -1796,6 +1848,7 @@ internal static class HotSearchCoordinator
         {
             pruneOutBuf = ArrayPool<int>.Shared.Rent(maxFrontierWidth);
             shortlistBuf = ArrayPool<int>.Shared.Rent(Math.Max(maxFrontierWidth * 2, 128));
+            nextTurnPruneBuf = ArrayPool<int>.Shared.Rent(maxNextTurnPruneTarget);
             parentTailBuf = ArrayPool<int>.Shared.Rent(maxFrontierWidth);
             Span<int> unexpandedParents = parentTailBuf.AsSpan(0, maxFrontierWidth);
 
@@ -2073,6 +2126,12 @@ internal static class HotSearchCoordinator
                             ref stats, budget.CancellationToken);
                         if (canCompactBetweenBatches && ExceedsPackedBudget(mainStateArena, batch.Bytes))
                         {
+                            PruneNextTurnCandidatesMidTurn(
+                                nextTurnCandidates, nodeArena, retention, nextTurnPruneBuf!,
+                                in hotPolicy, hasVictory, in bestVictoryKey,
+                                beamWidth, earlyTurnBoundaryWidth, turnLayer, turnOffset, turnsWithoutProgress,
+                                preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
+                                triggerMultiplier: 4, minTrigger: 2048, ref anyLossyTruncation, ref stats);
                             ReadOnlySpan<int> bossTurnRoots = hotPolicy.IsBossEncounter
                                 ? CollectionsMarshal.AsSpan(currentTurnFrontier) : default;
                             int bossSetupRoot = hotPolicy.IsBossEncounter && turnLayer == 0 ? rootNodeId : -1;
@@ -2080,7 +2139,8 @@ internal static class HotSearchCoordinator
                             if (CompactPackedStates(nodeArena, ref mainStateArena, ref compactStateArena, tt, expander,
                                 ref stats, ref peakTranspositionCount, ref peakStandPatCacheCount,
                                 parents[offset..waveCount], CollectionsMarshal.AsSpan(nextTurnCandidates), unexpandedParents[..unexpandedParentCount],
-                                bossTurnRoots, bossSetupRoot, CollectionsMarshal.AsSpan(nextStepCandidates), skipWithoutReclaim: true))
+                                bossTurnRoots, bossSetupRoot, CollectionsMarshal.AsSpan(nextStepCandidates),
+                                skipWithoutReclaim: true, preserveTt: true))
                             {
                                 stats.BetweenBatchCompactions++;
                                 long reclaimed = bytesBefore - mainStateArena.TotalCommittedBytes;
@@ -2166,14 +2226,34 @@ internal static class HotSearchCoordinator
                     for (int i = 0; i < kept; i++)
                         activeFrontier.Add(pruneOutBuf[i]);
 
-                    if (mainStateArena.TotalCommittedBytes >= PackedStateCompactionThreshold
-                        && CompactPackedStates(nodeArena, ref mainStateArena, ref compactStateArena, tt, expander,
+                    if (mainStateArena.TotalCommittedBytes >= PackedStateCompactionThreshold)
+                    {
+                        PruneNextTurnCandidatesMidTurn(
+                            nextTurnCandidates, nodeArena, retention, nextTurnPruneBuf!,
+                            in hotPolicy, hasVictory, in bestVictoryKey,
+                            beamWidth, earlyTurnBoundaryWidth, turnLayer, turnOffset, turnsWithoutProgress,
+                            preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
+                            triggerMultiplier: 4, minTrigger: 2048, ref anyLossyTruncation, ref stats);
+                        if (CompactPackedStates(nodeArena, ref mainStateArena, ref compactStateArena, tt, expander,
                             ref stats, ref peakTranspositionCount, ref peakStandPatCacheCount,
                             CollectionsMarshal.AsSpan(activeFrontier), CollectionsMarshal.AsSpan(nextTurnCandidates),
                             unexpandedParents[..unexpandedParentCount],
                             hotPolicy.IsBossEncounter ? CollectionsMarshal.AsSpan(currentTurnFrontier) : default,
-                            hotPolicy.IsBossEncounter && turnLayer == 0 ? rootNodeId : -1, skipWithoutReclaim: true))
-                        stats.MidTurnCompactions++;
+                            hotPolicy.IsBossEncounter && turnLayer == 0 ? rootNodeId : -1,
+                            skipWithoutReclaim: true, preserveTt: true))
+                        {
+                            stats.MidTurnCompactions++;
+                        }
+                    }
+                    else
+                    {
+                        PruneNextTurnCandidatesMidTurn(
+                            nextTurnCandidates, nodeArena, retention, nextTurnPruneBuf!,
+                            in hotPolicy, hasVictory, in bestVictoryKey,
+                            beamWidth, earlyTurnBoundaryWidth, turnLayer, turnOffset, turnsWithoutProgress,
+                            preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
+                            triggerMultiplier: 8, minTrigger: 4096, ref anyLossyTruncation, ref stats);
+                    }
 
                     if (progressCallback != null
                         && budget.ElapsedMilliseconds - lastProgressReportMs >= HotSearchConstants.ProgressUiIntervalMilliseconds)
@@ -2536,6 +2616,8 @@ internal static class HotSearchCoordinator
                 ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
             if (shortlistBuf != null)
                 ArrayPool<int>.Shared.Return(shortlistBuf, clearArray: false);
+            if (nextTurnPruneBuf != null)
+                ArrayPool<int>.Shared.Return(nextTurnPruneBuf, clearArray: false);
             if (parentTailBuf != null)
                 ArrayPool<int>.Shared.Return(parentTailBuf, clearArray: false);
         }
@@ -3200,6 +3282,61 @@ internal static class HotSearchCoordinator
         long byteLimit = HotParallelExpander.PackedStateByteLimit)
         => arena.TotalCommittedBytes + actualStagedBytes > byteLimit;
 
+    private static void PruneNextTurnCandidatesMidTurn(
+        List<int> nextTurnCandidates,
+        HotNodeArena nodeArena,
+        HotBeamRetention retention,
+        int[] pruneBuf,
+        in HotSearchPolicy hotPolicy,
+        bool hasVictory,
+        in HotRouteKey bestVictoryKey,
+        int beamWidth,
+        int earlyTurnBoundaryWidth,
+        int turnLayer,
+        int turnOffset,
+        int turnsWithoutProgress,
+        bool preferPotionBuckets,
+        bool allowDeathSaveRescue,
+        bool waterfallGiant,
+        int triggerMultiplier,
+        int minTrigger,
+        ref bool anyLossyTruncation,
+        ref HotWaveStats stats)
+    {
+        int tbWidth = (turnLayer <= 2 && KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy))
+            ? earlyTurnBoundaryWidth
+            : beamWidth;
+        int trigger = Math.Max(tbWidth * triggerMultiplier, minTrigger);
+        if (nextTurnCandidates.Count <= trigger)
+            return;
+
+        int target = Math.Min(pruneBuf.Length, Math.Max(tbWidth * 3, 1536));
+        bool midTurnProtectBossOffense = hotPolicy.IsBossEncounter && (waterfallGiant
+            ? !hasVictory && (allowDeathSaveRescue || (turnLayer + turnOffset >= 12 && turnsWithoutProgress >= 4))
+            : turnLayer + turnOffset >= BossLateSearchStartLayer);
+        int pruned = retention.PruneLayer(
+            CollectionsMarshal.AsSpan(nextTurnCandidates),
+            nodeArena,
+            target,
+            pruneBuf.AsSpan(0, target),
+            in hotPolicy,
+            isTurnBoundary: true,
+            preferPotionBuckets: preferPotionBuckets,
+            useRolloutScores: false,
+            turnLayer: turnLayer,
+            allowDeathSaveRescue: allowDeathSaveRescue,
+            protectBossOffense: midTurnProtectBossOffense,
+            isPreRolloutShortlist: true);
+        if (pruned < nextTurnCandidates.Count)
+        {
+            anyLossyTruncation = true;
+            stats.HitBeamLimit = true;
+            nextTurnCandidates.Clear();
+            for (int i = 0; i < pruned; i++)
+                nextTurnCandidates.Add(pruneBuf[i]);
+        }
+    }
+
     internal static bool CompactPackedStates(
         HotNodeArena nodeArena,
         ref PackedStateArena mainStateArena,
@@ -3215,7 +3352,8 @@ internal static class HotSearchCoordinator
         ReadOnlySpan<int> bossTurnRoots = default,
         int bossSetupRoot = -1,
         ReadOnlySpan<int> nextStep = default,
-        bool skipWithoutReclaim = false)
+        bool skipWithoutReclaim = false,
+        bool preserveTt = false)
     {
         long liveBytes = nodeArena.MarkPackedStates(frontier)
             + nodeArena.MarkPackedStates(nextTurn)
@@ -3235,10 +3373,13 @@ internal static class HotSearchCoordinator
 
         peakTranspositionCount = Math.Max(peakTranspositionCount, tt.ActiveEntryCount);
         peakStandPatCacheCount = Math.Max(peakStandPatCacheCount, expander.StandPatCacheCount);
-        tt.ResetForNextPass();
+        if (!preserveTt)
+            tt.ResetForNextPass();
         expander.ClearStandPatCache();
         compactStateArena.PrepareAdditionalBytes(liveBytes);
         nodeArena.MovePackedStates(mainStateArena, compactStateArena, move: true);
+        if (preserveTt)
+            tt.RelocateHandles(nodeArena);
         stats.CompactionLiveBytesCopied += liveBytes;
         stats.CompactionBytesReclaimed += mainStateArena.TotalCommittedBytes - liveBytes;
         mainStateArena.Reset();

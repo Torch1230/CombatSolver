@@ -582,6 +582,49 @@ internal static class HotKernelChecks
             "TT combined different forced slots.");
         Check(Classify(existing with { ActionCount = 49, ForcedPotionMask = 0 }) == HotTtResult.Dominated,
             "TT failed to prune a state dominated on action count and forced progress.");
+
+        // Verify cross-compaction TT survival for both still-live (remapped handle) and reclaimed (hash+length+cold) nodes.
+        using HotNodeArena ttNodes = new();
+        using PackedStateArena arenaA = new();
+        using PackedStateArena arenaB = new();
+        using HotTranspositionTable ttMid = new();
+        HotColdSidecar coldA = new(MonsterLogs: [new(0, [1, 2])]);
+        HotColdSidecar coldB = new(MonsterLogs: [new(0, [1, 3])]);
+
+        arenaA.Reserve(16).Fill(0x41);
+        HotStateHandle hLive = arenaA.CommitReserved(16);
+        HotHash128 hashLive = HotHash.ComputeHash(arenaA.GetSpan(hLive), coldA);
+        int liveId = ttNodes.AddNode(new HotSearchNode { ParentId = -1, StateHandle = hLive, Hash = hashLive, Cold = coldA });
+        HotTtProbeData probeLive = new(hashLive, existing);
+        ttMid.InsertAdmitted(in probeLive, hLive, coldA, arenaA, resolvedSlot: -1, nodeId: liveId);
+
+        arenaA.Reserve(24).Fill(0x7B);
+        HotStateHandle hDead = arenaA.CommitReserved(24);
+        HotHash128 hashDead = HotHash.ComputeHash(arenaA.GetSpan(hDead), coldA);
+        int deadId = ttNodes.AddNode(new HotSearchNode { ParentId = liveId, StateHandle = hDead, Hash = hashDead, Cold = coldA });
+        HotTtProbeData probeDead = new(hashDead, existing);
+        ttMid.InsertAdmitted(in probeDead, hDead, coldA, arenaA, resolvedSlot: -1, nodeId: deadId);
+
+        byte[] liveBytesCopy = arenaA.GetSpan(hLive).ToArray();
+        byte[] deadBytesCopy = arenaA.GetSpan(hDead).ToArray();
+        Span<int> liveOnly = stackalloc int[1] { liveId };
+        long bytesToCopy = ttNodes.MarkPackedStates(liveOnly);
+        arenaB.PrepareAdditionalBytes(bytesToCopy);
+
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        ttNodes.MovePackedStates(arenaA, arenaB, move: true);
+        ttMid.RelocateHandles(ttNodes);
+        arenaA.Reset();
+        HotTtResult liveAfter = ttMid.CheckDominance(in probeLive, liveBytesCopy, coldA, arenaB, out _);
+        HotTtResult deadAfter = ttMid.CheckDominance(in probeDead, deadBytesCopy, coldA, arenaB, out _);
+        HotTtResult deadColdMismatch = ttMid.CheckDominance(in probeDead, deadBytesCopy, coldB, arenaB, out _);
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+
+        Check(allocAfter == 0, $"Cross-compaction TT relocation allocated {allocAfter} managed bytes.");
+        Check(ttMid.ActiveEntryCount == 2, $"Expected 2 surviving TT entries across mid-turn compaction, got {ttMid.ActiveEntryCount}.");
+        Check(liveAfter == HotTtResult.Dominated, "TT failed to prune still-live remapped entry after compaction.");
+        Check(deadAfter == HotTtResult.Dominated, "TT failed to prune reclaimed same-turn entry after compaction.");
+        Check(deadColdMismatch == HotTtResult.Admitted, "TT falsely matched a reclaimed entry with mismatched cold sidecar.");
     }
 
     private static void VerifyWidenAfterPrefixMonotonicity()
