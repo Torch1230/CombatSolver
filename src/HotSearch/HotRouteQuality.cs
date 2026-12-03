@@ -689,11 +689,11 @@ internal readonly struct HotSearchPolicy
     /// Deterministic 64-bit fingerprint distinguishing full policy variants (including paid-potion availability
     /// used by defeat-scoring in rollouts).
     /// </summary>
-    internal ulong ComputeCacheFingerprint()
+    internal ulong ComputeCacheFingerprint(bool relaxRunEndingOngoingHp = false)
     {
         unchecked
         {
-            ulong h = ComputeEvalCacheFingerprint();
+            ulong h = ComputeEvalCacheFingerprint(relaxRunEndingOngoingHp);
             h = (h ^ ((ulong)(uint)EffectivePotionPolicy
                 | ((ulong)PaidOptionalPotionCount << 8)
                 | ((ulong)PaidOptionalSlotMask << 16)
@@ -706,12 +706,14 @@ internal readonly struct HotSearchPolicy
     /// <summary>
     /// Deterministic 64-bit fingerprint of ONLY the policy fields read by <see cref="HotEvaluator.EvaluateState"/>
     /// and ongoing rollout pilot execution (independent of <see cref="EffectivePotionPolicy"/> and optional paid-potion
-    /// belt masks), enabling 100% bit-exact cross-sharing between no-paid and paid portfolio passes.
+    /// belt masks), enabling 100% bit-exact cross-sharing between no-paid and paid portfolio passes while isolating
+    /// relaxed RunEnding ongoing-HP evaluation passes.
     /// </summary>
-    internal ulong ComputeEvalCacheFingerprint()
+    internal ulong ComputeEvalCacheFingerprint(bool relaxRunEndingOngoingHp = false)
     {
         unchecked
         {
+            bool effectiveRelax = relaxRunEndingOngoingHp && StrategicBossHpRelief == BossHpRelief.RunEnding;
             ulong h = 0x9E3779B97F4A7C15UL;
             h = (h ^ ((ulong)(uint)StrategicBossHpRelief
                 | ((ulong)(uint)(TheftPolicy ?? 0) << 8)
@@ -719,6 +721,7 @@ internal readonly struct HotSearchPolicy
                 | ((ulong)(HasPureGrowthTargets ? 1 : 0) << 17)
                 | ((ulong)(HasRelicTargets ? 1 : 0) << 18)
                 | ((ulong)(HasRootUpgradeSource ? 1 : 0) << 19)
+                | ((ulong)(effectiveRelax ? 1 : 0) << 20)
                 | ((ulong)ForcedDirectiveCount << 24)
                 | ((ulong)ForcedPotionSlotMask << 32))) * 0xBF58476D1CE4E5B9UL;
             h = (h ^ ((ulong)(uint)ForcedStrategicHpCost

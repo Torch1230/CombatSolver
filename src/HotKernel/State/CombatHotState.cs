@@ -121,15 +121,15 @@ internal struct CombatHotState
     /// Copies only the active live slices of <paramref name="src"/> into <paramref name="dst"/>
     /// (FixedCore + active Enemies/Powers/RelicStates/Cards), matching <see cref="HotStatePacker.Unpack"/>
     /// and avoiding copying ~12-15 KiB of dead trailing card/power/enemy slots on every branch/step.
+    /// Kept non-inlined to avoid bloating hot search/rollout callers.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe void CopyLiveFrom(in CombatHotState src, ref CombatHotState dst)
     {
         ref byte srcRef = ref Unsafe.As<CombatHotState, byte>(ref Unsafe.AsRef(in src));
         ref byte dstRef = ref Unsafe.As<CombatHotState, byte>(ref dst);
         Unsafe.CopyBlockUnaligned(ref dstRef, ref srcRef, FixedCoreSize);
 
-        int enemyBytes = src.EnemyCount * sizeof(HotEnemy);
+        int enemyBytes = Math.Min((int)src.EnemyCount, HotLimits.MaxEnemies) * sizeof(HotEnemy);
         if (enemyBytes > 0)
         {
             Unsafe.CopyBlockUnaligned(
@@ -138,7 +138,7 @@ internal struct CombatHotState
                 (uint)enemyBytes);
         }
 
-        int powerBytes = src.PowerCount * sizeof(HotPower);
+        int powerBytes = Math.Min((int)src.PowerCount, HotLimits.MaxPowers) * sizeof(HotPower);
         if (powerBytes > 0)
         {
             Unsafe.CopyBlockUnaligned(
@@ -147,7 +147,7 @@ internal struct CombatHotState
                 (uint)powerBytes);
         }
 
-        int relicBytes = src.RelicStateCount * sizeof(HotRelicState);
+        int relicBytes = Math.Min((int)src.RelicStateCount, HotLimits.MaxRelicStates) * sizeof(HotRelicState);
         if (relicBytes > 0)
         {
             Unsafe.CopyBlockUnaligned(
@@ -156,7 +156,7 @@ internal struct CombatHotState
                 (uint)relicBytes);
         }
 
-        int cardBytes = src.TotalCardCount * sizeof(HotCard);
+        int cardBytes = Math.Min(src.TotalCardCount, HotLimits.MaxCards) * sizeof(HotCard);
         if (cardBytes > 0)
         {
             Unsafe.CopyBlockUnaligned(

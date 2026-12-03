@@ -641,7 +641,8 @@ internal static class HotSearchCoordinator
                 SolverSearchProfile profile, HotEvalMode mode, bool allowPaid, bool allowFree, bool allowForced,
                 bool rescue, int rolloutHorizon, ref HotIncumbentBound bound, string phaseLabel,
                 int maxPotionUses = -1, int lockedEndTurn = 0, bool trackBaseline = false, bool paidPhase = false,
-                bool enableStructuralDedup = false, bool enableEnhancedRetention = false)
+                bool enableStructuralDedup = false, bool enableEnhancedRetention = false,
+                bool relaxRunEndingOngoingHp = false, byte choiceScreeningTier = 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PreserveIncumbent();
@@ -671,7 +672,9 @@ internal static class HotSearchCoordinator
                     rescue, lockedEndTurn, previewPublished ? null : previewCallback,
                     enableChoiceLookahead: mode != HotEvalMode.BaseScoreOnly,
                     enableStructuralDedup: enableStructuralDedup,
-                    enableEnhancedRetention: enableEnhancedRetention);
+                    enableEnhancedRetention: enableEnhancedRetention,
+                    relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
+                    choiceScreeningTier: choiceScreeningTier);
 
                 AccumulatePassTotals(pass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                     ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
@@ -791,6 +794,20 @@ internal static class HotSearchCoordinator
                     && !IsUnimprovablePaidWin(number, bestPass.HasBest, in bestPass, in bestKey,
                         in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
 
+                byte stageChoiceTier = canScaleAdaptiveStages ? (byte)Math.Clamp(number, 1, 3) : (byte)0;
+                SolverSearchProfile ApplyStageChoiceCaps(SolverSearchProfile baseProfile)
+                {
+                    if (stageChoiceTier is 0 or 3)
+                        return baseProfile;
+                    int pileCap = stageChoiceTier == 1 ? 12 : 14;
+                    int handCap = stageChoiceTier == 1 ? 16 : 20;
+                    return baseProfile with
+                    {
+                        MaxPileChoiceBranchesPerAction = Math.Min(baseProfile.MaxPileChoiceBranchesPerAction, pileCap),
+                        MaxHandChoiceBranchesPerAction = Math.Min(baseProfile.MaxHandChoiceBranchesPerAction, handCap),
+                    };
+                }
+
                 bool phaseAExhausted;
                 if (skipDeadZeroPhaseA)
                 {
@@ -798,11 +815,11 @@ internal static class HotSearchCoordinator
                 }
                 else
                 {
-                    SolverSearchProfile phaseAProfile = firstPrefix ? SolverSearchProfile.Default : policy.Profile;
+                    SolverSearchProfile phaseAProfile = ApplyStageChoiceCaps(firstPrefix ? SolverSearchProfile.Default : policy.Profile);
                     HotPassOutcome phaseA = RunMember(phaseAProfile with { BeamWidth = phaseAWidth, MaxExpandedNodes = quota },
                         mode, !strictZero && !smart && optional, !strictZero && optional, forced, rescue, horizon, ref bound,
                         "正在搜索路线", maxPotionUses: strictZero ? 0 : -1, trackBaseline: strictZero,
-                        enableStructuralDedup: enableStructuralDedup);
+                        enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier);
                     phaseAExhausted = phaseA.WasLosslesslyExhausted;
                     if (strictZero && phaseA.IsNoVictoryExhausted)
                     {
@@ -830,10 +847,11 @@ internal static class HotSearchCoordinator
 
                 bool cleanWin = CleanWin();
                 HotEvalMode paidMode = mode == HotEvalMode.Offense && cleanWin ? HotEvalMode.Balanced : mode;
+                SolverSearchProfile phaseBProfile = ApplyStageChoiceCaps(policy.Profile);
                 HotPassOutcome phaseB = RunMember(
-                    policy.Profile with { BeamWidth = ResolveStagePotionBeamWidth(width), MaxExpandedNodes = available },
+                    phaseBProfile with { BeamWidth = ResolveStagePotionBeamWidth(width), MaxExpandedNodes = available },
                     paidMode, true, true, forced, rescue && !cleanWin, horizon, ref bound, "正在评估药水路线",
-                    paidPhase: true, enableStructuralDedup: enableStructuralDedup);
+                    paidPhase: true, enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier);
                 SetCertification(phaseAExhausted && phaseB.WasLosslesslyExhausted, in phaseB);
                 return phaseB.StopReason;
             }
@@ -897,7 +915,8 @@ internal static class HotSearchCoordinator
                 bool zeroPaid = false,
                 bool paidPhaseOverride = false,
                 bool enableStructuralDedup = false,
-                bool enableEnhancedRetention = false)
+                bool enableEnhancedRetention = false,
+                bool relaxRunEndingOngoingHp = false)
             {
                 HotIncumbentBound bound = HotIncumbentBound.None;
                 bool portfolioAllowsPaid = PortfolioAllowsPaid();
@@ -913,7 +932,8 @@ internal static class HotSearchCoordinator
                     lockedEndTurn: mode == HotEvalMode.Offense ? horizon : 0, trackBaseline: smart && !allowPaid,
                     paidPhase: paidPhaseOverride && allowPaid && !CleanWin(),
                     enableStructuralDedup: enableStructuralDedup && !enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
-                    enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly);
+                    enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
+                    relaxRunEndingOngoingHp: relaxRunEndingOngoingHp && mode != HotEvalMode.BaseScoreOnly);
                 if (pass.Stats.HardCapacityLimitReached && !zeroPaid)
                     retiredPortfolioModes |= 1 << (int)mode;
                 if (zeroPaid && pass.IsNoVictoryExhausted)
@@ -1886,6 +1906,48 @@ internal static class HotSearchCoordinator
                         return;
                 }
 
+                // Isolated Stage-4 RunEnding non-lethal HP relief pass (zero interference with Stage 1-3, W480,
+                // W640, or post-W640 rescues): discounts non-lethal ongoing HP/threat to 30% while keeping lethal
+                // survival guards 100% intact, unlocking final-boss trade-HP-for-setup/tempo wins.
+                if (hotPolicy.StrategicBossHpRelief == BossHpRelief.RunEnding
+                    && CanContinueWidening()
+                    && (!CleanWin()
+                        || bestKey.OptionalPaidPotionCount > 0
+                        || (bestKey.ProjectedBattleHpLost - hotPolicy.BattleHpLostSoFar) > 0))
+                {
+                    HotRouteKey preRunEndingKey = bestKey;
+                    bool preRunEndingWon = bestPass.HasVictory;
+                    if (PortfolioModeAvailable(HotEvalMode.Balanced))
+                    {
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 320_000),
+                            HotEvalMode.Balanced,
+                            paidPhaseOverride: !CleanWin() && hotPolicy.PaidOptionalPotionCount > 0,
+                            enableEnhancedRetention: true,
+                            relaxRunEndingOngoingHp: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (!CleanWin() && PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
+                    {
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 240_000),
+                            HotEvalMode.SetupAndSurvival,
+                            paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                            enableEnhancedRetention: true,
+                            relaxRunEndingOngoingHp: true);
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                    if (CleanWin() && (!preRunEndingWon || bestKey != preRunEndingKey) && CanContinueWidening())
+                    {
+                        RunSuffixLns(CanContinueWidening, SuffixPhaseBaseline);
+                        ranPrimarySuffixLns = true;
+                        if (!CanContinueWidening())
+                            return;
+                    }
+                }
+
                 // Wave 5 Structural SigCap (two-level coarse/fine + EnemyDistSig/DeckStructSig) &
                 // Turn-Aware Floor+Merit potion bucketing passes:
                 // - Guarded by !HasCleanZeroLossPortfolioWin (via CanContinueWidening) and zero wall-clock branching
@@ -2184,7 +2246,9 @@ internal static class HotSearchCoordinator
         bool enableChoiceLookahead = true,
         bool enableStructuralDedup = false,
         bool enableEnhancedRetention = false,
-        HotSuffixCheckpointSeed? checkpointSeed = null)
+        HotSuffixCheckpointSeed? checkpointSeed = null,
+        bool relaxRunEndingOngoingHp = false,
+        byte choiceScreeningTier = 0)
     {
         expander.PrepareBatch(ParentBatchSize);
         if (enableTurnBoundaryRollouts && rolloutHorizonTurns > 0)
@@ -2231,7 +2295,8 @@ internal static class HotSearchCoordinator
             actionCount: seedActionCount,
             evalMode: evalMode,
             out HotEvalFeatures rootEval,
-            computeStructSigs: enableEnhancedRetention);
+            computeStructSigs: enableEnhancedRetention,
+            relaxRunEndingOngoingHp: relaxRunEndingOngoingHp);
 
         HotNodeFlags rootFlags = HotNodeFlags.IsRoot;
         if (rootSummary.DeathSaveUseCount > 0)
@@ -2321,7 +2386,9 @@ internal static class HotSearchCoordinator
             enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
             enableChoiceLookahead: enableChoiceLookahead,
             enableStructuralDedup: enableStructuralDedup,
-            computeStructSigs: enableEnhancedRetention);
+            computeStructSigs: enableEnhancedRetention,
+            relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
+            choiceScreeningTier: choiceScreeningTier);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -2335,7 +2402,9 @@ internal static class HotSearchCoordinator
             endTurnOnly: true,
             enableChoiceLookahead: enableChoiceLookahead,
             enableStructuralDedup: enableStructuralDedup,
-            computeStructSigs: enableEnhancedRetention);
+            computeStructSigs: enableEnhancedRetention,
+            relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
+            choiceScreeningTier: choiceScreeningTier);
 
         (int earlyTurnBoundaryWidth, int earlyMidTurnWidth) = EarlyWidths(beamWidth);
         int maxFrontierWidth = Math.Max(beamWidth, earlyTurnBoundaryWidth);
@@ -2441,7 +2510,8 @@ internal static class HotSearchCoordinator
                     enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
                     enableChoiceLookahead: enableChoiceLookahead,
                     enableStructuralDedup: enableStructuralDedup,
-                    computeStructSigs: enableEnhancedRetention);
+                    computeStructSigs: enableEnhancedRetention,
+                    relaxRunEndingOngoingHp: relaxRunEndingOngoingHp);
 
                 HotIncumbentBound frozenIncumbent = incumbent;
                 Span<int> rootSlice = stackalloc int[1];
@@ -2531,7 +2601,8 @@ internal static class HotSearchCoordinator
                             hasVictory,
                             in bestVictoryKey,
                             ref rolloutStats,
-                            budget);
+                            budget,
+                            relaxRunEndingOngoingHp);
                         stats.NodeArenaLimitReached |= rolloutStats.NodeArenaLimitReached;
                         if (!useSetupRollout && !stats.NodeArenaLimitReached)
                             boundaryReason = SearchBoundaryReason.TimeLimit;
@@ -2921,7 +2992,8 @@ internal static class HotSearchCoordinator
                                 ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats,
                                 budget.CancellationToken, maxPotionUses, tt: tt, disableTranspositionPruning: disableTt,
                                 enableStructuralDedup: enableStructuralDedup,
-                                computeStructSigs: enableEnhancedRetention);
+                                computeStructSigs: enableEnhancedRetention,
+                                relaxRunEndingOngoingHp: relaxRunEndingOngoingHp);
                         }
                         stats.StandPatWallTicks += Stopwatch.GetTimestamp() - tSp;
 
@@ -3066,7 +3138,8 @@ internal static class HotSearchCoordinator
                         hasVictory,
                         in bestVictoryKey,
                         ref rolloutStats,
-                        budget);
+                        budget,
+                        relaxRunEndingOngoingHp);
 
                     if (victories.Count > 0)
                     {
@@ -3425,7 +3498,8 @@ internal static class HotSearchCoordinator
         bool hasExistingBestVictory,
         in HotRouteKey existingBestVictoryKey,
         ref HotRolloutStats stats,
-        HotSearchBudget budget)
+        HotSearchBudget budget,
+        bool relaxRunEndingOngoingHp = false)
     {
         bool runningHasBest = hasExistingBestVictory;
         HotRouteKey runningBestKey = existingBestVictoryKey;
@@ -3435,7 +3509,8 @@ internal static class HotSearchCoordinator
                 return false;
             evaluator.EvaluateTurnBoundary(roots.Slice(offset, Math.Min(RolloutBatchSize, roots.Length - offset)),
                 arena, states, rules, in policy, in lookup, mode, horizon, victories,
-                ref runningHasBest, ref runningBestKey, ref stats, budget.CancellationToken);
+                ref runningHasBest, ref runningBestKey, ref stats, budget.CancellationToken,
+                relaxRunEndingOngoingHp);
             if (stats.NodeArenaLimitReached)
                 return false;
         }

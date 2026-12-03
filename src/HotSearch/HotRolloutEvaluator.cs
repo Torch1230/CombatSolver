@@ -313,6 +313,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private HotEvalLookup _jobLookup;
     private HotEvalMode _jobMode;
     private int _jobHorizon;
+    private bool _jobRelaxRunEndingOngoingHp;
     private int _jobCount;
     private int _jobWorkers;
     private int _nextJobIndex;
@@ -392,7 +393,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         ref bool runningHasBestVictory,
         ref HotRouteKey runningBestVictoryKey,
         ref HotRolloutStats stats,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool relaxRunEndingOngoingHp = false)
     {
         int count = shortlistNodeIds.Length;
         if (count == 0 || horizonTurns <= 0)
@@ -429,11 +431,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
         _jobStates = mainStateArena;
         _jobRules = rules;
         _jobPolicy = policy;
-        _jobEvalPolicyFingerprint = policy.ComputeEvalCacheFingerprint();
-        _jobFullPolicyFingerprint = policy.ComputeCacheFingerprint();
+        _jobEvalPolicyFingerprint = policy.ComputeEvalCacheFingerprint(relaxRunEndingOngoingHp);
+        _jobFullPolicyFingerprint = policy.ComputeCacheFingerprint(relaxRunEndingOngoingHp);
         _jobLookup = evalLookup;
         _jobMode = evalMode;
         _jobHorizon = horizonTurns;
+        _jobRelaxRunEndingOngoingHp = relaxRunEndingOngoingHp;
         _jobCount = count;
         _jobWorkers = workerCount;
         _nextJobIndex = 0;
@@ -606,7 +609,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         HotEvalMode evalMode,
         int maxTurnsAhead,
         int parentNetPotionCostCenti = 0,
-        int parentActionCount = 0)
+        int parentActionCount = 0,
+        bool relaxRunEndingOngoingHp = false)
     {
         CombatHotState.CopyLiveFrom(in postChoiceState, ref probeState);
         HotParallelExpander.AssignDeterministicCardUids(ref probeState);
@@ -624,7 +628,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
             evalMode,
             maxTurnsAhead,
             parentNetPotionCostCenti,
-            parentActionCount);
+            parentActionCount,
+            relaxRunEndingOngoingHp);
     }
 
     /// <summary>
@@ -645,7 +650,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         HotEvalMode evalMode,
         int maxTurnsAhead,
         int parentNetPotionCostCenti = 0,
-        int parentActionCount = 0)
+        int parentActionCount = 0,
+        bool relaxRunEndingOngoingHp = false)
     {
         HotColdSidecar? cold = postChoiceCold;
         Span<HotChoiceSelection> stepChoices = stackalloc HotChoiceSelection[HotLimits.MaxChoicesPerAction];
@@ -714,7 +720,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
             parentNetPotionCostCenti,
             parentActionCount + stepsExecuted,
             evalMode,
-            out HotEvalFeatures features);
+            out HotEvalFeatures features,
+            relaxRunEndingOngoingHp: relaxRunEndingOngoingHp);
 
         bool probeIsVictory = summary.IsVictory
             && probeState.TerminalOutcome == HotCombatOutcome.Victory
@@ -754,6 +761,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         in HotEvalLookup evalLookup,
         HotEvalMode evalMode,
         int horizonTurns,
+        bool relaxRunEndingOngoingHp,
         out HotRolloutCandidateResult result)
     {
         result = default;
@@ -876,7 +884,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
             out HotFastSummary summaryA,
             out bool ongoingCleanA,
             out long ongoingBaseScoreA,
-            maxRolloutSteps);
+            maxRolloutSteps,
+            relaxRunEndingOngoingHp);
 
         // RO-02: Smart Pilot B skip when Pilot A already achieved a clean zero-loss, zero-death-save,
         // zero-theft-loss, all-strategy-targets-satisfied victory, or when no setup/power/engine/debuff/retain
@@ -941,7 +950,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 out summaryB,
                 out ongoingCleanB,
                 out ongoingBaseScoreB,
-                maxRolloutSteps);
+                maxRolloutSteps,
+                relaxRunEndingOngoingHp);
         }
 
         ws.WaveSteps += stepsA + stepsB;
@@ -1348,7 +1358,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         out HotFastSummary outSummary,
         out bool isOngoingClean,
         out long ongoingBaseScore,
-        int maxTotalSteps = MaxTotalRolloutSteps)
+        int maxTotalSteps = MaxTotalRolloutSteps,
+        bool relaxRunEndingOngoingHp = false)
     {
         CombatHotState.CopyLiveFrom(in ws.BaseState, ref ws.RolloutState);
         HotColdSidecar? cold = parent.Cold;
@@ -1579,7 +1590,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 netPotionCostCenti,
                 parent.ActionCount + stepsExecuted,
                 evalMode,
-                out HotEvalFeatures features);
+                out HotEvalFeatures features,
+                relaxRunEndingOngoingHp: relaxRunEndingOngoingHp);
             ongoingIrrecoverableTheft = preserveTheft && features.HasTheftEscaped;
             if (summary.DeathSaveUseCount == 0 && !ongoingIrrecoverableTheft)
             {
@@ -4922,7 +4934,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             if (i >= _jobCount)
                 break;
             EvaluateCandidate(ws, index, _jobRoots[i], _jobNodes, _jobStates, _jobRules,
-                in _jobPolicy, _jobEvalPolicyFingerprint, _jobFullPolicyFingerprint, _rolloutCache, in _jobLookup, _jobMode, _jobHorizon, out _results[i]);
+                in _jobPolicy, _jobEvalPolicyFingerprint, _jobFullPolicyFingerprint, _rolloutCache, in _jobLookup, _jobMode, _jobHorizon, _jobRelaxRunEndingOngoingHp, out _results[i]);
         }
         ws.WaveAllocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
     }

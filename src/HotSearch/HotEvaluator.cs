@@ -1191,7 +1191,8 @@ internal static class HotEvaluator
         int actionCount,
         HotEvalMode evalMode,
         out HotEvalFeatures features,
-        bool computeStructSigs = false)
+        bool computeStructSigs = false,
+        bool relaxRunEndingOngoingHp = false)
     {
         // 1. Terminal Defeat
         if (summary.IsDefeat)
@@ -1350,12 +1351,18 @@ internal static class HotEvaluator
         long nonLethalThreatWeight = threatWeight;
         if (policy.StrategicBossHpRelief == BossHpRelief.RunEnding)
         {
-            // On RunEnding final bosses, keep Balanced and SetupAndSurvival at 100% HP weight to preserve
-            // low-HP survival-critical wins, while deepening Offense/DesperateRescue non-lethal HP relief to 25%.
+            // On RunEnding final bosses, keep default Balanced and SetupAndSurvival at 100% HP weight to preserve
+            // low-HP survival-critical wins, while deepening Offense/DesperateRescue non-lethal HP relief to 25%
+            // and supporting isolated Stage-4 RunEnding passes at 30% (lethal guard stays 100% intact).
             if (evalMode is HotEvalMode.Offense or HotEvalMode.DesperateRescue)
             {
                 ongoingHpWeight = (hpWeightPerCenti * 25L) / 100L;
                 nonLethalThreatWeight = (threatWeight * 25L) / 100L;
+            }
+            else if (relaxRunEndingOngoingHp)
+            {
+                ongoingHpWeight = (hpWeightPerCenti * 30L) / 100L;
+                nonLethalThreatWeight = (threatWeight * 30L) / 100L;
             }
         }
         else if (policy.StrategicBossHpRelief != BossHpRelief.None)
