@@ -3675,12 +3675,79 @@ internal static class SolverOverlay
                     throw new InvalidOperationException("Moved performance threshold failed to save on focus loss.");
             }
             finally { host.RemoveChild(settings); settings.QueueFree(); }
+            await ExerciseTextInputHotkeysForTesting(host);
         }
         finally
         {
             SolverSettings.Update(original);
             SolverController.SetSolverDisabled(original.SolverDisabled, persist: false);
             SetCollapsed(wasCollapsed);
+        }
+    }
+
+    private static async Task ExerciseTextInputHotkeysForTesting(Node host)
+    {
+        SubViewport viewport = new() { Size = new Vector2I(800, 600), HandleInputLocally = true };
+        host.AddChild(viewport);
+        try
+        {
+            SolverOverlayInputBridge bridge = new();
+            viewport.AddChild(bridge);
+            SolverSettingsPanel settings = new();
+            LineEdit line = new();
+            settings.AddChild(line);
+            viewport.AddChild(settings);
+
+            bool PushKey(Key key, bool pressed = true, uint unicode = 0, bool shortcut = false)
+            {
+                using InputEventKey input = new()
+                {
+                    Keycode = key,
+                    Pressed = pressed,
+                    Unicode = unicode,
+                    CtrlPressed = shortcut && !OperatingSystem.IsMacOS(),
+                    MetaPressed = shortcut && OperatingSystem.IsMacOS(),
+                };
+                viewport.PushInput(input, true);
+                return viewport.IsInputHandled();
+            }
+
+            line.GrabFocus();
+            line.Edit();
+            using InputEventKey arrow = new() { Keycode = Key.Left, Pressed = true };
+            if (SolverTextInputPatch.Prefix(bridge, arrow)
+                || !PushKey(Key.F13) || !PushKey(Key.F13, pressed: false)
+                || !PushKey(Key.A, unicode: 'a') || line.Text != "a")
+                throw new InvalidOperationException("Settings text focus did not preserve editing and block hotkeys.");
+            line.ReleaseFocus();
+            if (!SolverTextInputPatch.Prefix(bridge, arrow) || PushKey(Key.F13))
+                throw new InvalidOperationException("Releasing text focus did not restore key propagation.");
+
+            bool hadOpenDialog = BugReportUploadDialog.IsOpen;
+            BugReportUploadDialog dialog = new(string.Empty);
+            viewport.AddChild(dialog);
+            TextEdit description = dialog.FindChild("Description", recursive: true, owned: false) as TextEdit
+                ?? throw new InvalidOperationException("Missing upload description editor.");
+            if (!description.HasFocus() || !PushKey(Key.F13) || !PushKey(Key.F13, pressed: false)
+                || !PushKey(Key.A, unicode: 'a') || !PushKey(Key.Enter) || description.Text != "a\n"
+                || !PushKey(Key.Backspace) || !PushKey(Key.A, shortcut: true) || description.GetSelectedText() != "a")
+                throw new InvalidOperationException("Upload description did not preserve editing and block hotkeys.");
+
+            dialog.Visible = false;
+            if (description.HasFocus() || BugReportUploadDialog.IsOpen != hadOpenDialog || PushKey(Key.F13))
+                throw new InvalidOperationException("Hiding the upload dialog did not restore key propagation.");
+            dialog.Visible = true;
+            description.GrabFocus();
+            if (!PushKey(Key.Escape) || dialog.IsQueuedForDeletion()
+                || !PushKey(Key.Escape, pressed: false) || !dialog.IsQueuedForDeletion())
+                throw new InvalidOperationException("Escape did not close the upload dialog and consume both key events.");
+            await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
+            if (GodotObject.IsInstanceValid(dialog) || BugReportUploadDialog.IsOpen != hadOpenDialog || PushKey(Key.F13))
+                throw new InvalidOperationException("Freeing the upload dialog did not restore key propagation.");
+        }
+        finally
+        {
+            viewport.QueueFree();
         }
     }
 

@@ -85,6 +85,7 @@ public static class Entry
         patcher.RegisterPatch<RunStatisticsEndPatch>();
         patcher.RegisterPatch<CombatShowcaseSaveIsolationPatch>();
         patcher.RegisterPatch<CombatShowcaseCleanupPatch>();
+        patcher.RegisterPatch<SolverTextInputPatch>();
         if (IsHeadlessAutomationEnabled)
         {
             patcher.RegisterPatch<UnattendedTestIsolationPatch>();

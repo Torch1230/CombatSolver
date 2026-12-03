@@ -9,7 +9,7 @@ internal sealed partial class BugReportUploadDialog : CanvasLayer
     private const float ViewportMargin = 16f;
     private const float PreferredWidth = 420f;
     private const float PreferredHeight = 320f;
-    private static int _openCount;
+    private static readonly List<BugReportUploadDialog> OpenDialogs = [];
     private readonly PanelContainer _dialogPanel;
     private readonly TextEdit _description;
     private readonly ScrollContainer _contentScroll;
@@ -17,11 +17,13 @@ internal sealed partial class BugReportUploadDialog : CanvasLayer
     private bool _dragging;
     private bool _closed;
     private bool _truncatingDescription;
+    private bool _closeOnEscapeRelease;
     private Vector2 _dragOffset;
 
     public event Action<string>? UploadConfirmed;
     public event Action? DialogClosed;
-    internal static bool IsOpen => _openCount > 0;
+    internal static bool IsOpen => OpenDialogs.Any(static dialog => dialog.IsInteractive);
+    internal bool IsInteractive => Visible && !IsQueuedForDeletion();
 
     public BugReportUploadDialog(string contactQq)
     {
@@ -91,6 +93,7 @@ internal sealed partial class BugReportUploadDialog : CanvasLayer
             SolverUiTokens.Palette.TextSecondary));
         _description = new TextEdit
         {
+            Name = "Description",
             CustomMinimumSize = new Vector2(0, 130),
             WrapMode = TextEdit.LineWrappingMode.Boundary,
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
@@ -145,11 +148,38 @@ internal sealed partial class BugReportUploadDialog : CanvasLayer
     public override void _Ready()
     {
         GetViewport().SizeChanged += OnViewportSizeChanged;
+        VisibilityChanged += OnVisibilityChanged;
+        _description.GrabFocus();
         TaskHelper.RunSafely(ApplyViewportBoundsAsync(center: true));
     }
 
     public override void _EnterTree()
-        => _openCount++;
+        => OpenDialogs.Add(this);
+
+    public override void _Input(InputEvent inputEvent)
+    {
+        if (inputEvent is InputEventKey { Keycode: Key.Escape, Pressed: true, Echo: false })
+            _closeOnEscapeRelease = false;
+    }
+
+    public override void _ShortcutInput(InputEvent inputEvent)
+    {
+        if (!IsInteractive || inputEvent is not InputEventKey key)
+            return;
+
+        GetViewport().SetInputAsHandled();
+        if (key.Keycode != Key.Escape)
+            return;
+
+        // Escape can be consumed by the editor or IME before shortcut handling.
+        // Close on release only when the press reached this dialog.
+        if (key is { Pressed: true, Echo: false })
+            _closeOnEscapeRelease = !_description.HasImeText();
+        else if (!key.Pressed && _closeOnEscapeRelease)
+            Close();
+    }
+
+    private void OnVisibilityChanged() => _closeOnEscapeRelease = false;
 
     private async Task ApplyViewportBoundsAsync(bool center)
     {
@@ -227,9 +257,10 @@ internal sealed partial class BugReportUploadDialog : CanvasLayer
 
     public override void _ExitTree()
     {
+        VisibilityChanged -= OnVisibilityChanged;
         if (GodotObject.IsInstanceValid(GetViewport()))
             GetViewport().SizeChanged -= OnViewportSizeChanged;
-        _openCount--;
+        OpenDialogs.Remove(this);
         if (_closed)
             return;
         _closed = true;
