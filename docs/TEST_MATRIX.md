@@ -1,5 +1,9 @@
 # CombatSolver 测试入口
 
+## 1.0.7 Wave 3B/4A/4D/5 搜索内核升级、金色更优世界线横幅与热键隔离
+
+Vast.ai 219 场全量黄金集（`Medium / 15s / DOP=4`）总胜场 `207/219 (94.5%)`（0 硬错 / 0 非计划重算 / 0 选牌错配 / 0 胜转败；`0.x` 同起点 98 场 `97/98`、`89.8%` 优或平；Holdout 同起点 31 场 `31/31`、`93.5%` 优或平；`1.x` `38/49`）、`--verify-strategy-policies`（31/31）、`--verify-hot-parity --dop 8`（Gate A 19/19、Gate B1 246 步/6 角色、Gate B2 DOP1==DOP8 + 严格前缀单调、Gate C `0.0 B/step`, `1,610,596 trans/s`）、`--check-hot-layout`（9/9）、架构边界与 7/7 独立检查完整记录见[1.0.7 交接手册](archive/performance/handoff-mac-1.0.7.md)。
+
 ## 1.0.6 Var0 精度导入、Wither 扣血与 12 张动态计算牌差值去重
 
 `--verify-hot-import`（5/5 实机 `sts2.dll` 导入回归）、`--verify-strategy-policies`（5/5 suites、31/31 checks）、`--verify-hot-parity --dop 8`（Gate A 19/19、Gate B1 6 角色 246 步、Gate B2 DOP1==DOP8、Gate C `1,269,741 trans/s`, `0.0 B/step`）、`--check-hot-layout`（7/7）、`--audit-hot-coverage`（0 gaps, 185/185）、发布安全门禁、工具/覆盖率/文档与 6/6 独立检查全绿记录见[历史卷 39](archive/testing/volume-39.md)。

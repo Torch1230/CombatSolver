@@ -36,6 +36,7 @@
 - [gc-issue36-round2](gc-issue36-round2.md)
 - [general-allocation-20260914](general-allocation-20260914.md)
 - [generation-history-20260912](generation-history-20260912.md)
+- [handoff-mac-1.0.7](handoff-mac-1.0.7.md)
 - [hot-path-fast-lanes-20260922](hot-path-fast-lanes-20260922.md)
 - [hotspot-cuts-20260912](hotspot-cuts-20260912.md)
 - [hotspot-exploration-20260913](hotspot-exploration-20260913.md)
