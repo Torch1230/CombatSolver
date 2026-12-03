@@ -87,7 +87,6 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private const int ChoiceBufferSize = 128;
     private const int InitialPromotedStepCapacity = 256;
     private const int InitialPromotedChoiceCapacity = 256;
-    private const int TrimPromotedStepThreshold = 4096;
 
     private enum RolloutPilotKind : byte
     {
@@ -185,16 +184,22 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
         public void ResetWave()
         {
-            if (PromotedSteps.Length > TrimPromotedStepThreshold)
-                PromotedSteps = new HotRolloutTraceStep[InitialPromotedStepCapacity];
-            if (PromotedChoices.Length > TrimPromotedStepThreshold)
-                PromotedChoices = new HotChoiceSelection[InitialPromotedChoiceCapacity];
             PromotedStepCount = 0;
             PromotedChoiceCount = 0;
             WaveSteps = 0;
             WaveVictoriesFound = 0;
             WaveCapacityDrops = 0;
             WaveAllocatedBytes = 0;
+        }
+
+        public void Prepare(int rootCount)
+        {
+            int steps = rootCount * MaxTotalRolloutSteps;
+            int choices = rootCount * MaxTraceChoicesPerPilot;
+            if (PromotedSteps.Length < steps)
+                PromotedSteps = new HotRolloutTraceStep[steps];
+            if (PromotedChoices.Length < choices)
+                PromotedChoices = new HotChoiceSelection[choices];
         }
 
         public int SavePromotedTrace(
@@ -204,15 +209,6 @@ internal sealed class HotRolloutEvaluator : IDisposable
         {
             if (stepCount <= 0)
                 return -1;
-
-            int totalChoices = 0;
-            for (int i = 0; i < stepCount; i++)
-                totalChoices += srcSteps[i].ChoiceCount;
-
-            if (PromotedStepCount + stepCount > PromotedSteps.Length)
-                Array.Resize(ref PromotedSteps, Math.Max(PromotedSteps.Length * 2, PromotedStepCount + stepCount));
-            if (totalChoices > 0 && PromotedChoiceCount + totalChoices > PromotedChoices.Length)
-                Array.Resize(ref PromotedChoices, Math.Max(PromotedChoices.Length * 2, PromotedChoiceCount + totalChoices));
 
             int stepStart = PromotedStepCount;
             for (int i = 0; i < stepCount; i++)
@@ -240,6 +236,20 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private readonly int _maxWorkers;
     private readonly HotRolloutWorkspace[] _workspaces;
     private HotRolloutCandidateResult[] _results;
+    private int[] _jobRoots = new int[256];
+    private readonly HotSearchWorkers _workers;
+    private readonly bool _ownsWorkers;
+    private readonly Action<int> _evaluateWorker;
+    private HotNodeArena _jobNodes = null!;
+    private PackedStateArena _jobStates = null!;
+    private HotRules _jobRules = null!;
+    private HotSearchPolicy _jobPolicy;
+    private HotEvalLookup _jobLookup;
+    private HotEvalMode _jobMode;
+    private int _jobHorizon;
+    private int _jobCount;
+    private int _jobWorkers;
+    private CancellationToken _jobCancellation;
     private CombatHotState _commitState;
     private CombatHotState _commitBeforeStepState;
     private readonly HotExecScratch _commitScratch = new();
@@ -248,13 +258,20 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private readonly byte[] _stagedPromoteChoiceCounts = new byte[MaxTotalRolloutSteps];
     private bool _disposed;
 
-    public HotRolloutEvaluator(int maxDegreeOfParallelism)
+    public HotRolloutEvaluator(int maxDegreeOfParallelism) : this(maxDegreeOfParallelism, null)
+    {
+    }
+
+    internal HotRolloutEvaluator(int maxDegreeOfParallelism, HotSearchWorkers? workers)
     {
         _maxWorkers = Math.Clamp(maxDegreeOfParallelism, 1, HotSearchConstants.MaximumSearchMaxDegreeOfParallelism);
         _workspaces = new HotRolloutWorkspace[_maxWorkers];
         for (int i = 0; i < _maxWorkers; i++)
             _workspaces[i] = new HotRolloutWorkspace();
         _results = new HotRolloutCandidateResult[256];
+        _workers = workers ?? new HotSearchWorkers(_maxWorkers);
+        _ownsWorkers = workers == null;
+        _evaluateWorker = EvaluateWorker;
     }
 
     /// <summary>
@@ -290,76 +307,19 @@ internal sealed class HotRolloutEvaluator : IDisposable
         for (int w = 0; w < workerCount; w++)
             _workspaces[w].ResetWave();
 
-        if (workerCount == 1)
-        {
-            HotRolloutWorkspace ws = _workspaces[0];
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < count; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                EvaluateCandidate(
-                    ws,
-                    workerIdx: 0,
-                    shortlistNodeIds[i],
-                    nodeArena,
-                    mainStateArena,
-                    rules,
-                    in policy,
-                    in evalLookup,
-                    evalMode,
-                    horizonTurns,
-                    out _results[i]);
-            }
-            ws.WaveAllocatedBytes = Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
-        }
-        else
-        {
-            int[] nodeArray = System.Buffers.ArrayPool<int>.Shared.Rent(count);
-            shortlistNodeIds.CopyTo(nodeArray);
-            int cursor = 0;
-            int batchSize = Math.Clamp(count / (workerCount * 4), 1, 4);
-
-            HotSearchPolicy policyCopy = policy;
-            HotEvalLookup lookupCopy = evalLookup;
-
-            try
-            {
-                Parallel.For(0, workerCount, workerIdx =>
-                {
-                    HotRolloutWorkspace ws = _workspaces[workerIdx];
-                    long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-
-                    while (!cancellationToken.IsCancellationRequested)
-                    {
-                        int start = Interlocked.Add(ref cursor, batchSize) - batchSize;
-                        if (start >= count)
-                            break;
-                        int end = Math.Min(start + batchSize, count);
-                        for (int i = start; i < end; i++)
-                        {
-                            EvaluateCandidate(
-                                ws,
-                                workerIdx,
-                                nodeArray[i],
-                                nodeArena,
-                                mainStateArena,
-                                rules,
-                                in policyCopy,
-                                in lookupCopy,
-                                evalMode,
-                                horizonTurns,
-                                out _results[i]);
-                        }
-                    }
-
-                    ws.WaveAllocatedBytes = Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
-                });
-            }
-            finally
-            {
-                System.Buffers.ArrayPool<int>.Shared.Return(nodeArray, clearArray: false);
-            }
-        }
+        PrepareBatch(count, workerCount);
+        shortlistNodeIds.CopyTo(_jobRoots);
+        _jobNodes = nodeArena;
+        _jobStates = mainStateArena;
+        _jobRules = rules;
+        _jobPolicy = policy;
+        _jobLookup = evalLookup;
+        _jobMode = evalMode;
+        _jobHorizon = horizonTurns;
+        _jobCount = count;
+        _jobWorkers = workerCount;
+        _jobCancellation = cancellationToken;
+        _workers.Run(workerCount, _evaluateWorker);
 
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -373,6 +333,18 @@ internal sealed class HotRolloutEvaluator : IDisposable
             stats.RolloutCapacityDrops += ws.WaveCapacityDrops;
             stats.RolloutAllocatedBytes += ws.WaveAllocatedBytes;
         }
+
+        int promotedSteps = 0;
+        int promotableWins = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (!_results[i].HasPromotableVictory)
+                continue;
+            promotedSteps += _results[i].PromotedStepCount;
+            promotableWins++;
+        }
+        nodeArena.PrepareBatch(promotedSteps, promotableWins * MaxTraceChoicesPerPilot);
+        victoriesOut.EnsureCapacity(victoriesOut.Count + promotableWins);
 
         // Strict deterministic commit order: 0 .. count - 1!
         for (int i = 0; i < count; i++)
@@ -2266,6 +2238,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         int playerWeak = 0;
         int playerFrail = 0;
         int playerIntangible = 0;
+        int playerBuffer = 0;
         int playerAccelerant = 0;
         int playerEndTurnBlock = 0;
         bool hasActiveScaling = false;
@@ -2297,6 +2270,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 else if (defId == lookup.WeakDefId) playerWeak += p.Amount;
                 else if (defId == lookup.FrailDefId) playerFrail += p.Amount;
                 else if (defId == lookup.IntangibleDefId) playerIntangible += p.Amount;
+                else if (defId == lookup.BufferDefId) playerBuffer += p.Amount;
                 else if (defId == lookup.AccelerantDefId) playerAccelerant += p.Amount;
                 else if (defId == lookup.MetallicizeDefId || defId == lookup.PlatingDefId) playerEndTurnBlock += p.Amount;
                 else if (defId == lookup.BarricadeDefId || defId == lookup.BlurDefId) preservesExcessBlock = true;
@@ -2353,12 +2327,14 @@ internal sealed class HotRolloutEvaluator : IDisposable
         }
 
         int totalIncoming = 0;
+        int steamDamage = 0;
         int aliveCount = 0;
         int revivingCount = 0;
         ushort liveThiefMask = 0;
         ushort liveHopperFlutterMask = 0;
         int rosterCount = s.RosterCount;
 
+        ushort waterfallGiantDefId = rules.GetMonsterDefId(HotMonsterId.WaterfallGiant);
         for (int r = 0; r < rosterCount; r++)
         {
             byte eSlot = s.ActiveEnemyRoster[r];
@@ -2371,9 +2347,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
             }
 
             aliveCount++;
-            int hp = Math.Max(0, enemy.Vital.CurrentHp);
+            int hp = HotRouteQuality.EnemyHpForProgress(in enemy, waterfallGiantDefId);
             enemyHp[eSlot] = hp;
-            enemyBlock[eSlot] = Math.Max(0, enemy.Vital.Block);
+            enemyBlock[eSlot] = hp > 0 ? Math.Max(0, enemy.Vital.Block) : 0;
 
             int poison = enemyPoison[eSlot];
             long poisonTickDmg = 0;
@@ -2414,6 +2390,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 in lookup);
             enemyIncoming[eSlot] = inc;
             totalIncoming += inc;
+            if (enemy.SteamPhase == 2)
+                steamDamage = inc;
         }
 
         int defense = s.Player.Block + playerEndTurnBlock + frostPassiveBlock;
@@ -2421,6 +2399,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
             defense += s.Wuppy.CurrentHp;
         if ((s.CombatFlags & HotCombatFlags.HasOsty) != 0 && (s.Osty.Flags & HotCreatureFlags.Alive) != 0)
             defense += s.Osty.CurrentHp;
+
+        // The locked Steam Eruption is a single hit. A remaining Buffer covers it when it is the sole attack.
+        if (playerBuffer > 0 && steamDamage == totalIncoming)
+            totalIncoming = 0;
 
         ctx = new FastTurnContext
         {
@@ -2737,12 +2719,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private static bool HasAnyNonMinionLivingEnemy(in CombatHotState s, HotRules rules)
     {
         ushort minionDefId = rules.GetPowerDefId(HotPowerId.MinionPower);
+        ushort waterfallGiantDefId = rules.GetMonsterDefId(HotMonsterId.WaterfallGiant);
         int rosterCount = s.RosterCount;
         for (int r = 0; r < rosterCount; r++)
         {
             byte eSlot = s.ActiveEnemyRoster[r];
             ref readonly HotEnemy enemy = ref s.Enemies[eSlot];
-            if ((enemy.Vital.Flags & HotCreatureFlags.Alive) == 0 || enemy.Vital.CurrentHp <= 0)
+            if ((enemy.Vital.Flags & HotCreatureFlags.Alive) == 0 || HotRouteQuality.EnemyHpForProgress(in enemy, waterfallGiantDefId) <= 0)
                 continue;
             if (minionDefId == 0)
                 return true;
@@ -3390,11 +3373,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
             // Target tie-breaker for AnyEnemy attacks: focus escaping thieves first under PreserveResources
             // (strictly gated off under lethalThreat so survival always dominates), then lowest HP & attackers.
-            if (effTarget == TargetType.AnyEnemy && (uint)targetSlot < HotLimits.MaxEnemies && enemyHp[targetSlot] > 0)
+            if (effTarget == TargetType.AnyEnemy && (uint)targetSlot < HotLimits.MaxEnemies
+                && (enemyHp[targetSlot] > 0 || (hasEnemyDebuff && enemyIncoming[targetSlot] > 0)))
             {
                 if (!lethalThreat && targetsLiveThief)
                     prio += 400;
-                prio += Math.Max(0, 200 - Math.Min(enemyHp[targetSlot], 200));
+                if (enemyHp[targetSlot] > 0)
+                    prio += Math.Max(0, 200 - Math.Min(enemyHp[targetSlot], 200));
                 if (enemyIncoming[targetSlot] > 0)
                     prio += 60;
             }
@@ -3731,6 +3716,11 @@ internal sealed class HotRolloutEvaluator : IDisposable
         bool playerIntangible,
         in HotEvalLookup lookup)
     {
+        if (enemy.SteamPhase == 2)
+            return ScaleEnemyHitFast(enemy.AiRegs[1], enemyStrength, enemyWeak, playerVulnerable, playerIntangible, in lookup);
+        if (enemy.SteamPhase == 1)
+            return 0;
+
         if (enemy.MonsterDefId == 0 || enemy.CurrentMoveNode < 0)
             return 0;
 
@@ -3787,6 +3777,31 @@ internal sealed class HotRolloutEvaluator : IDisposable
         return Math.Max(0, dmg);
     }
 
+    internal void PrepareBatch(int count)
+    {
+        int workers = _maxWorkers == 1 || count <= 2 ? 1 : Math.Min(_maxWorkers, count);
+        PrepareBatch(count, workers);
+        _workspaces[0].Prepare(2);
+    }
+
+    private void PrepareBatch(int count, int workers)
+    {
+        for (int w = 0; w < workers; w++)
+            _workspaces[w].Prepare((count + workers - 1 - w) / workers);
+    }
+
+    private void EvaluateWorker(int index)
+    {
+        HotRolloutWorkspace ws = _workspaces[index];
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = index; i < _jobCount && !_jobCancellation.IsCancellationRequested; i += _jobWorkers)
+        {
+            EvaluateCandidate(ws, index, _jobRoots[i], _jobNodes, _jobStates, _jobRules,
+                in _jobPolicy, in _jobLookup, _jobMode, _jobHorizon, out _results[i]);
+        }
+        ws.WaveAllocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+    }
+
     private void EnsureResultCapacity(int required)
     {
         if (required <= _results.Length)
@@ -3795,6 +3810,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         while (next < required)
             next <<= 1;
         _results = new HotRolloutCandidateResult[next];
+        _jobRoots = new int[next];
     }
 
     public void Dispose()
@@ -3802,6 +3818,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        if (_ownsWorkers)
+            _workers.Dispose();
         for (int i = 0; i < _workspaces.Length; i++)
             _workspaces[i].ResetWave();
     }

@@ -75,6 +75,7 @@ internal enum SearchStopReason
     CapacityLimit,
     PrunedFrontierExhausted,
     ConfiguredPassesCompleted,
+    PracticalCompletion,
 }
 
 internal enum SolverResultScope

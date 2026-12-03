@@ -165,7 +165,7 @@ internal static class HotPlanMaterializer
                 turnPeakBlock = blockBeforeAction;
 
             ulong aliveMaskBefore = CaptureAliveEnemySlotMask(in state);
-            int enemyCountBefore = SnapshotAliveEnemyHp(in state, enemyHpBeforeStep);
+            int enemyCountBefore = SnapshotAliveEnemyHp(in state, enemyHpBeforeStep, hotPolicy.WaterfallGiantDefId);
             int[] potionSlotsBefore = SnapshotPotionSlots(in state);
             ushort generatedPotionMaskBefore = state.CombatGeneratedPotionMask;
 
@@ -191,7 +191,7 @@ internal static class HotPlanMaterializer
                 if (!setupRes.Executed)
                     throw new InvalidOperationException($"HotPlanMaterializer TurnSetup replay failed at step {stepIdx} ({hotAction}).");
 
-                turnEnemyHpLostAccum += AccumulateRealEnemyHpLoss(enemyHpBeforeStep, enemyCountBefore, in state);
+                turnEnemyHpLostAccum += AccumulateRealEnemyHpLoss(enemyHpBeforeStep, enemyCountBefore, in state, hotPolicy.WaterfallGiantDefId);
 
                 if (state.ShuffleEventCount != lastShuffleEvents)
                 {
@@ -268,7 +268,7 @@ internal static class HotPlanMaterializer
             if (!res.Executed)
                 throw new InvalidOperationException($"HotPlanMaterializer replay failed at step {stepIdx} ({hotAction}).");
 
-            turnEnemyHpLostAccum += AccumulateRealEnemyHpLoss(enemyHpBeforeStep, enemyCountBefore, in state);
+            turnEnemyHpLostAccum += AccumulateRealEnemyHpLoss(enemyHpBeforeStep, enemyCountBefore, in state, hotPolicy.WaterfallGiantDefId);
 
             if (state.ShuffleEventCount != lastShuffleEvents)
             {
@@ -2198,20 +2198,20 @@ internal static class HotPlanMaterializer
         return string.IsNullOrEmpty(entry) ? $"Enemy#{enemySlot}" : displayNames.Monster(entry);
     }
 
-    private static int SnapshotAliveEnemyHp(in CombatHotState s, Span<int> dst)
+    private static int SnapshotAliveEnemyHp(in CombatHotState s, Span<int> dst, ushort waterfallGiantDefId)
     {
         int enemyCount = Math.Min((int)s.EnemyCount, Math.Min(HotLimits.MaxEnemies, dst.Length));
         for (int e = 0; e < enemyCount; e++)
         {
             ref readonly HotEnemy enemy = ref s.Enemies[e];
             dst[e] = (enemy.Vital.Flags & HotCreatureFlags.Alive) != 0
-                ? Math.Max(0, enemy.Vital.CurrentHp)
+                ? HotRouteQuality.EnemyHpForProgress(in enemy, waterfallGiantDefId)
                 : 0;
         }
         return enemyCount;
     }
 
-    private static int AccumulateRealEnemyHpLoss(ReadOnlySpan<int> hpBeforeStep, int enemyCountBefore, in CombatHotState after)
+    private static int AccumulateRealEnemyHpLoss(ReadOnlySpan<int> hpBeforeStep, int enemyCountBefore, in CombatHotState after, ushort waterfallGiantDefId)
     {
         int realLoss = 0;
         for (int e = 0; e < enemyCountBefore; e++)
@@ -2220,7 +2220,7 @@ internal static class HotPlanMaterializer
             if (beforeHp <= 0)
                 continue;
             // Works uniformly for Alive, Killed (CurrentHp == 0), and Escaped (CreatureEscaped preserves un-dealt CurrentHp).
-            int afterHp = Math.Max(0, after.Enemies[e].Vital.CurrentHp);
+            int afterHp = HotRouteQuality.EnemyHpForProgress(in after.Enemies[e], waterfallGiantDefId);
             if (afterHp < beforeHp)
                 realLoss += beforeHp - afterHp;
         }

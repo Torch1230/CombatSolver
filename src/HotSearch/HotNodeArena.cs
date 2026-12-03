@@ -138,6 +138,23 @@ internal sealed class HotNodeArena : IDisposable
     public int Count => _nodeCount;
     public int ChoiceSelectionCount => _choiceCount;
 
+    internal void PrepareBatch(int nodes, int choices)
+    {
+        int nodeChunks = (_nodeCount + nodes + ChunkMask) >> ChunkShift;
+        while (_nodeChunks.Count < nodeChunks)
+            _nodeChunks.Add(ArrayPool<HotSearchNode>.Shared.Rent(ChunkSize));
+
+        if (choices == 0)
+            return;
+
+        // Slices can leave up to MaxChoicesPerAction - 1 unused entries at a chunk boundary.
+        int usable = ChunkSize - HotLimits.MaxChoicesPerAction + 1;
+        int extra = Math.Max(0, choices - (usable - (_choiceCount & ChunkMask)));
+        int choiceChunks = (_choiceCount >> ChunkShift) + 1 + (extra + usable - 1) / usable;
+        while (_choiceChunks.Count < choiceChunks)
+            _choiceChunks.Add(ArrayPool<HotChoiceSelection>.Shared.Rent(ChunkSize));
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref HotSearchNode GetRef(int nodeId)
         => ref _nodeChunks[nodeId >> ChunkShift][nodeId & ChunkMask];
@@ -250,23 +267,24 @@ internal sealed class HotNodeArena : IDisposable
     /// Resets the arena for a subsequent pass, keeping chunk 0 warm and returning extra chunks to the pool.
     /// Clears managed references (<see cref="HotSearchNode.Cold"/>) so dead sidecars are not pinned.
     /// </summary>
-    public void Reset()
+    public void Reset() => Reset(retainChunks: false);
+
+    internal void Reset(bool retainChunks)
     {
         if (_disposed)
             return;
 
-        int clearFirst = Math.Min(_nodeCount, ChunkSize);
-        if (clearFirst > 0 && _nodeChunks.Count > 0)
-            Array.Clear(_nodeChunks[0], 0, clearFirst);
+        for (int i = 0, remaining = _nodeCount; remaining > 0; i++, remaining -= ChunkSize)
+            Array.Clear(_nodeChunks[i], 0, Math.Min(remaining, ChunkSize));
 
-        while (_nodeChunks.Count > 1)
+        while (!retainChunks && _nodeChunks.Count > 1)
         {
             HotSearchNode[] tail = _nodeChunks[^1];
             _nodeChunks.RemoveAt(_nodeChunks.Count - 1);
             ArrayPool<HotSearchNode>.Shared.Return(tail, clearArray: true);
         }
 
-        while (_choiceChunks.Count > 1)
+        while (!retainChunks && _choiceChunks.Count > 1)
         {
             HotChoiceSelection[] tail = _choiceChunks[^1];
             _choiceChunks.RemoveAt(_choiceChunks.Count - 1);

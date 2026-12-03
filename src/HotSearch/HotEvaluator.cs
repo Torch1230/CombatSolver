@@ -12,6 +12,7 @@ internal enum HotEvalMode : byte
     SetupAndSurvival = 1,
     Offense = 2,
     DesperateRescue = 3,
+    BaseScoreOnly = 4,
 }
 
 [Flags]
@@ -760,8 +761,10 @@ internal static class HotEvaluator
                 continue;
             }
             aliveEnemies++;
-            enemyHpSum += Math.Max(0, enemy.Vital.CurrentHp);
-            enemyBlockSum += Math.Max(0, enemy.Vital.Block);
+            int progressHp = HotRouteQuality.EnemyHpForProgress(in enemy, policy.WaterfallGiantDefId);
+            enemyHpSum += progressHp;
+            if (progressHp > 0)
+                enemyBlockSum += Math.Max(0, enemy.Vital.Block);
         }
 
         int emptyPotionSlots = 0;
@@ -789,7 +792,7 @@ internal static class HotEvaluator
             {
                 ref readonly HotEnemy enemy = ref s.Enemies[e];
                 if ((enemy.Vital.Flags & HotCreatureFlags.Escaped) != 0)
-                    enemyHpSum += Math.Max(0, enemy.Vital.CurrentHp);
+                    enemyHpSum += HotRouteQuality.EnemyHpForProgress(in enemy, policy.WaterfallGiantDefId);
             }
         }
 
@@ -1442,6 +1445,8 @@ internal static class HotEvaluator
         // Scan active roster: incoming attack threat, permanent vs temp -Strength, PaperCuts, conditional phase enrage, reviving HP, Doom, Poison, and focus/AOE shape.
         int paperCutsMaxHpThreat = 0;
         int enragePhaseThreatDmg = 0;
+        int steamPreparing = 0;
+        int steamNextTurnDamage = 0;
         int lowestEnemyHp = int.MaxValue;
         int highestAliveEnemyHp = 0;
         int revivingHpPenalty = 0;
@@ -1473,7 +1478,7 @@ internal static class HotEvaluator
                 continue;
             }
 
-            int curHp = Math.Max(0, enemy.Vital.CurrentHp);
+            int curHp = HotRouteQuality.EnemyHpForProgress(in enemy, policy.WaterfallGiantDefId);
             bool hasReattach = enemyReattachHp[eSlot] > 0;
             bool isRevivingEnemy = hasReattach || enemyCanRevive[eSlot] != 0;
             if (hasReattach)
@@ -1504,7 +1509,7 @@ internal static class HotEvaluator
             }
 
             bool doomLethal = false;
-            if (enemyDoom[eSlot] > 0)
+            if (curHp > 0 && enemyDoom[eSlot] > 0)
             {
                 if (enemyDoom[eSlot] >= curHp && !isRevivingEnemy)
                 {
@@ -1587,6 +1592,17 @@ internal static class HotEvaluator
 
             if ((enemy.Flags & HotEnemyFlags.SkipNextMove) != 0)
                 continue;
+
+            if (enemy.SteamPhase == 1)
+            {
+                steamPreparing++;
+                int eruption = Math.Max(0,
+                    HotCombatEngine.GetPowerAmountById(in s, rules, (byte)(3 + eSlot), HotPowerId.SteamEruptionPower));
+                steamNextTurnDamage += ScaleEnemyHit(
+                    eruption, permanentEnemyStr + enemyVigor[eSlot], enemyWeak[eSlot] > 1,
+                    playerVuln > 1, playerIntangible > 1, in lookup);
+                continue;
+            }
 
             int rawIncoming = EstimateEnemyIncomingDamage(
                 in enemy,
@@ -1672,6 +1688,15 @@ internal static class HotEvaluator
                 ? Math.Min(26_000L, threatWeight)
                 : 10_000L;
             runningScore -= (long)paperCutsMaxHpThreat * maxHpLossPenaltyWeight;
+        }
+
+        if (steamPreparing > 0)
+        {
+            int steamBlock = (preservesExcessBlock ? remainingBlock : 0) + nextTurnBlock;
+            int uncovered = remainingBuffer >= steamPreparing
+                ? 0
+                : Math.Max(0, steamNextTurnDamage - steamBlock - remainingOsty - remainingWuppy);
+            runningScore += 160_000L * steamPreparing - 2_000L * Math.Min(60, uncovered);
         }
 
         if (enragePhaseThreatDmg > 0)
@@ -2356,6 +2381,17 @@ internal static class HotEvaluator
     {
         unblockedDamage = 0;
         paperCutsMaxHpLoss = 0;
+        if (enemy.SteamPhase == 2)
+        {
+            int hit = ScaleEnemyHit(enemy.AiRegs[1], enemyStrength + Math.Max(0, enemyVigor),
+                enemyWeak, playerVulnerable, playerIntangible, in lookup);
+            ApplySingleEnemyHit(hit, enemyPaperCuts, ref remainingBlock, ref remainingOsty,
+                ref remainingWuppy, ref remainingBuffer, ref ostyAbsorbed, ref unblockedDamage, ref paperCutsMaxHpLoss);
+            return hit;
+        }
+        if (enemy.SteamPhase == 1)
+            return 0;
+
         if (enemy.MonsterDefId == 0 || enemy.CurrentMoveNode < 0)
             return 0;
 

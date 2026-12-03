@@ -90,6 +90,8 @@ internal sealed class HotBeamRetention : IDisposable
     /// top-<see cref="HotSearchNode.RolloutScore"/> slice inside Niche 1, and feeds rollout leaders into
     /// full-pool Pareto.
     /// </summary>
+    public bool BaseScoreOnly { get; set; }
+
     public int PruneLayer(
         ReadOnlySpan<int> candidates,
         HotNodeArena arena,
@@ -136,10 +138,23 @@ internal sealed class HotBeamRetention : IDisposable
         if (limit <= 0)
             return 0;
 
+        if (BaseScoreOnly && n > limit)
+        {
+            EnsureCapacity(n, limit);
+            Span<int> ordered = _bucketBuffer.AsSpan(0, n);
+            candidates.CopyTo(ordered);
+            ordered.Sort(new BaseScoreNodeComparer(arena));
+            ordered[..limit].CopyTo(output);
+            return limit;
+        }
+
         if (n <= limit)
         {
             candidates.CopyTo(output);
-            SortByPrimaryScoreDeterministic(output[..n], arena, useRolloutScores);
+            if (BaseScoreOnly)
+                output[..n].Sort(new BaseScoreNodeComparer(arena));
+            else
+                SortByPrimaryScoreDeterministic(output[..n], arena, useRolloutScores);
             return n;
         }
 
@@ -2132,6 +2147,18 @@ internal sealed class HotBeamRetention : IDisposable
         if (cmp != 0) return cmp;
         return aId.CompareTo(bId);
     }
+
+    private readonly struct BaseScoreNodeComparer(HotNodeArena arena) : IComparer<int>
+    {
+        public int Compare(int x, int y)
+        {
+            int cmp = arena.GetRef(y).Score.CompareTo(arena.GetRef(x).Score);
+            return cmp != 0 ? cmp : x.CompareTo(y);
+        }
+    }
+
+    internal void PrepareMember(int candidates, int maxQuota)
+        => EnsureCapacity(candidates, maxQuota);
 
     private void EnsureCapacity(int required, int maxQuota)
     {

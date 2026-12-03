@@ -7,25 +7,21 @@ namespace CombatSolver.HotSearch;
 internal sealed class HotSearchBudget
 {
     private readonly Stopwatch _clock;
-    public readonly int MaxExpandedNodes;
     public readonly long SoftTimeBudgetMilliseconds;
     public readonly CancellationToken CancellationToken;
 
     public HotSearchBudget(
         Stopwatch clock,
-        int maxExpandedNodes,
         long softTimeBudgetMilliseconds,
         CancellationToken cancellationToken)
     {
         _clock = clock;
-        MaxExpandedNodes = Math.Max(1, maxExpandedNodes);
         SoftTimeBudgetMilliseconds = Math.Max(1L, softTimeBudgetMilliseconds);
         CancellationToken = cancellationToken;
     }
 
     public long ElapsedMilliseconds => _clock.ElapsedMilliseconds;
     public TimeSpan Elapsed => _clock.Elapsed;
-    public long RemainingMilliseconds => SoftTimeBudgetMilliseconds - _clock.ElapsedMilliseconds;
     public bool IsTimeExpired => _clock.ElapsedMilliseconds >= SoftTimeBudgetMilliseconds;
     public bool IsCanceled => CancellationToken.IsCancellationRequested;
 }
@@ -55,15 +51,7 @@ internal readonly record struct HotPassOutcome(
     TimeSpan GcPause,
     bool WasLosslesslyExhausted = false);
 
-/// <summary>
-/// Unified Hot-Kernel search coordinator built on ONE coherent economic objective
-/// (<c>V(route) = NetPersistentHpDelta - NetPotionOpportunityCost</c>, zero post-hoc Smart/Ambergris vetoes)
-/// with 3-stage outcome-driven Anytime Adaptive Escalation (Stage 1 W=96/150k Balanced -> Stage 2 W=240/320k
-/// SetupAndSurvival -> Stage 3 Balanced refinement when winning or sequential Stage 3a W=320 Offense / Stage 3b
-/// W=384 DesperateRescue defeat-rescue portfolio sharing <see cref="HotIncumbentBound"/>),
-/// turn-boundary packed-state compaction (exact 1 MiB power-of-2 slabs), and Anytime Progressive Preview via
-/// <c>onPreliminaryResult</c>.
-/// </summary>
+/// <summary>Runs the bounded search prefix and deterministic portfolio under one request deadline.</summary>
 internal static class HotSearchCoordinator
 {
     private const int DefaultMaxSearchTurns = 28;
@@ -71,6 +59,8 @@ internal static class HotSearchCoordinator
     private const int BossExtensionStallWindow = 4;
     private const int BossLateSearchStartLayer = DefaultMaxSearchTurns - BossExtensionStallWindow;
     private const int StandPatTopK = 16;
+    private const int ParentBatchSize = 32;
+    private const int RolloutBatchSize = 16;
 
     // Exact 1 MiB power-of-2 ArrayPool slab (blockPayloadBytes + MaxPackedStateBytes == 1,048,576)
     // eliminating 2x LOH rounding waste from default 2 MiB + 17 KiB -> 4 MiB rents.
@@ -87,7 +77,24 @@ internal static class HotSearchCoordinator
 
     private const int Stage3AdaptiveWidth = 320;
     private const int Stage3AdaptiveNodes = 500_000;
-    private const int Stage3RolloutHorizon = 6;
+    private delegate void RouteFoundCallback(int nodeId, in HotRouteKey key, in HotWaveStats stats);
+
+    private static SolverSearchProfile? WidenAfter(SolverSearchProfile profile, in HotPassOutcome pass)
+    {
+        int nodes = pass.Stats.HitParentLimit || pass.Stats.HitTurnNodeLimit ? Math.Min(2_000_000, profile.MaxExpandedNodes * 2) : profile.MaxExpandedNodes;
+        int piles = pass.Stats.HitPileChoiceLimit ? Math.Min(64, profile.MaxPileChoiceBranchesPerAction + 8) : profile.MaxPileChoiceBranchesPerAction;
+        int hand = pass.Stats.HitHandChoiceLimit ? Math.Min(64, profile.MaxHandChoiceBranchesPerAction + 8) : profile.MaxHandChoiceBranchesPerAction;
+        if (nodes == profile.MaxExpandedNodes && piles == profile.MaxPileChoiceBranchesPerAction
+            && hand == profile.MaxHandChoiceBranchesPerAction)
+            return null;
+
+        return profile with
+        {
+            MaxExpandedNodes = nodes,
+            MaxPileChoiceBranchesPerAction = piles,
+            MaxHandChoiceBranchesPerAction = hand,
+        };
+    }
 
     private const int Stage3bRescueWidth = 384;
     private const int Stage3bRescueNodes = 650_000;
@@ -136,7 +143,7 @@ internal static class HotSearchCoordinator
 
         long softBudgetMs = Math.Max(1L, policy.BudgetOverrideMilliseconds ?? policy.Profile.SoftTimeBudgetMilliseconds);
         int maxNodes = Math.Max(1, policy.Profile.MaxExpandedNodes);
-        HotSearchBudget budget = new(requestClock, maxNodes, softBudgetMs, cancellationToken);
+        HotSearchBudget budget = new(requestClock, softBudgetMs, cancellationToken);
         int dop = ResolveEffectiveDop(policy);
 
         using HotNodeArena nodeArena = new();
@@ -144,7 +151,7 @@ internal static class HotSearchCoordinator
         using HotBeamRetention retention = new();
         using HotParallelExpander expander = new(dop);
         using HotRolloutEvaluator? rolloutEvaluator = policy.EnableTurnBoundaryRollouts
-            ? new HotRolloutEvaluator(dop)
+            ? new HotRolloutEvaluator(dop, expander.Workers)
             : null;
         PackedStateArena mainStateArena = new(MainStateArenaPayloadBytes);
         PackedStateArena compactStateArena = new(MainStateArenaPayloadBytes);
@@ -327,7 +334,7 @@ internal static class HotSearchCoordinator
             ? Math.Max(stage3NodeCeiling, Stage3bRescueNodes)
             : configuredNodes;
 
-        HotSearchBudget fullBudget = new(requestClock, maxTotalNodes, softBudgetMs, cancellationToken);
+        HotSearchBudget fullBudget = new(requestClock, softBudgetMs, cancellationToken);
         int dop = ResolveEffectiveDop(policy);
         bool disableTt = (policy.TranspositionPruningDisabledMask & 1) != 0;
 
@@ -336,707 +343,359 @@ internal static class HotSearchCoordinator
         using HotBeamRetention retention = new();
         using HotParallelExpander expander = new(dop);
         using HotRolloutEvaluator? rolloutEvaluator = policy.EnableTurnBoundaryRollouts
-            ? new HotRolloutEvaluator(dop)
+            ? new HotRolloutEvaluator(dop, expander.Workers)
             : null;
         PackedStateArena mainStateArena = new(MainStateArenaPayloadBytes);
         PackedStateArena compactStateArena = new(MainStateArenaPayloadBytes);
 
         try
         {
-            HotIncumbentBound sharedIncumbent = HotIncumbentBound.None;
+            bool smart = hotPolicy.EffectivePotionPolicy == SolverPotionPolicy.Smart;
+            bool optional = hotPolicy.EffectivePotionPolicy != SolverPotionPolicy.Disabled;
+            bool forced = hotPolicy.HasForcedDirectives;
+            bool paidPotions = smart && hotPolicy.PaidOptionalPotionCount > 0;
+            bool eliteOrBoss = hotPolicy.IsEliteEncounter || hotPolicy.IsBossEncounter;
+            bool portfolioEnabled = canScaleAdaptiveStages && policy.EnableAnytimePortfolio;
 
-            bool smartMode = hotPolicy.EffectivePotionPolicy == SolverPotionPolicy.Smart;
-            bool isDisabledMode = hotPolicy.EffectivePotionPolicy == SolverPotionPolicy.Disabled;
-            bool phaseAAllowPaidOptional = !smartMode && !isDisabledMode;
-            bool phaseAAllowZeroCostOptional = !isDisabledMode;
-            bool allowForcedPotions = hotPolicy.HasForcedDirectives;
-            bool reserveForPaidPotions = smartMode && hotPolicy.PaidOptionalPotionCount > 0;
-            bool isEliteOrBoss = hotPolicy.IsEliteEncounter || hotPolicy.IsBossEncounter;
-
-            long totalExpanded = 0;
-            long totalTransitions = 0;
-            long totalChoices = 0;
-            long totalAllocated = 0;
+            long totalExpanded = 0, totalTransitions = 0, totalChoices = 0, totalAllocated = 0;
             int totalGen0 = 0, totalGen1 = 0, totalGen2 = 0;
             TimeSpan totalGcPause = TimeSpan.Zero;
-            int passCount = 0;
             HotRolloutStats totalRolloutStats = default;
-
+            int passCount = 0, actionLimitTruncations = 0;
             HotPassOutcome bestPass = default;
-            HotRouteKey bestPassKey = default;
-            bool hasBestPass = false;
-            HotRouteKey baselineKey = default;
+            HotRouteKey bestKey = default, baselineKey = default;
             bool hasBaselineKey = false;
-            int potionHpSaved = 0;
-            int potionBranchesRejected = 0;
             SolverResult? materializedBest = null;
-            bool bestPassInArena = false;
-            int completedEscalationStage = 1;
-            SearchBoundaryReason postBestBoundary = SearchBoundaryReason.None;
-            SearchStopReason lastPassStopReason = SearchStopReason.None;
-            bool packedStateLimitReached = false;
-            bool lastPassOnlyDeathRoutes = false;
-            int actionLimitTruncations = 0;
-            bool stage1PhaseBTimedOut = false;
-            bool stage1PhaseACompletedCleanly = false;
-            bool stage1PhaseALosslesslyExhausted = false;
+            int potionHpSaved = 0, potionBranchesRejected = 0;
+            int stage = 1;
+            bool previewPublished = false;
+            bool stage1PhaseAExhausted = false, stage1PhaseAClean = false;
+            bool prefixTruncated = false, packedStateLimitReached = false;
+            bool zeroPotionRan = false;
+            int zeroPotionExpanded = 0;
+            bool practical = false, certified = false, defeatProven = false;
+            SearchStopReason lastStop = SearchStopReason.None;
 
-            bool ReachedPlayerTarget() => hasBestPass && MeetsPlayerTarget(
-                in bestPassKey, in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
+            bool CleanWin() => bestPass.HasVictory && bestKey.Survives && bestKey.DeathSaveUseCount == 0
+                && IsCleanTheftRecovery(in bestKey, in hotPolicy);
 
-            bool CanStartStage(int nodeCeiling, long minimumRemainingMilliseconds = 1)
+            bool ReachedPlayerTarget() => bestPass.HasVictory && MeetsPlayerTarget(
+                in bestKey, in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
+
+            bool SmartNeedsPaid(in HotRouteKey key) => smart && HotPotionPolicy.ShouldRunSmartPotionPass(
+                in key, in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
+
+            bool PracticalZeroLoss() => CleanWin()
+                && bestKey.ProjectedBattleHpLost == 0 && bestKey.OptionalPaidPotionCount == 0
+                && bestKey.AllStrategyTargetsSatisfied && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
+                && !SmartNeedsPaid(in bestKey);
+
+            bool CanContinue() => !certified && !practical && !ReachedPlayerTarget()
+                && !packedStateLimitReached && !fullBudget.IsTimeExpired && !fullBudget.IsCanceled;
+
+            void PublishFirstRoute(int nodeId, in HotRouteKey key, in HotWaveStats stats)
             {
-                if (!canScaleAdaptiveStages || packedStateLimitReached || fullBudget.IsCanceled)
-                    return false;
-                if (fullBudget.RemainingMilliseconds < minimumRemainingMilliseconds)
+                previewPublished = true;
+                HotPassOutcome preview = default(HotPassOutcome) with
                 {
-                    lastPassStopReason = SearchStopReason.TimeLimit;
-                    return false;
-                }
-                if (totalExpanded >= nodeCeiling)
-                {
-                    lastPassStopReason = SearchStopReason.NodeLimit;
-                    return false;
-                }
-                return true;
+                    BestNodeId = nodeId,
+                    BestKey = key,
+                    HasBest = true,
+                    HasVictory = key.Won,
+                    Stats = stats,
+                    SearchedTurns = Math.Max(1, (int)key.RouteTurn - hotPolicy.StartTurnNumber + 1),
+                    Elapsed = requestClock.Elapsed,
+                };
+                SolverResult result = MaterializePassResult(root, displayNames, battleDamage, policy, rootBundle,
+                    in hotPolicy, rootPotionCosts, nodeArena, in preview, tt, totalExpanded + stats.ExpandedParents,
+                    totalTransitions + stats.Transitions, totalChoices + stats.ChoiceBranches,
+                    totalAllocated + stats.WorkerAllocatedBytes, requestClock.Elapsed, 0, 0);
+                onPreliminaryResult!(result.CloneAsPreliminary(stage));
             }
 
-            void EnsureBestMaterializedBeforeReset()
+            RouteFoundCallback? previewCallback = onPreliminaryResult != null ? PublishFirstRoute : null;
+
+            void PreserveIncumbent()
             {
-                if (bestPassInArena && hasBestPass)
+                if (materializedBest == null && bestPass.HasBest)
                 {
-                    materializedBest = MaterializePassResult(
-                        root, displayNames, battleDamage, policy, rootBundle, in hotPolicy, rootPotionCosts,
-                        nodeArena, in bestPass, tt, totalExpanded, totalTransitions, totalChoices,
-                        totalAllocated, requestClock.Elapsed, potionHpSaved, potionBranchesRejected);
-                    bestPassInArena = false;
+                    materializedBest = MaterializePassResult(root, displayNames, battleDamage, policy, rootBundle,
+                        in hotPolicy, rootPotionCosts, nodeArena, in bestPass, tt, totalExpanded, totalTransitions,
+                        totalChoices, totalAllocated, requestClock.Elapsed, potionHpSaved, potionBranchesRejected);
                 }
             }
 
-            bool RunAdaptiveStage(
-                int stageNumber,
-                int stageWidth,
-                int stageNodeCeiling,
-                int rolloutHorizonTurns,
-                HotEvalMode stageEvalMode,
-                string mainPhaseLabel,
-                string potionPhaseLabel,
-                HotSearchBudget stageBudget,
-                bool allowDeathSaveRescue)
+            short[]? defaultPotionCosts = null;
+
+            HotPassOutcome RunMember(
+                SolverSearchProfile profile, HotEvalMode mode, bool allowPaid, bool allowFree, bool allowForced,
+                bool rescue, int rolloutHorizon, ref HotIncumbentBound bound, string phaseLabel,
+                int maxPotionUses = -1, int lockedEndTurn = 0, bool trackBaseline = false, bool paidPhase = false)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (stageNumber > 1 && (stageBudget.IsTimeExpired || totalExpanded >= stageNodeCeiling))
+                PreserveIncumbent();
+                if (passCount > 0)
+                    ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
+
+                retention.RelaxZeroPotionReserve = paidPhase && !CleanWin();
+                retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
+                HotSearchPolicy memberPolicy = hotPolicy;
+                short[] memberCosts = rootPotionCosts;
+                if (maxPotionUses == 0)
                 {
-                    lastPassStopReason = stageBudget.IsTimeExpired ? SearchStopReason.TimeLimit : SearchStopReason.NodeLimit;
-                    if (stageBudget.IsTimeExpired)
-                        postBestBoundary = SearchBoundaryReason.TimeLimit;
-                    else if (postBestBoundary != SearchBoundaryReason.TimeLimit)
-                        postBestBoundary = SearchBoundaryReason.NodeLimit;
-                    return false;
+                    memberCosts = defaultPotionCosts ??= HotPotionPolicy.BuildRootSlotCosts(root, in rootState, rootBundle.Rules);
+                    SearchPolicySnapshot zeroPolicy = policy with
+                    {
+                        PotionStrategy = new PotionStrategySnapshot(policy.PotionStrategy.DefaultPolicy, policy.PotionStrategy.Directives),
+                    };
+                    memberPolicy = new(root, battleDamage, zeroPolicy, rootBundle.Rules, in rootState, memberCosts);
                 }
 
-                bool hasCleanSurvivalBestBeforePhaseA = hasBestPass
-                    && bestPass.HasVictory
-                    && bestPassKey.Survives
-                    && bestPassKey.DeathSaveUseCount == 0;
+                HotPassOutcome pass = RunBeamPass(rootBundle, in memberPolicy, in evalLookup, memberCosts,
+                    profile, fullBudget, nodeArena, ref mainStateArena, ref compactStateArena, tt, retention, expander,
+                    rolloutEvaluator, profile.BeamWidth, profile.MaxExpandedNodes, allowPaid, allowFree, allowForced,
+                    maxPotionUses, disableTt, mode, allowPaid && hotPolicy.PaidOptionalPotionCount > 0, ref bound,
+                    progressCallback, phaseLabel, totalExpanded, policy.EnableTurnBoundaryRollouts, rolloutHorizon,
+                    rescue, lockedEndTurn, previewPublished ? null : previewCallback,
+                    enableChoiceLookahead: maxPotionUses != 0 && mode != HotEvalMode.BaseScoreOnly);
 
-                // Anti-starvation for Stage 2B (e.g. heavy-damage Boss/Elite roots where Stage 1A already
-                // exhausted its 0-potion baseline cleanly while paid potions remain valuable):
-                // - If Stage 1A was losslessly exhausted, skip redundant Stage 2A completely (sound zero-loss).
-                // - Otherwise trim Stage 2A aggressively (15% if Stage 1B timed out, 20% if heavy damage >=20 HP)
-                //   so Stage 2B receives the bulk of Stage 2 nodes and up to 85% of remaining fullBudget.
-                //   Gated on hasCleanSurvivalBestBeforePhaseA so Stage 3 Offense/DesperateRescue is unaffected.
-                bool stage2PrioritizePhaseB = stageNumber == 2
-                    && reserveForPaidPotions
-                    && canScaleAdaptiveStages
-                    && hasCleanSurvivalBestBeforePhaseA
-                    && stage1PhaseACompletedCleanly
-                    && (stage1PhaseBTimedOut || bestPassKey.ProjectedBattleHpLost >= 20)
-                    && hasBaselineKey
-                    && !IsUnimprovablePaidWin(
-                        stageNumber,
-                        hasBestPass,
-                        in bestPass,
-                        in bestPassKey,
-                        in hotPolicy,
-                        rootPotionCosts,
-                        in rootState,
-                        rootBundle.Rules)
-                    && HotPotionPolicy.ShouldRunSmartPotionPass(
-                        in baselineKey,
-                        in hotPolicy,
-                        rootPotionCosts,
-                        in rootState,
-                        rootBundle.Rules);
-                bool skipStage2PhaseA = stage2PrioritizePhaseB && stage1PhaseALosslesslyExhausted;
-
-                bool phaseAWasLosslesslyExhausted;
-                SearchBoundaryReason phaseABoundaryReason;
-
-                if (!skipStage2PhaseA)
-                {
-                    // Phase A: 0-paid-potion single-tree MAP-Elites pass (or all-allowed when not Smart).
-                    if (passCount > 0)
-                    {
-                        EnsureBestMaterializedBeforeReset();
-                        ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
-                    }
-
-                    int stageAvailableNodes = (int)Math.Max(1, stageNodeCeiling - totalExpanded);
-                    long phaseAPercent;
-                    long phaseATimePercent;
-                    if (stage2PrioritizePhaseB)
-                    {
-                        phaseAPercent = stage1PhaseBTimedOut ? 15L : 20L;
-                        phaseATimePercent = phaseAPercent;
-                    }
-                    else
-                    {
-                        phaseAPercent = (isEliteOrBoss || (long)hotPolicy.InitialPlayerHp * 100L <= (long)hotPolicy.InitialPlayerMaxHp * 60L)
-                            ? 50L
-                            : 60L;
-                        phaseATimePercent = phaseAPercent + 5L;
-                    }
-
-                    int phaseANodes = reserveForPaidPotions
-                        ? Math.Min(
-                            stageAvailableNodes,
-                            Math.Max(HotSearchConstants.MinimumTurnLayerExpandedNodes, (int)(((long)stageAvailableNodes * phaseAPercent) / 100L)))
-                        : stageAvailableNodes;
-
-                    HotSearchBudget phaseABudget = stageBudget;
-                    if (reserveForPaidPotions && stageBudget.RemainingMilliseconds >= 400L)
-                    {
-                        long remMs = stageBudget.RemainingMilliseconds;
-                        long phaseATimeCapMs = Math.Min(
-                            stageBudget.SoftTimeBudgetMilliseconds,
-                            requestClock.ElapsedMilliseconds + Math.Max(150L, (remMs * phaseATimePercent) / 100L));
-                        phaseABudget = new HotSearchBudget(requestClock, phaseANodes, phaseATimeCapMs, cancellationToken);
-                    }
-
-                    retention.RelaxZeroPotionReserve = false;
-                    retention.MinZeroPotionReservePercent = 0;
-                    retention.AllowDeathSaveRescue = allowDeathSaveRescue;
-
-                    HotPassOutcome phaseA = RunBeamPass(
-                        rootBundle,
-                        in hotPolicy,
-                        in evalLookup,
-                        rootPotionCosts,
-                        policy.Profile,
-                        phaseABudget,
-                        nodeArena,
-                        ref mainStateArena,
-                        ref compactStateArena,
-                        tt,
-                        retention,
-                        expander,
-                        rolloutEvaluator,
-                        beamWidth: stageWidth,
-                        maxNodesForPass: phaseANodes,
-                        allowPaidOptionalPotions: phaseAAllowPaidOptional,
-                        allowZeroCostOptionalPotions: phaseAAllowZeroCostOptional,
-                        allowForcedPotions: allowForcedPotions,
-                        maxPotionUses: -1,
-                        disableTt: disableTt,
-                        evalMode: stageEvalMode,
-                        preferPotionBuckets: phaseAAllowPaidOptional && hotPolicy.PaidOptionalPotionCount > 0,
-                        ref sharedIncumbent,
-                        progressCallback: progressCallback,
-                        phaseLabel: mainPhaseLabel,
-                        reviewedOffset: totalExpanded,
-                        enableTurnBoundaryRollouts: policy.EnableTurnBoundaryRollouts,
-                        rolloutHorizonTurns: rolloutHorizonTurns,
-                        allowDeathSaveRescue: allowDeathSaveRescue,
-                        extendBossVictoryHorizon: stageNumber == 3 && hotPolicy.IsBossEncounter);
-
-                    AccumulatePassTotals(phaseA,
-                        ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
-                        ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
-
-                    if (stageNumber == 1)
-                    {
-                        stage1PhaseACompletedCleanly = phaseA.BoundaryReason == SearchBoundaryReason.None;
-                        stage1PhaseALosslesslyExhausted = phaseA.WasLosslesslyExhausted;
-                    }
-
-                    phaseAWasLosslesslyExhausted = phaseA.WasLosslesslyExhausted;
-                    phaseABoundaryReason = phaseA.BoundaryReason;
-                    lastPassStopReason = phaseA.StopReason;
-                    packedStateLimitReached = phaseA.Stats.PackedStateLimitReached;
-                    lastPassOnlyDeathRoutes = phaseA.OnlyDeathRoutes;
-                    actionLimitTruncations += phaseA.Stats.ActionLimitTruncations;
-
-                    HotRouteKey phaseAKey = phaseA.BestKey;
-                    if (!hasBaselineKey
-                        || (phaseA.HasBest && HotRouteQuality.IsBetter(in phaseAKey, in baselineKey, in hotPolicy, includeOptionalPotionCost: true)))
-                    {
-                        hasBaselineKey = phaseA.HasBest;
-                        baselineKey = phaseAKey;
-                    }
-
-                    if (!hasBestPass || IsBetterPassOutcome(in phaseA, in bestPass, in hotPolicy))
-                    {
-                        hasBestPass = true;
-                        bestPass = phaseA;
-                        bestPassKey = phaseAKey;
-                        potionHpSaved = 0;
-                        materializedBest = null;
-                        bestPassInArena = true;
-                        postBestBoundary = SearchBoundaryReason.None;
-                    }
-                    else if (phaseA.BoundaryReason == SearchBoundaryReason.TimeLimit)
-                    {
-                        postBestBoundary = SearchBoundaryReason.TimeLimit;
-                    }
-                    else if (phaseA.BoundaryReason == SearchBoundaryReason.NodeLimit
-                        && postBestBoundary != SearchBoundaryReason.TimeLimit)
-                    {
-                        postBestBoundary = SearchBoundaryReason.NodeLimit;
-                    }
-                }
-                else
-                {
-                    phaseAWasLosslesslyExhausted = true;
-                    phaseABoundaryReason = SearchBoundaryReason.None;
-                }
-
-                completedEscalationStage = stageNumber;
-
-                // Phase B: Smart Paid-Potion pass (exact sound upper-bound gate, reusing remaining stage nodes).
-                bool bestPassUnimprovablePaidWin = IsUnimprovablePaidWin(
-                    stageNumber,
-                    hasBestPass,
-                    in bestPass,
-                    in bestPassKey,
-                    in hotPolicy,
-                    rootPotionCosts,
-                    in rootState,
-                    rootBundle.Rules);
-
-                bool smartNeedsPhaseB = smartMode
-                    && !packedStateLimitReached
-                    && !bestPassUnimprovablePaidWin
-                    && HotPotionPolicy.ShouldRunSmartPotionPass(in baselineKey, in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
-
-                bool hasCleanSurvivalBest = hasBestPass
-                    && bestPass.HasVictory
-                    && bestPassKey.Survives
-                    && bestPassKey.DeathSaveUseCount == 0
-                    && IsCleanTheftRecovery(in bestPassKey, in hotPolicy);
-
-                // Avoid micro-fragmenting Stage 2B and Stage 3B into tiny slices when Stage 1B timed out
-                // or bestPass still takes heavy damage (>=20 HP) while a clean survival victory already exists
-                // (leaving Stage 3's Offense/DesperateRescue reserve intact whenever no clean survival win exists).
-                HotSearchBudget phaseBBudget = stageBudget;
-                if (stageNumber == 2
-                    && smartNeedsPhaseB
-                    && canScaleAdaptiveStages
-                    && hasCleanSurvivalBest
-                    && (stage1PhaseBTimedOut || bestPassKey.ProjectedBattleHpLost >= 20)
-                    && !fullBudget.IsCanceled
-                    && fullBudget.RemainingMilliseconds >= 800L)
-                {
-                    long phaseBSharePercent = stage1PhaseACompletedCleanly ? 85L : 80L;
-                    long extendedDeadlineMs = Math.Min(
-                        fullBudget.SoftTimeBudgetMilliseconds,
-                        requestClock.ElapsedMilliseconds + Math.Max(400L, (fullBudget.RemainingMilliseconds * phaseBSharePercent) / 100L));
-                    if (extendedDeadlineMs > stageBudget.SoftTimeBudgetMilliseconds)
-                    {
-                        phaseBBudget = new HotSearchBudget(
-                            requestClock,
-                            stageNodeCeiling,
-                            extendedDeadlineMs,
-                            cancellationToken);
-                    }
-                }
-
-                bool runPaidPotionPhase = smartNeedsPhaseB
-                    && !phaseBBudget.IsCanceled
-                    && !phaseBBudget.IsTimeExpired
-                    && totalExpanded < stageNodeCeiling;
-
-                if (!runPaidPotionPhase)
-                {
-                    if (smartNeedsPhaseB)
-                    {
-                        if (phaseBBudget.IsTimeExpired)
-                        {
-                            lastPassStopReason = SearchStopReason.TimeLimit;
-                            postBestBoundary = SearchBoundaryReason.TimeLimit;
-                        }
-                        else if (totalExpanded >= stageNodeCeiling)
-                        {
-                            lastPassStopReason = SearchStopReason.NodeLimit;
-                            if (postBestBoundary != SearchBoundaryReason.TimeLimit)
-                                postBestBoundary = SearchBoundaryReason.NodeLimit;
-                        }
-                    }
-                    else if (stageNumber > 1
-                        && phaseABoundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit))
-                    {
-                        postBestBoundary = SearchBoundaryReason.None;
-                    }
-
-                    retention.RelaxZeroPotionReserve = false;
-                    retention.MinZeroPotionReservePercent = 0;
-                    retention.AllowDeathSaveRescue = false;
-                    return phaseAWasLosslesslyExhausted && !reserveForPaidPotions;
-                }
-
-                EnsureBestMaterializedBeforeReset();
-                ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
-
-                int phaseBNodes = (int)Math.Max(1, stageNodeCeiling - totalExpanded);
-                int potionWidth = ResolveStagePotionBeamWidth(stageWidth);
-
-                bool phaseAHasCleanWin = hasBaselineKey
-                    && baselineKey.Won
-                    && baselineKey.Survives
-                    && baselineKey.DeathSaveUseCount == 0
-                    && IsCleanTheftRecovery(in baselineKey, in hotPolicy);
-                retention.RelaxZeroPotionReserve = !phaseAHasCleanWin;
-                retention.MinZeroPotionReservePercent = phaseAHasCleanWin ? 0 : 25;
-                bool phaseBAllowDeathSaveRescue = allowDeathSaveRescue
-                    && !(bestPass.HasVictory && bestPassKey.Survives && bestPassKey.DeathSaveUseCount == 0);
-                retention.AllowDeathSaveRescue = phaseBAllowDeathSaveRescue;
-
-                HotPassOutcome phaseB = RunBeamPass(
-                    rootBundle,
-                    in hotPolicy,
-                    in evalLookup,
-                    rootPotionCosts,
-                    policy.Profile,
-                    phaseBBudget,
-                    nodeArena,
-                    ref mainStateArena,
-                    ref compactStateArena,
-                    tt,
-                    retention,
-                    expander,
-                    rolloutEvaluator,
-                    beamWidth: potionWidth,
-                    maxNodesForPass: phaseBNodes,
-                    allowPaidOptionalPotions: true,
-                    allowZeroCostOptionalPotions: true,
-                    allowForcedPotions: allowForcedPotions,
-                    maxPotionUses: -1,
-                    disableTt: disableTt,
-                    evalMode: stageEvalMode,
-                    preferPotionBuckets: true,
-                    ref sharedIncumbent,
-                    progressCallback: progressCallback,
-                    phaseLabel: potionPhaseLabel,
-                    reviewedOffset: totalExpanded,
-                    enableTurnBoundaryRollouts: policy.EnableTurnBoundaryRollouts,
-                    rolloutHorizonTurns: rolloutHorizonTurns,
-                    allowDeathSaveRescue: phaseBAllowDeathSaveRescue,
-                    extendBossVictoryHorizon: stageNumber == 3 && hotPolicy.IsBossEncounter);
-
-                retention.RelaxZeroPotionReserve = false;
-                retention.MinZeroPotionReservePercent = 0;
-                retention.AllowDeathSaveRescue = false;
-                lastPassStopReason = phaseB.StopReason;
-                packedStateLimitReached = phaseB.Stats.PackedStateLimitReached;
-                lastPassOnlyDeathRoutes = phaseB.OnlyDeathRoutes;
-                actionLimitTruncations += phaseB.Stats.ActionLimitTruncations;
-
-                AccumulatePassTotals(phaseB,
-                    ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
+                AccumulatePassTotals(pass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                     ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
-
-                if (stageNumber == 1 && phaseB.BoundaryReason == SearchBoundaryReason.TimeLimit)
-                    stage1PhaseBTimedOut = true;
-
-                HotRouteKey phaseBKey = phaseB.BestKey;
-                if (!hasBestPass || IsBetterPassOutcome(in phaseB, in bestPass, in hotPolicy))
+                lastStop = pass.StopReason;
+                packedStateLimitReached = pass.Stats.PackedStateLimitReached;
+                actionLimitTruncations += pass.Stats.ActionLimitTruncations;
+                if (stage <= 3)
                 {
-                    potionHpSaved = phaseBKey.OptionalPaidPotionCount > 0
-                        ? HotPotionPolicy.HpSavedWholeHp(in baselineKey, in phaseBKey)
-                        : 0;
-                    hasBestPass = true;
-                    bestPass = phaseB;
-                    bestPassKey = phaseBKey;
+                    prefixTruncated |= pass.CapacityBounded || pass.RolloutStats.RolloutCapacityDrops > 0
+                        || pass.BoundaryReason is SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit
+                        || pass.StopReason is SearchStopReason.TimeLimit or SearchStopReason.NodeLimit or SearchStopReason.PerTurnNodeLimit
+                        || pass.Stats.HitTurnNodeLimit;
+                }
+
+                HotRouteKey key = pass.BestKey;
+                if (trackBaseline && pass.HasBest
+                    && (!hasBaselineKey || HotRouteQuality.IsBetterAcrossMembers(in key, in baselineKey, in hotPolicy)))
+                {
+                    baselineKey = key;
+                    hasBaselineKey = true;
+                }
+
+                if (!bestPass.HasBest || IsBetterPassOutcome(in pass, in bestPass, in hotPolicy))
+                {
+                    bestPass = pass;
+                    bestKey = key;
                     materializedBest = null;
-                    bestPassInArena = true;
-                    postBestBoundary = SearchBoundaryReason.None;
+                    potionHpSaved = key.OptionalPaidPotionCount > 0
+                        ? HotPotionPolicy.HpSavedWholeHp(in baselineKey, in key)
+                        : 0;
                 }
-                else
+                else if (allowPaid && key.OptionalPaidPotionCount > 0)
                 {
-                    if (phaseB.HasBest && phaseBKey.OptionalPaidPotionCount > 0)
-                    {
-                        potionBranchesRejected++;
-                    }
-
-                    if (phaseB.BoundaryReason == SearchBoundaryReason.TimeLimit)
-                    {
-                        postBestBoundary = SearchBoundaryReason.TimeLimit;
-                    }
-                    else if (phaseB.BoundaryReason == SearchBoundaryReason.NodeLimit
-                        && postBestBoundary != SearchBoundaryReason.TimeLimit)
-                    {
-                        postBestBoundary = SearchBoundaryReason.NodeLimit;
-                    }
-                    else if (stageNumber > 1
-                        && phaseABoundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit)
-                        && phaseB.BoundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit))
-                    {
-                        postBestBoundary = SearchBoundaryReason.None;
-                    }
+                    potionBranchesRejected++;
                 }
-
-                return phaseAWasLosslesslyExhausted && phaseB.WasLosslesslyExhausted;
+                return pass;
             }
 
-            // =========================================================================
-            // STAGE 1: FAST SINGLE-TREE MAP-ELITES (W=96, 150k nodes, Balanced, rolloutHorizon=4 normal / 6 elite+boss)
-            // =========================================================================
-            HotSearchBudget stage1Budget = fullBudget;
-            if (canScaleAdaptiveStages && softBudgetMs >= 1500L)
+            void RunZeroPotion()
             {
-                long stage1TimeCapMs = Math.Clamp((softBudgetMs * 50L) / 100L, 600L, softBudgetMs);
-                stage1Budget = new HotSearchBudget(requestClock, stage1NodeCeiling, stage1TimeCapMs, cancellationToken);
+                if (zeroPotionRan || hotPolicy.HasHardPotionConstraint || fullBudget.IsTimeExpired)
+                    return;
+                zeroPotionRan = true;
+                HotIncumbentBound bound = HotIncumbentBound.None;
+                HotPassOutcome pass = RunMember(SolverSearchProfile.Default with { MaxExpandedNodes = 64_000 },
+                    HotEvalMode.Balanced, false, false, false, false, 0, ref bound, "正在搜索路线",
+                    maxPotionUses: 0, trackBaseline: true);
+                zeroPotionExpanded = pass.Stats.ExpandedParents;
+                practical = PracticalZeroLoss();
             }
 
-            bool searchCertified = RunAdaptiveStage(
-                stageNumber: 1,
-                stageWidth: stage1Width,
-                stageNodeCeiling: stage1NodeCeiling,
-                rolloutHorizonTurns: isEliteOrBoss ? Stage2RolloutHorizon : Stage1RolloutHorizon,
-                stageEvalMode: HotEvalMode.Balanced,
-                mainPhaseLabel: "正在搜索路线",
-                potionPhaseLabel: "正在评估药水路线",
-                stageBudget: stage1Budget,
-                allowDeathSaveRescue: false);
-
-            // =========================================================================
-            // STAGE 1 -> STAGE 2 OUTCOME-DRIVEN ESCALATION GATE (#283 Plan A + #301)
-            // =========================================================================
-            bool stage1CleanSurvival = bestPass.HasVictory
-                && bestPassKey.Survives
-                && bestPassKey.DeathSaveUseCount == 0
-                && (hotPolicy.TheftPolicy != SolverTheftPolicy.PreserveResources
-                    || (bestPassKey.OutstandingStolen == 0 && !bestPassKey.ForfeitsGold));
-            bool shouldEscalateToStage2 = !searchCertified && !ReachedPlayerTarget() && CanStartStage(stage2NodeCeiling);
-
-            if (shouldEscalateToStage2)
+            void SetCertification(bool exhaustive, in HotPassOutcome pass)
             {
-                // Anytime Progressive Preview: emit Stage-1 playable route (IsPreliminary=true) before deepening!
-                if (onPreliminaryResult != null && hasBestPass && bestPass.HasBest && !cancellationToken.IsCancellationRequested)
+                certified = exhaustive;
+                defeatProven = exhaustive && pass.OnlyDeathRoutes;
+            }
+
+            void RunStage(int number, int width, int ceiling, HotEvalMode mode, bool rescue)
+            {
+                int available = (int)(ceiling - (totalExpanded - zeroPotionExpanded));
+                if (available <= 0 || (passCount > 0 && fullBudget.IsTimeExpired))
+                    return;
+                stage = number;
+                int horizon = number == 1 && !eliteOrBoss ? Stage1RolloutHorizon : Stage2RolloutHorizon;
+                bool prioritizePaid = number == 2 && paidPotions && stage1PhaseAClean && CleanWin()
+                    && bestKey.ProjectedBattleHpLost >= 20 && SmartNeedsPaid(in baselineKey);
+                bool phaseAExhausted = prioritizePaid && stage1PhaseAExhausted;
+                HotIncumbentBound bound = HotIncumbentBound.None;
+                HotPassOutcome phaseA = default;
+
+                if (!phaseAExhausted)
                 {
-                    EnsureBestMaterializedBeforeReset();
-                    if (materializedBest != null)
+                    int share = prioritizePaid ? 20
+                        : eliteOrBoss || (long)hotPolicy.InitialPlayerHp * 100 <= (long)hotPolicy.InitialPlayerMaxHp * 60 ? 50 : 60;
+                    int quota = paidPotions
+                        ? Math.Min(available, Math.Max(HotSearchConstants.MinimumTurnLayerExpandedNodes, (int)((long)available * share / 100)))
+                        : available;
+                    phaseA = RunMember(policy.Profile with { BeamWidth = width, MaxExpandedNodes = quota },
+                        mode, !smart && optional, optional, forced, rescue, horizon, ref bound,
+                        "正在搜索路线", trackBaseline: smart);
+                    phaseAExhausted = phaseA.WasLosslesslyExhausted;
+                    if (number == 1)
                     {
-                        SolverResult preliminary = materializedBest.CloneAsPreliminary(escalationStage: 1);
-                        preliminary.ActionLimitTruncations = actionLimitTruncations;
-                        StampAggregateTelemetry(
-                            preliminary,
-                            totalExpanded,
-                            totalTransitions,
-                            totalChoices,
-                            totalAllocated,
-                            totalGen0,
-                            totalGen1,
-                            totalGen2,
-                            totalGcPause,
-                            requestClock.Elapsed,
-                            passCount,
-                            escalationStage: 1,
-                            isPreliminary: true);
-                        onPreliminaryResult(preliminary);
+                        stage1PhaseAExhausted = phaseAExhausted;
+                        stage1PhaseAClean = phaseA.BoundaryReason == SearchBoundaryReason.None;
                     }
                 }
 
-                // =========================================================================
-                // STAGE 2: DEEPENING MAP-ELITES (W=240, 320k cumulative nodes, SetupAndSurvival, rolloutHorizon=6)
-                // Reserve >=20% of total time budget for Stage 3 / Rescue (including fixedSearchBudget=true).
-                // =========================================================================
-                HotSearchBudget stage2Budget = fullBudget;
-                if (canScaleAdaptiveStages && softBudgetMs >= 1500L && fullBudget.RemainingMilliseconds >= 900L)
+                bool smartNeedsPhaseB = SmartNeedsPaid(in baselineKey)
+                    && !IsUnimprovablePaidWin(number, bestPass.HasBest, in bestPass, in bestKey,
+                        in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
+                if (!smartNeedsPhaseB)
                 {
-                    long stage3ReservedMs = (softBudgetMs * 20L) / 100L;
-                    long minStage2SliceMs = Math.Min(
-                        fullBudget.RemainingMilliseconds,
-                        Math.Max(400L, (fullBudget.RemainingMilliseconds * 50L) / 100L));
-                    long stage2DeadlineMs = Math.Clamp(
-                        softBudgetMs - stage3ReservedMs,
-                        Math.Min(softBudgetMs, requestClock.ElapsedMilliseconds + minStage2SliceMs),
-                        softBudgetMs);
-                    stage2Budget = new HotSearchBudget(requestClock, stage2NodeCeiling, stage2DeadlineMs, cancellationToken);
+                    SetCertification(phaseAExhausted && !paidPotions, in phaseA);
+                    return;
                 }
 
-                HotEvalMode stage2EvalMode = (hotPolicy.TheftPolicy == SolverTheftPolicy.PreserveResources && !stage1CleanSurvival)
-                    ? HotEvalMode.Offense
-                    : HotEvalMode.SetupAndSurvival;
+                available = (int)(ceiling - (totalExpanded - zeroPotionExpanded));
+                if (available <= 0 || fullBudget.IsTimeExpired || packedStateLimitReached)
+                    return;
 
-                searchCertified = RunAdaptiveStage(
-                    stageNumber: 2,
-                    stageWidth: stage2Width,
-                    stageNodeCeiling: stage2NodeCeiling,
-                    rolloutHorizonTurns: Stage2RolloutHorizon,
-                    stageEvalMode: stage2EvalMode,
-                    mainPhaseLabel: "正在深化搜索路线",
-                    potionPhaseLabel: "正在深化评估药水路线",
-                    stageBudget: stage2Budget,
-                    allowDeathSaveRescue: false);
+                bool cleanWin = CleanWin();
+                HotEvalMode paidMode = mode == HotEvalMode.Offense && cleanWin ? HotEvalMode.Balanced : mode;
+                HotPassOutcome phaseB = RunMember(
+                    policy.Profile with { BeamWidth = ResolveStagePotionBeamWidth(width), MaxExpandedNodes = available },
+                    paidMode, true, true, forced, rescue && !cleanWin, horizon, ref bound, "正在评估药水路线", paidPhase: true);
+                SetCertification(phaseAExhausted && phaseB.WasLosslesslyExhausted, in phaseB);
+            }
 
-                // =========================================================================
-                // STAGE 2 -> STAGE 3 DEEPENING ESCALATION GATE (#283 Plan A)
-                // =========================================================================
-                bool stage2CleanSurvival = bestPass.HasVictory
-                    && bestPassKey.Survives
-                    && bestPassKey.DeathSaveUseCount == 0
-                    && (hotPolicy.TheftPolicy != SolverTheftPolicy.PreserveResources
-                        || (bestPassKey.OutstandingStolen == 0 && !bestPassKey.ForfeitsGold));
-                int stage2EffHpLoss = Math.Max(0, bestPassKey.StrategicHpDeficit);
-                int stage2TriggerHpLoss = Math.Max(stage2EffHpLoss, bestPassKey.ProjectedBattleHpLost);
-                int stage2PaidPotions = bestPassKey.OptionalPaidPotionCount;
-                int rootPlayerHp = Math.Max(1, hotPolicy.InitialPlayerHp);
-                bool shouldEscalateToStage3 = !searchCertified && !ReachedPlayerTarget() && CanStartStage(stage3NodeCeiling);
-                bool prioritizeOffense = stage2TriggerHpLoss >= 18
-                    || stage2TriggerHpLoss * 4 >= rootPlayerHp
-                    || (isEliteOrBoss && (stage2TriggerHpLoss >= 8 || stage2PaidPotions >= 1));
+            if (portfolioEnabled && smart && !hotPolicy.HasHardPotionConstraint)
+            {
+                // Reserve the first logical member for built-in free potions, which can cross the
+                // free/paid boundary under threshold overrides.
+                defaultPotionCosts = HotPotionPolicy.BuildRootSlotCosts(root, in rootState, rootBundle.Rules);
+                if (Array.IndexOf(defaultPotionCosts, (short)0) >= 0)
+                    RunZeroPotion();
+            }
 
-                if (shouldEscalateToStage3)
+            if (!practical && !packedStateLimitReached)
+            {
+                RunStage(1, stage1Width, stage1NodeCeiling, HotEvalMode.Balanced, rescue: false);
+                practical = PracticalZeroLoss();
+            }
+
+            if (canScaleAdaptiveStages && CanContinue())
+            {
+                RunStage(2, stage2Width, stage2NodeCeiling, HotEvalMode.SetupAndSurvival, rescue: false);
+                int loss = Math.Max(bestKey.ProjectedBattleHpLost, bestKey.StrategicHpDeficit);
+                practical = CleanWin() && bestKey.AllStrategyTargetsSatisfied && bestKey.OptionalPaidPotionCount == 0
+                    && !prefixTruncated && totalExpanded <= 32_768 && totalTransitions <= 262_144
+                    && loss * 4L < hotPolicy.InitialPlayerHp && loss < (eliteOrBoss ? 8 : 18);
+
+                if (CanContinue())
                 {
-                    if (bestPass.HasVictory && stage2CleanSurvival)
+                    if (CleanWin())
                     {
-                        // =========================================================================
-                        // STAGE 3: Winning refinement with Balanced or Offense ordering.
-                        // =========================================================================
-                        searchCertified = RunAdaptiveStage(
-                            stageNumber: 3,
-                            stageWidth: stage3Width,
-                            stageNodeCeiling: stage3NodeCeiling,
-                            rolloutHorizonTurns: Stage3RolloutHorizon,
-                            stageEvalMode: prioritizeOffense ? HotEvalMode.Offense : HotEvalMode.Balanced,
-                            mainPhaseLabel: "正在深度搜索路线",
-                            potionPhaseLabel: "正在深度评估药水路线",
-                            stageBudget: fullBudget,
-                            allowDeathSaveRescue: false);
+                        RunStage(3, stage3Width, stage3NodeCeiling, HotEvalMode.Balanced, rescue: false);
                     }
                     else
                     {
-                        // =========================================================================
-                        // STAGE 3a/3b: SEQUENTIAL DEFEAT / DEATH-SAVE RESCUE PORTFOLIO (arena reset between passes -> RSS <= 650 MB):
-                        //   Stage 3a: HotEvalMode.Offense (W=320, 55% remaining Stage 3 budget; also routes DeathSaveUseCount > 0 wins here)
-                        //   Stage 3b: HotEvalMode.DesperateRescue (W=384, up to 650k nodes)
-                        //             runs only if Stage 3a did not find a clean 0-death-save survival victory.
-                        // =========================================================================
-                        long stage3RemainingNodes = Math.Max(1L, stage3NodeCeiling - totalExpanded);
-                        int stage3aAllocNodes = Math.Max(
-                            HotSearchConstants.MinimumTurnLayerExpandedNodes,
-                            (int)((stage3RemainingNodes * 55L) / 100L));
-                        int stage3aNodeCeiling = (int)Math.Min(stage3NodeCeiling, totalExpanded + stage3aAllocNodes);
-
-                        HotSearchBudget stage3aBudget = fullBudget;
-                        long stage3RemMs = fullBudget.RemainingMilliseconds;
-                        if (stage3RemMs >= 1200L)
-                        {
-                            long stage3aAllocMs = Math.Max(300L, (stage3RemMs * 55L) / 100L);
-                            long stage3aTimeCapMs = Math.Min(softBudgetMs, requestClock.ElapsedMilliseconds + stage3aAllocMs);
-                            stage3aBudget = new HotSearchBudget(requestClock, stage3aNodeCeiling, stage3aTimeCapMs, cancellationToken);
-                        }
-
-                        searchCertified = RunAdaptiveStage(
-                            stageNumber: 3,
-                            stageWidth: stage3Width,
-                            stageNodeCeiling: stage3aNodeCeiling,
-                            rolloutHorizonTurns: Stage3RolloutHorizon,
-                            stageEvalMode: HotEvalMode.Offense,
-                            mainPhaseLabel: "正在深度搜索路线",
-                            potionPhaseLabel: "正在深度评估药水路线",
-                            stageBudget: stage3aBudget,
-                            allowDeathSaveRescue: !bestPass.HasVictory);
-
-                        bool stage3aCleanSurvivalVictory = bestPass.HasVictory
-                            && bestPassKey.Survives
-                            && bestPassKey.DeathSaveUseCount == 0
-                            && IsCleanTheftRecovery(in bestPassKey, in hotPolicy);
-
-                        if (!searchCertified && !ReachedPlayerTarget() && !stage3aCleanSurvivalVictory)
-                        {
-                            int stage3bNodeCeiling = !bestPass.HasVictory
-                                ? Math.Min(fullBudget.MaxExpandedNodes, Math.Max(stage3NodeCeiling, Stage3bRescueNodes))
-                                : stage3NodeCeiling;
-
-                            if (CanStartStage(stage3bNodeCeiling, minimumRemainingMilliseconds: 400))
-                            {
-                                searchCertified = RunAdaptiveStage(
-                                    stageNumber: 3,
-                                    stageWidth: stage3bWidth,
-                                    stageNodeCeiling: stage3bNodeCeiling,
-                                    rolloutHorizonTurns: Stage3RolloutHorizon,
-                                    stageEvalMode: HotEvalMode.DesperateRescue,
-                                    mainPhaseLabel: "正在深度搜索路线",
-                                    potionPhaseLabel: "正在深度评估药水路线",
-                                    stageBudget: fullBudget,
-                                    allowDeathSaveRescue: !bestPass.HasVictory);
-                            }
-                        }
+                        long spent = totalExpanded - zeroPotionExpanded;
+                        int remaining = (int)Math.Max(0, stage3NodeCeiling - spent);
+                        int offenseCeiling = (int)(spent + Math.Min(remaining,
+                            Math.Max(HotSearchConstants.MinimumTurnLayerExpandedNodes, remaining * 55L / 100)));
+                        RunStage(3, stage3Width, offenseCeiling, HotEvalMode.Offense, rescue: !bestPass.HasVictory);
+                        if (CanContinue() && !CleanWin())
+                            RunStage(3, stage3bWidth, maxTotalNodes, HotEvalMode.DesperateRescue, rescue: !bestPass.HasVictory);
                     }
                 }
             }
 
-            ValidateHardPotionConstraints(in bestPassKey, bestPass.HasBest, in hotPolicy, policy.PotionStrategy);
+            bool BossTempoEligible() => hotPolicy.IsBossEncounter
+                || (!bestPass.HasVictory && bestPass.HasCompletedTurnOngoing && bestKey.Survives && bestKey.EnemyHp > 0);
 
-            bool reachedGlobalStopTarget = ReachedPlayerTarget();
-            SearchStopReason finalStopReason = packedStateLimitReached ? SearchStopReason.CapacityLimit
-                : reachedGlobalStopTarget ? SearchStopReason.PlayerTarget
-                : searchCertified ? SearchStopReason.CertifiedCompletion
-                : lastPassStopReason is SearchStopReason.CertifiedCompletion or SearchStopReason.PlayerTarget ? SearchStopReason.ConfiguredPassesCompleted
-                : lastPassStopReason;
-            SearchBoundaryReason finalBoundaryReason = packedStateLimitReached && !bestPass.HasVictory
-                ? SearchBoundaryReason.DynamicResolution
-                : ResolveEffectiveBoundaryReason(
-                    in bestPass,
-                    postBestBoundary,
-                    overallTimeExpired: finalStopReason == SearchStopReason.TimeLimit,
-                    overallNodeLimitReached: finalStopReason == SearchStopReason.NodeLimit);
-
-            SolverResult finalResult;
-            if (bestPassInArena && hasBestPass)
+            HotPassOutcome RunPortfolioMember(SolverSearchProfile profile, HotEvalMode mode)
             {
-                materializedBest = MaterializePassResult(
-                    root, displayNames, battleDamage, policy, rootBundle, in hotPolicy, rootPotionCosts,
-                    nodeArena, in bestPass, tt, totalExpanded, totalTransitions, totalChoices,
-                    totalAllocated, requestClock.Elapsed, potionHpSaved, potionBranchesRejected,
-                    boundaryReasonOverride: finalBoundaryReason);
-                bestPassInArena = false;
-                finalResult = materializedBest;
+                HotIncumbentBound bound = HotIncumbentBound.None;
+                bool allowPaid = optional && (!smart || SmartNeedsPaid(in baselineKey));
+                int horizon = hotPolicy.StartTurnNumber + BossExtendedMaxSearchTurns - 1;
+                if (bestPass.HasVictory)
+                    horizon = Math.Min(horizon, bestKey.CombatEndedTurn + 6);
+
+                HotPassOutcome pass = RunMember(profile, mode, allowPaid, optional, forced, !CleanWin(),
+                    mode == HotEvalMode.BaseScoreOnly ? 0 : Stage2RolloutHorizon, ref bound, "正在深度搜索路线",
+                    lockedEndTurn: mode == HotEvalMode.Offense ? horizon : 0, trackBaseline: smart && !allowPaid);
+                SetCertification(pass.WasLosslesslyExhausted && (!paidPotions || allowPaid), in pass);
+                practical = PracticalZeroLoss();
+                return pass;
             }
-            else
+
+            void RunPortfolio()
             {
-                EnsureBestMaterializedBeforeReset();
-                finalResult = materializedBest ?? MaterializePassResult(
-                    root, displayNames, battleDamage, policy, rootBundle, in hotPolicy, rootPotionCosts,
-                    nodeArena, in bestPass, tt, totalExpanded, totalTransitions, totalChoices,
-                    totalAllocated, requestClock.Elapsed, potionHpSaved, potionBranchesRejected,
-                    boundaryReasonOverride: finalBoundaryReason);
-                if (finalResult.BoundaryReason != finalBoundaryReason
-                    || finalResult.Snapshot.BoundaryReason != finalBoundaryReason)
+                stage = 4;
+                RunZeroPotion();
+                if (!CanContinue()) return;
+                RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 240, MaxExpandedNodes = 100_000 },
+                    HotEvalMode.BaseScoreOnly);
+                if (!CanContinue()) return;
+                RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000), HotEvalMode.Balanced);
+                if (!CanContinue()) return;
+                RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000), HotEvalMode.SetupAndSurvival);
+                if (!CanContinue()) return;
+                if (BossTempoEligible())
+                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 160_000 },
+                        HotEvalMode.Offense);
+                if (!CanContinue()) return;
+
+                SolverSearchProfile balanced = SolverSearchProfile.Wide(640, 520_000);
+                HotPassOutcome balancedPass = RunPortfolioMember(balanced, HotEvalMode.Balanced);
+                if (softBudgetMs < 30_000 || !CanContinue())
+                    return;
+
+                HotEvalMode[] modes = [HotEvalMode.Balanced, HotEvalMode.SetupAndSurvival, HotEvalMode.BaseScoreOnly, HotEvalMode.Offense];
+                SolverSearchProfile?[] next =
+                [
+                    WidenAfter(balanced, in balancedPass),
+                    SolverSearchProfile.Wide(640, 240_000),
+                    SolverSearchProfile.Wide(640, 100_000),
+                    SolverSearchProfile.Wide(640, 160_000),
+                ];
+                bool ranMember;
+                do
                 {
-                    finalResult = WithBoundaryReason(finalResult, finalBoundaryReason);
+                    ranMember = false;
+                    for (int i = 0; i < modes.Length && CanContinue(); i++)
+                    {
+                        if (next[i] is not { } profile || (modes[i] == HotEvalMode.Offense && !BossTempoEligible()))
+                            continue;
+                        HotPassOutcome pass = RunPortfolioMember(profile, modes[i]);
+                        next[i] = WidenAfter(profile, in pass);
+                        ranMember = true;
+                    }
                 }
+                while (ranMember && CanContinue());
             }
 
-            finalResult.StopReason = finalStopReason;
-            finalResult.IsDefeatProven = searchCertified && lastPassOnlyDeathRoutes;
+            bool portfolioStarted = portfolioEnabled && CanContinue();
+            if (portfolioStarted)
+                RunPortfolio();
+
+            cancellationToken.ThrowIfCancellationRequested();
+            ValidateHardPotionConstraints(in bestKey, bestPass.HasBest, in hotPolicy, policy.PotionStrategy);
+            PreserveIncumbent();
+
+            SolverResult finalResult = materializedBest!;
+            finalResult.StopReason = packedStateLimitReached ? SearchStopReason.CapacityLimit
+                : certified ? SearchStopReason.CertifiedCompletion
+                : practical ? SearchStopReason.PracticalCompletion
+                : ReachedPlayerTarget() ? SearchStopReason.PlayerTarget
+                : fullBudget.IsTimeExpired ? SearchStopReason.TimeLimit
+                : portfolioStarted ? SearchStopReason.ConfiguredPassesCompleted
+                : lastStop is SearchStopReason.CertifiedCompletion or SearchStopReason.PlayerTarget
+                    ? SearchStopReason.ConfiguredPassesCompleted
+                    : lastStop;
+            finalResult.IsDefeatProven = defeatProven && !bestKey.Survives;
             finalResult.ActionLimitTruncations = actionLimitTruncations;
-            StampAggregateTelemetry(
-                finalResult,
-                totalExpanded,
-                totalTransitions,
-                totalChoices,
-                totalAllocated,
-                totalGen0,
-                totalGen1,
-                totalGen2,
-                totalGcPause,
-                requestClock.Elapsed,
-                passCount,
-                escalationStage: completedEscalationStage,
-                isPreliminary: false);
+            StampAggregateTelemetry(finalResult, totalExpanded, totalTransitions, totalChoices, totalAllocated,
+                totalGen0, totalGen1, totalGen2, totalGcPause, requestClock.Elapsed, passCount, stage, isPreliminary: false);
 
             EmitRolloutDiagnostics(in totalRolloutStats, policy);
             return finalResult;
@@ -1131,8 +790,13 @@ internal static class HotSearchCoordinator
         bool enableTurnBoundaryRollouts = true,
         int rolloutHorizonTurns = 4,
         bool allowDeathSaveRescue = false,
-        bool extendBossVictoryHorizon = false)
+        int lockedEndTurn = 0,
+        RouteFoundCallback? firstRoute = null,
+        bool enableChoiceLookahead = true)
     {
+        expander.PrepareBatch(ParentBatchSize);
+        if (enableTurnBoundaryRollouts && rolloutHorizonTurns > 0)
+            rolloutEvaluator?.PrepareBatch(RolloutBatchSize);
         Stopwatch passClock = Stopwatch.StartNew();
         int gen0Start = GC.CollectionCount(0);
         int gen1Start = GC.CollectionCount(1);
@@ -1244,7 +908,8 @@ internal static class HotSearchCoordinator
             maxHandChoiceBranches: profile.MaxHandChoiceBranchesPerAction,
             maxPileChoiceBranches: profile.MaxPileChoiceBranchesPerAction,
             evalMode: evalMode,
-            enableTurnBoundaryRollouts: turnBoundaryRolloutsActive);
+            enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
+            enableChoiceLookahead: enableChoiceLookahead);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -1255,7 +920,8 @@ internal static class HotSearchCoordinator
             maxPileChoiceBranches: profile.MaxPileChoiceBranchesPerAction,
             evalMode: evalMode,
             enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
-            endTurnOnly: true);
+            endTurnOnly: true,
+            enableChoiceLookahead: enableChoiceLookahead);
 
         int earlyTurnBoundaryWidth = Math.Min(HotSearchConstants.MaxBeamWidth, (beamWidth * 3) / 2);
         int earlyMidTurnWidth = Math.Min(HotSearchConstants.MaxBeamWidth, (beamWidth * 5) / 4);
@@ -1264,8 +930,10 @@ internal static class HotSearchCoordinator
 
         List<int> currentTurnFrontier = new(maxFrontierWidth) { rootNodeId };
         List<int> activeFrontier = new(maxFrontierWidth);
-        List<int> nextStepCandidates = new(maxMidTurnWidth * 8);
-        List<int> nextTurnCandidates = new(maxFrontierWidth * 4);
+        int candidateCapacity = Math.Max(maxMidTurnWidth * 8, maxFrontierWidth * 4);
+        retention.PrepareMember(candidateCapacity, maxFrontierWidth * 2);
+        List<int> nextStepCandidates = new(candidateCapacity);
+        List<int> nextTurnCandidates = new(candidateCapacity);
         List<int> turnSetupEndedTurnNodes = [];
         List<int> victories = new(64);
         int[]? pruneOutBuf = null;
@@ -1307,9 +975,20 @@ internal static class HotSearchCoordinator
         int bestSeenStrategyGoalCount = hotPolicy.HasAnyStrategyTargets ? rootSummary.StrategyGoalCount : 0;
         ushort seenRelicSatisfiedMask = hotPolicy.HasRelicTargets ? rootSummary.RelicSatisfiedMask : (ushort)0;
         int turnsWithoutProgress = 0;
-        int maxTurnsForPass = hotPolicy.IsBossEncounter
-            ? BossExtendedMaxSearchTurns
-            : DefaultMaxSearchTurns;
+        int maxTurnsForPass = lockedEndTurn > 0
+            ? lockedEndTurn - hotPolicy.StartTurnNumber + 1
+            : hotPolicy.IsBossEncounter ? BossExtendedMaxSearchTurns : DefaultMaxSearchTurns;
+        bool waterfallGiant = false;
+        for (int r = 0; r < rootState.RosterCount; r++)
+        {
+            if (hotPolicy.WaterfallGiantDefId != 0
+                && rootState.Enemies[rootState.ActiveEnemyRoster[r]].MonsterDefId == hotPolicy.WaterfallGiantDefId)
+            {
+                waterfallGiant = true;
+                break;
+            }
+        }
+        retention.BaseScoreOnly = evalMode == HotEvalMode.BaseScoreOnly;
         bool lastTurnHitPerTurnNodeCap = false;
         bool anyTurnHitPerTurnNodeCap = false;
         bool anyLossyTruncation = false;
@@ -1324,7 +1003,7 @@ internal static class HotSearchCoordinator
             shortlistBuf = ArrayPool<int>.Shared.Rent(Math.Max(maxFrontierWidth * 2, 128));
 
             // ---- DEPTH-0 TURN SETUP EXPANSION (GamblingChip / ToolsOfTheTrade / HistoryCourse / Dread / Entropy / Toolbox) ----
-            if (hotPolicy.IncludeTurnSetup && HotCombatEngine.HasPendingTurnSetup(in rootState))
+            if (hotPolicy.IncludeTurnSetup && !budget.IsTimeExpired && HotCombatEngine.HasPendingTurnSetup(in rootState))
             {
                 // Full Depth-0 expansion (#294 Pillar 2): never starve TurnSetup options before Turn-1 plays.
                 int setupBranchCap = Math.Max(beamWidth, 64);
@@ -1338,7 +1017,8 @@ internal static class HotSearchCoordinator
                     maxPileChoiceBranches: setupBranchCap,
                     evalMode: evalMode,
                     allowEndTurn: false,
-                    enableTurnBoundaryRollouts: turnBoundaryRolloutsActive);
+                    enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
+                    enableChoiceLookahead: enableChoiceLookahead);
 
                 HotIncumbentBound frozenIncumbent = incumbent;
                 Span<int> rootSlice = stackalloc int[1];
@@ -1381,7 +1061,7 @@ internal static class HotSearchCoordinator
                     ref hasVictory,
                     ref incumbent,
                     ref incumbentUpdates,
-                    ref stopTargetReached);
+                    ref stopTargetReached, allowPaidOptionalPotions, ref firstRoute, in stats);
 
                 UpdateBestOngoing(nextStepCandidates, nodeArena, in hotPolicy, ref bestMidTurnOngoingId, ref bestMidTurnOngoingKey, ref hasMidTurnOngoing);
                 UpdateBestCompletedTurnOngoing(
@@ -1402,9 +1082,8 @@ internal static class HotSearchCoordinator
                     // Keep 100% of setup nodes when Count <= beamWidth; only roll out & prune when Count > beamWidth
                     // (e.g. GamblingChip on 7-10 cards or stacked turn-1 setups).
                     if (setupInput.Length > beamWidth
-                        && enableTurnBoundaryRollouts
-                        && rolloutEvaluator != null
-                        && budget.RemainingMilliseconds >= 150L)
+                        && turnBoundaryRolloutsActive
+                        && rolloutEvaluator != null)
                     {
                         int shortlistCap = Math.Min(setupInput.Length, beamWidth * 2);
                         int shortlistCount;
@@ -1429,18 +1108,20 @@ internal static class HotSearchCoordinator
                         }
 
                         victories.Clear();
-                        rolloutEvaluator.EvaluateTurnBoundary(
-                            shortlistBuf.AsSpan(0, shortlistCount),
+                        useSetupRollout = EvaluateRolloutBatches(
+                            rolloutEvaluator, shortlistBuf.AsSpan(0, shortlistCount),
                             nodeArena,
                             mainStateArena,
                             rootBundle.Rules,
                             in hotPolicy,
                             in evalLookup,
                             evalMode,
-                            horizonTurns: 2,
+                            Math.Min(2, maxTurnsForPass),
                             victories,
                             ref rolloutStats,
-                            budget.CancellationToken);
+                            budget);
+                        if (!useSetupRollout)
+                            boundaryReason = SearchBoundaryReason.TimeLimit;
 
                         if (victories.Count > 0)
                         {
@@ -1456,11 +1137,10 @@ internal static class HotSearchCoordinator
                                 ref hasVictory,
                                 ref incumbent,
                                 ref incumbentUpdates,
-                                ref stopTargetReached);
+                                ref stopTargetReached, allowPaidOptionalPotions, ref firstRoute, in stats);
                         }
 
                         setupInput = shortlistBuf.AsSpan(0, shortlistCount);
-                        useSetupRollout = true;
                     }
 
                     if (!stopTargetReached)
@@ -1488,7 +1168,7 @@ internal static class HotSearchCoordinator
             {
                 if ((currentTurnFrontier.Count == 0 && (turnLayer > 0 || turnSetupEndedTurnNodes.Count == 0)) || stopTargetReached)
                     break;
-                if (!extendBossVictoryHorizon && HasExceededPostVictoryTurnCap(
+                if (lockedEndTurn == 0 && HasExceededPostVictoryTurnCap(
                     hasVictory,
                     in bestVictoryKey,
                     hotPolicy.StartTurnNumber + turnLayer,
@@ -1590,28 +1270,25 @@ internal static class HotSearchCoordinator
 
                     HotIncumbentBound frozenIncumbent = incumbent;
 
-                    expander.ExpandAndCommitWave(
-                        parents[..waveCount],
-                        nodeArena,
-                        mainStateArena,
-                        tt,
-                        rootBundle.Rules,
-                        in hotPolicy,
-                        in evalLookup,
-                        rootPotionCosts,
-                        in waveConfig,
-                        in frozenIncumbent,
-                        disableTt,
-                        nextStepCandidates,
-                        nextTurnCandidates,
-                        victories,
-                        ref bestFallbackId,
-                        ref bestFallbackKey,
-                        ref hasBestFallback,
-                        ref stats,
-                        budget.CancellationToken);
+                    for (int offset = 0; offset < waveCount; offset += ParentBatchSize)
+                    {
+                        if (budget.IsTimeExpired)
+                        {
+                            boundaryReason = SearchBoundaryReason.TimeLimit;
+                            break;
+                        }
 
-                    expandedThisTurn += waveCount;
+                        int count = Math.Min(ParentBatchSize, waveCount - offset);
+                        expander.ExpandAndCommitWave(
+                            parents.Slice(offset, count), nodeArena, mainStateArena, tt, rootBundle.Rules,
+                            in hotPolicy, in evalLookup, rootPotionCosts, in waveConfig, in frozenIncumbent,
+                            disableTt, nextStepCandidates, nextTurnCandidates, victories,
+                            ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats,
+                            budget.CancellationToken);
+                        expandedThisTurn += count;
+                        if (stats.PackedStateLimitReached)
+                            break;
+                    }
 
                     ProcessVictories(
                         victories,
@@ -1625,13 +1302,27 @@ internal static class HotSearchCoordinator
                         ref hasVictory,
                         ref incumbent,
                         ref incumbentUpdates,
-                        ref stopTargetReached);
+                        ref stopTargetReached, allowPaidOptionalPotions, ref firstRoute, in stats);
 
                     if (stopTargetReached)
                         break;
 
+                    if (firstRoute != null && nextTurnCandidates.Count > 0)
+                    {
+                        int previewId = -1, previewTurn = -1;
+                        bool hasPreview = false;
+                        HotRouteKey previewKey = default;
+                        UpdateBestCompletedTurnOngoing(nextTurnCandidates, nodeArena, in hotPolicy,
+                            ref previewId, ref previewKey, ref previewTurn, ref hasPreview);
+                        if (hasPreview)
+                        {
+                            firstRoute(previewId, in previewKey, in stats);
+                            firstRoute = null;
+                        }
+                    }
+
                     UpdateBestOngoing(nextStepCandidates, nodeArena, in hotPolicy, ref bestMidTurnOngoingId, ref bestMidTurnOngoingKey, ref hasMidTurnOngoing);
-                    if (stats.PackedStateLimitReached)
+                    if (stats.PackedStateLimitReached || boundaryReason == SearchBoundaryReason.TimeLimit)
                         break;
 
                     if (nextStepCandidates.Count == 0)
@@ -1706,17 +1397,14 @@ internal static class HotSearchCoordinator
                 if (timeExpiredAtBoundary && !stopTargetReached && (hasStandPatCandidates || nextTurnCandidates.Count > 0))
                     boundaryReason = SearchBoundaryReason.TimeLimit;
                 bool closeCappedTurn = lastTurnHitPerTurnNodeCap && standPatReserve > 0 && !timeExpiredAtBoundary;
-                bool emergencyTurn0StandPat = !hasVictory
-                    && !hasCompletedTurnOngoing
-                    && turnLayer == 0;
                 if (!stopTargetReached
                     && !stats.PackedStateLimitReached
                     && hasStandPatCandidates
                     && !budget.IsCanceled
-                    && (closeCappedTurn || (nextTurnCandidates.Count < effectiveTurnBoundaryWidth && !timeExpiredAtBoundary)
-                        || emergencyTurn0StandPat))
+                    && !timeExpiredAtBoundary
+                    && (closeCappedTurn || nextTurnCandidates.Count < effectiveTurnBoundaryWidth))
                 {
-                    int standPatLimit = closeCappedTurn ? standPatReserve : timeExpiredAtBoundary ? 4 : StandPatTopK;
+                    int standPatLimit = closeCappedTurn ? standPatReserve : StandPatTopK;
                     Span<int> standPatCandidates = standPatBuf[..standPatLimit];
                     int parentQuota = Math.Min(unexpandedParentCount, Math.Max(standPatLimit / 2, standPatLimit - activeFrontier.Count));
                     int standPatCount = SelectStandPatCandidatesPerBucket(
@@ -1724,10 +1412,10 @@ internal static class HotSearchCoordinator
                         nodeArena,
                         in hotPolicy,
                         preferPotionBuckets,
-                        standPatCandidates[..(standPatLimit - parentQuota)]);
+                        standPatCandidates[..(standPatLimit - parentQuota)], retention.BaseScoreOnly);
                     standPatCount += SelectStandPatCandidatesPerBucket(
                         unexpandedParents[..unexpandedParentCount], nodeArena, in hotPolicy, preferPotionBuckets,
-                        standPatCandidates[standPatCount..]);
+                        standPatCandidates[standPatCount..], retention.BaseScoreOnly);
 
                     if (standPatCount > 0)
                     {
@@ -1762,7 +1450,7 @@ internal static class HotSearchCoordinator
                             ref hasVictory,
                             ref incumbent,
                             ref incumbentUpdates,
-                            ref stopTargetReached);
+                            ref stopTargetReached, allowPaidOptionalPotions, ref firstRoute, in stats);
                     }
                 }
 
@@ -1785,6 +1473,12 @@ internal static class HotSearchCoordinator
                         ref hasCompletedTurnOngoing);
                 }
 
+                if (firstRoute != null && hasCompletedTurnOngoing)
+                {
+                    firstRoute(bestCompletedTurnOngoingId, in bestCompletedTurnOngoingKey, in stats);
+                    firstRoute = null;
+                }
+
                 if (stopTargetReached || stats.PackedStateLimitReached
                     || boundaryReason is SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit)
                     break;
@@ -1796,7 +1490,7 @@ internal static class HotSearchCoordinator
                     break;
                 }
 
-                if (!extendBossVictoryHorizon && HasExceededPostVictoryTurnCap(
+                if (lockedEndTurn == 0 && HasExceededPostVictoryTurnCap(
                     hasVictory,
                     in bestVictoryKey,
                     hotPolicy.StartTurnNumber + turnLayer + 1,
@@ -1813,7 +1507,6 @@ internal static class HotSearchCoordinator
                     : beamWidth;
 
                 // Stage 8C (Lever P1) Turn-Boundary 2-Pilot Fast Rollouts + Exact Victory Promotion:
-                // - Require >=150ms remaining budget before launching rollouts.
                 // - When Count <= effectiveTurnBoundaryWidth:
                 //   * On non-potion passes (!preferPotionBuckets): run capped top-32 rollouts ONLY when
                 //     !hasVictory (or strategy targets remain unsatisfied), and leave ranTurnBoundaryRollout=false
@@ -1827,18 +1520,17 @@ internal static class HotSearchCoordinator
                 ReadOnlySpan<int> turnBoundaryInput = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(nextTurnCandidates);
                 bool ranTurnBoundaryRollout = false;
                 bool needsTurnBoundaryPrune = turnBoundaryInput.Length > effectiveTurnBoundaryWidth;
-                bool protectBossOffense = hotPolicy.IsBossEncounter && turnLayer >= BossLateSearchStartLayer;
+                bool protectBossOffense = hotPolicy.IsBossEncounter
+                    && (waterfallGiant || turnLayer >= BossLateSearchStartLayer);
                 bool victoryHasUpside = KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy);
                 bool runNonPruneRollout = !hasVictory
                     || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
                     || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied)
                     || (preferPotionBuckets && victoryHasUpside);
 
-                if (enableTurnBoundaryRollouts
-                    && rolloutEvaluator != null
-                    && rolloutHorizonTurns > 0
-                    && budget.RemainingMilliseconds >= 150L
-                    && (needsTurnBoundaryPrune || runNonPruneRollout))
+                int remainingRolloutTurns = lockedEndTurn > 0 ? maxTurnsForPass - turnLayer - 1 : rolloutHorizonTurns;
+                if (turnBoundaryRolloutsActive && rolloutEvaluator != null
+                    && remainingRolloutTurns > 0 && (needsTurnBoundaryPrune || runNonPruneRollout))
                 {
                     int nonPruneRolloutCap = preferPotionBuckets
                         ? Math.Max(64, effectiveTurnBoundaryWidth)
@@ -1869,18 +1561,18 @@ internal static class HotSearchCoordinator
                     }
 
                     victories.Clear();
-                    rolloutEvaluator.EvaluateTurnBoundary(
-                        shortlistBuf.AsSpan(0, shortlistCount),
+                    bool allRolloutsCompleted = EvaluateRolloutBatches(
+                        rolloutEvaluator, shortlistBuf.AsSpan(0, shortlistCount),
                         nodeArena,
                         mainStateArena,
                         rootBundle.Rules,
                         in hotPolicy,
                         in evalLookup,
                         evalMode,
-                        rolloutHorizonTurns,
+                        Math.Min(rolloutHorizonTurns, remainingRolloutTurns),
                         victories,
                         ref rolloutStats,
-                        budget.CancellationToken);
+                        budget);
 
                     if (victories.Count > 0)
                     {
@@ -1896,13 +1588,15 @@ internal static class HotSearchCoordinator
                             ref hasVictory,
                             ref incumbent,
                             ref incumbentUpdates,
-                            ref stopTargetReached);
+                            ref stopTargetReached, allowPaidOptionalPotions, ref firstRoute, in stats);
                     }
 
-                    if (stopTargetReached)
+                    if (!allRolloutsCompleted)
+                        boundaryReason = SearchBoundaryReason.TimeLimit;
+                    if (stopTargetReached || !allRolloutsCompleted)
                         break;
 
-                    if (!extendBossVictoryHorizon && HasExceededPostVictoryTurnCap(
+                    if (lockedEndTurn == 0 && HasExceededPostVictoryTurnCap(
                         hasVictory,
                         in bestVictoryKey,
                         hotPolicy.StartTurnNumber + turnLayer + 1,
@@ -1986,14 +1680,14 @@ internal static class HotSearchCoordinator
                 if (!layerProgressed && hotPolicy.IsBossEncounter)
                     layerProgressed = HasBossBranchProgress(pruneOutBuf.AsSpan(0, nextKept), nodeArena, mainStateArena);
                 turnsWithoutProgress = layerProgressed ? 0 : turnsWithoutProgress + 1;
-                bool bossExtendedTurnStalled = hotPolicy.IsBossEncounter
+                bool bossExtendedTurnStalled = lockedEndTurn == 0 && hotPolicy.IsBossEncounter
                     && turnLayer + 1 >= DefaultMaxSearchTurns
                     && turnsWithoutProgress >= BossExtensionStallWindow;
                 if (nextKept > 0)
                 {
                     horizonStopReason = turnLayer == maxTurnsForPass - 1 ? SearchStopReason.TurnLimit
                         : bossExtendedTurnStalled ? SearchStopReason.BossStagnation
-                        : turnsWithoutProgress >= HotSearchConstants.SetupValueHorizonTurns ? SearchStopReason.ProgressStall
+                        : lockedEndTurn == 0 && turnsWithoutProgress >= HotSearchConstants.SetupValueHorizonTurns ? SearchStopReason.ProgressStall
                         : SearchStopReason.None;
                     if (horizonStopReason != SearchStopReason.None)
                     {
@@ -2028,6 +1722,8 @@ internal static class HotSearchCoordinator
                 ArrayPool<int>.Shared.Return(shortlistBuf, clearArray: false);
         }
 
+        stats.HitTurnNodeLimit = anyTurnHitPerTurnNodeCap;
+        stats.HitParentLimit = stats.ExpandedParents >= maxNodesForPass;
         bool capacityBounded = stats.CapacityExceededDrops > 0;
         // A pass that used heuristic dominance or hash-only choice dedup cannot certify exhaustion.
         bool wasLosslesslyExhausted = !anyLossyTruncation
@@ -2187,6 +1883,30 @@ internal static class HotSearchCoordinator
             WasLosslesslyExhausted: wasLosslesslyExhausted);
     }
 
+    private static bool EvaluateRolloutBatches(
+        HotRolloutEvaluator evaluator,
+        ReadOnlySpan<int> roots,
+        HotNodeArena arena,
+        PackedStateArena states,
+        HotRules rules,
+        in HotSearchPolicy policy,
+        in HotEvalLookup lookup,
+        HotEvalMode mode,
+        int horizon,
+        List<int> victories,
+        ref HotRolloutStats stats,
+        HotSearchBudget budget)
+    {
+        for (int offset = 0; offset < roots.Length; offset += RolloutBatchSize)
+        {
+            if (budget.IsTimeExpired)
+                return false;
+            evaluator.EvaluateTurnBoundary(roots.Slice(offset, Math.Min(RolloutBatchSize, roots.Length - offset)),
+                arena, states, rules, in policy, in lookup, mode, horizon, victories, ref stats, budget.CancellationToken);
+        }
+        return true;
+    }
+
     private static bool HasBossBranchProgress(ReadOnlySpan<int> frontier, HotNodeArena arena, PackedStateArena states)
     {
         const int phaseProbeCount = 8;
@@ -2248,12 +1968,18 @@ internal static class HotSearchCoordinator
         HotNodeArena arena,
         in HotSearchPolicy policy,
         bool preferPotionBuckets,
-        Span<int> output)
+        Span<int> output,
+        bool baseScoreOnly)
     {
         int n = activeFrontier.Length;
         int cap = Math.Min(n, output.Length);
         if (cap <= 0)
             return 0;
+        if (baseScoreOnly)
+        {
+            activeFrontier[..cap].CopyTo(output);
+            return cap;
+        }
 
         Span<int> counts = stackalloc int[HotBeamRetention.MaxPotionBuckets];
         counts.Clear();
@@ -2325,7 +2051,10 @@ internal static class HotSearchCoordinator
         ref bool hasVictory,
         ref HotIncumbentBound incumbent,
         ref int incumbentUpdates,
-        ref bool stopTargetReached)
+        ref bool stopTargetReached,
+        bool allowPaidOptionalPotions,
+        ref RouteFoundCallback? firstRoute,
+        in HotWaveStats stats)
     {
         bool bestUpdated = false;
         for (int i = 0; i < victories.Count; i++)
@@ -2412,7 +2141,16 @@ internal static class HotSearchCoordinator
         }
 
         if (bestUpdated)
-            stopTargetReached = MeetsPlayerTarget(in bestVictoryKey, in hotPolicy, rootPotionCosts, in rootState, rules);
+        {
+            stopTargetReached = HotRouteQuality.MeetsVictoryStopTarget(in bestVictoryKey, in hotPolicy)
+                && (!allowPaidOptionalPotions
+                    || !HotPotionPolicy.CanAnyPaidPotionImproveOn(in bestVictoryKey, in hotPolicy, rootPotionCosts, in rootState, rules));
+            if (firstRoute != null)
+            {
+                firstRoute(bestVictoryId, in bestVictoryKey, in stats);
+                firstRoute = null;
+            }
+        }
     }
 
     private static bool MeetsPlayerTarget(
@@ -2438,21 +2176,16 @@ internal static class HotSearchCoordinator
         if (!current.HasBest || !HotPotionPolicy.SatisfiesHardConstraints(in currentKey, in hotPolicy))
             return true;
 
-        if (candidate.HasVictory || current.HasVictory)
-            return HotRouteQuality.IsBetter(in candidateKey, in currentKey, in hotPolicy, includeOptionalPotionCost: true);
+        if (candidateKey.Won || currentKey.Won)
+            return HotRouteQuality.IsBetterAcrossMembers(in candidateKey, in currentKey, in hotPolicy);
 
-        // Do not let a budget-truncated partial ongoing pass overwrite a complete EventDefeat pass.
-        if (current.BoundaryReason == SearchBoundaryReason.EventDefeat
+        bool candidateEventDefeat = candidate.BoundaryReason == SearchBoundaryReason.EventDefeat;
+        bool currentEventDefeat = current.BoundaryReason == SearchBoundaryReason.EventDefeat;
+        if (candidateEventDefeat != currentEventDefeat
             && candidate.BoundaryReason != SearchBoundaryReason.None
-            && candidate.BoundaryReason != SearchBoundaryReason.EventDefeat)
+            && current.BoundaryReason != SearchBoundaryReason.None)
         {
-            return false;
-        }
-        if (candidate.BoundaryReason == SearchBoundaryReason.EventDefeat
-            && current.BoundaryReason != SearchBoundaryReason.None
-            && current.BoundaryReason != SearchBoundaryReason.EventDefeat)
-        {
-            return true;
+            return candidateEventDefeat;
         }
 
         if (candidate.HasCompletedTurnOngoing != current.HasCompletedTurnOngoing)
@@ -2461,20 +2194,13 @@ internal static class HotSearchCoordinator
         if (candidate.IsMidTurnFallback != current.IsMidTurnFallback)
             return !candidate.IsMidTurnFallback;
 
-        if (candidate.HasCompletedTurnOngoing
-            && candidateKey.Survives
-            && currentKey.Survives
+        if (candidate.HasCompletedTurnOngoing && candidateKey.Survives && currentKey.Survives
             && candidate.CompletedOngoingTurn != current.CompletedOngoingTurn)
         {
-            if (candidate.CompletedOngoingTurn > current.CompletedOngoingTurn
-                && current.BoundaryReason == SearchBoundaryReason.None)
-                return true;
-            if (current.CompletedOngoingTurn > candidate.CompletedOngoingTurn
-                && candidate.BoundaryReason == SearchBoundaryReason.None)
-                return false;
+            return candidate.CompletedOngoingTurn > current.CompletedOngoingTurn;
         }
 
-        return HotRouteQuality.IsBetter(in candidateKey, in currentKey, in hotPolicy, includeOptionalPotionCost: true);
+        return HotRouteQuality.IsBetterAcrossMembers(in candidateKey, in currentKey, in hotPolicy);
     }
 
     private static void UpdateBestCompletedTurnOngoing(
@@ -2656,6 +2382,10 @@ internal static class HotSearchCoordinator
         ref PackedStateArena compactStateArena)
     {
         compactStateArena.Reset();
+        long frontierBytes = 0;
+        foreach (int id in frontier)
+            frontierBytes += (nodeArena.GetRef(id).StateHandle.Length + 7) & ~7;
+        compactStateArena.PrepareAdditionalBytes(frontierBytes);
         for (int i = 0; i < frontier.Count; i++)
         {
             ref HotSearchNode node = ref nodeArena.GetRef(frontier[i]);
@@ -2678,7 +2408,7 @@ internal static class HotSearchCoordinator
         HotTranspositionTable tt,
         HotParallelExpander expander)
     {
-        nodeArena.Reset();
+        nodeArena.Reset(retainChunks: true);
         mainStateArena.Reset();
         compactStateArena.Reset();
         tt.ResetForNextPass();
@@ -2739,132 +2469,6 @@ internal static class HotSearchCoordinator
             return SearchBoundaryReason.TurnLimit;
 
         return SearchBoundaryReason.None;
-    }
-
-    private static SolverResult WithBoundaryReason(SolverResult source, SearchBoundaryReason boundaryReason)
-    {
-        if (source.BoundaryReason == SearchBoundaryReason.EventDefeat
-            || (source.BoundaryReason == boundaryReason && source.Snapshot.BoundaryReason == boundaryReason))
-        {
-            return source;
-        }
-
-        return new SolverResult
-        {
-            ComparisonQuality = source.ComparisonQuality,
-            ComparisonRootState = source.ComparisonRootState,
-            ExactTerminalRouteKey = source.ExactTerminalRouteKey,
-            StopReason = source.StopReason,
-            IsDefeatProven = source.IsDefeatProven,
-            ActionLimitTruncations = source.ActionLimitTruncations,
-            WasRestoredFromCache = source.WasRestoredFromCache,
-            ResultScope = source.ResultScope,
-            SingleSessionSearch = source.SingleSessionSearch,
-            IsPreliminary = source.IsPreliminary,
-            EscalationStage = source.EscalationStage,
-            TotalSearchElapsed = source.TotalSearchElapsed,
-            TotalWorkerAllocatedBytes = source.TotalWorkerAllocatedBytes,
-            TotalGen0Collections = source.TotalGen0Collections,
-            TotalGen1Collections = source.TotalGen1Collections,
-            TotalGen2Collections = source.TotalGen2Collections,
-            TotalGcPauseDuration = source.TotalGcPauseDuration,
-            TotalMaxObservedGcPause = source.TotalMaxObservedGcPause,
-            MainThreadFrameCount = source.MainThreadFrameCount,
-            MainThreadFramesOver33Milliseconds = source.MainThreadFramesOver33Milliseconds,
-            MaxMainThreadFrameGapMilliseconds = source.MaxMainThreadFrameGapMilliseconds,
-            P95MainThreadFrameGapMilliseconds = source.P95MainThreadFrameGapMilliseconds,
-            P99MainThreadFrameGapMilliseconds = source.P99MainThreadFrameGapMilliseconds,
-            MainThreadFramesOver50Milliseconds = source.MainThreadFramesOver50Milliseconds,
-            MainThreadFramesOver100Milliseconds = source.MainThreadFramesOver100Milliseconds,
-            StartTurnNumber = source.StartTurnNumber,
-            TurnSetupChoices = source.TurnSetupChoices,
-            TurnSetupPlayState = source.TurnSetupPlayState,
-            BestNode = source.BestNode,
-            PotionUses = source.PotionUses,
-            Snapshot = source.Snapshot with { BoundaryReason = boundaryReason },
-            Forecast = source.Forecast,
-            ExpandedNodes = source.ExpandedNodes,
-            TotalExpandedNodes = source.TotalExpandedNodes,
-            RequestBudget = source.RequestBudget,
-            DominatedActionsPruned = source.DominatedActionsPruned,
-            TopQueueActionsDropped = source.TopQueueActionsDropped,
-            ActionAdmissionRepresentativesProtected = source.ActionAdmissionRepresentativesProtected,
-            DuplicateCardBranchesPruned = source.DuplicateCardBranchesPruned,
-            ChoiceBranchesEvaluated = source.ChoiceBranchesEvaluated,
-            TotalChoiceBranchesEvaluated = source.TotalChoiceBranchesEvaluated,
-            ShuffleBranchesPruned = source.ShuffleBranchesPruned,
-            SoldHpBranchesPruned = source.SoldHpBranchesPruned,
-            HpInvestmentBranchesProtected = source.HpInvestmentBranchesProtected,
-            ReplayCount = source.ReplayCount,
-            ForkCount = source.ForkCount,
-            RoundReplayPrefixCaptures = source.RoundReplayPrefixCaptures,
-            RoundReplayPrefixReuses = source.RoundReplayPrefixReuses,
-            TransitionCount = source.TransitionCount,
-            TotalTransitionCount = source.TotalTransitionCount,
-            ReusedNodeSnapshots = source.ReusedNodeSnapshots,
-            TranspositionBranchesPruned = source.TranspositionBranchesPruned,
-            RepeatableNoProgressBranchesPruned = source.RepeatableNoProgressBranchesPruned,
-            PrimaryIncumbentBranchesPruned = source.PrimaryIncumbentBranchesPruned,
-            PrimaryIncumbentUpdates = source.PrimaryIncumbentUpdates,
-            StandPatProbes = source.StandPatProbes,
-            ParallelExpansionWaves = source.ParallelExpansionWaves,
-            ParallelExpansionWorkItems = source.ParallelExpansionWorkItems,
-            MaxParallelExpansionConcurrency = source.MaxParallelExpansionConcurrency,
-            TransitionCacheHits = source.TransitionCacheHits,
-            WorkerAllocatedBytes = source.WorkerAllocatedBytes,
-            Gen0Collections = source.Gen0Collections,
-            Gen1Collections = source.Gen1Collections,
-            Gen2Collections = source.Gen2Collections,
-            GcPauseDuration = source.GcPauseDuration,
-            MaxObservedGcPause = source.MaxObservedGcPause,
-            WorkerYieldCount = source.WorkerYieldCount,
-            SearchedTurns = source.SearchedTurns,
-            BoundaryReason = boundaryReason,
-            UnavoidableHpLost = source.UnavoidableHpLost,
-            SoldHp = source.SoldHp,
-            FutureSoldHp = source.FutureSoldHp,
-            BattleHpLostSoFar = source.BattleHpLostSoFar,
-            BattleHpRecoveredOrGainedSoFar = source.BattleHpRecoveredOrGainedSoFar,
-            ProjectedBattleHpLost = source.ProjectedBattleHpLost,
-            BattlePotionsUsedSoFar = source.BattlePotionsUsedSoFar,
-            BattlePotionIdsUsedSoFar = source.BattlePotionIdsUsedSoFar,
-            PlannedPotionIds = source.PlannedPotionIds,
-            PotionRewardOutlook = source.PotionRewardOutlook,
-            PotionCount = source.PotionCount,
-            ExplicitPotionCount = source.ExplicitPotionCount,
-            PotionHpSaved = source.PotionHpSaved,
-            PotionHpRequired = source.PotionHpRequired,
-            PotionBranchesRejected = source.PotionBranchesRejected,
-            TheftPolicy = source.TheftPolicy,
-            OutstandingStolenResource = source.OutstandingStolenResource,
-            SoldHpByTurn = source.SoldHpByTurn,
-            HpLostByTurn = source.HpLostByTurn,
-            HpRecoveredByTurn = source.HpRecoveredByTurn,
-            PostCombatRelicHeal = source.PostCombatRelicHeal,
-            EnemyHpLostByTurn = source.EnemyHpLostByTurn,
-            MaxBlockByTurn = source.MaxBlockByTurn,
-            ActualBlockByTurn = source.ActualBlockByTurn,
-            EnergyLeftByTurn = source.EnergyLeftByTurn,
-            PotionCountByTurn = source.PotionCountByTurn,
-            PotionStrategicCostByTurn = source.PotionStrategicCostByTurn,
-            KillsAfterAction = source.KillsAfterAction,
-            CombatEndedTurn = source.CombatEndedTurn,
-            DeathTurn = source.DeathTurn,
-            OnlyDeathRoutesFound = source.OnlyDeathRoutesFound,
-            WasLosslesslyExhausted = source.WasLosslesslyExhausted,
-            IsActEndingBoss = source.IsActEndingBoss,
-            BossHpRelief = source.BossHpRelief,
-            Elapsed = source.Elapsed,
-            Continuations = source.Continuations,
-            TranspositionCount = source.TranspositionCount,
-            TranspositionLimitBypasses = source.TranspositionLimitBypasses,
-            StandPatCacheCount = source.StandPatCacheCount,
-            WasReused = source.WasReused,
-            ReusedFromTurn = source.ReusedFromTurn,
-            RecalculatedAfterCompleteProjection = source.RecalculatedAfterCompleteProjection,
-            PreviousProjectedBattleHpLost = source.PreviousProjectedBattleHpLost,
-            RecalculationStateDifference = source.RecalculationStateDifference,
-        };
     }
 
     private static bool IsUnimprovablePaidWin(

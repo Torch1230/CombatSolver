@@ -81,8 +81,10 @@ internal readonly record struct HotStandPatResult(
 /// </summary>
 internal sealed class HotExpansionWorkspace : IDisposable
 {
-    private const int InitialStagedChildCapacity = 1024;
-    private const int InitialStagedChoiceCapacity = 512;
+    private const int MaxStagedChildrenPerParent = 1024;
+    private int _parentChildStart;
+    private long _parentByteStart;
+    private const int MaxStagedBytesPerParent = 2 * 1024 * 1024;
     internal const int ChoiceLayerCapacity = 256;
     internal const int ChoiceResolvedCapacity = 160;
     internal const int TurnSetupChoiceLayerCapacity = 512;
@@ -112,9 +114,9 @@ internal sealed class HotExpansionWorkspace : IDisposable
     // Exact 256 KiB total rent size (blockPayloadBytes + MaxPackedStateBytes == 262,144) so ArrayPool never rounds up 2x!
     public readonly PackedStateArena StagingArena = new(blockPayloadBytes: (256 * 1024) - HotLimits.MaxPackedStateBytes);
 
-    public HotStagedChild[] StagedChildren = new HotStagedChild[InitialStagedChildCapacity];
+    public HotStagedChild[] StagedChildren = [];
     public int StagedChildCount;
-    public HotChoiceSelection[] StagedChoices = new HotChoiceSelection[InitialStagedChoiceCapacity];
+    public HotChoiceSelection[] StagedChoices = [];
     public int StagedChoiceCount;
 
     // Per-wave worker telemetry (aggregated deterministically during commit)
@@ -128,6 +130,8 @@ internal sealed class HotExpansionWorkspace : IDisposable
     public int WaveBranchTruncations;
     public int WaveActionLimitTruncations;
     public int WaveUnverifiedChoicePrunes;
+    public bool HitHandChoiceLimit;
+    public bool HitPileChoiceLimit;
     public long WaveAllocatedBytes;
 
     public void ResetWave()
@@ -149,8 +153,51 @@ internal sealed class HotExpansionWorkspace : IDisposable
         WaveBranchTruncations = 0;
         WaveActionLimitTruncations = 0;
         WaveUnverifiedChoicePrunes = 0;
+        HitHandChoiceLimit = false;
+        HitPileChoiceLimit = false;
         WaveAllocatedBytes = 0;
-        StagingArena.Reset();
+        StagingArena.Reset(retainBlocks: true);
+    }
+
+    public void PrepareParents(int parentCount)
+    {
+        int children = parentCount * MaxStagedChildrenPerParent;
+        int choices = children * HotLimits.MaxChoicesPerAction;
+        if (StagedChildren.Length < children)
+        {
+            if (StagedChildren.Length > 0)
+                ArrayPool<HotStagedChild>.Shared.Return(StagedChildren, clearArray: true);
+            StagedChildren = ArrayPool<HotStagedChild>.Shared.Rent(children);
+        }
+        if (StagedChoices.Length < choices)
+        {
+            if (StagedChoices.Length > 0)
+                ArrayPool<HotChoiceSelection>.Shared.Return(StagedChoices);
+            StagedChoices = ArrayPool<HotChoiceSelection>.Shared.Rent(choices);
+        }
+        StagingArena.PrepareAdditionalBytes((long)parentCount * MaxStagedBytesPerParent);
+    }
+
+    public void BeginParent()
+    {
+        _parentChildStart = StagedChildCount;
+        _parentByteStart = StagingArena.TotalCommittedBytes;
+    }
+
+    public bool CanStagePackedState(int bytes)
+    {
+        if (StagingArena.TotalCommittedBytes - _parentByteStart + ((bytes + 7) & ~7) <= MaxStagedBytesPerParent)
+            return true;
+        WaveCapacityExceededDrops++;
+        return false;
+    }
+
+    public bool CanStageChild()
+    {
+        if (StagedChildCount - _parentChildStart < MaxStagedChildrenPerParent)
+            return true;
+        WaveCapacityExceededDrops++;
+        return false;
     }
 
     public int AppendStagedChoices(ReadOnlySpan<HotChoiceSelection> choices)
@@ -158,8 +205,6 @@ internal sealed class HotExpansionWorkspace : IDisposable
         int len = choices.Length;
         if (len == 0)
             return -1;
-        if (StagedChoiceCount + len > StagedChoices.Length)
-            Array.Resize(ref StagedChoices, Math.Max(StagedChoices.Length * 2, StagedChoiceCount + len));
         int start = StagedChoiceCount;
         choices.CopyTo(StagedChoices.AsSpan(start, len));
         StagedChoiceCount += len;
@@ -168,14 +213,16 @@ internal sealed class HotExpansionWorkspace : IDisposable
 
     public void AddStagedChild(in HotStagedChild child)
     {
-        if (StagedChildCount >= StagedChildren.Length)
-            Array.Resize(ref StagedChildren, StagedChildren.Length * 2);
         StagedChildren[StagedChildCount++] = child;
     }
 
     public void Dispose()
     {
         StagingArena.Dispose();
+        if (StagedChildren.Length > 0)
+            ArrayPool<HotStagedChild>.Shared.Return(StagedChildren, clearArray: true);
+        if (StagedChoices.Length > 0)
+            ArrayPool<HotChoiceSelection>.Shared.Return(StagedChoices);
     }
 }
 
@@ -192,6 +239,7 @@ internal readonly struct HotWaveExpansionConfig
     public readonly bool AllowEndTurn;
     public readonly bool EnableTurnBoundaryRollouts;
     public readonly bool EndTurnOnly;
+    public readonly bool EnableChoiceLookahead;
 
     public bool AllowAnyPotions => AllowPaidOptionalPotions || AllowZeroCostOptionalPotions || AllowForcedPotions;
 
@@ -206,7 +254,8 @@ internal readonly struct HotWaveExpansionConfig
         HotEvalMode evalMode = HotEvalMode.Balanced,
         bool allowEndTurn = true,
         bool enableTurnBoundaryRollouts = true,
-        bool endTurnOnly = false)
+        bool endTurnOnly = false,
+        bool enableChoiceLookahead = true)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
@@ -219,6 +268,7 @@ internal readonly struct HotWaveExpansionConfig
         AllowEndTurn = allowEndTurn;
         EnableTurnBoundaryRollouts = enableTurnBoundaryRollouts;
         EndTurnOnly = endTurnOnly;
+        EnableChoiceLookahead = enableChoiceLookahead;
     }
 }
 
@@ -238,6 +288,10 @@ internal struct HotWaveStats
     public int BranchTruncations;
     public int ActionLimitTruncations;
     public int UnverifiedChoicePrunes;
+    public bool HitParentLimit;
+    public bool HitTurnNodeLimit;
+    public bool HitHandChoiceLimit;
+    public bool HitPileChoiceLimit;
     public int ParallelWaves;
     public int ParallelWorkItems;
     public int MaxConcurrency;
@@ -267,6 +321,22 @@ internal sealed class HotParallelExpander : IDisposable
 
     private readonly int _maxWorkers;
     private readonly HotExpansionWorkspace[] _workspaces;
+    internal HotSearchWorkers Workers { get; }
+    private readonly Action<int> _expandWorker;
+    private readonly Action<int> _standPatWorker;
+    private HotNodeArena _jobNodes = null!;
+    private PackedStateArena _jobStates = null!;
+    private HotRules _jobRules = null!;
+    private HotSearchPolicy _jobPolicy;
+    private HotEvalLookup _jobLookup;
+    private short[] _jobPotionCosts = [];
+    private HotWaveExpansionConfig _jobConfig;
+    private HotIncumbentBound _jobIncumbent;
+    private HotEvalMode _jobEvalMode;
+    private CancellationToken _jobCancellation;
+    private int _jobCount;
+    private int _jobWorkers;
+    private int[] _jobParents;
     private int[] _parentOwner;
     private int[] _parentSliceStart;
     private int[] _parentSliceCount;
@@ -287,7 +357,11 @@ internal sealed class HotParallelExpander : IDisposable
         for (int i = 0; i < _maxWorkers; i++)
             _workspaces[i] = new HotExpansionWorkspace();
 
+        Workers = new HotSearchWorkers(_maxWorkers);
+        _expandWorker = ExpandWorker;
+        _standPatWorker = StandPatWorker;
         _parentMapCapacity = 512;
+        _jobParents = new int[_parentMapCapacity];
         _parentOwner = new int[_parentMapCapacity];
         _parentSliceStart = new int[_parentMapCapacity];
         _parentSliceCount = new int[_parentMapCapacity];
@@ -335,107 +409,21 @@ internal sealed class HotParallelExpander : IDisposable
 
         for (int w = 0; w < workerCount; w++)
             _workspaces[w].ResetWave();
+        PrepareBatch(parentCount, workerCount);
 
-        if (workerCount == 1)
+        parentIds.CopyTo(_jobParents);
+        SetJob(nodeArena, mainStateArena, rules, in policy, in evalLookup, parentCount, workerCount, cancellationToken);
+        _jobPotionCosts = rootPotionCosts;
+        _jobConfig = config;
+        _jobIncumbent = frozenIncumbent;
+
+        if (workerCount > 1)
         {
-            HotExpansionWorkspace ws = _workspaces[0];
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (int p = 0; p < parentCount; p++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                _parentOwner[p] = 0;
-                _parentSliceStart[p] = ws.StagedChildCount;
-                ExpandSingleParent(
-                    ws,
-                    parentIds[p],
-                    nodeArena,
-                    mainStateArena,
-                    rules,
-                    in policy,
-                    in evalLookup,
-                    rootPotionCosts,
-                    in config,
-                    in frozenIncumbent);
-                _parentSliceCount[p] = ws.StagedChildCount - _parentSliceStart[p];
-            }
-            ws.WaveAllocatedBytes = Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
-        }
-        else
-        {
-            int[] parentArray = ArrayPool<int>.Shared.Rent(parentCount);
-            parentIds.CopyTo(parentArray);
-            int nextParentCursor = 0;
-            int bulkBatchSize = Math.Clamp(parentCount / (workerCount * 4), 1, 6);
-            int guidedTailStart = parentCount - Math.Max(workerCount, parentCount / 4);
-
-            HotSearchPolicy policyCopy = policy;
-            HotEvalLookup lookupCopy = evalLookup;
-            HotWaveExpansionConfig configCopy = config;
-            HotIncumbentBound incumbentCopy = frozenIncumbent;
-
             stats.ParallelWaves++;
             stats.ParallelWorkItems += parentCount;
-            if (workerCount > stats.MaxConcurrency)
-                stats.MaxConcurrency = workerCount;
-
-            try
-            {
-                Parallel.For(0, workerCount, workerIdx =>
-                {
-                    HotExpansionWorkspace ws = _workspaces[workerIdx];
-                    long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-
-                    while (!cancellationToken.IsCancellationRequested)
-                    {
-                        int start;
-                        int end;
-                        while (true)
-                        {
-                            int cur = Volatile.Read(ref nextParentCursor);
-                            if (cur >= parentCount)
-                            {
-                                start = parentCount;
-                                end = parentCount;
-                                break;
-                            }
-                            int step = cur >= guidedTailStart ? 1 : bulkBatchSize;
-                            int next = Math.Min(cur + step, parentCount);
-                            if (Interlocked.CompareExchange(ref nextParentCursor, next, cur) == cur)
-                            {
-                                start = cur;
-                                end = next;
-                                break;
-                            }
-                        }
-                        if (start >= parentCount)
-                            break;
-                        for (int p = start; p < end; p++)
-                        {
-                            _parentOwner[p] = workerIdx;
-                            _parentSliceStart[p] = ws.StagedChildCount;
-                            ExpandSingleParent(
-                                ws,
-                                parentArray[p],
-                                nodeArena,
-                                mainStateArena,
-                                rules,
-                                in policyCopy,
-                                in lookupCopy,
-                                rootPotionCosts,
-                                in configCopy,
-                                in incumbentCopy);
-                            _parentSliceCount[p] = ws.StagedChildCount - _parentSliceStart[p];
-                        }
-                    }
-
-                    ws.WaveAllocatedBytes = Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
-                });
-            }
-            finally
-            {
-                ArrayPool<int>.Shared.Return(parentArray, clearArray: false);
-            }
+            stats.MaxConcurrency = Math.Max(stats.MaxConcurrency, workerCount);
         }
+        Workers.Run(workerCount, _expandWorker);
 
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -443,9 +431,14 @@ internal sealed class HotParallelExpander : IDisposable
         stats.ExpandedParents += parentCount;
         if (config.EndTurnOnly)
             stats.StandPatProbes += parentCount;
+        int stagedNodes = 0, stagedChoices = 0;
+        long totalStagedBytes = 0;
         for (int w = 0; w < workerCount; w++)
         {
             HotExpansionWorkspace ws = _workspaces[w];
+            stagedNodes += ws.StagedChildCount;
+            stagedChoices += ws.StagedChoiceCount;
+            totalStagedBytes += ws.StagingArena.TotalCommittedBytes;
             stats.Transitions += ws.WaveTransitions;
             stats.DuplicateCardsPruned += ws.WaveDuplicateCardsPruned;
             stats.ChoiceBranches += ws.WaveChoiceBranches;
@@ -456,8 +449,18 @@ internal sealed class HotParallelExpander : IDisposable
             stats.BranchTruncations += ws.WaveBranchTruncations;
             stats.ActionLimitTruncations += ws.WaveActionLimitTruncations;
             stats.UnverifiedChoicePrunes += ws.WaveUnverifiedChoicePrunes;
+            stats.HitHandChoiceLimit |= ws.HitHandChoiceLimit;
+            stats.HitPileChoiceLimit |= ws.HitPileChoiceLimit;
             stats.WorkerAllocatedBytes += ws.WaveAllocatedBytes;
         }
+
+        nodeArena.PrepareBatch(stagedNodes, stagedChoices);
+        mainStateArena.PrepareAdditionalBytes(Math.Min(totalStagedBytes, PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
+        if (!disableTranspositionPruning)
+            tt.PrepareBatch(stagedNodes);
+        nextStepOut.EnsureCapacity(nextStepOut.Count + stagedNodes);
+        nextTurnOut.EnsureCapacity(nextTurnOut.Count + stagedNodes);
+        victoriesOut.EnsureCapacity(victoriesOut.Count + stagedNodes);
 
         // Strict deterministic ordered commit: iterate p = 0 .. parentCount - 1!
         for (int p = 0; p < parentCount; p++)
@@ -685,6 +688,14 @@ internal sealed class HotParallelExpander : IDisposable
             return;
 
         EnsureStandPatCapacity(count);
+        _standPatCache.EnsureCapacity(_standPatCache.Count + count);
+        nodeArena.PrepareBatch(count, 0);
+        mainStateArena.PrepareAdditionalBytes(Math.Min((long)count * HotLimits.MaxPackedStateBytes,
+            PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
+        if (!disableTranspositionPruning)
+            tt?.PrepareBatch(count);
+        nextTurnOut.EnsureCapacity(nextTurnOut.Count + count);
+        victoriesOut.EnsureCapacity(victoriesOut.Count + count);
 
         int missCount = 0;
         for (int i = 0; i < count; i++)
@@ -718,48 +729,25 @@ internal sealed class HotParallelExpander : IDisposable
 
         if (missCount > 0)
         {
-            const int wsBase = 0;
             int workers = _maxWorkers == 1 || missCount <= 2 ? 1 : Math.Min(_maxWorkers, missCount);
             for (int w = 0; w < workers; w++)
-                _workspaces[wsBase + w].ResetWave();
-
-            HotSearchPolicy policyCopy = policy;
-            HotEvalLookup lookupCopy = evalLookup;
-
-            if (workers == 1)
             {
-                HotExpansionWorkspace ws = _workspaces[wsBase];
-                for (int m = 0; m < missCount; m++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _standPatOwnerWs[m] = wsBase;
-                    _standPatExecuted[m] = RunSingleStandPat(
-                        ws, _standPatMissNodeIds[m], nodeArena, mainStateArena, rules, in policyCopy, in lookupCopy, evalMode, out _standPatResults[m]);
-                }
+                _workspaces[w].ResetWave();
+                _workspaces[w].StagingArena.PrepareAdditionalBytes(
+                    (long)((missCount + workers - 1 - w) / workers) * HotLimits.MaxPackedStateBytes);
             }
-            else
-            {
-                int cursor = 0;
-                Parallel.For(0, workers, w =>
-                {
-                    int wsIdx = wsBase + w;
-                    HotExpansionWorkspace ws = _workspaces[wsIdx];
-                    while (!cancellationToken.IsCancellationRequested)
-                    {
-                        int m = Interlocked.Increment(ref cursor) - 1;
-                        if (m >= missCount)
-                            break;
-                        _standPatOwnerWs[m] = wsIdx;
-                        _standPatExecuted[m] = RunSingleStandPat(
-                            ws, _standPatMissNodeIds[m], nodeArena, mainStateArena, rules, in policyCopy, in lookupCopy, evalMode, out _standPatResults[m]);
-                    }
-                });
-            }
+
+            SetJob(nodeArena, mainStateArena, rules, in policy, in evalLookup, missCount, workers, cancellationToken);
+            _jobEvalMode = evalMode;
+            Workers.Run(workers, _standPatWorker);
 
             cancellationToken.ThrowIfCancellationRequested();
 
             for (int w = 0; w < workers; w++)
-                stats.CapacityExceededDrops += _workspaces[wsBase + w].WaveCapacityExceededDrops;
+            {
+                stats.CapacityExceededDrops += _workspaces[w].WaveCapacityExceededDrops;
+                stats.WorkerAllocatedBytes += _workspaces[w].WaveAllocatedBytes;
+            }
 
             for (int m = 0; m < missCount; m++)
             {
@@ -1407,15 +1395,18 @@ internal sealed class HotParallelExpander : IDisposable
         enemyIsSummoner.Clear();
         enemyIsMinion.Clear();
 
+        ushort waterfallGiantDefId = rules.GetMonsterDefId(HotMonsterId.WaterfallGiant);
         bool anyAliveMinion = false;
         int minAliveEnemyEffHp = int.MaxValue;
-        for (int e = 0; e < rosterCount; e++)
+        for (int r = 0; r < rosterCount; r++)
         {
+            int e = state.ActiveEnemyRoster[r];
             ref readonly HotEnemy enemy = ref state.Enemies[e];
             if ((enemy.Vital.Flags & HotCreatureFlags.Alive) == 0)
                 continue;
 
-            int effHp = Math.Max(0, enemy.Vital.CurrentHp) + Math.Max(0, enemy.Vital.Block);
+            int progressHp = HotRouteQuality.EnemyHpForProgress(in enemy, waterfallGiantDefId);
+            int effHp = progressHp > 0 ? progressHp + Math.Max(0, enemy.Vital.Block) : 0;
             enemyEffHp[e] = effHp;
             if (effHp > 0 && effHp < minAliveEnemyEffHp)
                 minAliveEnemyEffHp = effHp;
@@ -1426,7 +1417,9 @@ internal sealed class HotParallelExpander : IDisposable
                 anyAliveMinion = true;
             }
 
-            if (enemy.MonsterDefId > 0 && enemy.MonsterDefId < rules.Monsters.Length)
+            if (enemy.SteamPhase == 2)
+                enemyIncoming[e] = enemy.AiRegs[1];
+            else if (enemy.SteamPhase == 0 && enemy.MonsterDefId > 0 && enemy.MonsterDefId < rules.Monsters.Length)
             {
                 HotMonsterDef mDef = rules.Monsters[enemy.MonsterDefId];
                 if (mDef.MachineIndex >= 0 && mDef.MachineIndex < rules.MonsterMachines.Length)
@@ -1469,8 +1462,9 @@ internal sealed class HotParallelExpander : IDisposable
 
         if (anyAliveMinion)
         {
-            for (int e = 0; e < rosterCount; e++)
+            for (int r = 0; r < rosterCount; r++)
             {
+                int e = state.ActiveEnemyRoster[r];
                 if ((state.Enemies[e].Vital.Flags & HotCreatureFlags.Alive) != 0 && enemyIsMinion[e] == 0)
                     enemyIsSummoner[e] = 1;
             }
@@ -1560,7 +1554,7 @@ internal sealed class HotParallelExpander : IDisposable
             int estDmg = h < 64 ? cardEstDmg[h] : 0;
             sbyte tSlot = act.TargetEnemySlot;
 
-            if (tSlot >= 0 && tSlot < rosterCount)
+            if (tSlot >= 0 && tSlot < HotLimits.MaxEnemies)
             {
                 int effHp = enemyEffHp[tSlot];
                 bool isLethal = estDmg > 0 && effHp > 0 && estDmg >= effHp;
@@ -2588,6 +2582,16 @@ internal sealed class HotParallelExpander : IDisposable
         optCount = keep;
     }
 
+    private static long ScoreChoiceState(
+        HotExpansionWorkspace ws, HotColdSidecar? cold, HotRules rules, in HotSearchPolicy policy,
+        in HotEvalLookup lookup, in HotWaveExpansionConfig config, int potionCost, int actionCount)
+    {
+        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy);
+        HotEvaluator.EvaluateState(in ws.WorkingState, cold, rules, in policy, in lookup,
+            in summary, potionCost, actionCount, config.EvalMode, out HotEvalFeatures eval);
+        return eval.Score;
+    }
+
     private static long ProbeOptionalSingleItem(
         HotExpansionWorkspace ws,
         in CombatHotState replayBaseState,
@@ -2633,6 +2637,9 @@ internal sealed class HotParallelExpander : IDisposable
                     return long.MinValue / 4;
                 }
 
+                if (!config.EnableChoiceLookahead)
+                    return ScoreChoiceState(ws, branchCold, rules, in policy, in evalLookup, in config,
+                        netPotionCostCenti, childActionCount);
                 AssignDeterministicCardUids(ref ws.WorkingState);
                 HotMiniRolloutResult probe = HotRolloutEvaluator.EvaluateChoiceProbe(
                     in ws.WorkingState,
@@ -2720,6 +2727,9 @@ internal sealed class HotParallelExpander : IDisposable
                     return long.MinValue / 4;
                 }
 
+                if (!config.EnableChoiceLookahead)
+                    return ScoreChoiceState(ws, branchCold, rules, in policy, in evalLookup, in config,
+                        netPotionCostCenti, childActionCount);
                 AssignDeterministicCardUids(ref ws.WorkingState);
                 int probeMaxTurnsAhead = (isEndTurnStartPrefix || ws.WorkingState.Energy == 0) ? 1 : 0;
                 HotMiniRolloutResult probe = HotRolloutEvaluator.EvaluateChoiceProbe(
@@ -2836,6 +2846,8 @@ internal sealed class HotParallelExpander : IDisposable
         }
 
         int packedSize = HotStatePacker.ComputePackedSize(in ws.WorkingState);
+        if (!ws.CanStagePackedState(packedSize))
+            return;
         Span<byte> buf = ws.StagingArena.Reserve(packedSize);
         int written = HotStatePacker.Pack(ref ws.WorkingState, ref branchCold, buf, canonicalize: true);
         HotStateHandle stagedHandle = ws.StagingArena.CommitReserved(written);
@@ -2913,7 +2925,16 @@ internal sealed class HotParallelExpander : IDisposable
         int cap = Math.Min(resolvedCount, effectiveMaxBranches);
         bool needsPruning = resolvedCount > cap;
         if (needsPruning)
+        {
             ws.WaveBranchTruncations++;
+            if (action.Kind != HotActionKind.TurnSetup && maxBranches == effectiveMaxBranches)
+            {
+                if (firstKind == HotChoiceKind.HandCard)
+                    ws.HitHandChoiceLimit = true;
+                else
+                    ws.HitPileChoiceLimit = true;
+            }
+        }
 
         bool isDelayedPileChoice = firstKind is HotChoiceKind.DrawPile or HotChoiceKind.DiscardPile or HotChoiceKind.ExhaustPile;
 
@@ -2923,7 +2944,15 @@ internal sealed class HotParallelExpander : IDisposable
         Span<int> selectedIndices = stackalloc int[HotExpansionWorkspace.TurnSetupChoiceResolvedCapacity];
         int selectedCount;
 
-        if (!needsPruning)
+        if (!config.EnableChoiceLookahead)
+        {
+            for (int i = 0; i < resolvedCount; i++)
+                selectedIndices[i] = i;
+            SortResolvedIndicesByPrimary(selectedIndices[..resolvedCount], ws.ChoiceResolved,
+                criterion: config.EvalMode == HotEvalMode.BaseScoreOnly ? 1 : 0);
+            selectedCount = cap;
+        }
+        else if (!needsPruning)
         {
             bool turnBoundaryRolloutsEnabled = config.EnableTurnBoundaryRollouts;
             bool runUnprunedProbe = resolvedCount >= 2
@@ -3041,6 +3070,8 @@ internal sealed class HotParallelExpander : IDisposable
 
         for (int sIdx = 0; sIdx < selectedCount; sIdx++)
         {
+            if (!ws.CanStageChild())
+                break;
             ref readonly HotResolvedChoice cand = ref ws.ChoiceResolved[selectedIndices[sIdx]];
             int afterFilled = Math.Max(0, Math.Min((int)ws.ParentState.PotionSlotCount, HotLimits.MaxPotions) - cand.Summary.EmptyPotionSlots);
             int totalConsumed = Math.Max(0, beforeFilled - afterFilled);
@@ -3345,13 +3376,13 @@ internal sealed class HotParallelExpander : IDisposable
         }
     }
 
-    private static void SortResolvedIndicesByPrimary(Span<int> indices, HotResolvedChoice[] resolved)
+    private static void SortResolvedIndicesByPrimary(Span<int> indices, HotResolvedChoice[] resolved, int criterion = 0)
     {
         for (int i = 1; i < indices.Length; i++)
         {
             int key = indices[i];
             int j = i - 1;
-            while (j >= 0 && CompareResolved(in resolved[key], in resolved[indices[j]], criterion: 0) < 0)
+            while (j >= 0 && CompareResolved(in resolved[key], in resolved[indices[j]], criterion) < 0)
             {
                 indices[j + 1] = indices[j];
                 j--;
@@ -3616,7 +3647,12 @@ internal sealed class HotParallelExpander : IDisposable
             return;
         }
 
+        if (!ws.CanStageChild())
+            return;
+
         int packedSize = HotStatePacker.ComputePackedSize(in ws.WorkingState);
+        if (!ws.CanStagePackedState(packedSize))
+            return;
         Span<byte> buf = ws.StagingArena.Reserve(packedSize);
         int written = HotStatePacker.Pack(ref ws.WorkingState, ref childCold, buf, canonicalize: true);
         HotStateHandle stagedHandle = ws.StagingArena.CommitReserved(written);
@@ -3743,6 +3779,65 @@ internal sealed class HotParallelExpander : IDisposable
         s.NextCardUid = next;
     }
 
+    internal void PrepareBatch(int parentCount)
+    {
+        int workers = _maxWorkers == 1 || parentCount <= 2 ? 1 : Math.Min(_maxWorkers, parentCount);
+        for (int w = 0; w < workers; w++)
+            _workspaces[w].ResetWave();
+        PrepareBatch(parentCount, workers);
+        // A two-parent batch uses the single-worker path regardless of DOP.
+        _workspaces[0].PrepareParents(2);
+    }
+
+    private void PrepareBatch(int count, int workers)
+    {
+        for (int w = 0; w < workers; w++)
+            _workspaces[w].PrepareParents((count + workers - 1 - w) / workers);
+    }
+
+    private void SetJob(
+        HotNodeArena nodes, PackedStateArena states, HotRules rules, in HotSearchPolicy policy,
+        in HotEvalLookup lookup, int count, int workers, CancellationToken cancellation)
+    {
+        _jobNodes = nodes;
+        _jobStates = states;
+        _jobRules = rules;
+        _jobPolicy = policy;
+        _jobLookup = lookup;
+        _jobCount = count;
+        _jobWorkers = workers;
+        _jobCancellation = cancellation;
+    }
+
+    private void ExpandWorker(int index)
+    {
+        HotExpansionWorkspace ws = _workspaces[index];
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int p = index; p < _jobCount && !_jobCancellation.IsCancellationRequested; p += _jobWorkers)
+        {
+            _parentOwner[p] = index;
+            _parentSliceStart[p] = ws.StagedChildCount;
+            ws.BeginParent();
+            ExpandSingleParent(ws, _jobParents[p], _jobNodes, _jobStates, _jobRules,
+                in _jobPolicy, in _jobLookup, _jobPotionCosts, in _jobConfig, in _jobIncumbent);
+            _parentSliceCount[p] = ws.StagedChildCount - _parentSliceStart[p];
+        }
+        ws.WaveAllocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+    }
+
+    private void StandPatWorker(int index)
+    {
+        HotExpansionWorkspace ws = _workspaces[index];
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int p = index; p < _jobCount && !_jobCancellation.IsCancellationRequested; p += _jobWorkers)
+        {
+            _standPatOwnerWs[p] = index;
+            _standPatExecuted[p] = RunSingleStandPat(ws, _standPatMissNodeIds[p], _jobNodes,
+                _jobStates, _jobRules, in _jobPolicy, in _jobLookup, _jobEvalMode, out _standPatResults[p]);
+        }
+        ws.WaveAllocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+    }
+
     private void EnsureParentMapCapacity(int required)
     {
         if (required <= _parentMapCapacity)
@@ -3750,6 +3845,7 @@ internal sealed class HotParallelExpander : IDisposable
         int next = _parentMapCapacity;
         while (next < required)
             next <<= 1;
+        _jobParents = new int[next];
         _parentOwner = new int[next];
         _parentSliceStart = new int[next];
         _parentSliceCount = new int[next];
@@ -3761,7 +3857,115 @@ internal sealed class HotParallelExpander : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        Workers.Dispose();
         for (int i = 0; i < _workspaces.Length; i++)
             _workspaces[i].Dispose();
+    }
+}
+
+/// <summary>Synchronous, reusable dispatch for bounded search batches.</summary>
+internal sealed class HotSearchWorkers : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly Task[] _workers;
+    private Action<int>? _work;
+    private int _generation;
+    private int _workerCount;
+    private int _remaining;
+    private int _failedWorkers;
+    private bool _disposed;
+
+    public HotSearchWorkers(int dop)
+    {
+        _workers = new Task[dop - 1];
+        for (int i = 0; i < _workers.Length; i++)
+        {
+            int worker = i + 1;
+            _workers[i] = Task.Factory.StartNew(() => Work(worker), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+    }
+
+    public void Run(int workerCount, Action<int> work)
+    {
+        if (workerCount == 1)
+        {
+            work(0);
+            return;
+        }
+
+        lock (_gate)
+        {
+            _work = work;
+            _workerCount = workerCount;
+            _remaining = workerCount - 1;
+            _generation++;
+            Monitor.PulseAll(_gate);
+        }
+
+        try
+        {
+            work(0);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                while (_remaining != 0)
+                    Monitor.Wait(_gate);
+                _work = null;
+            }
+        }
+        if (_failedWorkers != 0)
+            _workers[System.Numerics.BitOperations.TrailingZeroCount(_failedWorkers)].GetAwaiter().GetResult();
+    }
+
+    private void Work(int index)
+    {
+        int generation = 0;
+        while (true)
+        {
+            Action<int> work;
+            lock (_gate)
+            {
+                while (!_disposed && (generation == _generation || index >= _workerCount))
+                    Monitor.Wait(_gate);
+                if (_disposed)
+                    return;
+                generation = _generation;
+                work = _work!;
+            }
+
+            bool completed = false;
+            try
+            {
+                work(index);
+                completed = true;
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (!completed)
+                        _failedWorkers |= 1 << (index - 1);
+                    if (--_remaining == 0)
+                        Monitor.PulseAll(_gate);
+                }
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            Monitor.PulseAll(_gate);
+        }
+        for (int i = 0; i < _workers.Length; i++)
+        {
+            if ((_failedWorkers & (1 << i)) == 0)
+                _workers[i].GetAwaiter().GetResult();
+        }
     }
 }

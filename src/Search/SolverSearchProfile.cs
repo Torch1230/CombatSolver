@@ -15,4 +15,13 @@ internal sealed record SolverSearchProfile(
         MaxPileChoiceBranchesPerAction: 18,
         MaxHandChoiceBranchesPerAction: 24,
         SoftTimeBudgetMilliseconds: 30_000);
+
+    internal static SolverSearchProfile Wide(int width, int nodes) => Default with
+    {
+        BeamWidth = width,
+        MaxExpandedNodes = nodes,
+        MaxCardBranchesPerNode = width == 480 ? 96 : 128,
+        MaxPileChoiceBranchesPerAction = width == 480 ? 24 : 36,
+        MaxHandChoiceBranchesPerAction = width == 480 ? 32 : 48,
+    };
 }

@@ -42,9 +42,11 @@ internal sealed record SearchPolicySnapshot(
     internal const double MaxMaxCombatSolveSeconds = 600.0d;
 
     /// <summary>
-    /// Enables 3-stage outcome-driven Anytime Adaptive Escalation (Stage 1 W=96 -> Stage 2 W=220 -> Stage 3 W=400).
+    /// Enables 3-stage outcome-driven Anytime Adaptive Escalation (Stage 1 W=96 -> Stage 2 W=240 -> Stage 3 W=320).
     /// </summary>
     public bool AdaptiveEscalationEnabled { get; init; } = true;
+
+    public bool EnableAnytimePortfolio { get; init; } = true;
 
     /// <summary>
     /// Live gameplay real-time wall-clock ceiling in seconds for multi-stage deepening (Stage 2/3),

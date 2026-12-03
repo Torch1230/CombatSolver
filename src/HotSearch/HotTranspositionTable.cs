@@ -92,6 +92,17 @@ internal sealed class HotTranspositionTable : IDisposable
         _generation = 1;
     }
 
+    internal void PrepareBatch(int entries)
+    {
+        int required = _activeEntries + entries;
+        if (_entryLimit > 0)
+            required = Math.Min(required, _entryLimit);
+        while ((long)required * 8 >= (long)(_mask + 1) * 5)
+            GrowTable();
+        while (_labelCount + entries > _labels.Length)
+            GrowLabels();
+    }
+
     public int ActiveEntryCount => _activeEntries;
     public int LabelCount => _labelCount;
     public int DominatedPrunes { get; private set; }

@@ -14,7 +14,7 @@ namespace CombatSolver.HotKernel;
 /// </summary>
 internal static class HotMonsters
 {
-    private const int InfiniteHpSentinel = 999_999_999;
+    internal const int InfiniteHpSentinel = 999_999_999;
     private const short SyntheticReviveNodeSentinel = -2;
 
     // -------------------------------------------------------------------------

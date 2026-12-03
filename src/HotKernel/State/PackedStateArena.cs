@@ -19,7 +19,7 @@ internal sealed class PackedStateArena : IDisposable
     public PackedStateArena(int blockPayloadBytes = HotLimits.ArenaSlabBytes)
     {
         _blockPayloadBytes = blockPayloadBytes;
-        AllocateBlock();
+        _blocks.Add(RentBlock());
     }
 
     public long TotalCommittedBytes { get; private set; }
@@ -30,7 +30,10 @@ internal sealed class PackedStateArena : IDisposable
         byte[] block = _blocks[_currentBlock];
         if (_tailOffset + stride > block.Length)
         {
-            AllocateBlock();
+            _currentBlock++;
+            if (_currentBlock == _blocks.Count)
+                _blocks.Add(RentBlock());
+            _tailOffset = 0;
             block = _blocks[_currentBlock];
         }
         _reservedLength = stride;
@@ -54,9 +57,11 @@ internal sealed class PackedStateArena : IDisposable
     public ReadOnlySpan<byte> GetSpan(HotStateHandle handle)
         => _blocks[handle.BlockIndex].AsSpan(handle.Offset, handle.Length);
 
-    public void Reset()
+    public void Reset() => Reset(retainBlocks: false);
+
+    public void Reset(bool retainBlocks)
     {
-        while (_blocks.Count > 1)
+        while (!retainBlocks && _blocks.Count > 1)
         {
             byte[] tail = _blocks[^1];
             _blocks.RemoveAt(_blocks.Count - 1);
@@ -75,14 +80,18 @@ internal sealed class PackedStateArena : IDisposable
         _blocks.Clear();
     }
 
-    private void AllocateBlock()
+    // Each new slab accepts at least its payload even when the final reservation spills to the next slab.
+    public void PrepareAdditionalBytes(long bytes)
     {
-        int totalSize = _blockPayloadBytes + HotLimits.MaxPackedStateBytes;
-        byte[] rented = ArrayPool<byte>.Shared.Rent(totalSize);
-        _blocks.Add(rented);
-        _currentBlock = _blocks.Count - 1;
-        _tailOffset = 0;
+        if (bytes <= _blocks[_currentBlock].Length - _tailOffset)
+            return;
+        long usableTail = Math.Max(0, _blockPayloadBytes - _tailOffset);
+        int required = _currentBlock + 1 + (int)((bytes - usableTail + _blockPayloadBytes - 1) / _blockPayloadBytes);
+        while (_blocks.Count < required)
+            _blocks.Add(RentBlock());
     }
+
+    private byte[] RentBlock() => ArrayPool<byte>.Shared.Rent(_blockPayloadBytes + HotLimits.MaxPackedStateBytes);
 
     private static int Align8(int value) => (value + 7) & ~7;
 }

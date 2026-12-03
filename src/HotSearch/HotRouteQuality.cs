@@ -122,6 +122,7 @@ internal readonly struct HotSearchPolicy
     public readonly bool IncludeTurnSetup;
     public readonly bool IsActEndingBoss;
     public readonly bool IsBossEncounter;
+    public readonly ushort WaterfallGiantDefId;
     public readonly bool IsEliteEncounter;
     public readonly bool IsTheftEncounter;
     public readonly bool IgnoreLongTermRewards;
@@ -273,6 +274,7 @@ internal readonly struct HotSearchPolicy
         IncludeTurnSetup = policy.IncludeTurnSetup;
         IsActEndingBoss = root.IsActEndingBoss;
         IsBossEncounter = rules.IsBossEncounter || root.IsActEndingBoss;
+        WaterfallGiantDefId = rules.GetMonsterDefId(HotMonsterId.WaterfallGiant);
         IsEliteEncounter = rules.IsEliteEncounter;
         IsTheftEncounter = rules.IsTheftEncounter || policy.TheftPolicy != null;
         TranspositionEntryLimit = policy.TranspositionEntryLimit;
@@ -654,6 +656,13 @@ internal readonly record struct HotRouteKey(
 /// </summary>
 internal static class HotRouteQuality
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int EnemyHpForProgress(in HotEnemy enemy, ushort waterfallGiantDefId)
+        => enemy.SteamPhase != 0
+            || (enemy.Vital.MaxHp == HotMonsters.InfiniteHpSentinel && enemy.MonsterDefId == waterfallGiantDefId)
+            ? 0
+            : Math.Max(0, enemy.Vital.CurrentHp);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static BossHpRelief ResolveStrategicHpRelief(
         BossHpRelief encounterHpRelief,
@@ -1115,6 +1124,13 @@ internal static class HotRouteQuality
         in HotSearchPolicy policy,
         bool includeOptionalPotionCost = true)
         => Compare(in candidate, in current, in policy, includeOptionalPotionCost) < 0;
+
+    internal static bool IsBetterAcrossMembers(in HotRouteKey candidate, in HotRouteKey current, in HotSearchPolicy policy)
+    {
+        HotRouteKey candidateQuality = candidate with { Score = 0 };
+        HotRouteKey currentQuality = current with { Score = 0 };
+        return IsBetter(in candidateQuality, in currentQuality, in policy, includeOptionalPotionCost: true);
+    }
 
     /// <summary>
     /// Checks whether a complete victory meets the configured zero/acceptable HP loss stop target
