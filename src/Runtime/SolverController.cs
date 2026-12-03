@@ -4285,6 +4285,17 @@ internal static partial class SolverController
             return false;
         }
 
+        if (InCombatRustKernelEligibility.ShouldRetryAfterVerifiedResult(
+                materialized.Snapshot.PlayerDead, materialized.OnlyDeathRoutesFound, search.StoppedByUser))
+        {
+            const string code = "rust_kernel_death_only";
+            InCombatSolverBackendState.RecordFallback(generation, code, null);
+            Entry.Logger.Info(
+                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} code={code}");
+            SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
+            return false;
+        }
+
         InCombatSolverBackendState.RecordRustKernelSuccess(generation, response.EffectiveDegreeOfParallelism);
         SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
         Entry.Logger.Info(
