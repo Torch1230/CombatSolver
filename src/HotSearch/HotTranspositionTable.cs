@@ -24,53 +24,60 @@ internal struct HotTtEntry
 [StructLayout(LayoutKind.Sequential)]
 internal struct HotTtLabel
 {
-    public HotStateHandle StateHandle;      // 12 B
-    public HotColdSidecar? Cold;            // 8 B
-    public long Score;                      // 8 B
-    public int HpLost;                      // 4 B
-    public int NextLabelIdx;                // 4 B (-1 = tail)
-    public int PotionStrategicCost;
-    public int PotionInventoryCreditHp;
-    public short DeathSaveHpRestored;       // 2 B
-    public ushort ActionCount;              // 2 B
-    public ushort ForcedPotionMask;         // 2 B (subset of forced root slots consumed)
-    public byte PotionCount;                // 1 B
-    public byte OptionalPaidPotionCount;    // 1 B
-    public ushort AlchemizeCount;
-    public byte DeathSaveUseCount;          // 1 B
-    public byte HasExplicitPotion;          // 1 B (0 or 1)
-    public byte Active;                     // 1 B (1 = live, 0 = evicted/dominated)
-    public ushort Pad;                      // 2 B
+    public HotStateHandle StateHandle;
+    public HotColdSidecar? Cold;
+    public HotTtQuality Quality;
+    public int NextLabelIdx;
+    public bool Active;
 }
 
-internal readonly record struct HotTtProbeData(
-    HotHash128 Hash,
+internal readonly record struct HotTtProbeData(HotHash128 Hash, HotTtQuality Quality);
+
+internal readonly record struct HotTtQuality(
     long Score,
     int HpLost,
     int PotionStrategicCost,
+    int PotionInventoryCreditHp,
+    short DeathSaveHpRestored,
     ushort ActionCount,
     ushort ForcedPotionMask,
+    ushort AlchemizeCount,
     byte PotionCount,
     byte DeathSaveUseCount,
-    byte OptionalPaidPotionCount = 0,
-    ushort AlchemizeCount = 0,
-    short DeathSaveHpRestored = 0,
-    bool HasExplicitPotion = false,
-    int PotionInventoryCreditHp = 0);
+    byte OptionalPaidPotionCount,
+    byte ExplicitPotionProgress,
+    byte RemainingPotionUses,
+    byte RemainingTurnActions)
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Dominates(in HotTtQuality other)
+        => (ForcedPotionMask & other.ForcedPotionMask) == other.ForcedPotionMask
+            && ExplicitPotionProgress == other.ExplicitPotionProgress
+            && RemainingPotionUses >= other.RemainingPotionUses
+            && RemainingTurnActions >= other.RemainingTurnActions
+            && ActionCount <= other.ActionCount
+            && PotionCount <= other.PotionCount
+            && OptionalPaidPotionCount <= other.OptionalPaidPotionCount
+            && PotionInventoryCreditHp >= other.PotionInventoryCreditHp
+            && PotionStrategicCost <= other.PotionStrategicCost
+            && AlchemizeCount >= other.AlchemizeCount
+            && DeathSaveUseCount <= other.DeathSaveUseCount
+            && DeathSaveHpRestored <= other.DeathSaveHpRestored
+            && HpLost <= other.HpLost
+            && Score >= other.Score;
+}
 
 /// <summary>
 /// Open-addressed power-of-2 transposition table with epoch-based O(1) pass reset,
 /// intrusive pooled label slab (zero per-collision <c>List&lt;T&gt;</c> allocations),
 /// exact <see cref="HotHash.PackedEquals"/> verification on hash matches, and multi-objective
-/// Pareto dominance across <c>(ForcedPotionMask, HasExplicitPotion, PotionCount, OptionalPaidPotionCount,
-/// PotionStrategicCost, PotionInventoryCreditHp, AlchemizeCount, DeathSaveUseCount, DeathSaveHpRestored, HpLost, ActionCount, Score)</c>.
+/// Pareto dominance using <see cref="HotTtQuality"/>.
 /// </summary>
 internal sealed class HotTranspositionTable : IDisposable
 {
     private const int DefaultInitialCapacity = 16_384; // power of 2
     private const int DefaultInitialLabelCapacity = 32_768;
     private const int MaxLabelsPerHashKey = 8;
-    private const ushort MaxActionBypassThreshold = 48;
 
     private HotTtEntry[] _entries;
     private HotTtLabel[] _labels;
@@ -152,6 +159,7 @@ internal sealed class HotTranspositionTable : IDisposable
         out int resolvedSlot)
     {
         HotTtEntry[] entries = _entries;
+        HotTtQuality quality = probe.Quality;
         int mask = _mask;
         uint gen = _generation;
         int slot = (int)(probe.Hash.Lo & (ulong)mask);
@@ -176,8 +184,7 @@ internal sealed class HotTranspositionTable : IDisposable
                 while (labelIdx >= 0)
                 {
                     ref readonly HotTtLabel existing = ref _labels[labelIdx];
-                    if (existing.Active != 0
-                        && LabelDominatesProbe(in existing, in probe))
+                    if (existing.Active && existing.Quality.Dominates(in quality))
                     {
                         if (HotHash.PackedEquals(
                                 candidatePacked,
@@ -320,13 +327,14 @@ internal sealed class HotTranspositionTable : IDisposable
     {
         ReadOnlySpan<byte> committedSpan = mainArena.GetSpan(committedHandle);
         ref HotTtEntry entry = ref _entries[slot];
+        HotTtQuality quality = probe.Quality;
 
         // Pass 1 (non-mutating): reject already-dominated inserts (e.g. from same parallel wave).
         int checkIdx = entry.FirstLabelIdx;
         while (checkIdx >= 0)
         {
             ref readonly HotTtLabel existing = ref _labels[checkIdx];
-            if (existing.Active != 0 && LabelDominatesProbe(in existing, in probe))
+            if (existing.Active && existing.Quality.Dominates(in quality))
             {
                 if (HotHash.PackedEquals(
                         committedSpan,
@@ -342,16 +350,15 @@ internal sealed class HotTranspositionTable : IDisposable
             checkIdx = existing.NextLabelIdx;
         }
 
-        // Pass 2: deactivate strictly dominated labels and locate the lowest-priority survivor for eviction.
+        // Pass 2: deactivate strictly dominated labels and reuse their slots.
         int activeCount = 0;
-        int worstIdx = -1;
         int reusableIdx = -1;
 
         int labelIdx = entry.FirstLabelIdx;
         while (labelIdx >= 0)
         {
             ref HotTtLabel existing = ref _labels[labelIdx];
-            if (existing.Active == 0)
+            if (!existing.Active)
             {
                 if (reusableIdx < 0)
                     reusableIdx = labelIdx;
@@ -359,7 +366,7 @@ internal sealed class HotTranspositionTable : IDisposable
                 continue;
             }
 
-            if (ProbeDominatesLabel(in probe, in existing)
+            if (quality.Dominates(in existing.Quality) && quality != existing.Quality
                 && HotHash.PackedEquals(
                     committedSpan,
                     cold,
@@ -367,17 +374,13 @@ internal sealed class HotTranspositionTable : IDisposable
                     existing.Cold))
             {
                 // New state strictly dominates existing label -> deactivate and mark slot reusable.
-                existing.Active = 0;
+                existing.Active = false;
                 existing.Cold = null;
                 if (reusableIdx < 0)
                     reusableIdx = labelIdx;
             }
             else
-            {
                 activeCount++;
-                if (worstIdx < 0 || CompareRetentionPriority(in existing, in _labels[worstIdx]) > 0)
-                    worstIdx = labelIdx;
-            }
 
             labelIdx = existing.NextLabelIdx;
         }
@@ -388,12 +391,8 @@ internal sealed class HotTranspositionTable : IDisposable
             return;
         }
 
-        if (activeCount >= MaxLabelsPerHashKey && worstIdx >= 0)
-        {
-            if (CompareRetentionPriority(in probe, in _labels[worstIdx]) < 0)
-                OverwriteLabel(worstIdx, in probe, committedHandle, cold);
+        if (activeCount >= MaxLabelsPerHashKey)
             return;
-        }
 
         int newIdx = AllocateLabel(in probe, committedHandle, cold, entry.FirstLabelIdx);
         entry.FirstLabelIdx = newIdx;
@@ -424,162 +423,28 @@ internal sealed class HotTranspositionTable : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool LabelDominatesProbe(in HotTtLabel existing, in HotTtProbeData probe)
-        => (existing.ForcedPotionMask & probe.ForcedPotionMask) == probe.ForcedPotionMask
-            && (probe.HasExplicitPotion == (existing.HasExplicitPotion != 0))
-            && existing.PotionCount <= probe.PotionCount
-            && existing.OptionalPaidPotionCount <= probe.OptionalPaidPotionCount
-            && existing.PotionInventoryCreditHp >= probe.PotionInventoryCreditHp
-            && existing.PotionStrategicCost <= probe.PotionStrategicCost
-            && existing.AlchemizeCount >= probe.AlchemizeCount
-            && existing.DeathSaveUseCount <= probe.DeathSaveUseCount
-            && existing.DeathSaveHpRestored <= probe.DeathSaveHpRestored
-            && existing.HpLost <= probe.HpLost
-            && existing.Score >= probe.Score
-            && (existing.ActionCount <= probe.ActionCount
-                || (existing.Score > probe.Score && existing.ActionCount <= MaxActionBypassThreshold));
+    private void OverwriteLabel(int index, in HotTtProbeData probe, HotStateHandle handle, HotColdSidecar? cold)
+        => _labels[index] = CreateLabel(in probe, handle, cold, _labels[index].NextLabelIdx);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ProbeDominatesLabel(in HotTtProbeData probe, in HotTtLabel existing)
-    {
-        if ((probe.ForcedPotionMask & existing.ForcedPotionMask) != existing.ForcedPotionMask)
-            return false;
-        if (probe.HasExplicitPotion != (existing.HasExplicitPotion != 0))
-            return false;
-        if (probe.PotionCount > existing.PotionCount
-            || probe.OptionalPaidPotionCount > existing.OptionalPaidPotionCount
-            || probe.PotionInventoryCreditHp < existing.PotionInventoryCreditHp
-            || probe.PotionStrategicCost > existing.PotionStrategicCost
-            || probe.AlchemizeCount < existing.AlchemizeCount
-            || probe.DeathSaveUseCount > existing.DeathSaveUseCount
-            || probe.DeathSaveHpRestored > existing.DeathSaveHpRestored
-            || probe.HpLost > existing.HpLost
-            || probe.Score < existing.Score)
-        {
-            return false;
-        }
-        if (probe.ActionCount > existing.ActionCount
-            && (probe.Score <= existing.Score || probe.ActionCount > MaxActionBypassThreshold))
-        {
-            return false;
-        }
-
-        return probe.PotionCount < existing.PotionCount
-            || probe.OptionalPaidPotionCount < existing.OptionalPaidPotionCount
-            || probe.PotionInventoryCreditHp > existing.PotionInventoryCreditHp
-            || probe.PotionStrategicCost < existing.PotionStrategicCost
-            || probe.AlchemizeCount > existing.AlchemizeCount
-            || probe.DeathSaveUseCount < existing.DeathSaveUseCount
-            || probe.DeathSaveHpRestored < existing.DeathSaveHpRestored
-            || probe.HpLost < existing.HpLost
-            || probe.Score > existing.Score
-            || probe.ActionCount < existing.ActionCount
-            || probe.ForcedPotionMask != existing.ForcedPotionMask;
-    }
-
-    /// <summary>
-    /// Retention priority comparator for full <see cref="MaxLabelsPerHashKey"/> chains:
-    /// negative means <paramref name="a"/> is BETTER to retain than <paramref name="b"/>;
-    /// positive means <paramref name="a"/> is WORSE (evict first).
-    /// Order: <c>(DeathSave ASC, PotionCount ASC, OptionalPaidPotionCount ASC, PotionCost ASC, HpLost ASC, Score DESC)</c>.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareRetentionPriority(in HotTtLabel a, in HotTtLabel b)
-    {
-        int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-        if (cmp != 0) return cmp;
-        cmp = a.PotionCount.CompareTo(b.PotionCount);
-        if (cmp != 0) return cmp;
-        cmp = a.OptionalPaidPotionCount.CompareTo(b.OptionalPaidPotionCount);
-        if (cmp != 0) return cmp;
-        cmp = b.PotionInventoryCreditHp.CompareTo(a.PotionInventoryCreditHp);
-        if (cmp != 0) return cmp;
-        cmp = a.PotionStrategicCost.CompareTo(b.PotionStrategicCost);
-        if (cmp != 0) return cmp;
-        cmp = a.HpLost.CompareTo(b.HpLost);
-        if (cmp != 0) return cmp;
-        return b.Score.CompareTo(a.Score);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareRetentionPriority(in HotTtProbeData probe, in HotTtLabel label)
-    {
-        int cmp = probe.DeathSaveUseCount.CompareTo(label.DeathSaveUseCount);
-        if (cmp != 0) return cmp;
-        cmp = probe.PotionCount.CompareTo(label.PotionCount);
-        if (cmp != 0) return cmp;
-        cmp = probe.OptionalPaidPotionCount.CompareTo(label.OptionalPaidPotionCount);
-        if (cmp != 0) return cmp;
-        cmp = label.PotionInventoryCreditHp.CompareTo(probe.PotionInventoryCreditHp);
-        if (cmp != 0) return cmp;
-        cmp = probe.PotionStrategicCost.CompareTo(label.PotionStrategicCost);
-        if (cmp != 0) return cmp;
-        cmp = probe.HpLost.CompareTo(label.HpLost);
-        if (cmp != 0) return cmp;
-        return label.Score.CompareTo(probe.Score);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void OverwriteLabel(
-        int labelIdx,
-        in HotTtProbeData probe,
-        HotStateHandle handle,
-        HotColdSidecar? cold)
-    {
-        ref HotTtLabel slot = ref _labels[labelIdx];
-        int preservedNext = slot.NextLabelIdx;
-        slot = new HotTtLabel
-        {
-            StateHandle = handle,
-            Cold = cold,
-            Score = probe.Score,
-            HpLost = probe.HpLost,
-            NextLabelIdx = preservedNext,
-            PotionStrategicCost = probe.PotionStrategicCost,
-            PotionInventoryCreditHp = probe.PotionInventoryCreditHp,
-            DeathSaveHpRestored = probe.DeathSaveHpRestored,
-            ActionCount = probe.ActionCount,
-            ForcedPotionMask = probe.ForcedPotionMask,
-            PotionCount = probe.PotionCount,
-            OptionalPaidPotionCount = probe.OptionalPaidPotionCount,
-            AlchemizeCount = probe.AlchemizeCount,
-            DeathSaveUseCount = probe.DeathSaveUseCount,
-            HasExplicitPotion = probe.HasExplicitPotion ? (byte)1 : (byte)0,
-            Active = 1,
-        };
-    }
-
-    private int AllocateLabel(
-        in HotTtProbeData probe,
-        HotStateHandle handle,
-        HotColdSidecar? cold,
-        int nextLabelIdx)
+    private int AllocateLabel(in HotTtProbeData probe, HotStateHandle handle, HotColdSidecar? cold, int nextLabelIdx)
     {
         if (_labelCount >= _labels.Length)
             GrowLabels();
 
-        int idx = _labelCount++;
-        _labels[idx] = new HotTtLabel
+        int index = _labelCount++;
+        _labels[index] = CreateLabel(in probe, handle, cold, nextLabelIdx);
+        return index;
+    }
+
+    private static HotTtLabel CreateLabel(in HotTtProbeData probe, HotStateHandle handle, HotColdSidecar? cold, int nextLabelIdx)
+        => new()
         {
             StateHandle = handle,
             Cold = cold,
-            Score = probe.Score,
-            HpLost = probe.HpLost,
+            Quality = probe.Quality,
             NextLabelIdx = nextLabelIdx,
-            PotionStrategicCost = probe.PotionStrategicCost,
-            PotionInventoryCreditHp = probe.PotionInventoryCreditHp,
-            DeathSaveHpRestored = probe.DeathSaveHpRestored,
-            ActionCount = probe.ActionCount,
-            ForcedPotionMask = probe.ForcedPotionMask,
-            PotionCount = probe.PotionCount,
-            OptionalPaidPotionCount = probe.OptionalPaidPotionCount,
-            AlchemizeCount = probe.AlchemizeCount,
-            DeathSaveUseCount = probe.DeathSaveUseCount,
-            HasExplicitPotion = probe.HasExplicitPotion ? (byte)1 : (byte)0,
-            Active = 1,
+            Active = true,
         };
-        return idx;
-    }
 
     private void GrowTable()
     {

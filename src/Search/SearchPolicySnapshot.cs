@@ -47,6 +47,7 @@ internal sealed record SearchPolicySnapshot(
     public bool AdaptiveEscalationEnabled { get; init; } = true;
 
     public bool EnableAnytimePortfolio { get; init; } = true;
+    internal long? PortfolioMaxTotalExpandedNodes { get; init; }
 
     /// <summary>
     /// Live gameplay real-time wall-clock ceiling in seconds for multi-stage deepening (Stage 2/3),

@@ -13,6 +13,7 @@ internal struct HotRolloutStats
     public int RolloutVictoriesFound;
     public int RolloutVictoriesPromoted;
     public int RolloutCapacityDrops;
+    public bool NodeArenaLimitReached;
     public long RolloutElapsedTicks;
     public long RolloutAllocatedBytes;
 
@@ -352,7 +353,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
             promotedSteps += _results[i].PromotedStepCount;
             promotableWins++;
         }
-        nodeArena.PrepareBatch(promotedSteps, promotableWins * MaxTraceChoicesPerPilot);
+        if (!nodeArena.TryPrepareBatch(promotedSteps, promotableWins * MaxTraceChoicesPerPilot))
+        {
+            stats.NodeArenaLimitReached = true;
+            stats.RolloutCapacityDrops++;
+            return;
+        }
         victoriesOut.EnsureCapacity(victoriesOut.Count + promotableWins);
 
         // Strict deterministic commit order: 0 .. count - 1!

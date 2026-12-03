@@ -1842,6 +1842,9 @@ internal sealed class HotBeamRetention : IDisposable
         bool hasRelicTargets,
         in HpEvalContext hpCtx)
     {
+        if (other.SearchRank(useRolloutScores, preserveTheft) < candidate.SearchRank(useRolloutScores, preserveTheft))
+            return false;
+
         if (allowDeathSaveRescue)
         {
             if (other.DeathSaveUseCount != candidate.DeathSaveUseCount)

@@ -1708,7 +1708,9 @@ internal static class HotEvaluator
             int uncovered = remainingBuffer >= steamPreparing
                 ? 0
                 : Math.Max(0, steamNextTurnDamage - steamBlock - remainingOsty - remainingWuppy);
-            runningScore += 160_000L * steamPreparing - 2_000L * Math.Min(60, uncovered);
+            runningScore += uncovered == 0
+                ? 160_000L * steamPreparing
+                : -(long)Math.Min(60, uncovered) * (nonLethalThreatWeight / 2L);
         }
 
         if (enragePhaseThreatDmg > 0)

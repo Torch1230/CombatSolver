@@ -23,6 +23,7 @@ internal enum HotNodeFlags : ushort
     AllGrowthTargetsSatisfied = 1 << 11,
     AllRelicTargetsSatisfied = 1 << 12,
     TheftEscaped = 1 << 13,
+    LivePackedState = 1 << 14,
 }
 
 /// <summary>
@@ -152,10 +153,14 @@ internal sealed class HotNodeArena : IDisposable
     public const int ChunkSize = 1 << ChunkShift; // 4,096 elements per chunk
     public const int ChunkMask = ChunkSize - 1;
 
+    private const int InitialPackedIndexCapacity = 16_384;
+
     private readonly List<HotSearchNode[]> _nodeChunks = [];
     private readonly List<HotChoiceSelection[]> _choiceChunks = [];
     private int _nodeCount;
     private int _choiceCount;
+    private int[] _packedNodeIds = ArrayPool<int>.Shared.Rent(InitialPackedIndexCapacity);
+    private int _packedNodeCount;
     private bool _disposed;
 
     public HotNodeArena()
@@ -167,21 +172,27 @@ internal sealed class HotNodeArena : IDisposable
     public int Count => _nodeCount;
     public int ChoiceSelectionCount => _choiceCount;
 
-    internal void PrepareBatch(int nodes, int choices)
+    internal bool TryPrepareBatch(int nodes, int choices)
     {
-        int nodeChunks = (_nodeCount + nodes + ChunkMask) >> ChunkShift;
+        long nodeEnd = (long)_nodeCount + nodes;
+        if (nodeEnd > int.MaxValue)
+            return false;
+
+        // Each contiguous choice slice can skip up to MaxChoicesPerAction - 1 slots.
+        int usable = ChunkSize - HotLimits.MaxChoicesPerAction + 1;
+        long extra = Math.Max(0L, (long)choices - (usable - (_choiceCount & ChunkMask)));
+        long seams = choices == 0 ? 0 : (extra + usable - 1) / usable;
+        if ((long)_choiceCount + choices + seams * (HotLimits.MaxChoicesPerAction - 1) > int.MaxValue)
+            return false;
+        long choiceChunks = choices == 0 ? 0 : (_choiceCount >> ChunkShift) + 1L + seams;
+
+        EnsurePackedIndexCapacity(_packedNodeCount + nodes);
+        int nodeChunks = (int)((nodeEnd + ChunkMask) >> ChunkShift);
         while (_nodeChunks.Count < nodeChunks)
             _nodeChunks.Add(ArrayPool<HotSearchNode>.Shared.Rent(ChunkSize));
-
-        if (choices == 0)
-            return;
-
-        // Slices can leave up to MaxChoicesPerAction - 1 unused entries at a chunk boundary.
-        int usable = ChunkSize - HotLimits.MaxChoicesPerAction + 1;
-        int extra = Math.Max(0, choices - (usable - (_choiceCount & ChunkMask)));
-        int choiceChunks = (_choiceCount >> ChunkShift) + 1 + (extra + usable - 1) / usable;
         while (_choiceChunks.Count < choiceChunks)
             _choiceChunks.Add(ArrayPool<HotChoiceSelection>.Shared.Rent(ChunkSize));
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -196,8 +207,67 @@ internal sealed class HotNodeArena : IDisposable
         if (chunkIdx >= _nodeChunks.Count)
             _nodeChunks.Add(ArrayPool<HotSearchNode>.Shared.Rent(ChunkSize));
         _nodeChunks[chunkIdx][id & ChunkMask] = node;
+        if (node.StateHandle.Length > 0)
+        {
+            EnsurePackedIndexCapacity(_packedNodeCount + 1);
+            _packedNodeIds[_packedNodeCount++] = id;
+        }
         _nodeCount = id + 1;
         return id;
+    }
+
+    private void EnsurePackedIndexCapacity(int required)
+    {
+        if (required <= _packedNodeIds.Length)
+            return;
+
+        int next = _packedNodeIds.Length > 0 ? _packedNodeIds.Length : InitialPackedIndexCapacity;
+        while (next < required)
+            next = next <= (int.MaxValue >> 1) ? next << 1 : required;
+
+        int[] grown = ArrayPool<int>.Shared.Rent(next);
+        _packedNodeIds.AsSpan(0, _packedNodeCount).CopyTo(grown);
+        ArrayPool<int>.Shared.Return(_packedNodeIds);
+        _packedNodeIds = grown;
+    }
+
+    internal long MarkPackedStates(ReadOnlySpan<int> ids)
+    {
+        long bytes = 0;
+        foreach (int id in ids)
+        {
+            ref HotSearchNode node = ref GetRef(id);
+            if (node.StateHandle.Length == 0 || (node.Flags & HotNodeFlags.LivePackedState) != 0)
+                continue;
+            node.Flags |= HotNodeFlags.LivePackedState;
+            bytes += (node.StateHandle.Length + 7) & ~7;
+        }
+        return bytes;
+    }
+
+    internal void MovePackedStates(PackedStateArena source, PackedStateArena destination, bool move)
+    {
+        int kept = 0;
+        for (int i = 0; i < _packedNodeCount; i++)
+        {
+            int id = _packedNodeIds[i];
+            ref HotSearchNode node = ref GetRef(id);
+            if ((node.Flags & HotNodeFlags.LivePackedState) != 0)
+            {
+                node.Flags &= ~HotNodeFlags.LivePackedState;
+                if (move)
+                {
+                    int length = node.StateHandle.Length;
+                    source.GetSpan(node.StateHandle).CopyTo(destination.Reserve(length));
+                    node.StateHandle = destination.CommitReserved(length);
+                    _packedNodeIds[kept++] = id;
+                }
+            }
+            else if (move)
+                node.StateHandle = default;
+        }
+        if (move)
+            _packedNodeCount = kept;
     }
 
     /// <summary>
@@ -218,22 +288,22 @@ internal sealed class HotNodeArena : IDisposable
             return false;
         }
 
-        int nextOffset = _choiceCount;
-        int inChunk = nextOffset & ChunkMask;
-        if (inChunk + len > ChunkSize)
+        long nextOffset = _choiceCount;
+        if ((nextOffset & ChunkMask) + len > ChunkSize)
+            nextOffset = (nextOffset + ChunkMask) & ~(long)ChunkMask;
+        if (nextOffset + len > int.MaxValue)
         {
-            // Advance cleanly to next chunk boundary so the slice is contiguous.
-            nextOffset = ((nextOffset >> ChunkShift) + 1) << ChunkShift;
-            inChunk = 0;
+            offset = -1;
+            return false;
         }
 
-        int chunkIdx = nextOffset >> ChunkShift;
+        int chunkIdx = (int)(nextOffset >> ChunkShift);
         while (chunkIdx >= _choiceChunks.Count)
             _choiceChunks.Add(ArrayPool<HotChoiceSelection>.Shared.Rent(ChunkSize));
 
-        choices.CopyTo(_choiceChunks[chunkIdx].AsSpan(inChunk, len));
-        _choiceCount = nextOffset + len;
-        offset = nextOffset;
+        choices.CopyTo(_choiceChunks[chunkIdx].AsSpan((int)nextOffset & ChunkMask, len));
+        _choiceCount = (int)(nextOffset + len);
+        offset = (int)nextOffset;
         return true;
     }
 
@@ -320,7 +390,14 @@ internal sealed class HotNodeArena : IDisposable
             ArrayPool<HotChoiceSelection>.Shared.Return(tail, clearArray: false);
         }
 
+        if (!retainChunks && _packedNodeIds.Length > InitialPackedIndexCapacity)
+        {
+            ArrayPool<int>.Shared.Return(_packedNodeIds);
+            _packedNodeIds = ArrayPool<int>.Shared.Rent(InitialPackedIndexCapacity);
+        }
+
         _nodeCount = 0;
+        _packedNodeCount = 0;
         _choiceCount = 0;
     }
 
@@ -329,6 +406,11 @@ internal sealed class HotNodeArena : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        if (_packedNodeIds.Length > 0)
+        {
+            ArrayPool<int>.Shared.Return(_packedNodeIds);
+            _packedNodeIds = [];
+        }
 
         for (int i = 0; i < _nodeChunks.Count; i++)
             ArrayPool<HotSearchNode>.Shared.Return(_nodeChunks[i], clearArray: true);
