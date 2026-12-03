@@ -51,7 +51,8 @@ internal readonly record struct HotPassOutcome(
     int Gen2,
     TimeSpan GcPause,
     bool WasLosslesslyExhausted = false,
-    bool IsNoVictoryExhausted = false);
+    bool IsNoVictoryExhausted = false,
+    int BestExtraTurnT1NodeId = -1);
 
 /// <summary>Runs the bounded search prefix and deterministic portfolio under one request deadline.</summary>
 internal static class HotSearchCoordinator
@@ -529,6 +530,14 @@ internal static class HotSearchCoordinator
             HotStepTrace altWinTrace = default;
             HotRouteKey altWinKey = default;
             bool hasAltWinTrace = false;
+            HotStepTrace extraTurnT1Trace = default;
+            bool hasExtraTurnT1Trace = false;
+            HotStepTrace tabuWinTrace = default;
+            bool hasTabuWinTrace = false;
+            bool tabuWinAllowPaidSuffix = true;
+            HotStepTrace delayedWinTrace = default;
+            bool hasDelayedWinTrace = false;
+            int delayedWinMinPotTurn = 0;
             int potionHpSaved = 0, potionBranchesRejected = 0;
             int stage = 1;
             bool previewPublished = false;
@@ -644,14 +653,15 @@ internal static class HotSearchCoordinator
                 bool enableStructuralDedup = false, bool enableEnhancedRetention = false,
                 bool relaxRunEndingOngoingHp = false, byte choiceScreeningTier = 0,
                 bool disableTurnBoundaryRollouts = false, bool forceRelaxZeroPotion = false,
-                int maxOptionalPaidPotions = -1, int maxOptionalPotionStrategicCost = -1)
+                int maxOptionalPaidPotions = -1, int maxOptionalPotionStrategicCost = -1,
+                int minPaidPotionTurn = 0, HotTurn1TabuFilter turn1Tabu = default)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PreserveIncumbent();
                 if (passCount > 0)
                     ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
 
-                bool isPotionTightening = maxOptionalPaidPotions >= 0 || maxOptionalPotionStrategicCost >= 0;
+                bool isPotionTightening = maxOptionalPotionStrategicCost >= 0;
                 retention.RelaxZeroPotionReserve = (paidPhase && !CleanWin()) || forceRelaxZeroPotion;
                 retention.MinZeroPotionReservePercent = isPotionTightening
                     ? 45
@@ -682,7 +692,9 @@ internal static class HotSearchCoordinator
                     relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
                     choiceScreeningTier: choiceScreeningTier,
                     maxOptionalPaidPotions: maxOptionalPaidPotions,
-                    maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
+                    maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost,
+                    minPaidPotionTurn: minPaidPotionTurn,
+                    turn1Tabu: turn1Tabu);
 
                 AccumulatePassTotals(pass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                     ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
@@ -711,6 +723,15 @@ internal static class HotSearchCoordinator
                 }
 
                 HotRouteKey key = pass.BestKey;
+                if (!hasExtraTurnT1Trace && pass.BestExtraTurnT1NodeId >= 0)
+                {
+                    HotStepTrace candExtra = HotStepTrace.ExtractFromArena(nodeArena, pass.BestExtraTurnT1NodeId, hotPolicy.StartTurnNumber);
+                    if (!candExtra.IsEmpty)
+                    {
+                        extraTurnT1Trace = candExtra;
+                        hasExtraTurnT1Trace = true;
+                    }
+                }
                 if (trackBaseline && pass.HasVictory && key.Won && key.Survives && key.ExplicitPotionCount == 0
                     && HotPotionPolicy.SatisfiesHardConstraints(in key, in hotPolicy)
                     && (!hasBaselineKey || HotRouteQuality.IsBetterAcrossMembers(in key, in baselineKey, in hotPolicy)))
@@ -756,12 +777,15 @@ internal static class HotSearchCoordinator
                 {
                     using Process process = Process.GetCurrentProcess();
                     long incumbentV = (long)bestKey.NetPersistentHpDeltaCenti - bestKey.NetPotionOpportunityCostCenti;
+                    long memberV = pass.HasBest
+                        ? (long)key.NetPersistentHpDeltaCenti - key.NetPotionOpportunityCostCenti
+                        : long.MinValue;
                     policy.Diagnostics.Info(
                         $"[HotSearchMember] stage={stage} mode={mode} width={profile.BeamWidth} earlyWidth={EarlyWidths(profile.BeamWidth).Boundary} "
                         + $"nodeLimit={profile.MaxExpandedNodes} pile={profile.MaxPileChoiceBranchesPerAction} hand={profile.MaxHandChoiceBranchesPerAction} "
-                        + $"rollout={rolloutHorizon} lockedEndTurn={lockedEndTurn} allowPaid={allowPaid} allowFree={allowFree} "
-                        + $"allowForced={allowForced} maxPotionUses={maxPotionUses} stop={lastStop} "
-                        + $"nodes={pass.Stats.ExpandedParents} turn={pass.SearchedTurns} memberWon={pass.HasVictory} "
+                        + $"rollout={rolloutHorizon} noRoll={disableTurnBoundaryRollouts} lockedEndTurn={lockedEndTurn} allowPaid={allowPaid} allowFree={allowFree} "
+                        + $"allowForced={allowForced} maxPotionUses={maxPotionUses} maxPaid={maxOptionalPaidPotions} minPotTurn={minPaidPotionTurn} tabu={turn1Tabu.IsActive} enh={enableEnhancedRetention} stop={lastStop} "
+                        + $"nodes={pass.Stats.ExpandedParents} turn={pass.SearchedTurns} memberWon={pass.HasVictory} memberVCenti={memberV} mHp={key.ProjectedBattleHpLost} mPot={key.OptionalPaidPotionCount} "
                         + $"incumbentWon={bestPass.HasVictory} incumbentVCenti={incumbentV} peakRssBytes={process.PeakWorkingSet64} "
                         + $"midTurnCompactions={pass.Stats.MidTurnCompactions} betweenBatchCompactions={pass.Stats.BetweenBatchCompactions} "
                         + $"peakNextTurnCandidates={pass.Stats.PeakNextTurnCandidates} peakBatchStagedBytes={pass.Stats.PeakBatchStagedBytes} "
@@ -946,33 +970,38 @@ internal static class HotSearchCoordinator
                 bool disableTurnBoundaryRollouts = false,
                 bool forceRelaxZeroPotion = false,
                 int maxOptionalPaidPotions = -1,
-                int maxOptionalPotionStrategicCost = -1)
+                int maxOptionalPotionStrategicCost = -1,
+                int minPaidPotionTurn = 0,
+                HotTurn1TabuFilter turn1Tabu = default)
             {
                 HotIncumbentBound bound = HotIncumbentBound.None;
                 bool portfolioAllowsPaid = PortfolioAllowsPaid();
-                bool allowPaid = !zeroPaid && portfolioAllowsPaid;
+                bool allowPaid = !zeroPaid && maxOptionalPaidPotions != 0 && portfolioAllowsPaid;
                 int horizon = hotPolicy.StartTurnNumber + BossExtendedMaxSearchTurns - 1;
                 if (bestPass.HasVictory)
                     horizon = Math.Min(horizon, bestKey.CombatEndedTurn + 6);
 
                 if (forced && profile.BeamWidth < HotSearchConstants.MaxBeamWidth)
                     profile = profile with { BeamWidth = ResolveStagePotionBeamWidth(profile.BeamWidth) };
+                bool isRestricted = maxOptionalPaidPotions >= 0 || maxOptionalPotionStrategicCost >= 0 || minPaidPotionTurn > 0 || turn1Tabu.IsActive;
                 HotPassOutcome pass = RunMember(profile, mode, allowPaid, zeroPaid || (optional && (!smart || allowPaid)), forced, !CleanWin(),
                     mode == HotEvalMode.BaseScoreOnly ? 0 : Stage2RolloutHorizon, ref bound, "正在深度搜索路线",
-                    lockedEndTurn: mode == HotEvalMode.Offense ? horizon : 0, trackBaseline: smart && !allowPaid,
+                    lockedEndTurn: mode == HotEvalMode.Offense ? horizon : 0, trackBaseline: smart && !allowPaid && !isRestricted,
                     paidPhase: paidPhaseOverride && allowPaid && !CleanWin(),
                     enableStructuralDedup: enableStructuralDedup && !enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
                     enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
                     relaxRunEndingOngoingHp: relaxRunEndingOngoingHp && mode != HotEvalMode.BaseScoreOnly,
                     disableTurnBoundaryRollouts: disableTurnBoundaryRollouts,
                     forceRelaxZeroPotion: forceRelaxZeroPotion && allowPaid,
-                    maxOptionalPaidPotions: maxOptionalPaidPotions,
-                    maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
-                if (pass.Stats.HardCapacityLimitReached && !zeroPaid)
+                    maxOptionalPaidPotions: allowPaid ? maxOptionalPaidPotions : -1,
+                    maxOptionalPotionStrategicCost: allowPaid ? maxOptionalPotionStrategicCost : -1,
+                    minPaidPotionTurn: allowPaid ? minPaidPotionTurn : 0,
+                    turn1Tabu: turn1Tabu);
+                if (pass.Stats.HardCapacityLimitReached && !zeroPaid && !isRestricted)
                     retiredPortfolioModes |= 1 << (int)mode;
-                if (zeroPaid && pass.IsNoVictoryExhausted)
+                if (zeroPaid && !isRestricted && pass.IsNoVictoryExhausted)
                     zeroPaidProvenDead = true;
-                SetCertification(CanCertifyPortfolioPass(pass.WasLosslesslyExhausted, paidPotions, portfolioAllowsPaid, allowPaid), in pass);
+                SetCertification(!isRestricted && CanCertifyPortfolioPass(pass.WasLosslesslyExhausted, paidPotions, portfolioAllowsPaid, allowPaid), in pass);
                 practical = PracticalZeroLoss();
                 return pass;
             }
@@ -1002,7 +1031,7 @@ internal static class HotSearchCoordinator
                 && !(hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu)
                 && bestKey.GrowthRewardCount == 0;
 
-            List<(HotHash128 Hash, ushort PotionMask, int PotionCost, bool AllowPaid, HotEvalMode Mode, int BeamWidth, bool EnhancedRetention, bool NoRoll)> suffixExecutedJobs = new(24);
+            List<(HotHash128 Hash, ushort PotionMask, int PotionCost, bool AllowPaid, HotEvalMode Mode, int BeamWidth, bool EnhancedRetention, bool NoRoll, bool RelaxZero, int MinPotTurn)> suffixExecutedJobs = new(24);
 
             const int SuffixPhaseUnwonWinPolish = -2;
             const int SuffixPhaseEarlyPotionTrim = -1;
@@ -1010,6 +1039,9 @@ internal static class HotSearchCoordinator
             const int SuffixPhaseEnhanced = 1;
             const int SuffixPhaseDeep = 2;
             const int SuffixPhasePromotedNoRolloutRefine = 3;
+            const int SuffixPhaseExtraTurnT1 = 4;
+            const int SuffixPhaseTabuRefine = 5;
+            const int SuffixPhaseDelayedRefine = 6;
 
             void RunSuffixLns(
                 Func<bool> canContinuePortfolio,
@@ -1019,6 +1051,10 @@ internal static class HotSearchCoordinator
             {
                 if (!canContinuePortfolio() || !HasSuffixLnsUpside())
                     return;
+
+                HotStepTrace lastVerifiedSuffixTrace = default;
+                HotRouteKey lastVerifiedSuffixKey = default;
+                bool hasLastVerifiedSuffix = false;
 
                 bool RunSuffixJob(
                     in HotStepTrace sourceTrace,
@@ -1030,8 +1066,10 @@ internal static class HotSearchCoordinator
                     string jobTag,
                     bool enableEnhancedRetention = false,
                     bool disableTurnBoundaryRollouts = false,
-                    bool forceRelaxZeroPotion = false)
+                    bool forceRelaxZeroPotion = false,
+                    int minPaidPotionTurn = 0)
                 {
+                    hasLastVerifiedSuffix = false;
                     if (!canContinuePortfolio() || !HasSuffixLnsUpside())
                         return false;
 
@@ -1062,7 +1100,9 @@ internal static class HotSearchCoordinator
                     if (forced && profile.BeamWidth < HotSearchConstants.MaxBeamWidth)
                         profile = profile with { BeamWidth = ResolveStagePotionBeamWidth(profile.BeamWidth) };
 
-                    var jobKey = (seed.StateHash, seed.PotionMask, seed.PotionStrategicCost, suffixAllowPaid, mode, profile.BeamWidth, suffixEnhancedRetention, disableTurnBoundaryRollouts);
+                    bool effRelaxZero = forceRelaxZeroPotion && suffixAllowPaid;
+                    int effMinPotTurn = suffixAllowPaid ? minPaidPotionTurn : 0;
+                    var jobKey = (seed.StateHash, seed.PotionMask, seed.PotionStrategicCost, suffixAllowPaid, mode, profile.BeamWidth, suffixEnhancedRetention, disableTurnBoundaryRollouts, effRelaxZero, effMinPotTurn);
                     for (int i = 0; i < suffixExecutedJobs.Count; i++)
                     {
                         if (suffixExecutedJobs[i].Equals(jobKey))
@@ -1075,7 +1115,7 @@ internal static class HotSearchCoordinator
                     if (passCount > 0)
                         ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
 
-                    retention.RelaxZeroPotionReserve = (suffixAllowPaid && !CleanWin()) || (forceRelaxZeroPotion && suffixAllowPaid);
+                    retention.RelaxZeroPotionReserve = (suffixAllowPaid && !CleanWin()) || effRelaxZero;
                     retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
                     retention.EnableEnhancedSigAndBuckets = suffixEnhancedRetention;
 
@@ -1123,7 +1163,8 @@ internal static class HotSearchCoordinator
                         firstRoute: null,
                         enableChoiceLookahead: mode != HotEvalMode.BaseScoreOnly,
                         enableEnhancedRetention: suffixEnhancedRetention,
-                        checkpointSeed: seed);
+                        checkpointSeed: seed,
+                        minPaidPotionTurn: effMinPotTurn);
 
                     AccumulatePassTotals(suffixPass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                         ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
@@ -1144,6 +1185,7 @@ internal static class HotSearchCoordinator
                     actionLimitTruncations += suffixPass.Stats.ActionLimitTruncations;
 
                     bool promoted = false;
+                    bool verifiedOk = false;
                     // Strict victory-only promotion gate: never overwrite a losing fallback with an unverified
                     // ongoing suffix that could burn paid potions before still losing on deployment.
                     bool eligibleCandidate = suffixPass.HasBest
@@ -1160,6 +1202,10 @@ internal static class HotSearchCoordinator
                                     rootBundle, in hotPolicy, in evalLookup, rootPotionCosts, in joinedTrace, mode,
                                     in suffixBestKey, out HotRouteKey verifiedKey))
                             {
+                                verifiedOk = true;
+                                lastVerifiedSuffixTrace = joinedTrace;
+                                lastVerifiedSuffixKey = verifiedKey;
+                                hasLastVerifiedSuffix = true;
                                 if (verifiedKey.Won && verifiedKey.Survives && verifiedKey.ExplicitPotionCount == 0
                                     && HotPotionPolicy.SatisfiesHardConstraints(in verifiedKey, in hotPolicy)
                                     && (!hasBaselineKey || HotRouteQuality.IsBetterAcrossMembers(in verifiedKey, in baselineKey, in hotPolicy)))
@@ -1262,14 +1308,261 @@ internal static class HotSearchCoordinator
                     if (policy.MeasurePhasePerformance || policy.DetailedDiagnostics || suffixPass.Stats.HardCapacityLimitReached)
                     {
                         long incumbentV = (long)bestKey.NetPersistentHpDeltaCenti - bestKey.NetPotionOpportunityCostCenti;
+                        long suffixV = suffixPass.HasBest
+                            ? (long)suffixPass.BestKey.NetPersistentHpDeltaCenti - suffixPass.BestKey.NetPotionOpportunityCostCenti
+                            : long.MinValue;
                         policy.Diagnostics.Info(
                             $"[HotSearchSuffixLns] job={jobTag} cpTurn={seed.CheckpointTurn} ord={boundaryOrdinal} "
-                            + $"mode={mode} width={profile.BeamWidth} allowPaid={suffixAllowPaid} enh={suffixEnhancedRetention} stop={suffixPass.StopReason} "
+                            + $"mode={mode} width={profile.BeamWidth} allowPaid={suffixAllowPaid} minPot={effMinPotTurn} enh={suffixEnhancedRetention} noRoll={disableTurnBoundaryRollouts} stop={suffixPass.StopReason} "
                             + $"nodes={suffixPass.Stats.ExpandedParents} ms={suffixPass.Elapsed.TotalMilliseconds:F1} "
+                            + $"suffixWon={suffixPass.HasVictory} suffixVCenti={suffixV} sHp={suffixPass.BestKey.ProjectedBattleHpLost} sPot={suffixPass.BestKey.OptionalPaidPotionCount} verified={verifiedOk} "
                             + $"promoted={promoted} incumbentWon={bestPass.HasVictory} incumbentVCenti={incumbentV}");
                     }
 
                     return promoted;
+                }
+
+                if (suffixPhase == SuffixPhaseExtraTurnT1)
+                {
+                    if (!hasExtraTurnT1Trace)
+                        return;
+                    Span<int> extraBounds = stackalloc int[HotSuffixLns.MaxExtractedBoundaries];
+                    int extraCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in extraTurnT1Trace, extraBounds);
+                    if (extraCount < 1)
+                        return;
+                    HotStepTrace extraSnap = extraTurnT1Trace;
+                    HotStepTrace bestExtraTrace = default;
+                    HotRouteKey bestExtraKey = default;
+                    bool hasBestExtra = false;
+                    if (canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in extraSnap,
+                            extraBounds[0],
+                            boundaryOrdinal: 1,
+                            SolverSearchProfile.Wide(480, 220_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "extraturn-T1-bal480",
+                            enableEnhancedRetention: true);
+                        if (hasLastVerifiedSuffix && lastVerifiedSuffixKey.Won && lastVerifiedSuffixKey.Survives)
+                        {
+                            bestExtraTrace = lastVerifiedSuffixTrace;
+                            bestExtraKey = lastVerifiedSuffixKey;
+                            hasBestExtra = true;
+                        }
+                    }
+                    // Skip further T1 extra-turn spend when Balanced already shows T1 extra turn is far off incumbent (>20V worse).
+                    long bestNowV = (long)bestKey.NetPersistentHpDeltaCenti - bestKey.NetPotionOpportunityCostCenti;
+                    long extraNowV = hasBestExtra
+                        ? (long)bestExtraKey.NetPersistentHpDeltaCenti - bestExtraKey.NetPotionOpportunityCostCenti
+                        : long.MinValue;
+                    if (hasBestExtra && extraNowV >= bestNowV - 2000L && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in extraSnap,
+                            extraBounds[0],
+                            boundaryOrdinal: 1,
+                            SolverSearchProfile.Wide(480, 220_000),
+                            HotEvalMode.SetupAndSurvival,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "extraturn-T1-setup480",
+                            enableEnhancedRetention: true,
+                            forceRelaxZeroPotion: true);
+                        if (hasLastVerifiedSuffix && lastVerifiedSuffixKey.Won && lastVerifiedSuffixKey.Survives
+                            && HotRouteQuality.IsBetterAcrossMembers(in lastVerifiedSuffixKey, in bestExtraKey, in hotPolicy))
+                        {
+                            bestExtraTrace = lastVerifiedSuffixTrace;
+                            bestExtraKey = lastVerifiedSuffixKey;
+                        }
+
+                        // Chain T2/T3 refinement on competitive T1 extra-turn routes (within 10V of incumbent).
+                        bestNowV = (long)bestKey.NetPersistentHpDeltaCenti - bestKey.NetPotionOpportunityCostCenti;
+                        extraNowV = (long)bestExtraKey.NetPersistentHpDeltaCenti - bestExtraKey.NetPotionOpportunityCostCenti;
+                        if (extraNowV >= bestNowV - 1000L && canContinuePortfolio() && HasSuffixLnsUpside())
+                        {
+                            HotStepTrace chainSnap = bestExtraTrace;
+                            int chainCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in chainSnap, extraBounds);
+                            bool chainAllowPaid = bestExtraKey.OptionalPaidPotionCount == 0;
+                            if (chainCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                            {
+                                bool promotedT2 = RunSuffixJob(
+                                    in chainSnap,
+                                    extraBounds[1],
+                                    boundaryOrdinal: 2,
+                                    SolverSearchProfile.Wide(480, 200_000),
+                                    HotEvalMode.Balanced,
+                                    allowAdditionalPaidPotions: chainAllowPaid,
+                                    jobTag: "extraturn-T2-bal480",
+                                    enableEnhancedRetention: true);
+                                if (promotedT2)
+                                {
+                                    chainSnap = bestTrace;
+                                    chainCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                        rootBundle, in hotPolicy, rootPotionCosts, in chainSnap, extraBounds);
+                                    chainAllowPaid = bestKey.OptionalPaidPotionCount == 0;
+                                }
+                                else if (hasLastVerifiedSuffix && lastVerifiedSuffixKey.Won && lastVerifiedSuffixKey.Survives
+                                    && HotRouteQuality.IsBetterAcrossMembers(in lastVerifiedSuffixKey, in bestExtraKey, in hotPolicy))
+                                {
+                                    chainSnap = lastVerifiedSuffixTrace;
+                                    bestExtraKey = lastVerifiedSuffixKey;
+                                    chainCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                        rootBundle, in hotPolicy, rootPotionCosts, in chainSnap, extraBounds);
+                                    chainAllowPaid = bestExtraKey.OptionalPaidPotionCount == 0;
+                                }
+                            }
+                            if (chainCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
+                            {
+                                RunSuffixJob(
+                                    in chainSnap,
+                                    extraBounds[2],
+                                    boundaryOrdinal: 3,
+                                    SolverSearchProfile.Wide(480, 180_000),
+                                    HotEvalMode.Balanced,
+                                    allowAdditionalPaidPotions: chainAllowPaid,
+                                    jobTag: "extraturn-T3-bal480",
+                                    enableEnhancedRetention: true);
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if (suffixPhase == SuffixPhaseTabuRefine)
+                {
+                    if (!hasTabuWinTrace)
+                        return;
+                    Span<int> tBounds = stackalloc int[8];
+                    HotStepTrace tSnap = tabuWinTrace;
+                    int tCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
+                    bool allowPaidTabu = tabuWinAllowPaidSuffix;
+                    HotStepTrace bestTabuSuffixTrace = tSnap;
+                    HotRouteKey bestTabuSuffixKey = default;
+                    bool hasBestTabuSuffix = false;
+                    bool promotedTabu = false;
+                    if (tCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        bool promotedT1 = RunSuffixJob(
+                            in tSnap,
+                            tBounds[0],
+                            boundaryOrdinal: 1,
+                            SolverSearchProfile.Wide(480, 200_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: allowPaidTabu,
+                            jobTag: "tabu-T1-bal480-enh",
+                            enableEnhancedRetention: true);
+                        if (promotedT1)
+                        {
+                            promotedTabu = true;
+                            bestTabuSuffixTrace = bestTrace;
+                            bestTabuSuffixKey = bestKey;
+                            hasBestTabuSuffix = true;
+                        }
+                        else if (hasLastVerifiedSuffix && lastVerifiedSuffixKey.Won && lastVerifiedSuffixKey.Survives)
+                        {
+                            bestTabuSuffixTrace = lastVerifiedSuffixTrace;
+                            bestTabuSuffixKey = lastVerifiedSuffixKey;
+                            hasBestTabuSuffix = true;
+                        }
+                    }
+                    if (hasBestTabuSuffix)
+                    {
+                        tSnap = bestTabuSuffixTrace;
+                        tCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                            rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
+                    }
+                    if (tCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        bool promotedT2 = RunSuffixJob(
+                            in tSnap,
+                            tBounds[1],
+                            boundaryOrdinal: 2,
+                            SolverSearchProfile.Wide(480, 180_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: allowPaidTabu,
+                            jobTag: "tabu-T2-bal480-enh",
+                            enableEnhancedRetention: true);
+                        if (promotedT2)
+                        {
+                            promotedTabu = true;
+                            tSnap = bestTrace;
+                            tCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
+                        }
+                        else if (hasLastVerifiedSuffix && lastVerifiedSuffixKey.Won && lastVerifiedSuffixKey.Survives
+                            && (!hasBestTabuSuffix || HotRouteQuality.IsBetterAcrossMembers(in lastVerifiedSuffixKey, in bestTabuSuffixKey, in hotPolicy)))
+                        {
+                            tSnap = lastVerifiedSuffixTrace;
+                            bestTabuSuffixKey = lastVerifiedSuffixKey;
+                            hasBestTabuSuffix = true;
+                            tCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
+                        }
+                    }
+                    if (promotedTabu && tCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in tSnap,
+                            tBounds[2],
+                            boundaryOrdinal: 3,
+                            SolverSearchProfile.Wide(480, 160_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: allowPaidTabu,
+                            jobTag: "tabu-T3-bal480-enh",
+                            enableEnhancedRetention: true);
+                    }
+                    return;
+                }
+
+                if (suffixPhase == SuffixPhaseDelayedRefine)
+                {
+                    if (!hasDelayedWinTrace)
+                        return;
+                    Span<int> dBounds = stackalloc int[HotSuffixLns.MaxExtractedBoundaries];
+                    HotStepTrace dSnap = delayedWinTrace;
+                    int dCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in dSnap, dBounds);
+                    if (dCount < 1)
+                        return;
+                    int targetIdx = Math.Clamp(delayedWinMinPotTurn - hotPolicy.StartTurnNumber - 1, 0, dCount - 1);
+                    if (canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        bool promotedD = RunSuffixJob(
+                            in dSnap,
+                            dBounds[targetIdx],
+                            boundaryOrdinal: targetIdx + 1,
+                            SolverSearchProfile.Wide(480, 200_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: $"delayed-T{targetIdx + 1}-bal480-enh",
+                            enableEnhancedRetention: true,
+                            minPaidPotionTurn: delayedWinMinPotTurn);
+                        if (promotedD)
+                        {
+                            dSnap = bestTrace;
+                            dCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in dSnap, dBounds);
+                        }
+                    }
+                    int earlierIdx = targetIdx - 1;
+                    if (earlierIdx >= 0 && earlierIdx < dCount && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in dSnap,
+                            dBounds[earlierIdx],
+                            boundaryOrdinal: earlierIdx + 1,
+                            SolverSearchProfile.Wide(480, 180_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: $"delayed-T{earlierIdx + 1}-bal480-enh",
+                            enableEnhancedRetention: true,
+                            minPaidPotionTurn: delayedWinMinPotTurn);
+                    }
+                    return;
                 }
 
                 if (suffixPhase == SuffixPhasePromotedNoRolloutRefine)
@@ -2388,6 +2681,9 @@ internal static class HotSearchCoordinator
                     }
                 }
 
+                bool ranTabuT1Opening = false;
+                bool ranDelayedPotion = false;
+
                 // Wave 5 Structural SigCap (two-level coarse/fine + EnemyDistSig/DeckStructSig) &
                 // Turn-Aware Floor+Merit potion bucketing passes:
                 // - Guarded by !HasCleanZeroLossPortfolioWin (via CanContinueWidening) and zero wall-clock branching
@@ -2407,6 +2703,14 @@ internal static class HotSearchCoordinator
                     }
                     if (!CanContinueWidening())
                         return;
+                    // Structural ExtraTurn T1 opening isolation (e.g. Pael's Eye / Vault):
+                    // dedicate 100% suffix beam width to the T1 extra-turn branch (0 ms on fights without T1 extra turn).
+                    if (CleanWin() && hasExtraTurnT1Trace && CanContinueWidening())
+                    {
+                        RunSuffixLns(CanContinueWidening, SuffixPhaseExtraTurnT1);
+                        if (!CanContinueWidening())
+                            return;
+                    }
                     if (!HasZeroHpLossPaidOnlyUpside() && !ranWave5Setup480 && PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
                     {
                         ranWave5Setup480 = true;
@@ -2415,11 +2719,134 @@ internal static class HotSearchCoordinator
                     }
                     if (!CanContinueWidening())
                         return;
+                    // Orthogonal Tabu-T1 & Delayed-Potion specializations run ahead of Wave5 Bal640 so heavy
+                    // multi-turn fights break T1 local-optimum monopolies before Bal640 exhausts a 15s budget.
+                    if (!HasZeroHpLossPaidOnlyUpside())
+                        RunStage4OrthogonalSpecializations();
+                    if (!CanContinueWidening())
+                        return;
                     if (!HasZeroHpLossPaidOnlyUpside() && !ranWave5Bal640 && PortfolioModeAvailable(HotEvalMode.Balanced))
                     {
                         ranWave5Bal640 = true;
                         RunPortfolioMember(SolverSearchProfile.Wide(640, 520_000),
                             HotEvalMode.Balanced, enableEnhancedRetention: true);
+                    }
+                }
+
+                void RunStage4OrthogonalSpecializations()
+                {
+                    if (!CleanWin() || !CanContinueWidening())
+                        return;
+
+                    // 1) Orthogonal Tabu-T1 Opening Pass: break T1/T2 local-optimum monopoly (e.g. T1 Power/Choice/Potion
+                    //    dominance) by excluding the incumbent's T1 macro-opening at the Turn-1 boundary so 100% of a
+                    //    W480 enhanced beam explores genuinely distinct T1 openings, followed by chained Tabu suffix refinement.
+                    //    When incumbent already won with 0 paid potions, run 100% zero-paid width so paid buckets never starve
+                    //    0-potion orthogonal T1 openings (e.g. T1 Colossus vs T1 Unmovable).
+                    int avoidableHpLost = bestKey.ProjectedBattleHpLost - hotPolicy.BattleHpLostSoFar;
+                    if (!ranTabuT1Opening
+                        && (avoidableHpLost >= 4 || bestKey.OptionalPaidPotionCount > 0)
+                        && PortfolioModeAvailable(HotEvalMode.Balanced)
+                        && HotSuffixLns.TryBuildTurn1TabuFilter(rootBundle, in hotPolicy, in evalLookup, rootPotionCosts, in bestTrace, out HotTurn1TabuFilter t1Tabu))
+                    {
+                        ranTabuT1Opening = true;
+                        HotRouteKey beforeTabuKey = bestKey;
+                        bool tabuZeroPaid = bestKey.OptionalPaidPotionCount == 0 && canRunUnpaidIsolation;
+                        int tabuMaxPaid = !tabuZeroPaid && bestKey.OptionalPaidPotionCount > 0
+                            ? bestKey.OptionalPaidPotionCount
+                            : -1;
+                        int tabuMinPotTurn = !tabuZeroPaid && bestFirstTurnPotions > 0
+                            ? hotPolicy.StartTurnNumber + 1
+                            : 0;
+                        HotPassOutcome tabuPass = RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 260_000),
+                            HotEvalMode.Balanced,
+                            zeroPaid: tabuZeroPaid,
+                            enableEnhancedRetention: true,
+                            maxOptionalPaidPotions: tabuMaxPaid,
+                            minPaidPotionTurn: tabuMinPotTurn,
+                            turn1Tabu: t1Tabu);
+
+                        bool tabuImproved = bestKey != beforeTabuKey;
+                        hasTabuWinTrace = false;
+                        tabuWinAllowPaidSuffix = !tabuZeroPaid;
+                        if (tabuPass.HasVictory && tabuPass.BestNodeId >= 0)
+                        {
+                            HotStepTrace extractedTabu = tabuImproved
+                                ? bestTrace
+                                : HotStepTrace.ExtractFromArena(nodeArena, tabuPass.BestNodeId, hotPolicy.StartTurnNumber);
+                            if (!extractedTabu.IsEmpty)
+                            {
+                                tabuWinTrace = extractedTabu;
+                                hasTabuWinTrace = true;
+                            }
+                        }
+
+                        if (hasTabuWinTrace && CanContinueWidening())
+                        {
+                            RunSuffixLns(CanContinueWidening, SuffixPhaseTabuRefine);
+                        }
+                        if (!CanContinueWidening())
+                            return;
+                    }
+
+                    // 2) Delayed-Potion Tempo + Suffix Pass: when a multi-turn incumbent spent its paid potion on T1,
+                    //    explore delayed-potion Offense trajectories (avoiding early turtle pruning) and immediately
+                    //    refine from the potion-unlock boundary via Balanced enhanced Suffix LNS.
+                    if (!ranDelayedPotion
+                        && CleanWin()
+                        && PortfolioAllowsPaid()
+                        && bestKey.OptionalPaidPotionCount > 0
+                        && bestFirstTurnPotions > 0
+                        && bestKey.CombatEndedTurn >= hotPolicy.StartTurnNumber + 3
+                        && PortfolioModeAvailable(HotEvalMode.Offense)
+                        && CanContinueWidening())
+                    {
+                        ranDelayedPotion = true;
+                        int delayedTurn = hotPolicy.StartTurnNumber
+                            + Math.Clamp((bestKey.CombatEndedTurn - hotPolicy.StartTurnNumber + 2) / 3, 1, 3);
+                        HotRouteKey beforeDelayedKey = bestKey;
+                        HotPassOutcome delayedPass = RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 320_000),
+                            HotEvalMode.Offense,
+                            enableEnhancedRetention: true,
+                            minPaidPotionTurn: delayedTurn);
+
+                        bool delayedImproved = bestKey != beforeDelayedKey;
+                        hasDelayedWinTrace = false;
+                        delayedWinMinPotTurn = delayedTurn;
+                        if (delayedPass.HasVictory && delayedPass.BestNodeId >= 0)
+                        {
+                            HotStepTrace extractedDelayed = delayedImproved
+                                ? bestTrace
+                                : HotStepTrace.ExtractFromArena(nodeArena, delayedPass.BestNodeId, hotPolicy.StartTurnNumber);
+                            if (!extractedDelayed.IsEmpty)
+                            {
+                                delayedWinTrace = extractedDelayed;
+                                hasDelayedWinTrace = true;
+                            }
+                        }
+
+                        if (hasDelayedWinTrace && CanContinueWidening())
+                        {
+                            RunSuffixLns(CanContinueWidening, SuffixPhaseDelayedRefine);
+                        }
+                        if (!CanContinueWidening())
+                            return;
+
+                        if (bestKey.OptionalPaidPotionCount >= 2 && PortfolioModeAvailable(HotEvalMode.Balanced) && CanContinueWidening())
+                        {
+                            int fewerCap = bestKey.OptionalPaidPotionCount - 1;
+                            RunPortfolioMember(
+                                SolverSearchProfile.Wide(480, 360_000),
+                                HotEvalMode.Balanced,
+                                zeroPaid: fewerCap == 0,
+                                enableEnhancedRetention: true,
+                                maxOptionalPaidPotions: fewerCap,
+                                disableTurnBoundaryRollouts: true);
+                            if (!CanContinueWidening())
+                                return;
+                        }
                     }
                 }
 
@@ -2453,6 +2880,10 @@ internal static class HotSearchCoordinator
                 if (CleanWin() && CanContinueWidening())
                 {
                     RunWave5Enhanced();
+                    if (!CanContinueWidening())
+                        return;
+                    if (!HasZeroHpLossPaidOnlyUpside())
+                        RunStage4OrthogonalSpecializations();
                     if (!CanContinueWidening())
                         return;
                     if (CleanWin() && CanContinueWidening())
@@ -2689,7 +3120,9 @@ internal static class HotSearchCoordinator
         bool relaxRunEndingOngoingHp = false,
         byte choiceScreeningTier = 0,
         int maxOptionalPaidPotions = -1,
-        int maxOptionalPotionStrategicCost = -1)
+        int maxOptionalPotionStrategicCost = -1,
+        int minPaidPotionTurn = 0,
+        HotTurn1TabuFilter turn1Tabu = default)
     {
         expander.PrepareBatch(ParentBatchSize);
         if (enableTurnBoundaryRollouts && rolloutHorizonTurns > 0)
@@ -2831,7 +3264,8 @@ internal static class HotSearchCoordinator
             relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
             choiceScreeningTier: choiceScreeningTier,
             maxOptionalPaidPotions: maxOptionalPaidPotions,
-            maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
+            maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost,
+            minPaidPotionTurn: minPaidPotionTurn);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -2849,7 +3283,8 @@ internal static class HotSearchCoordinator
             relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
             choiceScreeningTier: choiceScreeningTier,
             maxOptionalPaidPotions: maxOptionalPaidPotions,
-            maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
+            maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost,
+            minPaidPotionTurn: minPaidPotionTurn);
 
         (int earlyTurnBoundaryWidth, int earlyMidTurnWidth) = EarlyWidths(beamWidth);
         int maxFrontierWidth = Math.Max(beamWidth, earlyTurnBoundaryWidth);
@@ -2888,6 +3323,10 @@ internal static class HotSearchCoordinator
         int bestFallbackId = rootNodeId;
         HotRouteKey bestFallbackKey = rootKey;
         bool hasBestFallback = false;
+        int bestExtraTurnT1NodeId = -1;
+        long bestExtraTurnT1Score = long.MinValue;
+        ulong bestExtraTurnT1HashLo = ulong.MaxValue;
+        ulong bestExtraTurnT1HashHi = ulong.MaxValue;
 
         int incumbentUpdates = 0;
         bool stopTargetReached = false;
@@ -3133,6 +3572,8 @@ internal static class HotSearchCoordinator
                     turnSetupEndedTurnNodes.Clear();
                 }
 
+                bool turnPreferPotionBuckets = preferPotionBuckets
+                    && (minPaidPotionTurn <= 0 || passStartTurn + turnLayer >= minPaidPotionTurn);
                 int remainingPassNodes = maxNodesForPass - stats.ExpandedParents;
                 bool isBossDeepRescuePass = preferPotionBuckets
                     || allowDeathSaveRescue
@@ -3310,7 +3751,7 @@ internal static class HotSearchCoordinator
                         pruneOutBuf.AsSpan(0, effectiveMidTurnWidth),
                         in hotPolicy,
                         isTurnBoundary: false,
-                        preferPotionBuckets: preferPotionBuckets,
+                        preferPotionBuckets: turnPreferPotionBuckets,
                         useRolloutScores: false,
                         turnLayer: turnLayer,
                         allowDeathSaveRescue: allowDeathSaveRescue);
@@ -3410,10 +3851,10 @@ internal static class HotSearchCoordinator
                         System.Runtime.InteropServices.CollectionsMarshal.AsSpan(activeFrontier),
                         nodeArena,
                         in hotPolicy,
-                        preferPotionBuckets,
+                        turnPreferPotionBuckets,
                         standPatCandidates[..(standPatLimit - parentQuota)], retention.BaseScoreOnly);
                     standPatCount += SelectStandPatCandidatesPerBucket(
-                        unexpandedParents[..unexpandedParentCount], nodeArena, in hotPolicy, preferPotionBuckets,
+                        unexpandedParents[..unexpandedParentCount], nodeArena, in hotPolicy, turnPreferPotionBuckets,
                         standPatCandidates[standPatCount..], retention.BaseScoreOnly);
 
                     if (standPatCount > 0)
@@ -3438,7 +3879,8 @@ internal static class HotSearchCoordinator
                                 budget.CancellationToken, maxPotionUses, tt: tt, disableTranspositionPruning: disableTt,
                                 enableStructuralDedup: enableStructuralDedup,
                                 computeStructSigs: enableEnhancedRetention,
-                                relaxRunEndingOngoingHp: relaxRunEndingOngoingHp);
+                                relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
+                                maxOptionalPaidPotions: maxOptionalPaidPotions);
                         }
                         stats.StandPatWallTicks += Stopwatch.GetTimestamp() - tSp;
 
@@ -3466,6 +3908,78 @@ internal static class HotSearchCoordinator
                 // already completed cleanly, retain that earlier fully-explored completed-turn plan.
                 bool turnLayerCompleted = !stopTargetReached && !stats.HardCapacityLimitReached
                     && boundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit);
+                if (turnLayer == 0 && !checkpointSeed.HasValue && nextTurnCandidates.Count > 0)
+                {
+                    for (int i = 0; i < nextTurnCandidates.Count; i++)
+                    {
+                        int nid = nextTurnCandidates[i];
+                        ref readonly HotSearchNode cn = ref nodeArena.GetRef(nid);
+                        if ((cn.Flags & HotNodeFlags.TookExtraTurn) != 0 && cn.PlayerHp > 0 && !cn.IsTerminal
+                            && (bestExtraTurnT1NodeId < 0
+                                || cn.Score > bestExtraTurnT1Score
+                                || (cn.Score == bestExtraTurnT1Score
+                                    && (cn.Hash.Lo < bestExtraTurnT1HashLo
+                                        || (cn.Hash.Lo == bestExtraTurnT1HashLo && cn.Hash.Hi < bestExtraTurnT1HashHi)))))
+                        {
+                            bestExtraTurnT1NodeId = nid;
+                            bestExtraTurnT1Score = cn.Score;
+                            bestExtraTurnT1HashLo = cn.Hash.Lo;
+                            bestExtraTurnT1HashHi = cn.Hash.Hi;
+                        }
+                    }
+
+                    if (turn1Tabu.IsActive && nextTurnCandidates.Count > 1)
+                    {
+                        int nonTabuCount = 0;
+                        for (int i = 0; i < nextTurnCandidates.Count; i++)
+                        {
+                            ref readonly HotSearchNode cn = ref nodeArena.GetRef(nextTurnCandidates[i]);
+                            ReadOnlySpan<byte> packed = cn.StateHandle.Length > 0 ? mainStateArena.GetSpan(cn.StateHandle) : default;
+                            if (!turn1Tabu.IsStrongTabu(in cn, packed))
+                                nonTabuCount++;
+                        }
+
+                        if (nonTabuCount > 0 && nonTabuCount < nextTurnCandidates.Count)
+                        {
+                            int w = 0;
+                            for (int i = 0; i < nextTurnCandidates.Count; i++)
+                            {
+                                int nid = nextTurnCandidates[i];
+                                ref readonly HotSearchNode cn = ref nodeArena.GetRef(nid);
+                                ReadOnlySpan<byte> packed = cn.StateHandle.Length > 0 ? mainStateArena.GetSpan(cn.StateHandle) : default;
+                                if (!turn1Tabu.IsStrongTabu(in cn, packed))
+                                    nextTurnCandidates[w++] = nid;
+                            }
+                            nextTurnCandidates.RemoveRange(w, nextTurnCandidates.Count - w);
+                            anyLossyTruncation = true;
+                        }
+                        else if (nonTabuCount == 0)
+                        {
+                            int exactKeep = 0;
+                            for (int i = 0; i < nextTurnCandidates.Count; i++)
+                            {
+                                ref readonly HotSearchNode cn = ref nodeArena.GetRef(nextTurnCandidates[i]);
+                                ReadOnlySpan<byte> packed = cn.StateHandle.Length > 0 ? mainStateArena.GetSpan(cn.StateHandle) : default;
+                                if (!turn1Tabu.IsExactTabu(in cn, packed))
+                                    exactKeep++;
+                            }
+                            if (exactKeep > 0 && exactKeep < nextTurnCandidates.Count)
+                            {
+                                int w = 0;
+                                for (int i = 0; i < nextTurnCandidates.Count; i++)
+                                {
+                                    int nid = nextTurnCandidates[i];
+                                    ref readonly HotSearchNode cn = ref nodeArena.GetRef(nid);
+                                    ReadOnlySpan<byte> packed = cn.StateHandle.Length > 0 ? mainStateArena.GetSpan(cn.StateHandle) : default;
+                                    if (!turn1Tabu.IsExactTabu(in cn, packed))
+                                        nextTurnCandidates[w++] = nid;
+                                }
+                                nextTurnCandidates.RemoveRange(w, nextTurnCandidates.Count - w);
+                                anyLossyTruncation = true;
+                            }
+                        }
+                    }
+                }
                 if ((turnLayerCompleted || !hasCompletedTurnOngoing) && nextTurnCandidates.Count > 0)
                 {
                     UpdateBestCompletedTurnOngoing(
@@ -3532,13 +4046,13 @@ internal static class HotSearchCoordinator
                 bool runNonPruneRollout = !hasVictory
                     || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
                     || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied)
-                    || (preferPotionBuckets && victoryHasUpside);
+                    || (turnPreferPotionBuckets && victoryHasUpside);
 
                 int remainingRolloutTurns = lockedEndTurn > 0 ? maxTurnsForPass - turnLayer - 1 : rolloutHorizonTurns;
                 if (turnBoundaryRolloutsActive && rolloutEvaluator != null
                     && remainingRolloutTurns > 0 && (needsTurnBoundaryPrune || runNonPruneRollout))
                 {
-                    int nonPruneRolloutCap = preferPotionBuckets
+                    int nonPruneRolloutCap = turnPreferPotionBuckets
                         ? Math.Max(64, effectiveTurnBoundaryWidth)
                         : 32;
                     int shortlistCap = needsTurnBoundaryPrune
@@ -3555,7 +4069,7 @@ internal static class HotSearchCoordinator
                             shortlistBuf.AsSpan(0, shortlistCap),
                             in hotPolicy,
                             isTurnBoundary: true,
-                            preferPotionBuckets: preferPotionBuckets,
+                            preferPotionBuckets: turnPreferPotionBuckets,
                             useRolloutScores: false,
                             turnLayer: turnLayer,
                             allowDeathSaveRescue: allowDeathSaveRescue,
@@ -3625,7 +4139,7 @@ internal static class HotSearchCoordinator
                         turnBoundaryInput = shortlistBuf.AsSpan(0, shortlistCount);
                         ranTurnBoundaryRollout = true;
                     }
-                    else if (preferPotionBuckets && shortlistCount == turnBoundaryInput.Length)
+                    else if (turnPreferPotionBuckets && shortlistCount == turnBoundaryInput.Length)
                     {
                         ranTurnBoundaryRollout = true;
                     }
@@ -3644,7 +4158,7 @@ internal static class HotSearchCoordinator
                     pruneOutBuf.AsSpan(0, effectiveTurnBoundaryWidth),
                     in hotPolicy,
                     isTurnBoundary: true,
-                    preferPotionBuckets: preferPotionBuckets,
+                    preferPotionBuckets: turnPreferPotionBuckets,
                     useRolloutScores: ranTurnBoundaryRollout,
                     turnLayer: turnLayer,
                     allowDeathSaveRescue: allowDeathSaveRescue,
@@ -3752,10 +4266,13 @@ internal static class HotSearchCoordinator
         stats.HitTurnNodeLimit = anyTurnHitPerTurnNodeCap;
         stats.HitParentLimit = stats.ExpandedParents >= maxNodesForPass;
         bool capacityBounded = stats.HardCapacityLimitReached || stats.CapacityExceededDrops > 0;
-        bool hasPotionTighteningCap = maxOptionalPaidPotions >= 0 || maxOptionalPotionStrategicCost >= 0;
         // A pass that used heuristic dominance or hash-only choice dedup cannot certify exhaustion.
-        bool wasLosslesslyExhausted = !anyLossyTruncation
-            && !hasPotionTighteningCap
+        bool isRestrictedPass = turn1Tabu.IsActive
+            || maxOptionalPaidPotions >= 0
+            || maxOptionalPotionStrategicCost >= 0
+            || minPaidPotionTurn > 0;
+        bool wasLosslesslyExhausted = !isRestrictedPass
+            && !anyLossyTruncation
             && !anyTurnHitPerTurnNodeCap
             && horizonStopReason == SearchStopReason.None
             && !stopTargetReached
@@ -3769,8 +4286,8 @@ internal static class HotSearchCoordinator
             && (hasVictory || hasBestFallback);
         // Zero-truncation no-victory exhaustion: allows exact PackedEquals+Dominates TT deduplication
         // (never drops a reachable win when zero beam/node/choice/action truncations occurred).
-        bool isNoVictoryExhausted = !hasVictory
-            && !hasPotionTighteningCap
+        bool isNoVictoryExhausted = !isRestrictedPass
+            && !hasVictory
             && !anyLossyTruncation
             && !anyTurnHitPerTurnNodeCap
             && !stats.HitBeamLimit
@@ -3929,7 +4446,8 @@ internal static class HotSearchCoordinator
             Gen2: Math.Max(0, GC.CollectionCount(2) - gen2Start),
             GcPause: GC.GetTotalPauseDuration() - gcPauseStart,
             WasLosslesslyExhausted: wasLosslesslyExhausted,
-            IsNoVictoryExhausted: isNoVictoryExhausted);
+            IsNoVictoryExhausted: isNoVictoryExhausted,
+            BestExtraTurnT1NodeId: bestExtraTurnT1NodeId);
     }
 
     private static bool EvaluateRolloutBatches(

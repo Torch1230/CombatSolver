@@ -329,6 +329,7 @@ internal readonly struct HotWaveExpansionConfig
     public readonly int MaxPotionUses;
     public readonly int MaxOptionalPaidPotions;
     public readonly int MaxOptionalPotionStrategicCost;
+    public readonly int MinPaidPotionTurn;
     public readonly int MaxCardBranchesPerNode;
     public readonly int MaxHandChoiceBranches;
     public readonly int MaxPileChoiceBranches;
@@ -362,7 +363,8 @@ internal readonly struct HotWaveExpansionConfig
         bool relaxRunEndingOngoingHp = false,
         byte choiceScreeningTier = 0,
         int maxOptionalPaidPotions = -1,
-        int maxOptionalPotionStrategicCost = -1)
+        int maxOptionalPotionStrategicCost = -1,
+        int minPaidPotionTurn = 0)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
@@ -370,6 +372,7 @@ internal readonly struct HotWaveExpansionConfig
         MaxPotionUses = maxPotionUses;
         MaxOptionalPaidPotions = maxOptionalPaidPotions;
         MaxOptionalPotionStrategicCost = maxOptionalPotionStrategicCost;
+        MinPaidPotionTurn = minPaidPotionTurn;
         MaxCardBranchesPerNode = maxCardBranchesPerNode;
         MaxHandChoiceBranches = maxHandChoiceBranches;
         MaxPileChoiceBranches = maxPileChoiceBranches;
@@ -446,11 +449,18 @@ internal sealed class HotParallelExpander : IDisposable
     private static HotTtQuality BuildTtQuality(
         in HotFastSummary summary, in HotSearchPolicy policy, long score, int potionCost, ushort actionCount,
         ushort potionMask, byte potionCount, byte optionalPaidCount, byte explicitCount, byte actionsThisTurn,
-        int maxPotionUses)
+        int maxPotionUses, int maxOptionalPaidPotions = -1)
     {
         int potionCeiling = maxPotionUses < 0 ? byte.MaxValue : maxPotionUses;
         if (policy.EffectivePotionPolicy == SolverPotionPolicy.Disabled)
             potionCeiling = Math.Min(potionCeiling, policy.ForcedDirectiveCount);
+        byte remExplicit = potionCeiling == byte.MaxValue ? byte.MaxValue : (byte)Math.Max(0, potionCeiling - explicitCount);
+        if (maxOptionalPaidPotions >= 0)
+        {
+            byte remPaid = (byte)Math.Max(0, maxOptionalPaidPotions - optionalPaidCount);
+            if (remPaid < remExplicit)
+                remExplicit = remPaid;
+        }
 
         return new HotTtQuality(
             score, summary.HpLost, potionCost, summary.PotionInventoryCreditHp,
@@ -458,7 +468,7 @@ internal sealed class HotParallelExpander : IDisposable
             actionCount, (ushort)(potionMask & policy.ForcedPotionSlotMask), summary.AlchemizeCount,
             potionCount, summary.DeathSaveUseCount, optionalPaidCount,
             (byte)Math.Min(explicitCount, Math.Max(3, policy.MinimumRequiredPotionUses)),
-            potionCeiling == byte.MaxValue ? byte.MaxValue : (byte)Math.Max(0, potionCeiling - explicitCount),
+            remExplicit,
             (byte)Math.Max(0, HotBeamRetention.MaxActionsPerTurn - actionsThisTurn));
     }
 
@@ -731,7 +741,7 @@ internal sealed class HotParallelExpander : IDisposable
                 HotTtProbeData probe = new(staged.Hash, BuildTtQuality(
                     in staged.Summary, in policy, staged.Eval.Score, nextPotionCost, nextActionCount,
                     nextPotionMask, nextPotionCount, nextOptionalPaid, nextExplicitPotions, nextActionsThisTurn,
-                    config.MaxPotionUses));
+                    config.MaxPotionUses, config.MaxOptionalPaidPotions));
 
                 int resolvedTtSlot = -1;
                 if (isOngoing && !disableTranspositionPruning)
@@ -906,7 +916,8 @@ internal sealed class HotParallelExpander : IDisposable
         bool disableTranspositionPruning = false,
         bool enableStructuralDedup = false,
         bool computeStructSigs = false,
-        bool relaxRunEndingOngoingHp = false)
+        bool relaxRunEndingOngoingHp = false,
+        int maxOptionalPaidPotions = -1)
     {
         int count = candidateIds.Length;
         if (count == 0)
@@ -1073,7 +1084,7 @@ internal sealed class HotParallelExpander : IDisposable
 
                 standPatProbe = new(cached.Hash, BuildTtQuality(
                     in summary, in policy, eval.Score, parent.PotionStrategicCost, nextActionCount, parent.PotionMask,
-                    parent.PotionCount, parent.OptionalPaidPotionCount, parent.ExplicitPotionCount, 0, maxPotionUses));
+                    parent.PotionCount, parent.OptionalPaidPotionCount, parent.ExplicitPotionCount, 0, maxPotionUses, maxOptionalPaidPotions));
 
                 if (tt != null && !disableTranspositionPruning)
                 {
@@ -1332,7 +1343,10 @@ internal sealed class HotParallelExpander : IDisposable
         HotStatePacker.Unpack(mainStateArena.GetSpan(parent.StateHandle), ref ws.ParentState);
         HotColdSidecar? parentCold = parent.Cold;
 
-        bool allowPotions = config.AllowAnyPotions
+        bool allowPaidNow = config.AllowPaidOptionalPotions
+            && (config.MinPaidPotionTurn <= 0 || ws.ParentState.PlayerTurnNumber >= config.MinPaidPotionTurn)
+            && (config.MaxOptionalPaidPotions < 0 || parent.OptionalPaidPotionCount < config.MaxOptionalPaidPotions);
+        bool allowPotions = (allowPaidNow || config.AllowZeroCostOptionalPotions || config.AllowForcedPotions)
             && (config.MaxPotionUses < 0 || parent.ExplicitPotionCount < config.MaxPotionUses);
         bool canPlayMoreThisTurn = parent.ActionsThisTurn < HotBeamRetention.MaxActionsPerTurn;
 
@@ -1376,6 +1390,7 @@ internal sealed class HotParallelExpander : IDisposable
                 rootPotionCosts,
                 in policy,
                 in config,
+                allowPaidNow,
                 parent.ExplicitPotionCount,
                 parent.OptionalPaidPotionCount,
                 parent.PotionStrategicCost)
@@ -1532,7 +1547,7 @@ internal sealed class HotParallelExpander : IDisposable
                         rules,
                         rootPotionCosts,
                         in policy,
-                        config.AllowPaidOptionalPotions,
+                        allowPaidNow,
                         config.AllowZeroCostOptionalPotions,
                         config.AllowForcedPotions,
                         parent.ExplicitPotionCount,
@@ -1936,6 +1951,7 @@ internal sealed class HotParallelExpander : IDisposable
         short[] rootPotionCosts,
         in HotSearchPolicy policy,
         in HotWaveExpansionConfig config,
+        bool allowPaidNow,
         int currentExplicitPotionCount,
         int currentOptionalPaidPotionCount = 0,
         int currentPotionStrategicCost = 0)
@@ -1963,7 +1979,7 @@ internal sealed class HotParallelExpander : IDisposable
                     rules,
                     rootPotionCosts,
                     in policy,
-                    config.AllowPaidOptionalPotions,
+                    allowPaidNow,
                     config.AllowZeroCostOptionalPotions,
                     config.AllowForcedPotions,
                     currentExplicitPotionCount,
@@ -3348,7 +3364,7 @@ internal sealed class HotParallelExpander : IDisposable
             effectiveMaxBranches = Math.Min(maxBranches, nonStartOptionalCap);
         }
         else if (!isStartTurn && isDrawPileMultiPick && action.Kind != HotActionKind.TurnSetup
-            && !(config.ChoiceScreeningTier == 0 && (config.MaxOptionalPaidPotions >= 0 || config.MaxOptionalPotionStrategicCost >= 0)))
+            && !(config.ChoiceScreeningTier == 0 && config.MaxOptionalPotionStrategicCost >= 0))
         {
             int nonStartDrawMultiCap = config.ChoiceScreeningTier switch
             {
@@ -3440,7 +3456,7 @@ internal sealed class HotParallelExpander : IDisposable
                 };
             }
             else if (!isStartTurn && isDrawPileMultiPick && action.Kind != HotActionKind.TurnSetup
-                && !(config.ChoiceScreeningTier == 0 && (config.MaxOptionalPaidPotions >= 0 || config.MaxOptionalPotionStrategicCost >= 0)))
+                && !(config.ChoiceScreeningTier == 0 && config.MaxOptionalPotionStrategicCost >= 0))
             {
                 rawProbeBudget = config.ChoiceScreeningTier switch
                 {
@@ -3450,7 +3466,7 @@ internal sealed class HotParallelExpander : IDisposable
                     _ => maxBranches >= 36 ? Math.Max(24, cap + 6) : Math.Max(18, cap + 4),
                 };
             }
-            else if (config.ChoiceScreeningTier == 0 && (config.MaxOptionalPaidPotions >= 0 || config.MaxOptionalPotionStrategicCost >= 0))
+            else if (config.ChoiceScreeningTier == 0 && config.MaxOptionalPotionStrategicCost >= 0)
             {
                 rawProbeBudget = Math.Max(16, effectiveMaxBranches * 2);
             }

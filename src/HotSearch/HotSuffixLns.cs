@@ -1,5 +1,8 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using CombatSolver.HotKernel;
+using MegaCrit.Sts2.Core.Entities.Powers;
 
 namespace CombatSolver.HotSearch;
 
@@ -134,6 +137,115 @@ internal readonly struct HotSuffixCheckpointSeed
         PrefixStepCount = prefixStepCount;
         CheckpointTurn = checkpointTurn;
         BoundaryOrdinal = boundaryOrdinal;
+    }
+}
+
+/// <summary>
+/// Pure value-type Turn-1 opening tabu predicate used by Stage 4 Orthogonal Tabu-T1 passes to exclude
+/// the incumbent's Turn-1 macro-opening (newly gained player Buff powers, T1 potions, T1 DeckStructSig,
+/// and T1 order-invariant StructuralHash) with zero hot-path allocations and 100% DOP determinism.
+/// </summary>
+internal readonly struct HotTurn1TabuFilter
+{
+    public readonly ulong TabuStructHash;
+    public readonly uint TabuDeckStructSig;
+    public readonly ushort TabuPowerDef0;
+    public readonly ushort TabuPowerDef1;
+    public readonly ushort TabuPotionMask;
+    public readonly bool IsActive;
+
+    public HotTurn1TabuFilter(
+        ulong tabuStructHash,
+        uint tabuDeckStructSig,
+        ushort tabuPowerDef0,
+        ushort tabuPowerDef1,
+        ushort tabuPotionMask)
+    {
+        TabuStructHash = tabuStructHash;
+        TabuDeckStructSig = tabuDeckStructSig;
+        TabuPowerDef0 = tabuPowerDef0;
+        TabuPowerDef1 = tabuPowerDef1;
+        TabuPotionMask = tabuPotionMask;
+        IsActive = tabuStructHash != 0UL || tabuDeckStructSig != 0u || tabuPowerDef0 != 0 || tabuPotionMask != 0;
+    }
+
+    public static HotTurn1TabuFilter None => default;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsStrongTabu(in HotSearchNode node, ReadOnlySpan<byte> packed)
+    {
+        if (!IsActive)
+            return false;
+        if (TabuPotionMask != 0 && (node.PotionMask & TabuPotionMask) != 0)
+            return true;
+        if (TabuPowerDef0 != 0 && PackedHasPlayerPowers(packed, TabuPowerDef0, TabuPowerDef1))
+            return true;
+        if (TabuDeckStructSig != 0u && node.DeckStructSig == TabuDeckStructSig)
+            return true;
+        if (TabuStructHash != 0UL)
+        {
+            ulong sh = node.StructuralHash != 0UL
+                ? node.StructuralHash
+                : HotHash.ComputeStructuralHash(packed, node.Cold);
+            if (sh == TabuStructHash)
+                return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsExactTabu(in HotSearchNode node, ReadOnlySpan<byte> packed)
+    {
+        if (!IsActive)
+            return false;
+        if (TabuDeckStructSig != 0u && node.DeckStructSig == TabuDeckStructSig)
+            return true;
+        if (TabuStructHash != 0UL)
+        {
+            ulong sh = node.StructuralHash != 0UL
+                ? node.StructuralHash
+                : HotHash.ComputeStructuralHash(packed, node.Cold);
+            if (sh == TabuStructHash)
+                return true;
+        }
+        return false;
+    }
+
+    private static unsafe bool PackedHasPlayerPowers(ReadOnlySpan<byte> packed, ushort req0, ushort req1)
+    {
+        if (packed.Length < CombatHotState.FixedCoreSize)
+            return false;
+
+        const int OffsetEnemyCount = 213;
+        const int OffsetPowerCount = 215;
+
+        ref byte baseRef = ref MemoryMarshal.GetReference(packed);
+        int enemyCount = Unsafe.Add(ref baseRef, OffsetEnemyCount);
+        int powerCount = Unsafe.Add(ref baseRef, OffsetPowerCount);
+        if (powerCount <= 0)
+            return false;
+
+        int powerOffset = CombatHotState.FixedCoreSize + enemyCount * sizeof(HotEnemy);
+        int powerBytes = powerCount * sizeof(HotPower);
+        if (powerOffset + powerBytes > packed.Length)
+            return false;
+
+        bool has0 = false;
+        bool has1 = req1 == 0;
+        for (int i = 0; i < powerCount; i++)
+        {
+            HotPower p = Unsafe.ReadUnaligned<HotPower>(ref Unsafe.Add(ref baseRef, powerOffset + i * sizeof(HotPower)));
+            if (p.OwnerSlot != 0 || p.Amount <= 0)
+                continue;
+            if (p.PowerDefId == req0)
+                has0 = true;
+            else if (req1 != 0 && p.PowerDefId == req1)
+                has1 = true;
+            if (has0 && has1)
+                return true;
+        }
+
+        return false;
     }
 }
 
@@ -681,6 +793,114 @@ internal static class HotSuffixLns
             ? (byte)1
             : (byte)0;
         return true;
+    }
+
+    public static bool TryBuildTurn1TabuFilter(
+        HotRootBundle rootBundle,
+        in HotSearchPolicy hotPolicy,
+        in HotEvalLookup evalLookup,
+        short[] rootPotionCosts,
+        in HotStepTrace incumbentTrace,
+        out HotTurn1TabuFilter filter)
+    {
+        filter = default;
+        if (incumbentTrace.IsEmpty)
+            return false;
+
+        Span<int> boundaries = stackalloc int[2];
+        int boundaryCount = CollectCleanTurnBoundaryStepCounts(
+            rootBundle, in hotPolicy, rootPotionCosts, in incumbentTrace, boundaries);
+        if (boundaryCount < 1)
+            return false;
+
+        if (!TryReplayPrefixCheckpoint(
+                rootBundle, in hotPolicy, rootPotionCosts, in incumbentTrace, boundaries[0], boundaryOrdinal: 1,
+                out HotSuffixCheckpointSeed t1Seed))
+        {
+            return false;
+        }
+
+        CombatHotState t1State = t1Seed.State;
+        HotColdSidecar? t1Cold = t1Seed.Cold;
+        int packedSize = HotStatePacker.ComputePackedSize(in t1State);
+        byte[] packBuf = ArrayPool<byte>.Shared.Rent(packedSize);
+        ulong structHash;
+        try
+        {
+            int written = HotStatePacker.Pack(ref t1State, ref t1Cold, packBuf.AsSpan(0, packedSize), canonicalize: true);
+            structHash = HotHash.ComputeStructuralHash(packBuf.AsSpan(0, written), t1Cold);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(packBuf, clearArray: false);
+        }
+
+        HotFastSummary t1Summary = HotEvaluator.ExtractStage1(in t1State, in hotPolicy);
+        int netPotCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
+            t1Seed.PotionStrategicCost, t1Seed.OptionalPaidPotionCount, in hotPolicy);
+        HotEvaluator.EvaluateState(
+            in t1State,
+            t1Cold,
+            rootBundle.Rules,
+            in hotPolicy,
+            in evalLookup,
+            in t1Summary,
+            netPotCenti,
+            t1Seed.ActionCount,
+            HotEvalMode.Balanced,
+            out HotEvalFeatures t1Eval,
+            computeStructSigs: true);
+
+        // Identify up to 2 newly-gained Player Buff PowerDefIds (present at T1 end, absent at T0 root),
+        // deterministically ordered by SetupWeight DESC, PowerDefId ASC.
+        HotRules rules = rootBundle.Rules;
+        CombatHotState rootState = rootBundle.RootState;
+        ushort bestDef0 = 0, bestDef1 = 0;
+        int bestW0 = int.MinValue, bestW1 = int.MinValue;
+
+        int t1PowCount = Math.Min((int)t1State.PowerCount, HotLimits.MaxPowers);
+        int rootPowCount = Math.Min((int)rootState.PowerCount, HotLimits.MaxPowers);
+        for (int i = 0; i < t1PowCount; i++)
+        {
+            HotPower p = t1State.Powers[i];
+            if (p.OwnerSlot != 0 || p.Amount <= 0 || p.PowerDefId == 0 || p.PowerDefId >= rules.Powers.Length)
+                continue;
+            HotPowerDef pDef = rules.Powers[p.PowerDefId];
+            if (pDef.Type != PowerType.Buff)
+                continue;
+
+            bool presentAtRoot = false;
+            for (int r = 0; r < rootPowCount; r++)
+            {
+                HotPower rp = rootState.Powers[r];
+                if (rp.OwnerSlot == 0 && rp.PowerDefId == p.PowerDefId && rp.Amount > 0)
+                {
+                    presentAtRoot = true;
+                    break;
+                }
+            }
+            if (presentAtRoot)
+                continue;
+            if (p.PowerDefId == bestDef0 || p.PowerDefId == bestDef1)
+                continue;
+
+            int w = pDef.SetupWeight;
+            if (bestDef0 == 0 || w > bestW0 || (w == bestW0 && p.PowerDefId < bestDef0))
+            {
+                bestDef1 = bestDef0;
+                bestW1 = bestW0;
+                bestDef0 = p.PowerDefId;
+                bestW0 = w;
+            }
+            else if (bestDef1 == 0 || w > bestW1 || (w == bestW1 && p.PowerDefId < bestDef1))
+            {
+                bestDef1 = p.PowerDefId;
+                bestW1 = w;
+            }
+        }
+
+        filter = new HotTurn1TabuFilter(structHash, t1Eval.DeckStructSig, bestDef0, bestDef1, t1Seed.PotionMask);
+        return filter.IsActive;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
