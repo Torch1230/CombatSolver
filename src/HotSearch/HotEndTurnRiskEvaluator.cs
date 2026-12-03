@@ -24,6 +24,8 @@ internal static class HotEndTurnRiskEvaluator
         HotParallelExpander.AssignDeterministicCardUids(ref state);
 
         int hpBefore = state.Player.CurrentHp;
+        int deathSaveCountBefore = state.DeathSaveUseCount;
+        int deathSaveHpBefore = state.DeathSaveRelicHpRestored + state.DeathSavePotionHpRestored;
         int hpLostBefore = state.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost];
         string monsterMoves = DescribeActiveEnemyMoves(in state, rules);
 
@@ -107,7 +109,11 @@ internal static class HotEndTurnRiskEvaluator
             || (state.Player.Flags & HotCreatureFlags.Alive) == 0
             || hpAfter <= 0;
 
-        return new LiveEndTurnRiskProjection(hpBefore, hpAfter, hpLost, playerDead, monsterMoves);
+        return new LiveEndTurnRiskProjection(hpBefore, hpAfter, hpLost, playerDead, monsterMoves)
+        {
+            DeathSaveUseCount = state.DeathSaveUseCount - deathSaveCountBefore,
+            DeathSaveHpRestored = state.DeathSaveRelicHpRestored + state.DeathSavePotionHpRestored - deathSaveHpBefore,
+        };
     }
 
     private static string DescribeActiveEnemyMoves(in CombatHotState s, HotRules rules)

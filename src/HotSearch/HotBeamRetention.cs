@@ -58,9 +58,8 @@ internal sealed class HotBeamRetention : IDisposable
     public int MinZeroPotionReservePercent { get; set; }
 
     /// <summary>
-    /// When <c>true</c> (or when <c>allowDeathSaveRescue: true</c> is passed to <see cref="PruneLayer"/>),
-    /// defers <c>DeathSaveUseCount</c> after <c>PlayerHp</c> in Survival ranking and disables cross-death-save
-    /// Pareto domination so defeat-rescue passes can preserve death-save survival trajectories.
+    /// When enabled, Pareto pruning within the rescue cohort keeps different death-save counts separate.
+    /// Both cohorts retain their own quota and order by death-save use.
     /// </summary>
     public bool AllowDeathSaveRescue { get; set; }
 
@@ -138,27 +137,17 @@ internal sealed class HotBeamRetention : IDisposable
         if (limit <= 0)
             return 0;
 
-        if (BaseScoreOnly && n > limit)
-        {
-            EnsureCapacity(n, limit);
-            Span<int> ordered = _bucketBuffer.AsSpan(0, n);
-            candidates.CopyTo(ordered);
-            ordered.Sort(new BaseScoreNodeComparer(arena));
-            ordered[..limit].CopyTo(output);
-            return limit;
-        }
-
         if (n <= limit)
         {
             candidates.CopyTo(output);
             if (BaseScoreOnly)
                 output[..n].Sort(new BaseScoreNodeComparer(arena));
             else
-                SortByPrimaryScoreDeterministic(output[..n], arena, useRolloutScores);
+                SortByPrimaryScoreDeterministic(output[..n], arena, useRolloutScores, policy.TheftPolicy == SolverTheftPolicy.PreserveResources);
             return n;
         }
 
-        bool effectiveRescue = allowDeathSaveRescue || AllowDeathSaveRescue;
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
         EnsureCapacity(Math.Max(n, limit + PerNicheParetoTopK), limit);
 
         // 1. Single-pass counting sort bucketing by policy-aware paid/forced potion count (0, 1, 2, 3+) — ZERO LINQ GroupBy.
@@ -166,7 +155,7 @@ internal sealed class HotBeamRetention : IDisposable
         bucketCounts.Clear();
         for (int i = 0; i < n; i++)
         {
-            int b = ComputePotionBucketIndex(in arena.GetRef(candidates[i]), in policy);
+            int b = ComputePotionBucketIndex(in arena.GetRef(candidates[i]));
             bucketCounts[b]++;
         }
 
@@ -186,7 +175,7 @@ internal sealed class HotBeamRetention : IDisposable
         for (int i = 0; i < n; i++)
         {
             int nodeId = candidates[i];
-            int b = ComputePotionBucketIndex(in arena.GetRef(nodeId), in policy);
+            int b = ComputePotionBucketIndex(in arena.GetRef(nodeId));
             _bucketBuffer[bucketWrite[b]++] = nodeId;
         }
 
@@ -213,54 +202,40 @@ internal sealed class HotBeamRetention : IDisposable
                 continue;
 
             Span<int> slice = _bucketBuffer.AsSpan(bucketStarts[b], count);
-            int picked = SelectFromBucket(
-                slice,
-                arena,
-                quota,
-                bucketIndex: b,
-                in policy,
-                isTurnBoundary,
-                preferPotionBuckets,
-                useRolloutScores,
-                effectiveRescue,
-                protectBossOffense,
-                output.Slice(totalSelected, limit - totalSelected));
-            totalSelected += picked;
+            int cleanCount = PartitionDeathSaveCandidates(slice, arena);
+            int cleanQuota = Math.Min(cleanCount, (quota * 3 + 3) / 4);
+            int rescueQuota = Math.Min(count - cleanCount, quota - cleanQuota);
+            cleanQuota += Math.Min(cleanCount - cleanQuota, quota - cleanQuota - rescueQuota);
+            if (cleanQuota > 0)
+                totalSelected += SelectFromBucket(slice[..cleanCount], arena, cleanQuota, b, in policy,
+                    isTurnBoundary, preferPotionBuckets, useRolloutScores, false, protectBossOffense, output[totalSelected..]);
+            if (rescueQuota > 0)
+                totalSelected += SelectFromBucket(slice[cleanCount..], arena, rescueQuota, b, in policy,
+                    isTurnBoundary, preferPotionBuckets, useRolloutScores,
+                    allowDeathSaveRescue || AllowDeathSaveRescue, protectBossOffense, output[totalSelected..]);
         }
 
         // 4. Deterministic final sort so subsequent expansion wave order is invariant.
-        SortByPrimaryScoreDeterministic(output[..totalSelected], arena, useRolloutScores);
+        SortByPrimaryScoreDeterministic(output[..totalSelected], arena, useRolloutScores, preserveTheft);
         return totalSelected;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static int ComputePotionBucketIndex(in HotSearchNode node, in HotSearchPolicy policy)
+    private static int PartitionDeathSaveCandidates(Span<int> nodes, HotNodeArena arena)
     {
-        int count;
-        if (policy.InitialPlayerMaxHp <= 0)
+        int cleanCount = 0;
+        for (int i = 0; i < nodes.Length; i++)
         {
-            // Legacy 9-arg PruneLayer overload with default(HotSearchPolicy): preserve synthetic PotionCount tests.
-            count = node.OptionalPaidPotionCount > 0 ? node.OptionalPaidPotionCount : node.PotionCount;
+            if (arena.GetRef(nodes[i]).DeathSaveUseCount != 0)
+                continue;
+            (nodes[cleanCount], nodes[i]) = (nodes[i], nodes[cleanCount]);
+            cleanCount++;
         }
-        else
-        {
-            count = node.OptionalPaidPotionCount;
-            if (policy.ForcedDirectiveCount > 0)
-            {
-                ushort forcedUsedMask = (ushort)(node.PotionMask & policy.ForcedPotionSlotMask);
-                if (forcedUsedMask != 0)
-                    count += BitOperations.PopCount(forcedUsedMask);
-            }
-            if (count == 0
-                && policy.EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne
-                && node.ExplicitPotionCount > 0)
-            {
-                count = 1;
-            }
-        }
-
-        return count >= MaxPotionBuckets ? MaxPotionBuckets - 1 : count;
+        return cleanCount;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int ComputePotionBucketIndex(in HotSearchNode node)
+        => Math.Min((int)node.ExplicitPotionCount, MaxPotionBuckets - 1);
 
     private static void AllocateBucketQuotas(
         ReadOnlySpan<int> counts,
@@ -303,9 +278,8 @@ internal sealed class HotBeamRetention : IDisposable
             bool enforceCeilFloor = false;
             if (hasForcedDirectives)
             {
-                zeroPct = !preferPotionBuckets
-                    ? (turnLayer <= 1 ? 25 : 15)
-                    : (turnLayer <= 1 ? 20 : 12);
+                enforceCeilFloor = turnLayer < 3;
+                zeroPct = enforceCeilFloor ? 35 : preferPotionBuckets ? 12 : 15;
             }
             else if (!preferPotionBuckets)
             {
@@ -340,7 +314,20 @@ internal sealed class HotBeamRetention : IDisposable
 
         if (otherBuckets > 0 && remaining > 0)
         {
-            if (!preferPotionBuckets)
+            if (hasForcedDirectives)
+            {
+                for (int b = 1; b < MaxPotionBuckets && remaining > 0; b++)
+                {
+                    if (counts[b] == 0)
+                        continue;
+                    int share = (remaining + otherBuckets - 1) / otherBuckets;
+                    int take = Math.Min(counts[b], share);
+                    quotas[b] = take;
+                    remaining -= take;
+                    otherBuckets--;
+                }
+            }
+            else if (!preferPotionBuckets)
             {
                 // Phase A tapering across non-zero buckets: 55% / 30% / 15% for buckets 1 / 2 / 3+.
                 ReadOnlySpan<int> phaseAWeights = [0, 55, 30, 15];
@@ -440,7 +427,12 @@ internal sealed class HotBeamRetention : IDisposable
         HpEvalContext hpCtx = new(in policy);
 
         // Canonical primary ranking: index 0..count-1 is sorted descending by PrimaryScore.
-        SortByPrimaryScoreDeterministic(bucketNodes, arena, useRolloutScores);
+        SortByPrimaryScoreDeterministic(bucketNodes, arena, useRolloutScores, preserveTheft);
+        if (BaseScoreOnly)
+        {
+            bucketNodes[..quota].CopyTo(dst);
+            return quota;
+        }
 
         // Precompute deterministic tactical signatures once per bucket (zero node IDs, zero DiscardPile order).
         Span<ulong> nodeSigs = _nodeSigs.AsSpan(0, count);
@@ -461,12 +453,29 @@ internal sealed class HotBeamRetention : IDisposable
 
         int selectedCount = 0;
 
-        if (protectBossOffense && quota >= 4)
+        if (forcedPotionSlotMask != 0 && bucketIndex > 0 && quota >= 4)
         {
-            selectedCount = SelectTopKUnmarked(
+            uint progressSeen = 0;
+            int progressQuota = Math.Max(1, quota / 4);
+            for (int i = 0; i < count && selectedCount < progressQuota; i++)
+            {
+                int completed = BitOperations.PopCount((uint)(arena.GetRef(bucketNodes[i]).PotionMask & forcedPotionSlotMask));
+                uint progress = 1u << completed;
+                if ((progressSeen & progress) != 0
+                    || !TryConsumeSig(nodeSigs[i], sigKeys, sigCounts, sigMask, maxClonesPerSig))
+                    continue;
+                progressSeen |= progress;
+                marks[i] = 1;
+                dst[selectedCount++] = bucketNodes[i];
+            }
+        }
+
+        if (protectBossOffense && quota >= 4 && selectedCount < quota)
+        {
+            selectedCount += SelectTopKUnmarked(
                 bucketNodes, marks, nodeSigs, sigKeys, sigCounts, sigMask, maxClonesPerSig, arena,
-                take: Math.Min(4, Math.Max(1, quota / 8)), paretoExtra: 0, dst, Span<int>.Empty, out _,
-                new TempoComparer(false, allowDeathSaveRescue, preserveTheft, hpCtx));
+                take: Math.Min(quota - selectedCount, Math.Min(4, Math.Max(1, quota / 8))), paretoExtra: 0, dst[selectedCount..], Span<int>.Empty, out _,
+                new TempoComparer(false, preserveTheft, hpCtx));
         }
 
         // Pass 1: Enforce sigCount[sig] < maxClonesPerSig across potion-signature diversity, all MAP-Elites
@@ -482,7 +491,7 @@ internal sealed class HotBeamRetention : IDisposable
                 Math.Max(1, Math.Min(pctCap, quota - selectedCount - 5)));
             int potionDiversityLimit = selectedCount + potionDiversityQuota;
 
-            Span<uint> seenKeys = stackalloc uint[MaxDistinctPotionSignatures];
+            Span<ulong> seenKeys = stackalloc ulong[MaxDistinctPotionSignatures];
             int seenCount = 0;
 
             // Round 1: pick best-PrimaryScore representative for each distinct (PotionMask, PotionStrategicCost).
@@ -491,7 +500,7 @@ internal sealed class HotBeamRetention : IDisposable
                 if (marks[i] != 0)
                     continue;
                 ref readonly HotSearchNode node = ref arena.GetRef(bucketNodes[i]);
-                uint sig = ((uint)node.PotionMask << 16) | (ushort)node.PotionStrategicCost;
+                ulong sig = ((ulong)node.PotionMask << 32) | (uint)node.PotionStrategicCost;
                 bool seen = false;
                 for (int s = 0; s < seenCount; s++)
                 {
@@ -516,13 +525,13 @@ internal sealed class HotBeamRetention : IDisposable
             {
                 for (int s = 0; s < seenCount && selectedCount < potionDiversityLimit; s++)
                 {
-                    uint targetSig = seenKeys[s];
+                    ulong targetSig = seenKeys[s];
                     for (int i = 0; i < count; i++)
                     {
                         if (marks[i] != 0)
                             continue;
                         ref readonly HotSearchNode cand = ref arena.GetRef(bucketNodes[i]);
-                        uint sig = ((uint)cand.PotionMask << 16) | (ushort)cand.PotionStrategicCost;
+                        ulong sig = ((ulong)cand.PotionMask << 32) | (uint)cand.PotionStrategicCost;
                         if (sig == targetSig && TryConsumeSig(nodeSigs[i], sigKeys, sigCounts, sigMask, maxClonesPerSig))
                         {
                             marks[i] = 1;
@@ -709,7 +718,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(6 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[6],
-                new StrategyComparer(useRolloutScores, allowDeathSaveRescue, preserveTheft, hpCtx));
+                new StrategyComparer(useRolloutScores, preserveTheft, hpCtx));
         }
 
         // Niche 2 — Survival / HP Preservation (~18%: min DeathSave [or deferred after PlayerHp when rescuing],
@@ -731,7 +740,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(1 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[1],
-                new SurvivalComparer(useRolloutScores, allowDeathSaveRescue, preserveTheft, hpCtx, hasAnyStrategy));
+                new SurvivalComparer(useRolloutScores, preserveTheft, hpCtx, hasAnyStrategy));
         }
 
         // Niche 3 — Tempo / Kill Speed (~15%: min DeathSave, min Alive+Reviving, min EnemyHp).
@@ -752,7 +761,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(2 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[2],
-                new TempoComparer(useRolloutScores, allowDeathSaveRescue, preserveTheft, hpCtx));
+                new TempoComparer(useRolloutScores, preserveTheft, hpCtx));
         }
 
         // Niche 4 — Generic Persistent Board Investment (~18%: unclamped domain-agnostic state delta, ZERO card IDs).
@@ -773,7 +782,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(3 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[3],
-                new BoardInvestmentComparer(useRolloutScores, allowDeathSaveRescue, preserveTheft, hpCtx));
+                new BoardInvestmentComparer(useRolloutScores, preserveTheft, hpCtx));
         }
 
         // Niche 5a — Optionality / Mid-Turn Combo (max PlayableHandCount + Energy/Stars + DrawNextTurn).
@@ -794,7 +803,7 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount..],
                 nichePareto.Slice(4 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[4],
-                new OptionalityComparer(useRolloutScores, isTurnBoundary, allowDeathSaveRescue, preserveTheft, hpCtx));
+                new OptionalityComparer(useRolloutScores, isTurnBoundary, preserveTheft, hpCtx));
         }
 
         // Niche 5b — True Full-Pool Pareto scanning top-32 from EACH niche (round-robin interleaved so
@@ -976,6 +985,7 @@ internal sealed class HotBeamRetention : IDisposable
         public readonly int InitialPlayerHp;
         public readonly int InitialPlayerMaxHp;
         public readonly byte FeedMaxHpPerKill;
+        public readonly int AlchemizeGrowthBudget;
         public readonly bool IgnoreLongTermRewards;
         public readonly bool HasMeatOnTheBoneTarget;
 
@@ -986,6 +996,7 @@ internal sealed class HotBeamRetention : IDisposable
             InitialPlayerHp = policy.InitialPlayerHp;
             InitialPlayerMaxHp = policy.InitialPlayerMaxHp;
             FeedMaxHpPerKill = policy.FeedMaxHpPerKill;
+            AlchemizeGrowthBudget = policy.EffectiveGrowthBudgets.Alchemize;
             IgnoreLongTermRewards = policy.IgnoreLongTermRewards;
             HasMeatOnTheBoneTarget = policy.HasMeatOnTheBoneTarget;
         }
@@ -998,7 +1009,6 @@ internal sealed class HotBeamRetention : IDisposable
 
     private readonly struct StrategyComparer(
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         HpEvalContext hpCtx) : INodeRankComparer
     {
@@ -1006,12 +1016,11 @@ internal sealed class HotBeamRetention : IDisposable
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareStrategy(in a, in b, useRolloutScores, allowDeathSaveRescue, preserveTheft, in _hpCtx);
+            => CompareStrategy(in a, in b, useRolloutScores, preserveTheft, in _hpCtx);
     }
 
     private readonly struct SurvivalComparer(
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         HpEvalContext hpCtx,
         bool hasAnyStrategyTargets) : INodeRankComparer
@@ -1020,12 +1029,11 @@ internal sealed class HotBeamRetention : IDisposable
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareSurvival(in a, in b, useRolloutScores, allowDeathSaveRescue, preserveTheft, in _hpCtx, hasAnyStrategyTargets);
+            => CompareSurvival(in a, in b, useRolloutScores, preserveTheft, in _hpCtx, hasAnyStrategyTargets);
     }
 
     private readonly struct TempoComparer(
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         HpEvalContext hpCtx) : INodeRankComparer
     {
@@ -1033,12 +1041,11 @@ internal sealed class HotBeamRetention : IDisposable
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareTempo(in a, in b, useRolloutScores, allowDeathSaveRescue, preserveTheft, in _hpCtx);
+            => CompareTempo(in a, in b, useRolloutScores, preserveTheft, in _hpCtx);
     }
 
     private readonly struct BoardInvestmentComparer(
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         HpEvalContext hpCtx) : INodeRankComparer
     {
@@ -1046,13 +1053,12 @@ internal sealed class HotBeamRetention : IDisposable
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareBoardInvestment(in a, in b, useRolloutScores, allowDeathSaveRescue, preserveTheft, in _hpCtx);
+            => CompareBoardInvestment(in a, in b, useRolloutScores, preserveTheft, in _hpCtx);
     }
 
     private readonly struct OptionalityComparer(
         bool useRolloutScores,
         bool isTurnBoundary,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         HpEvalContext hpCtx) : INodeRankComparer
     {
@@ -1060,7 +1066,7 @@ internal sealed class HotBeamRetention : IDisposable
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareOptionality(in a, in b, useRolloutScores, isTurnBoundary, allowDeathSaveRescue, preserveTheft, in _hpCtx);
+            => CompareOptionality(in a, in b, useRolloutScores, isTurnBoundary, preserveTheft, in _hpCtx);
     }
 
     private readonly struct PureRolloutComparer(bool useRolloutScores, bool preserveTheft) : INodeRankComparer
@@ -1530,7 +1536,9 @@ internal sealed class HotBeamRetention : IDisposable
             maxHpTermCenti = -(creditedGain * HotSearchConstants.MaxHpGainWeightCenti);
         }
 
-        return rawHpLoss * hpScale + maxHpTermCenti;
+        return rawHpLoss * hpScale + maxHpTermCenti
+            - n.PotionInventoryCreditHp * HotSearchConstants.HpFixedScale
+            + HotRouteQuality.DeathSavePremium(n.DeathSaveUseCount, ctx.InitialPlayerMaxHp) * HotSearchConstants.HpFixedScale;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1538,16 +1546,13 @@ internal sealed class HotBeamRetention : IDisposable
         in HotSearchNode a,
         in HotSearchNode b,
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         in HpEvalContext hpCtx)
     {
-        int cmp;
-        if (!allowDeathSaveRescue)
-        {
-            cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-        }
+        int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
+        if (cmp != 0) return cmp;
+        cmp = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+        if (cmp != 0) return cmp;
         if (preserveTheft)
         {
             cmp = CompareTheft(in a, in b);
@@ -1571,17 +1576,14 @@ internal sealed class HotBeamRetention : IDisposable
         in HotSearchNode a,
         in HotSearchNode b,
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         in HpEvalContext hpCtx,
         bool hasAnyStrategyTargets)
     {
-        int cmp;
-        if (!allowDeathSaveRescue)
-        {
-            cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-        }
+        int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
+        if (cmp != 0) return cmp;
+        cmp = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+        if (cmp != 0) return cmp;
         if (preserveTheft)
         {
             cmp = CompareTheft(in a, in b);
@@ -1591,8 +1593,10 @@ internal sealed class HotBeamRetention : IDisposable
         int bNetLoss = EffectiveNetHpLossCenti(in b, in hpCtx);
         if (hasAnyStrategyTargets)
         {
-            aNetLoss -= a.StrategicHpCredit * HotSearchConstants.HpFixedScale;
-            bNetLoss -= b.StrategicHpCredit * HotSearchConstants.HpFixedScale;
+            aNetLoss -= (a.StrategicHpCredit - a.AlchemizeCount * hpCtx.AlchemizeGrowthBudget)
+                * HotSearchConstants.HpFixedScale;
+            bNetLoss -= (b.StrategicHpCredit - b.AlchemizeCount * hpCtx.AlchemizeGrowthBudget)
+                * HotSearchConstants.HpFixedScale;
         }
         cmp = aNetLoss.CompareTo(bNetLoss);
         if (cmp != 0) return cmp;
@@ -1602,11 +1606,6 @@ internal sealed class HotBeamRetention : IDisposable
         if (cmp != 0) return cmp;
         cmp = b.PlayerHp.CompareTo(a.PlayerHp);
         if (cmp != 0) return cmp;
-        if (allowDeathSaveRescue)
-        {
-            cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-        }
         cmp = a.EnemyHp.CompareTo(b.EnemyHp);
         if (cmp != 0) return cmp;
         return PrimaryScore(in b, useRolloutScores).CompareTo(PrimaryScore(in a, useRolloutScores));
@@ -1617,16 +1616,13 @@ internal sealed class HotBeamRetention : IDisposable
         in HotSearchNode a,
         in HotSearchNode b,
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         in HpEvalContext hpCtx)
     {
-        int cmp;
-        if (!allowDeathSaveRescue)
-        {
-            cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-        }
+        int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
+        if (cmp != 0) return cmp;
+        cmp = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+        if (cmp != 0) return cmp;
         if (preserveTheft)
         {
             cmp = CompareTheft(in a, in b);
@@ -1650,16 +1646,13 @@ internal sealed class HotBeamRetention : IDisposable
         in HotSearchNode a,
         in HotSearchNode b,
         bool useRolloutScores,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         in HpEvalContext hpCtx)
     {
-        int cmp;
-        if (!allowDeathSaveRescue)
-        {
-            cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-        }
+        int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
+        if (cmp != 0) return cmp;
+        cmp = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+        if (cmp != 0) return cmp;
         if (preserveTheft)
         {
             cmp = CompareTheft(in a, in b);
@@ -1684,16 +1677,13 @@ internal sealed class HotBeamRetention : IDisposable
         in HotSearchNode b,
         bool useRolloutScores,
         bool isTurnBoundary,
-        bool allowDeathSaveRescue,
         bool preserveTheft,
         in HpEvalContext hpCtx)
     {
-        int cmp;
-        if (!allowDeathSaveRescue)
-        {
-            cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-        }
+        int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
+        if (cmp != 0) return cmp;
+        cmp = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+        if (cmp != 0) return cmp;
         if (preserveTheft)
         {
             cmp = CompareTheft(in a, in b);
@@ -1722,6 +1712,8 @@ internal sealed class HotBeamRetention : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int ComparePureRollout(in HotSearchNode a, in HotSearchNode b, bool useRolloutScores, bool preserveTheft)
     {
+        int outcome = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+        if (outcome != 0) return outcome;
         bool aHas = a.HasRolloutScore;
         bool bHas = b.HasRolloutScore;
         if (aHas != bHas)
@@ -1744,6 +1736,8 @@ internal sealed class HotBeamRetention : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CompareChoiceLookahead(in HotSearchNode a, in HotSearchNode b, bool useRolloutScores, bool preserveTheft)
     {
+        int outcome = b.SearchRank(false, preserveTheft).CompareTo(a.SearchRank(false, preserveTheft));
+        if (outcome != 0) return outcome;
         bool aHas = a.HasChoiceLookahead;
         bool bHas = b.HasChoiceLookahead;
         if (aHas != bHas)
@@ -1919,7 +1913,8 @@ internal sealed class HotBeamRetention : IDisposable
             || other.OptionalityScore < candidate.OptionalityScore
             || other.PlayableHandCount < candidate.PlayableHandCount
             || other.OptionalPaidPotionCount > candidate.OptionalPaidPotionCount
-            || other.PotionStrategicCost > candidate.PotionStrategicCost)
+            || other.PotionStrategicCost > candidate.PotionStrategicCost
+            || other.PotionInventoryCreditHp < candidate.PotionInventoryCreditHp)
         {
             return false;
         }
@@ -1977,6 +1972,7 @@ internal sealed class HotBeamRetention : IDisposable
             || other.OptionalityScore > candidate.OptionalityScore
             || other.PlayableHandCount > candidate.PlayableHandCount
             || other.OptionalPaidPotionCount < candidate.OptionalPaidPotionCount
+            || other.PotionInventoryCreditHp > candidate.PotionInventoryCreditHp
             || other.PotionStrategicCost < candidate.PotionStrategicCost
             || otherPrimary > candPrimary;
     }
@@ -2027,9 +2023,9 @@ internal sealed class HotBeamRetention : IDisposable
             }
             if (hasPureGrowthTargets)
             {
-                ulong wGrowth = (ulong)(ushort)n.GrowthHpCredit
-                    | ((ulong)n.GrowthRewardCount << 16)
-                    | ((ulong)n.AlchemizeCount << 32)
+                ulong wGrowth = (ulong)(uint)n.GrowthHpCredit
+                    | ((ulong)n.GrowthRewardCount << 32)
+                    | ((ulong)n.AlchemizeCount << 48)
                     | ((ulong)n.FeedCount << 40);
                 h = SplitMix64(h ^ wGrowth);
             }
@@ -2107,24 +2103,26 @@ internal sealed class HotBeamRetention : IDisposable
         }
     }
 
-    private readonly struct PrimaryScoreNodeComparer(HotNodeArena arena, bool useRolloutScores) : IComparer<int>
+    private readonly struct PrimaryScoreNodeComparer(HotNodeArena arena, bool useRolloutScores, bool preserveTheft) : IComparer<int>
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(int aId, int bId)
         {
             ref readonly HotSearchNode a = ref arena.GetRef(aId);
             ref readonly HotSearchNode b = ref arena.GetRef(bId);
-            int cmp = PrimaryScore(in b, useRolloutScores).CompareTo(PrimaryScore(in a, useRolloutScores));
+            int cmp = b.SearchRank(useRolloutScores, preserveTheft).CompareTo(a.SearchRank(useRolloutScores, preserveTheft));
+            if (cmp != 0) return cmp;
+            cmp = PrimaryScore(in b, useRolloutScores).CompareTo(PrimaryScore(in a, useRolloutScores));
             return cmp != 0 ? cmp : TieBreakDeterministic(in a, aId, in b, bId);
         }
     }
 
-    private static void SortByPrimaryScoreDeterministic(Span<int> nodeIds, HotNodeArena arena, bool useRolloutScores)
+    private static void SortByPrimaryScoreDeterministic(Span<int> nodeIds, HotNodeArena arena, bool useRolloutScores, bool preserveTheft)
     {
         if (nodeIds.Length <= 1)
             return;
 
-        nodeIds.Sort(new PrimaryScoreNodeComparer(arena, useRolloutScores));
+        nodeIds.Sort(new PrimaryScoreNodeComparer(arena, useRolloutScores, preserveTheft));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2152,7 +2150,9 @@ internal sealed class HotBeamRetention : IDisposable
     {
         public int Compare(int x, int y)
         {
-            int cmp = arena.GetRef(y).Score.CompareTo(arena.GetRef(x).Score);
+            int cmp = arena.GetRef(y).SearchRank(false).CompareTo(arena.GetRef(x).SearchRank(false));
+            if (cmp != 0) return cmp;
+            cmp = arena.GetRef(y).Score.CompareTo(arena.GetRef(x).Score);
             return cmp != 0 ? cmp : x.CompareTo(y);
         }
     }

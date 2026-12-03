@@ -41,13 +41,13 @@ internal static class HotPotionCatalog
     private static HotPotionCatalogEntry[] BuildById()
     {
         HotPotionCatalogEntry[] arr = new HotPotionCatalogEntry[(int)HotCustomPotionId.Count];
-        arr[(int)HotCustomPotionId.Ambergris] = new(HotCustomPotionId.Ambergris, "AMBERGRIS", false, true, false, 9, false, false, true);
+        arr[(int)HotCustomPotionId.Ambergris] = new(HotCustomPotionId.Ambergris, "AMBERGRIS", false, true, false, 30, false, false, true);
         arr[(int)HotCustomPotionId.Ashwater] = new(HotCustomPotionId.Ashwater, "ASHWATER", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.AttackPotion] = new(HotCustomPotionId.AttackPotion, "ATTACK_POTION", false, false, true, 9, false, false, true);
         arr[(int)HotCustomPotionId.BeetleJuice] = new(HotCustomPotionId.BeetleJuice, "BEETLE_JUICE", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.BlessingOfTheForge] = new(HotCustomPotionId.BlessingOfTheForge, "BLESSING_OF_THE_FORGE", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.BlockPotion] = new(HotCustomPotionId.BlockPotion, "BLOCK_POTION", true, false, false, 9, false, false, true);
-        arr[(int)HotCustomPotionId.BloodPotion] = new(HotCustomPotionId.BloodPotion, "BLOOD_POTION", false, true, false, 9, false, false, true);
+        arr[(int)HotCustomPotionId.BloodPotion] = new(HotCustomPotionId.BloodPotion, "BLOOD_POTION", false, true, false, 12, false, false, true);
         arr[(int)HotCustomPotionId.BoneBrew] = new(HotCustomPotionId.BoneBrew, "BONE_BREW", true, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.BottledPotential] = new(HotCustomPotionId.BottledPotential, "BOTTLED_POTENTIAL", false, false, false, 14, false, false, true);
         arr[(int)HotCustomPotionId.BottledSong] = new(HotCustomPotionId.BottledSong, "BOTTLED_SONG", false, false, true, 9, false, false, true);
@@ -62,7 +62,7 @@ internal static class HotPotionCatalog
         arr[(int)HotCustomPotionId.DropletOfPrecognition] = new(HotCustomPotionId.DropletOfPrecognition, "DROPLET_OF_PRECOGNITION", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.Duplicator] = new(HotCustomPotionId.Duplicator, "DUPLICATOR", true, false, false, 18, false, false, true);
         arr[(int)HotCustomPotionId.EnergyPotion] = new(HotCustomPotionId.EnergyPotion, "ENERGY_POTION", true, false, false, 9, false, false, true);
-        arr[(int)HotCustomPotionId.EntropicBrew] = new(HotCustomPotionId.EntropicBrew, "ENTROPIC_BREW", false, true, true, 9, false, true, true);
+        arr[(int)HotCustomPotionId.EntropicBrew] = new(HotCustomPotionId.EntropicBrew, "ENTROPIC_BREW", false, true, true, 18, false, true, true);
         arr[(int)HotCustomPotionId.EssenceOfDarkness] = new(HotCustomPotionId.EssenceOfDarkness, "ESSENCE_OF_DARKNESS", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.ExplosiveAmpoule] = new(HotCustomPotionId.ExplosiveAmpoule, "EXPLOSIVE_AMPOULE", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.FairyInABottle] = new(HotCustomPotionId.FairyInABottle, "FAIRY_IN_A_BOTTLE", false, true, false, 9, false, false, false);
@@ -71,7 +71,7 @@ internal static class HotPotionCatalog
         arr[(int)HotCustomPotionId.FocusPotion] = new(HotCustomPotionId.FocusPotion, "FOCUS_POTION", true, false, false, 9, true, false, true);
         arr[(int)HotCustomPotionId.Fortifier] = new(HotCustomPotionId.Fortifier, "FORTIFIER", false, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.FoulPotion] = new(HotCustomPotionId.FoulPotion, "FOUL_POTION", false, false, false, 9, false, false, true);
-        arr[(int)HotCustomPotionId.FruitJuice] = new(HotCustomPotionId.FruitJuice, "FRUIT_JUICE", false, true, false, 9, false, false, true);
+        arr[(int)HotCustomPotionId.FruitJuice] = new(HotCustomPotionId.FruitJuice, "FRUIT_JUICE", false, true, false, 16, false, false, true);
         arr[(int)HotCustomPotionId.FyshOil] = new(HotCustomPotionId.FyshOil, "FYSH_OIL", true, false, false, 9, true, false, true);
         arr[(int)HotCustomPotionId.GamblersBrew] = new(HotCustomPotionId.GamblersBrew, "GAMBLERS_BREW", false, false, false, 18, false, false, true);
         arr[(int)HotCustomPotionId.GhostInAJar] = new(HotCustomPotionId.GhostInAJar, "GHOST_IN_A_JAR", true, false, false, 9, false, false, true);
@@ -89,12 +89,12 @@ internal static class HotPotionCatalog
         arr[(int)HotCustomPotionId.PotionOfBinding] = new(HotCustomPotionId.PotionOfBinding, "POTION_OF_BINDING", true, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.PotionOfCapacity] = new(HotCustomPotionId.PotionOfCapacity, "POTION_OF_CAPACITY", false, false, false, 9, true, false, true);
         arr[(int)HotCustomPotionId.PotionOfDoom] = new(HotCustomPotionId.PotionOfDoom, "POTION_OF_DOOM", true, false, false, 9, false, false, true);
-        arr[(int)HotCustomPotionId.PotionShapedRock] = new(HotCustomPotionId.PotionShapedRock, "POTION_SHAPED_ROCK", true, false, false, 9, false, false, true);
+        arr[(int)HotCustomPotionId.PotionShapedRock] = new(HotCustomPotionId.PotionShapedRock, "POTION_SHAPED_ROCK", true, false, false, 0, false, false, true);
         arr[(int)HotCustomPotionId.PowderedDemise] = new(HotCustomPotionId.PowderedDemise, "POWDERED_DEMISE", true, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.PowerPotion] = new(HotCustomPotionId.PowerPotion, "POWER_POTION", false, false, true, 9, false, false, true);
         arr[(int)HotCustomPotionId.PrecisionPotion] = new(HotCustomPotionId.PrecisionPotion, "PRECISION_POTION", true, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.RadiantTincture] = new(HotCustomPotionId.RadiantTincture, "RADIANT_TINCTURE", false, false, false, 14, false, false, true);
-        arr[(int)HotCustomPotionId.RegenPotion] = new(HotCustomPotionId.RegenPotion, "REGEN_POTION", true, true, false, 9, false, false, true);
+        arr[(int)HotCustomPotionId.RegenPotion] = new(HotCustomPotionId.RegenPotion, "REGEN_POTION", true, true, false, 22, false, false, true);
         arr[(int)HotCustomPotionId.ShacklingPotion] = new(HotCustomPotionId.ShacklingPotion, "SHACKLING_POTION", true, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.ShipInABottle] = new(HotCustomPotionId.ShipInABottle, "SHIP_IN_A_BOTTLE", true, false, false, 9, false, false, true);
         arr[(int)HotCustomPotionId.SkillPotion] = new(HotCustomPotionId.SkillPotion, "SKILL_POTION", false, false, true, 9, false, false, true);

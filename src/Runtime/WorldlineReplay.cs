@@ -164,20 +164,15 @@ internal sealed class WorldlineReplay
     {
         bool strict = _policy.ConfiguredPotionPolicy == SolverPotionPolicy.Disabled;
         int explicitSlot = action.Kind == HotActionKind.UsePotion ? action.SlotOrHandIdx : -1;
-        if (explicitSlot >= 0)
-        {
-            if (!HotPotionPolicy.TryClassifyPotionUseForPass(
+        bool forced = false;
+        byte paidCount = 0;
+        ushort original = 0;
+        if (explicitSlot >= 0 && ((uint)explicitSlot >= _state.PotionSlotCount
+            || !HotPotionPolicy.TryClassifyPotionUseForPass(
                 in _state, explicitSlot, _state.Potions[explicitSlot], _rules, _rootCosts, in _policy,
-                !strict, !strict, true, _explicitUses, -1,
-                out _, out bool forced, out short cost, out byte count, out ushort original))
-                return false;
-            _explicitUses++;
-            _potionUses++;
-            _explicitRootBottles |= original;
-            _usedRootBottles |= original;
-            _forcedUses += forced ? 1 : 0;
-            _paidCost += cost;
-            _paidCount += count;
+                !strict, !strict, true, _explicitUses, -1, out _, out forced, out _, out paidCount, out original)))
+        {
+            return false;
         }
 
         HotParallelExpander.AssignDeterministicCardUids(ref _state);
@@ -196,6 +191,17 @@ internal sealed class WorldlineReplay
             {
                 if (!step.Executed || promptIndex != choices.Count)
                     return false;
+                if (explicitSlot >= 0)
+                {
+                    _explicitUses++;
+                    _potionUses++;
+                    _explicitRootBottles |= original;
+                    _usedRootBottles |= original;
+                    _forcedUses += forced ? 1 : 0;
+                    _paidCost += HotPotionPolicy.ComputePotionSpendHp(
+                        in _state, in probe, explicitSlot, _rules, _rootCosts, in _policy);
+                    _paidCount += paidCount;
+                }
                 TrackAutomaticPotions(in probe, explicitSlot);
                 _state = probe;
                 _cold = cold;
@@ -320,11 +326,12 @@ internal sealed class WorldlineReplay
             _policy.PostCombatRelicHeal, true, summary.PlayerHp, summary.PlayerMaxHp);
         int persistentHp = HotRouteQuality.ComputeNetPersistentHpDeltaCenti(
             summary.PlayerHp, endHeal, _policy.InitialPlayerHp, summary.PlayerMaxHp, _policy.InitialPlayerMaxHp,
-            summary.DeathSaveHpRestored, summary.GrowthHpCredit, _policy.StrategicBossHpRelief,
+            summary.DeathSaveHpRestored, _policy.EconomicGrowthHp(summary.GrowthHpCredit, summary.AlchemizeCount),
+            _policy.StrategicBossHpRelief,
             _policy.IgnoreLongTermRewards, summary.RelicHpCredit, summary.RelicHealingHpCredit,
-            summary.FeedCount * _policy.FeedMaxHpPerKill);
+            summary.FeedCount * _policy.FeedMaxHpPerKill, summary.DeathSaveUseCount, summary.PotionInventoryCreditHp);
         int potionCost = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
-            _paidCost, _paidCount, summary.AlchemizeCount, summary.EmptyPotionSlots, in _policy);
+            _paidCost, _paidCount, in _policy);
         value = new(true, summary.DeathSaveUseCount, summary.OutstandingStolen, summary.ForfeitsGold,
             persistentHp, potionCost, _policy.BattleHpLostSoFar + summary.HpLost,
             _policy.BattlePotionsUsedSoFar + _potionUses, summary.Turn)

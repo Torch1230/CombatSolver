@@ -29,13 +29,14 @@ internal struct HotTtLabel
     public long Score;                      // 8 B
     public int HpLost;                      // 4 B
     public int NextLabelIdx;                // 4 B (-1 = tail)
-    public short PotionStrategicCost;       // 2 B
+    public int PotionStrategicCost;
+    public int PotionInventoryCreditHp;
     public short DeathSaveHpRestored;       // 2 B
     public ushort ActionCount;              // 2 B
     public ushort ForcedPotionMask;         // 2 B (subset of forced root slots consumed)
     public byte PotionCount;                // 1 B
     public byte OptionalPaidPotionCount;    // 1 B
-    public byte AlchemizeCount;             // 1 B
+    public ushort AlchemizeCount;
     public byte DeathSaveUseCount;          // 1 B
     public byte HasExplicitPotion;          // 1 B (0 or 1)
     public byte Active;                     // 1 B (1 = live, 0 = evicted/dominated)
@@ -46,22 +47,23 @@ internal readonly record struct HotTtProbeData(
     HotHash128 Hash,
     long Score,
     int HpLost,
-    short PotionStrategicCost,
+    int PotionStrategicCost,
     ushort ActionCount,
     ushort ForcedPotionMask,
     byte PotionCount,
     byte DeathSaveUseCount,
     byte OptionalPaidPotionCount = 0,
-    byte AlchemizeCount = 0,
+    ushort AlchemizeCount = 0,
     short DeathSaveHpRestored = 0,
-    bool HasExplicitPotion = false);
+    bool HasExplicitPotion = false,
+    int PotionInventoryCreditHp = 0);
 
 /// <summary>
 /// Open-addressed power-of-2 transposition table with epoch-based O(1) pass reset,
 /// intrusive pooled label slab (zero per-collision <c>List&lt;T&gt;</c> allocations),
 /// exact <see cref="HotHash.PackedEquals"/> verification on hash matches, and multi-objective
 /// Pareto dominance across <c>(ForcedPotionMask, HasExplicitPotion, PotionCount, OptionalPaidPotionCount,
-/// PotionStrategicCost, AlchemizeCount, DeathSaveUseCount, DeathSaveHpRestored, HpLost, ActionCount, Score)</c>.
+/// PotionStrategicCost, PotionInventoryCreditHp, AlchemizeCount, DeathSaveUseCount, DeathSaveHpRestored, HpLost, ActionCount, Score)</c>.
 /// </summary>
 internal sealed class HotTranspositionTable : IDisposable
 {
@@ -424,9 +426,10 @@ internal sealed class HotTranspositionTable : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool LabelDominatesProbe(in HotTtLabel existing, in HotTtProbeData probe)
         => (existing.ForcedPotionMask & probe.ForcedPotionMask) == probe.ForcedPotionMask
-            && (!probe.HasExplicitPotion || existing.HasExplicitPotion != 0)
+            && (probe.HasExplicitPotion == (existing.HasExplicitPotion != 0))
             && existing.PotionCount <= probe.PotionCount
             && existing.OptionalPaidPotionCount <= probe.OptionalPaidPotionCount
+            && existing.PotionInventoryCreditHp >= probe.PotionInventoryCreditHp
             && existing.PotionStrategicCost <= probe.PotionStrategicCost
             && existing.AlchemizeCount >= probe.AlchemizeCount
             && existing.DeathSaveUseCount <= probe.DeathSaveUseCount
@@ -441,10 +444,11 @@ internal sealed class HotTranspositionTable : IDisposable
     {
         if ((probe.ForcedPotionMask & existing.ForcedPotionMask) != existing.ForcedPotionMask)
             return false;
-        if (existing.HasExplicitPotion != 0 && !probe.HasExplicitPotion)
+        if (probe.HasExplicitPotion != (existing.HasExplicitPotion != 0))
             return false;
         if (probe.PotionCount > existing.PotionCount
             || probe.OptionalPaidPotionCount > existing.OptionalPaidPotionCount
+            || probe.PotionInventoryCreditHp < existing.PotionInventoryCreditHp
             || probe.PotionStrategicCost > existing.PotionStrategicCost
             || probe.AlchemizeCount < existing.AlchemizeCount
             || probe.DeathSaveUseCount > existing.DeathSaveUseCount
@@ -462,6 +466,7 @@ internal sealed class HotTranspositionTable : IDisposable
 
         return probe.PotionCount < existing.PotionCount
             || probe.OptionalPaidPotionCount < existing.OptionalPaidPotionCount
+            || probe.PotionInventoryCreditHp > existing.PotionInventoryCreditHp
             || probe.PotionStrategicCost < existing.PotionStrategicCost
             || probe.AlchemizeCount > existing.AlchemizeCount
             || probe.DeathSaveUseCount < existing.DeathSaveUseCount
@@ -469,8 +474,7 @@ internal sealed class HotTranspositionTable : IDisposable
             || probe.HpLost < existing.HpLost
             || probe.Score > existing.Score
             || probe.ActionCount < existing.ActionCount
-            || probe.ForcedPotionMask != existing.ForcedPotionMask
-            || (probe.HasExplicitPotion && existing.HasExplicitPotion == 0);
+            || probe.ForcedPotionMask != existing.ForcedPotionMask;
     }
 
     /// <summary>
@@ -488,6 +492,8 @@ internal sealed class HotTranspositionTable : IDisposable
         if (cmp != 0) return cmp;
         cmp = a.OptionalPaidPotionCount.CompareTo(b.OptionalPaidPotionCount);
         if (cmp != 0) return cmp;
+        cmp = b.PotionInventoryCreditHp.CompareTo(a.PotionInventoryCreditHp);
+        if (cmp != 0) return cmp;
         cmp = a.PotionStrategicCost.CompareTo(b.PotionStrategicCost);
         if (cmp != 0) return cmp;
         cmp = a.HpLost.CompareTo(b.HpLost);
@@ -503,6 +509,8 @@ internal sealed class HotTranspositionTable : IDisposable
         cmp = probe.PotionCount.CompareTo(label.PotionCount);
         if (cmp != 0) return cmp;
         cmp = probe.OptionalPaidPotionCount.CompareTo(label.OptionalPaidPotionCount);
+        if (cmp != 0) return cmp;
+        cmp = label.PotionInventoryCreditHp.CompareTo(probe.PotionInventoryCreditHp);
         if (cmp != 0) return cmp;
         cmp = probe.PotionStrategicCost.CompareTo(label.PotionStrategicCost);
         if (cmp != 0) return cmp;
@@ -528,6 +536,7 @@ internal sealed class HotTranspositionTable : IDisposable
             HpLost = probe.HpLost,
             NextLabelIdx = preservedNext,
             PotionStrategicCost = probe.PotionStrategicCost,
+            PotionInventoryCreditHp = probe.PotionInventoryCreditHp,
             DeathSaveHpRestored = probe.DeathSaveHpRestored,
             ActionCount = probe.ActionCount,
             ForcedPotionMask = probe.ForcedPotionMask,
@@ -558,6 +567,7 @@ internal sealed class HotTranspositionTable : IDisposable
             HpLost = probe.HpLost,
             NextLabelIdx = nextLabelIdx,
             PotionStrategicCost = probe.PotionStrategicCost,
+            PotionInventoryCreditHp = probe.PotionInventoryCreditHp,
             DeathSaveHpRestored = probe.DeathSaveHpRestored,
             ActionCount = probe.ActionCount,
             ForcedPotionMask = probe.ForcedPotionMask,

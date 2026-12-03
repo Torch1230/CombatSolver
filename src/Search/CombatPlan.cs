@@ -238,6 +238,8 @@ internal sealed record SolverSnapshot(
 {
     public int DeathSavePotionHpRestored { get; init; }
     public int DeathSaveHpRestored => DeathSaveRelicHpRestored + DeathSavePotionHpRestored;
+    public int NormalRecoveredPlayerHp => RecoveredPlayerHp - DeathSaveHpRestored;
+    public int PotionInventoryCreditHp { get; init; }
     public int DeathSaveUseCount { get; init; }
     public int ProjectedDeathSaveUseCount { get; init; }
     public int? UnrecoveredGold { get; init; }

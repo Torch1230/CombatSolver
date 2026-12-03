@@ -18,7 +18,7 @@ internal struct HotStagedChild
     public int ChoiceOffset;
     public HotAction Action;
     public byte ChoiceCount;
-    public short PotionCostDelta;
+    public int PotionCostDelta;
     public ushort PotionSlotBit;
     public byte PotionCountDelta;
     public byte ExplicitPotionDelta;
@@ -62,7 +62,7 @@ internal struct HotResolvedChoice
     public int LookaheadBoardInvestment;
     public int LookaheadSetupScore;
     public bool HasLookahead;
-    public bool LookaheadVictory;
+    public ushort LookaheadRank;
 }
 
 internal readonly record struct HotStandPatResult(
@@ -476,7 +476,7 @@ internal sealed class HotParallelExpander : IDisposable
             byte parentExplicitPotions = parentNode.ExplicitPotionCount;
             byte parentOptionalPaid = parentNode.OptionalPaidPotionCount;
             byte parentAmbergris = parentNode.AmbergrisCount;
-            short parentPotionCost = parentNode.PotionStrategicCost;
+            int parentPotionCost = parentNode.PotionStrategicCost;
 
             HotExpansionWorkspace ws = _workspaces[_parentOwner[p]];
             int sliceStart = _parentSliceStart[p];
@@ -493,7 +493,7 @@ internal sealed class HotParallelExpander : IDisposable
                 byte nextExplicitPotions = (byte)Math.Min(byte.MaxValue, parentExplicitPotions + staged.ExplicitPotionDelta);
                 byte nextOptionalPaid = (byte)Math.Min(byte.MaxValue, parentOptionalPaid + staged.OptionalPaidCountDelta);
                 byte nextAmbergris = (byte)Math.Min(byte.MaxValue, parentAmbergris + staged.AmbergrisDelta);
-                short nextPotionCost = (short)Math.Clamp(parentPotionCost + staged.PotionCostDelta, 0, short.MaxValue);
+                int nextPotionCost = parentPotionCost + staged.PotionCostDelta;
                 ushort forcedMask = (ushort)(nextPotionMask & policy.ForcedPotionSlotMask);
 
                 bool isOngoing = staged.Summary.Outcome == HotCombatOutcome.Ongoing
@@ -512,7 +512,8 @@ internal sealed class HotParallelExpander : IDisposable
                     OptionalPaidPotionCount: nextOptionalPaid,
                     AlchemizeCount: staged.Summary.AlchemizeCount,
                     DeathSaveHpRestored: (short)Math.Clamp(staged.Summary.DeathSaveHpRestored, 0, short.MaxValue),
-                    HasExplicitPotion: nextExplicitPotions > 0);
+                    HasExplicitPotion: nextExplicitPotions > 0,
+                    PotionInventoryCreditHp: staged.Summary.PotionInventoryCreditHp);
 
                 int resolvedTtSlot = -1;
                 if (isOngoing && !disableTranspositionPruning)
@@ -599,7 +600,8 @@ internal sealed class HotParallelExpander : IDisposable
                     EffectiveDefense = staged.Eval.EffectiveDefense,
                     OptionalityScore = staged.Eval.OptionalityScore,
                     OutstandingStolen = (short)Math.Clamp(staged.Summary.OutstandingStolen, 0, short.MaxValue),
-                    GrowthHpCredit = (short)Math.Clamp(staged.Summary.GrowthHpCredit, short.MinValue, short.MaxValue),
+                    GrowthHpCredit = staged.Summary.GrowthHpCredit,
+                    PotionInventoryCreditHp = staged.Summary.PotionInventoryCreditHp,
                     RelicHpCredit = staged.Summary.RelicHpCredit,
                     RelicHealingHpCredit = staged.Summary.RelicHealingHpCredit,
                     RelicSatisfiedMask = staged.Summary.RelicSatisfiedMask,
@@ -765,8 +767,6 @@ internal sealed class HotParallelExpander : IDisposable
                 int missNetPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
                     missParent.PotionStrategicCost,
                     missParent.OptionalPaidPotionCount,
-                    staged.Summary.AlchemizeCount,
-                    staged.Summary.EmptyPotionSlots,
                     in policy);
 
                 _standPatCache[missParent.Hash] = new HotStandPatResult(
@@ -816,8 +816,6 @@ internal sealed class HotParallelExpander : IDisposable
                 int parentNetPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
                     parent.PotionStrategicCost,
                     parent.OptionalPaidPotionCount,
-                    summary.AlchemizeCount,
-                    summary.EmptyPotionSlots,
                     in policy);
                 if (parentNetPotionCostCenti != cached.CachedNetPotionCostCenti)
                 {
@@ -849,7 +847,8 @@ internal sealed class HotParallelExpander : IDisposable
                     OptionalPaidPotionCount: parent.OptionalPaidPotionCount,
                     AlchemizeCount: summary.AlchemizeCount,
                     DeathSaveHpRestored: (short)Math.Clamp(summary.DeathSaveHpRestored, 0, short.MaxValue),
-                    HasExplicitPotion: parent.ExplicitPotionCount > 0);
+                    HasExplicitPotion: parent.ExplicitPotionCount > 0,
+                    PotionInventoryCreditHp: summary.PotionInventoryCreditHp);
 
                 int resolvedTtSlot = -1;
                 if (tt != null && !disableTranspositionPruning)
@@ -916,7 +915,8 @@ internal sealed class HotParallelExpander : IDisposable
                 EffectiveDefense = eval.EffectiveDefense,
                 OptionalityScore = eval.OptionalityScore,
                 OutstandingStolen = (short)Math.Clamp(summary.OutstandingStolen, 0, short.MaxValue),
-                GrowthHpCredit = (short)Math.Clamp(summary.GrowthHpCredit, short.MinValue, short.MaxValue),
+                GrowthHpCredit = summary.GrowthHpCredit,
+                PotionInventoryCreditHp = summary.PotionInventoryCreditHp,
                 RelicHpCredit = summary.RelicHpCredit,
                 RelicHealingHpCredit = summary.RelicHealingHpCredit,
                 RelicSatisfiedMask = summary.RelicSatisfiedMask,
@@ -1044,8 +1044,6 @@ internal sealed class HotParallelExpander : IDisposable
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             parent.PotionStrategicCost,
             parent.OptionalPaidPotionCount,
-            summary.AlchemizeCount,
-            summary.EmptyPotionSlots,
             in policy);
 
         HotEvaluator.EvaluateState(
@@ -1329,7 +1327,7 @@ internal sealed class HotParallelExpander : IDisposable
                         potionSlotBit: rootPotionSlotBit,
                         optionalPaidCountDelta: optionalPaidCountDelta,
                         explicitPotionDelta: 1,
-                        ambergrisDelta: isAmbergris);
+                        ambergrisDelta: isAmbergris, rootPotionCosts: rootPotionCosts);
                 }
                 catch (HotCapacityExceededException)
                 {
@@ -1868,11 +1866,12 @@ internal sealed class HotParallelExpander : IDisposable
         in HotWaveExpansionConfig config,
         in HotIncumbentBound frozenIncumbent,
         HotAction action,
-        short potionCostDelta,
+        int potionCostDelta,
         ushort potionSlotBit,
         byte optionalPaidCountDelta,
         byte explicitPotionDelta,
-        byte ambergrisDelta)
+        byte ambergrisDelta,
+        ReadOnlySpan<short> rootPotionCosts = default)
     {
         ws.WorkingState = ws.ParentState;
         HotColdSidecar? childCold = parentCold;
@@ -1887,6 +1886,10 @@ internal sealed class HotParallelExpander : IDisposable
 
         if (!firstRes.Executed)
             return;
+
+        if (action.Kind == HotActionKind.UsePotion)
+            potionCostDelta = HotPotionPolicy.ComputePotionSpendHp(
+                in ws.ParentState, in ws.WorkingState, action.SlotOrHandIdx, rules, rootPotionCosts, in policy);
 
         if (!firstRes.NeedsChoice)
         {
@@ -1943,7 +1946,7 @@ internal sealed class HotParallelExpander : IDisposable
         in HotIncumbentBound frozenIncumbent,
         HotAction action,
         bool isEndTurnStartPrefix,
-        short potionCostDelta,
+        int potionCostDelta,
         ushort potionSlotBit,
         byte optionalPaidCountDelta,
         byte explicitPotionDelta,
@@ -1998,7 +2001,7 @@ internal sealed class HotParallelExpander : IDisposable
 
         int nextExplicit = parent.ExplicitPotionCount + explicitPotionDelta;
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;
-        short nextPotionCost = (short)Math.Clamp(parent.PotionStrategicCost + potionCostDelta, 0, short.MaxValue);
+        int nextPotionCost = parent.PotionStrategicCost + potionCostDelta;
 
         // Domain-agnostic 2-round coordinate-ascent marginal pre-screening when a multi-pick / optional-subset
         // prompt has combinatorial fanout exceeding the exact exhaustive resolved capacity (zero card-ID hardcoding).
@@ -2280,7 +2283,7 @@ internal sealed class HotParallelExpander : IDisposable
         int resolvedCap,
         int nextExplicit,
         int nextOptionalPaid,
-        short nextPotionCost,
+        int nextPotionCost,
         ref int optCount,
         Span<ushort> screenedUids,
         Span<ushort> screenedDefIds,
@@ -2295,8 +2298,6 @@ internal sealed class HotParallelExpander : IDisposable
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             nextPotionCost,
             nextOptionalPaid,
-            parent.AlchemizeCount,
-            parent.EmptyPotionSlots,
             in policy);
 
         if (isOptional)
@@ -2813,7 +2814,7 @@ internal sealed class HotParallelExpander : IDisposable
         int resolvedCap,
         int nextExplicit,
         int nextOptionalPaid,
-        short nextPotionCost,
+        int nextPotionCost,
         ref int resolvedCount)
     {
         if (resolvedCount >= resolvedCap)
@@ -2829,8 +2830,6 @@ internal sealed class HotParallelExpander : IDisposable
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             nextPotionCost,
             nextOptionalPaid,
-            summary.AlchemizeCount,
-            summary.EmptyPotionSlots,
             in policy);
 
         if (HotEvaluator.IsPrunedByCertifiedIncumbent(
@@ -2885,10 +2884,7 @@ internal sealed class HotParallelExpander : IDisposable
             LookaheadBoardInvestment = eval.BoardInvestment,
             LookaheadSetupScore = eval.SetupScore,
             HasLookahead = false,
-            LookaheadVictory = summary.IsVictory
-                && summary.DeathSaveUseCount == 0
-                && (policy.TheftPolicy != SolverTheftPolicy.PreserveResources
-                    || (summary.OutstandingStolen == 0 && !summary.ForfeitsGold)),
+            LookaheadRank = ChoiceOutcomeRank(in summary, in eval, policy.TheftPolicy == SolverTheftPolicy.PreserveResources),
         };
     }
 
@@ -2904,7 +2900,7 @@ internal sealed class HotParallelExpander : IDisposable
         bool isEndTurnStartPrefix,
         int resolvedCount,
         int maxBranches,
-        short potionCostDelta,
+        int potionCostDelta,
         ushort potionSlotBit,
         byte optionalPaidCountDelta,
         byte explicitPotionDelta,
@@ -2939,7 +2935,7 @@ internal sealed class HotParallelExpander : IDisposable
         bool isDelayedPileChoice = firstKind is HotChoiceKind.DrawPile or HotChoiceKind.DiscardPile or HotChoiceKind.ExhaustPile;
 
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;
-        short nextPotionCost = (short)Math.Clamp(parent.PotionStrategicCost + potionCostDelta, 0, short.MaxValue);
+        int nextPotionCost = parent.PotionStrategicCost + potionCostDelta;
 
         Span<int> selectedIndices = stackalloc int[HotExpansionWorkspace.TurnSetupChoiceResolvedCapacity];
         int selectedCount;
@@ -3110,7 +3106,7 @@ internal sealed class HotParallelExpander : IDisposable
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
         in HotWaveExpansionConfig config,
-        short nextPotionCost,
+        int nextPotionCost,
         int nextOptionalPaid,
         int maxTurnsAhead,
         ref HotResolvedChoice cand)
@@ -3121,8 +3117,6 @@ internal sealed class HotParallelExpander : IDisposable
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             nextPotionCost,
             nextOptionalPaid,
-            cand.Summary.AlchemizeCount,
-            cand.Summary.EmptyPotionSlots,
             in policy);
 
         HotMiniRolloutResult probe = HotRolloutEvaluator.EvaluateChoiceProbe(
@@ -3144,9 +3138,7 @@ internal sealed class HotParallelExpander : IDisposable
         cand.LookaheadHpLost = probe.HpLost;
         cand.LookaheadBoardInvestment = probe.BoardInvestment;
         cand.LookaheadSetupScore = probe.SetupScore;
-        cand.LookaheadVictory = probe.IsVictory
-            && probe.DeathSaveUseCount == 0
-            && !probe.HasTheftLoss;
+        cand.LookaheadRank = ProbeOutcomeRank(in probe, in policy);
         cand.HasLookahead = true;
     }
 
@@ -3272,30 +3264,9 @@ internal sealed class HotParallelExpander : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CompareResolvedStatic(in HotResolvedChoice a, in HotResolvedChoice b, int staticCriterion, bool preserveTheft)
     {
-        bool aCleanWin = a.Summary.IsVictory && (!preserveTheft
-            || (a.Summary.DeathSaveUseCount == 0 && !a.Eval.HasTheftEscaped && a.Summary.OutstandingStolen == 0 && !a.Summary.ForfeitsGold));
-        bool bCleanWin = b.Summary.IsVictory && (!preserveTheft
-            || (b.Summary.DeathSaveUseCount == 0 && !b.Eval.HasTheftEscaped && b.Summary.OutstandingStolen == 0 && !b.Summary.ForfeitsGold));
-        int cmp = bCleanWin.CompareTo(aCleanWin);
+        int cmp = ChoiceOutcomeRank(in b.Summary, in b.Eval, preserveTheft)
+            .CompareTo(ChoiceOutcomeRank(in a.Summary, in a.Eval, preserveTheft));
         if (cmp != 0) return cmp;
-
-        if (preserveTheft)
-        {
-            cmp = a.Summary.IsDefeat.CompareTo(b.Summary.IsDefeat);
-            if (cmp != 0) return cmp;
-            cmp = a.Summary.IsEventDefeat.CompareTo(b.Summary.IsEventDefeat);
-            if (cmp != 0) return cmp;
-            cmp = a.Summary.DeathSaveUseCount.CompareTo(b.Summary.DeathSaveUseCount);
-            if (cmp != 0) return cmp;
-            bool aIrrecoverable = a.Summary.IsVictory
-                ? (a.Eval.HasTheftEscaped || a.Summary.OutstandingStolen > 0 || a.Summary.ForfeitsGold)
-                : (a.Eval.HasTheftEscaped || a.Summary.ForfeitsGold);
-            bool bIrrecoverable = b.Summary.IsVictory
-                ? (b.Eval.HasTheftEscaped || b.Summary.OutstandingStolen > 0 || b.Summary.ForfeitsGold)
-                : (b.Eval.HasTheftEscaped || b.Summary.ForfeitsGold);
-            cmp = aIrrecoverable.CompareTo(bIrrecoverable);
-            if (cmp != 0) return cmp;
-        }
 
         switch (staticCriterion)
         {
@@ -3394,7 +3365,8 @@ internal sealed class HotParallelExpander : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CompareResolved(in HotResolvedChoice a, in HotResolvedChoice b, int criterion)
     {
-        int cmp;
+        int cmp = b.LookaheadRank.CompareTo(a.LookaheadRank);
+        if (cmp != 0) return cmp;
         switch (criterion)
         {
             case 1: // Immediate static eval
@@ -3424,8 +3396,6 @@ internal sealed class HotParallelExpander : IDisposable
         }
 
         // Primary criterion & tie-break: Victory -> HasLookahead -> LookaheadScore -> Immediate Eval -> deterministic Hash.
-        cmp = b.LookaheadVictory.CompareTo(a.LookaheadVictory);
-        if (cmp != 0) return cmp;
         if (a.HasLookahead != b.HasLookahead)
             return b.HasLookahead.CompareTo(a.HasLookahead);
         if (a.HasLookahead)
@@ -3442,63 +3412,16 @@ internal sealed class HotParallelExpander : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long EncodeProbeRankScore(in HotMiniRolloutResult probe, in HotSearchPolicy policy)
-    {
-        long s = Math.Clamp(probe.Score, -20_000_000_000_000L, 20_000_000_000_000L);
-        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
-        bool theftLoss = preserveTheft && probe.HasTheftLoss;
-        int ds = Math.Min((int)probe.DeathSaveUseCount, 15);
+        => ProbeOutcomeRank(in probe, in policy) * 50_000_000_000_000L
+            + Math.Clamp(probe.Score, -20_000_000_000_000L, 20_000_000_000_000L);
 
-        if (probe.IsDefeat)
-            return -8_000_000_000_000_000L + s;
-        if (probe.IsEventDefeat)
-            return -7_000_000_000_000_000L + s;
+    private static ushort ProbeOutcomeRank(in HotMiniRolloutResult probe, in HotSearchPolicy policy)
+        => HotOutcomeRank.Get(probe.IsVictory, probe.IsDefeat, probe.IsEventDefeat, probe.DeathSaveUseCount,
+            policy.TheftPolicy == SolverTheftPolicy.PreserveResources && probe.HasTheftLoss);
 
-        if (!preserveTheft)
-        {
-            if (probe.IsVictory)
-            {
-                long rank = (ds == 0 ? 2_000_000_000_000_000L : 1_500_000_000_000_000L - (long)(ds - 1) * 50_000_000_000_000L)
-                    + s - (long)probe.HpLost * 100_000L;
-                if (policy.HasAnyStrategyTargets)
-                {
-                    rank += (long)probe.StrategyGoalHpCredit * 100_000L
-                        + (long)probe.StrategyGoalCount * 25_000L;
-                }
-                return rank;
-            }
-            return ds == 0 ? s : -400_000_000_000_000L - (long)(ds - 1) * 50_000_000_000_000L + s;
-        }
-
-        // PreserveResources: strict non-overlapping tiers ordering exact DeathSaveUseCount BEFORE TheftLoss,
-        // and keeping Escape Victory strictly below Ongoing Clean (0 DS, !theftLoss).
-        if (ds == 0)
-        {
-            if (probe.IsVictory && !theftLoss)
-            {
-                long rank = 2_000_000_000_000_000L + s - (long)probe.HpLost * 100_000L;
-                if (policy.HasAnyStrategyTargets)
-                {
-                    rank += (long)probe.StrategyGoalHpCredit * 100_000L
-                        + (long)probe.StrategyGoalCount * 25_000L;
-                }
-                return rank;
-            }
-            if (!probe.IsVictory && !theftLoss)
-                return s;
-            if (probe.IsVictory)
-                return -200_000_000_000_000L + s;
-            return -300_000_000_000_000L + s;
-        }
-
-        long dsBase = -400_000_000_000_000L - (long)(ds - 1) * 400_000_000_000_000L;
-        if (probe.IsVictory && !theftLoss)
-            return dsBase + s;
-        if (!probe.IsVictory && !theftLoss)
-            return dsBase - 100_000_000_000_000L + s;
-        if (probe.IsVictory)
-            return dsBase - 200_000_000_000_000L + s;
-        return dsBase - 300_000_000_000_000L + s;
-    }
+    private static ushort ChoiceOutcomeRank(in HotFastSummary summary, in HotEvalFeatures eval, bool preserveTheft)
+        => HotOutcomeRank.Get(summary.IsVictory, summary.IsDefeat, summary.IsEventDefeat, summary.DeathSaveUseCount,
+            preserveTheft && (eval.HasTheftEscaped || summary.ForfeitsGold || (summary.IsVictory && summary.OutstandingStolen > 0)));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool TryInsertLocalChoiceTt(HotExpansionWorkspace ws, HotHash128 hash)
@@ -3607,7 +3530,7 @@ internal sealed class HotParallelExpander : IDisposable
         in HotIncumbentBound frozenIncumbent,
         HotAction action,
         ReadOnlySpan<HotChoiceSelection> choices,
-        short potionCostDelta,
+        int potionCostDelta,
         ushort potionSlotBit,
         byte optionalPaidCountDelta,
         byte explicitPotionDelta,
@@ -3626,13 +3549,11 @@ internal sealed class HotParallelExpander : IDisposable
 
         int nextExplicit = parent.ExplicitPotionCount + explicitPotionDelta;
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;
-        short nextPotionCost = (short)Math.Clamp(parent.PotionStrategicCost + potionCostDelta, 0, short.MaxValue);
+        int nextPotionCost = parent.PotionStrategicCost + potionCostDelta;
 
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             nextPotionCost,
             nextOptionalPaid,
-            summary.AlchemizeCount,
-            summary.EmptyPotionSlots,
             in policy);
 
         if (HotEvaluator.IsPrunedByCertifiedIncumbent(

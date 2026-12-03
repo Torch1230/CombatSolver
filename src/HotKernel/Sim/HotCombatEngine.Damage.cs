@@ -1815,6 +1815,9 @@ internal static partial class HotCombatEngine
         {
             int preKillLoss = s.Player.CurrentHp;
             s.Player.CurrentHp = 0;
+            // Damage settlement already zeroes HP and records its own loss.
+            s.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost] += preKillLoss;
+            s.Counters[(int)HotCounterSlot.HasLostHpThisTurn] = 1;
             if ((s.ActiveHookMask & (ulong)HotHookMask.AfterHpLost) != 0)
             {
                 HotHookArgs hpArgs = new()

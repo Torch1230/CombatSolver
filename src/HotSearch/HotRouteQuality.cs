@@ -15,7 +15,6 @@ internal static class HotSearchConstants
     public const int MaxHpLossWeightCenti = 100;       // 1.00 persistent HP per permanent -1 MaxHP
     public const int RunEndingPotionTieBreakCenti = 50;// 0.50 HP tie-break on Final Boss (potions expire after fight)
     public const int ReplacedPotionFloorCenti = 50;    // 0.50 HP floor after replacement credit (never waste for 0 gain)
-    public const int DeathSavePremiumPercent = 900;
     public const int MaxBeamWidth = 640;
     public const int MaximumSearchMaxDegreeOfParallelism = 16;
     public const int MinimumTurnLayerExpandedNodes = 500;
@@ -98,6 +97,8 @@ internal readonly struct HotSearchPolicy
     public readonly byte EmptyRootPotionSlots;
     public readonly int MinPaidOptionalRawHpCost;
     public readonly bool BeltFullAtRoot;
+    public readonly int[] PotionCarryHp;
+    public readonly ushort[] ForcedRootPotionDefs;
     public readonly bool HasSozu;
     public readonly bool HasWhiteBeastStatue;
     public readonly bool HasOnPotionUsedRelic;
@@ -106,7 +107,9 @@ internal readonly struct HotSearchPolicy
     public readonly bool HasPaidFruitJuice;
     public readonly bool HasPaidEntropicBrew;
     public readonly bool HasRenewablePotionShapedRock;
+    public readonly bool CanGenerateRockAtTurnSetup;
     public readonly bool HasAnyHealOrUnknownGeneration;
+    public readonly bool HasNonPotionHealOrUnknownGeneration;
     public readonly bool HasPureGrowthTargets;
     public readonly bool HasRelicTargets;
     public readonly bool HasAnyStrategyTargets;
@@ -171,6 +174,7 @@ internal readonly struct HotSearchPolicy
         AcceptableBattleHpLoss = policy.AcceptableBattleHpLoss;
         HasRenewablePotionShapedRock = root.HasRenewablePotionShapedRock || rules.HasRenewablePotionShapedRock;
         HasAnyHealOrUnknownGeneration = rules.HasAnyHealOrUnknownGeneration;
+        HasNonPotionHealOrUnknownGeneration = rules.HasNonPotionHealOrUnknownGeneration;
         IgnoreLongTermRewards = policy.IgnoreLongTermRewards;
         EffectiveGrowthBudgets = policy.EffectiveGrowthBudgets;
 
@@ -305,6 +309,11 @@ internal readonly struct HotSearchPolicy
         bool hasPaidHeal = false;
         bool hasPaidFruitJuice = false;
         bool hasPaidEntropicBrew = false;
+        PotionCarryHp = new int[rules.Potions.Length];
+        for (int i = 1; i < rules.Potions.Length; i++)
+            PotionCarryHp[i] = HotPotionPolicy.ComputePotionDefCost(
+                rules.Potions[i], HasRenewablePotionShapedRock, InitialPlayerMaxHp, PotionHpThresholds.Default);
+        ForcedRootPotionDefs = [];
         int forcedCost = 0;
         byte forcedAmbergris = 0;
 
@@ -336,7 +345,10 @@ internal readonly struct HotSearchPolicy
             {
                 forcedMask |= (ushort)(1 << slot);
                 forcedCount++;
-                forcedCost += slotCost;
+                if (ForcedRootPotionDefs.Length == 0)
+                    ForcedRootPotionDefs = new ushort[slotCount];
+                ForcedRootPotionDefs[slot] = defId;
+                forcedCost += PotionCarryHp[defId];
                 if (isAmbergris)
                     forcedAmbergris++;
             }
@@ -348,7 +360,7 @@ internal readonly struct HotSearchPolicy
             else
             {
                 // Optional Smart/Allow slot
-                if (slotCost == 0)
+                if (PotionValuationRegistry.HasZeroCarryValue(pId, pDef.Rarity))
                 {
                     zeroCostOptionalCount++;
                 }
@@ -389,21 +401,20 @@ internal readonly struct HotSearchPolicy
         }
 
         EmptyRootPotionSlots = (byte)emptySlots;
+        CanGenerateRockAtTurnSetup = HasRenewablePotionShapedRock && !HasSozu && slotCount > 0 && emptySlots > 0
+            && rootState.PlayerTurnNumber <= 1
+            && (rootState.PlayerTurnNumber == 0 || (rootState.CombatFlags & HotCombatFlags.PendingTurnSetup) != 0);
         BeltFullAtRoot = slotCount > 0 && emptySlots == 0;
 
         int replacementHp = 0;
-        if (!HasSozu && EncounterBossHpRelief != BossHpRelief.RunEnding && BeltFullAtRoot)
+        if (!HasSozu && EncounterBossHpRelief != BossHpRelief.RunEnding && slotCount > 0)
         {
             PotionRewardOutlook outlook = root.PotionRewardOutlook;
-            if (outlook.Enabled && outlook.Forecast == PotionRewardForecast.Drop)
+            if (outlook.Enabled && !outlook.ProcureBlocked && outlook.Forecast == PotionRewardForecast.Drop)
             {
-                replacementHp = HotPotionPolicy.ResolveEntryStrategicHpCost(
-                    outlook.ForecastPotionId,
-                    hasRenewablePotionShapedRock: false,
-                    InitialPlayerMaxHp,
-                    PotionThresholds);
+                replacementHp = outlook.ForecastPotionStrategicHpCost;
             }
-            else if (HasWhiteBeastStatue
+            else if (!outlook.ProcureBlocked && HasWhiteBeastStatue
                 && (!outlook.Enabled || outlook.Forecast == PotionRewardForecast.Unknown))
             {
                 // White Beast Statue guarantees a post-combat potion drop with zero RNG peeking.
@@ -437,6 +448,9 @@ internal readonly struct HotSearchPolicy
             EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne ? 1 : 0);
         EarlyStopPotionUses = policy.MinimumRequiredPotionUses(battleDamage.PotionsUsedSoFar);
     }
+
+    public int EconomicGrowthHp(int growthHp, int alchemizeCount)
+        => IgnoreLongTermRewards ? 0 : growthHp - alchemizeCount * EffectiveGrowthBudgets.Alchemize;
 
     public bool HasForcedDirectives => ForcedDirectiveCount > 0;
     public bool HasHardPotionConstraint => ForcedDirectiveCount > 0 || EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne;
@@ -633,7 +647,7 @@ internal readonly record struct HotRouteKey(
     public int NetPotionOpportunityCostCenti { get; init; }
     public byte OptionalPaidPotionCount { get; init; }
     public int EndPlayerMaxHp { get; init; }
-    public byte AlchemizeCount { get; init; }
+    public ushort AlchemizeCount { get; init; }
     public byte EmptyPotionSlots { get; init; }
     public byte RouteTurn { get; init; }
     public bool IsEventDefeat { get; init; }
@@ -697,10 +711,8 @@ internal static class HotRouteQuality
             : -((-centi + 50) / HotSearchConstants.HpFixedScale);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int DeathSavePremium(int deathSaveHpRestored)
-        => Math.Max(0, deathSaveHpRestored)
-            * HotSearchConstants.DeathSavePremiumPercent
-            / 100;
+    public static int DeathSavePremium(int useCount, int rootMaxHp)
+        => useCount * Math.Max(50, rootMaxHp);
 
     /// <summary>
     /// Single canonical persistent post-combat HP delta in centi-HP (<c>100 = 1.00 Persistent HP</c>).
@@ -720,7 +732,9 @@ internal static class HotRouteQuality
         bool ignoreLongTermRewards,
         int relicHpCredit = 0,
         int relicHealingHpCredit = 0,
-        int feedMaxHpExcluded = 0)
+        int feedMaxHpExcluded = 0,
+        int deathSaveUseCount = -1,
+        int potionInventoryCreditHp = 0)
     {
         int hpScale = PersistentHpScale(bossHpRelief);
         int deathSaveHp = Math.Max(0, deathSaveHpRestored);
@@ -736,9 +750,11 @@ internal static class HotRouteQuality
         int maxHpLossPenaltyCenti = bossHpRelief != BossHpRelief.RunEnding
             ? maxHpLoss * HotSearchConstants.MaxHpLossWeightCenti
             : 0;
-        int deathSavePenaltyCenti = DeathSavePremium(deathSaveHp) * HotSearchConstants.HpFixedScale;
+        int deathSavePenaltyCenti = DeathSavePremium(
+            deathSaveUseCount >= 0 ? deathSaveUseCount : (deathSaveHp > 0 ? 1 : 0), initialPlayerMaxHp)
+            * HotSearchConstants.HpFixedScale;
 
-        int totalStrategicCredit = growthHpCredit + relicHpCredit + relicHealingHpCredit;
+        int totalStrategicCredit = growthHpCredit + relicHpCredit + relicHealingHpCredit + potionInventoryCreditHp;
 
         return rawHpDelta * hpScale
             + maxHpGainCreditCenti
@@ -777,7 +793,9 @@ internal static class HotRouteQuality
             endPlayerMaxHp: endPlayerMaxHp,
             initialPlayerMaxHp: policy.InitialPlayerMaxHp,
             deathSaveHpRestored: node.DeathSaveHpRestored,
-            growthHpCredit: node.GrowthHpCredit,
+            growthHpCredit: policy.EconomicGrowthHp(node.GrowthHpCredit, node.AlchemizeCount),
+            deathSaveUseCount: node.DeathSaveUseCount,
+            potionInventoryCreditHp: node.PotionInventoryCreditHp,
             bossHpRelief: policy.StrategicBossHpRelief,
             ignoreLongTermRewards: policy.IgnoreLongTermRewards,
             relicHpCredit: node.RelicHpCredit,
@@ -787,8 +805,6 @@ internal static class HotRouteQuality
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             node.PotionStrategicCost,
             node.OptionalPaidPotionCount,
-            node.AlchemizeCount,
-            node.EmptyPotionSlots,
             in policy);
 
         int strategicDeficitWholeHp = RoundCentiToHp(-netHpDeltaCenti);
@@ -925,7 +941,9 @@ internal static class HotRouteQuality
             endPlayerMaxHp: snap.PlayerMaxHp,
             initialPlayerMaxHp: policy.InitialPlayerMaxHp,
             deathSaveHpRestored: snap.DeathSaveHpRestored,
-            growthHpCredit: pureGrowthHp,
+            growthHpCredit: policy.EconomicGrowthHp(pureGrowthHp, snap.GrowthRewards.Alchemize),
+            deathSaveUseCount: snap.ProjectedDeathSaveUseCount,
+            potionInventoryCreditHp: snap.PotionInventoryCreditHp,
             bossHpRelief: policy.StrategicBossHpRelief,
             ignoreLongTermRewards: policy.IgnoreLongTermRewards,
             relicHpCredit: relicHpCredit,

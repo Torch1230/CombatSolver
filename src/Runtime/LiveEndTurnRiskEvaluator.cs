@@ -8,7 +8,12 @@ internal readonly record struct LiveEndTurnRiskProjection(
     int HpAfter,
     int HpLost,
     bool PlayerDead,
-    string MonsterMoves);
+    string MonsterMoves)
+{
+    public int DeathSaveUseCount { get; init; }
+    public int DeathSaveHpRestored { get; init; }
+    public bool UsedDeathSave => DeathSaveUseCount > 0;
+}
 
 internal static class LiveEndTurnRiskEvaluator
 {

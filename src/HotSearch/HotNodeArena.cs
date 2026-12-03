@@ -29,11 +29,26 @@ internal enum HotNodeFlags : ushort
 /// Compact value-type search node stored inside chunked rented arrays of 4,096 elements.
 /// Eliminates per-node heap objects, giant resize spikes, and Gen2 managed object chains.
 /// </summary>
+internal static class HotOutcomeRank
+{
+    public static ushort Get(bool won, bool defeated, bool eventDefeat, byte deathSaves, bool theftLost)
+    {
+        if (defeated)
+            return 0;
+        if (eventDefeat)
+            return 1;
+        if (deathSaves != 0)
+            return (ushort)(8 + (byte.MaxValue - deathSaves) * 4 + (theftLost ? 0 : 2) + (won ? 1 : 0));
+        return theftLost ? (ushort)(1030 + (won ? 1 : 0)) : (ushort)(1032 + (won ? 1 : 0));
+    }
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct HotSearchNode
 {
     public HotHash128 Hash;             // 16 B
     public long Score;                  // 8 B
+    public ushort RolloutRank;
     public long RolloutScore;           // 8 B (valid iff HasRolloutScore is set; reserved for P1 rollouts)
     public HotColdSidecar? Cold;        // 8 B (null >99% of vanilla states)
     public HotStateHandle StateHandle;  // 12 B
@@ -52,8 +67,9 @@ internal struct HotSearchNode
     public short EffectiveDefense;      // 2 B (Niche 2: PlayerBlock + Plating/Metallicize + Frost + Wuppy + Osty)
     public short OptionalityScore;      // 2 B (Niche 5: Energy + Stars + PlayableHandCount + DrawNextTurn)
     public short OutstandingStolen;     // 2 B (stolen gold + stolen cards, clamped)
-    public short GrowthHpCredit;        // 2 B
-    public short PotionStrategicCost;   // 2 B (exact sum of paid optional root potion HP costs; 0 for Forced/Token/Generated)
+    public int GrowthHpCredit;
+    public int PotionStrategicCost;     // Path spend and conversion surcharges in HP.
+    public int PotionInventoryCreditHp;
     public short DeathSaveHpRestored;   // 2 B
     public short RelicHpCredit;         // 2 B
     public short RelicHealingHpCredit;  // 2 B
@@ -70,7 +86,7 @@ internal struct HotSearchNode
     public byte ExplicitPotionCount;    // 1 B (manual UsePotion actions)
     public byte OptionalPaidPotionCount;// 1 B (paid optional root potions used)
     public byte AmbergrisCount;         // 1 B
-    public byte AlchemizeCount;         // 1 B (s.Growth[4] clamped for slot-refill accounting)
+    public ushort AlchemizeCount;
     public byte EmptyPotionSlots;       // 1 B (open slots in belt after this node)
     public byte Energy;                 // 1 B (clamped to byte.MaxValue)
     public byte Turn;                   // 1 B (PlayerTurnNumber clamped 0..255)
@@ -96,6 +112,17 @@ internal struct HotSearchNode
     public readonly int StrategyGoalCount => GrowthRewardCount + RelicSatisfiedPriority;
     public readonly bool AllStrategyTargetsSatisfied => AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied;
 
+    public readonly ushort SearchRank(bool useRollout, bool preserveTheft = false)
+    {
+        if (useRollout && HasRolloutScore)
+            return RolloutRank;
+        bool won = Outcome == HotCombatOutcome.Victory;
+        bool theftLost = preserveTheft && (HasTheftEscaped || (Flags & HotNodeFlags.ForfeitsGold) != 0
+            || (won && OutstandingStolen > 0));
+        return HotOutcomeRank.Get(won, Outcome == HotCombatOutcome.Defeat,
+            Outcome == HotCombatOutcome.EventDefeat, DeathSaveUseCount, theftLost);
+    }
+
     /// <summary>
     /// Overflow-safe exact integer evaluation of <c>0.35 * Score + 0.65 * RolloutScore</c>
     /// when <see cref="HasRolloutScore"/> is set; otherwise returns <see cref="Score"/>.
@@ -105,7 +132,9 @@ internal struct HotSearchNode
     {
         if (!HasRolloutScore)
             return Score;
-        long clampedStatic = Math.Clamp(Score, -15_000_000L, 15_000_000L);
+        long clampedStatic = DeathSaveUseCount > 0
+            ? Math.Min(Score, 15_000_000L)
+            : Math.Clamp(Score, -15_000_000L, 15_000_000L);
         long q = (clampedStatic / 100L) * 35L + (RolloutScore / 100L) * 65L;
         long r = (clampedStatic % 100L) * 35L + (RolloutScore % 100L) * 65L;
         return q + (r / 100L);

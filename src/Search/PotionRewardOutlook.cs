@@ -71,11 +71,10 @@ internal readonly record struct PotionRewardOutlook(
     {
         if (state.Encounter?.RoomType is not { } room || !room.IsCombatRoom())
             return None;
-        PotionHpThresholds effectiveThresholds = thresholds ?? PotionHpThresholds.Default;
         bool beltFull = player.PotionSlots.Count > 0 && player.PotionSlots.All(potion => potion != null);
         bool procureBlocked = relics.OfType<Sozu>().Any();
         if (player.RunState.GameMode == GameMode.Blitz)
-            return CaptureBlitz(player, state, beltFull, procureBlocked, effectiveThresholds);
+            return CaptureBlitz(player, state, beltFull, procureBlocked);
         bool forced = Hook.ShouldForcePotionReward(player.RunState, player, room);
         float chance = forced ? 1f : DropChanceFor(player.PlayerOdds.PotionReward.CurrentValue, room);
         PotionRewardOutlook odds = new(chance, beltFull, procureBlocked) { Enabled = true };
@@ -96,7 +95,7 @@ internal readonly record struct PotionRewardOutlook(
         {
             Forecast = PotionRewardForecast.Drop,
             ForecastPotionId = potion.Id.Entry,
-            ForecastPotionStrategicHpCost = ResolveCatalogCost(potion, effectiveThresholds, player.Creature.MaxHp),
+            ForecastPotionStrategicHpCost = ResolveCatalogCost(potion, player.Creature.MaxHp),
         };
     }
 
@@ -104,8 +103,7 @@ internal readonly record struct PotionRewardOutlook(
         Player player,
         CombatState state,
         bool beltFull,
-        bool procureBlocked,
-        PotionHpThresholds thresholds)
+        bool procureBlocked)
     {
         var run = player.RunState;
         var encounter = state.Encounter!;
@@ -155,22 +153,11 @@ internal readonly record struct PotionRewardOutlook(
         }
         PotionModel potion = PotionFactory.CreateRandomPotionOutOfCombat(player, rewards);
         return new(1, beltFull, procureBlocked, PotionRewardForecast.Drop, potion.Id.Entry,
-            ResolveCatalogCost(potion, thresholds, player.Creature.MaxHp)) { Enabled = true };
+            ResolveCatalogCost(potion, player.Creature.MaxHp)) { Enabled = true };
     }
 
-    private static int ResolveCatalogCost(PotionModel potion, PotionHpThresholds thresholds, int playerMaxHp)
-    {
-        if (thresholds.TryGetOverride(potion.Id.Entry, out int overrideHp))
-            return overrideHp;
-        if (potion.Rarity == PotionRarity.Token)
-            return 0;
-        HotCustomPotionId id = HotPotionCatalog.FindByEntry(potion.Id.Entry);
-        if (id == HotCustomPotionId.Ambergris)
-            return PotionHpThresholds.DefaultAmbergrisCost(playerMaxHp);
-        if (id != HotCustomPotionId.None)
-            return HotPotionCatalog.Get(id).BaseStrategicHpCost;
-        return PotionHpThresholds.DefaultStandard;
-    }
+    private static int ResolveCatalogCost(PotionModel potion, int playerMaxHp)
+        => PotionValuationRegistry.DefaultStrategicHpCost(potion, playerMaxHp: playerMaxHp);
 
     public static float DropChanceFor(float currentOdds, RoomType roomType)
         => Math.Clamp(currentOdds + (roomType == RoomType.Elite ? EliteDropBonus : 0f), 0f, 1f);
