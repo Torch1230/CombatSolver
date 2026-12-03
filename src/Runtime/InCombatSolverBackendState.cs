@@ -242,11 +242,11 @@ internal static class InCombatSolverBackendState
         }
     }
 
-    public static void ResetForCombat()
+    public static void ResetForCombat(int nextSearchGeneration)
     {
         lock (Sync)
         {
-            _latestGeneration++;
+            _latestGeneration = nextSearchGeneration;
             _activeBackend = InCombatBackendKind.None;
             _activeGeneration = 0;
             _lastUsedBackend = InCombatBackendKind.None;

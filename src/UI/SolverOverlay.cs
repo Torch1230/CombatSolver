@@ -3695,7 +3695,7 @@ internal static class SolverOverlay
         }
     }
 
-    private static async Task ExerciseTextInputHotkeysForTesting(Node host)
+    internal static async Task ExerciseTextInputHotkeysForTesting(Node host)
     {
         SubViewport viewport = new() { Size = new Vector2I(800, 600), HandleInputLocally = true };
         host.AddChild(viewport);

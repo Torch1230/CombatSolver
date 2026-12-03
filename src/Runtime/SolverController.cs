@@ -2197,7 +2197,7 @@ internal static partial class SolverController
         LastFullAutoPausedForConsecutiveDriftForTesting = false;
         LastSearchFailureForTesting = null;
         BattleDamageTracker.Reset();
-        InCombatSolverBackendState.ResetForCombat();
+        InCombatSolverBackendState.ResetForCombat(_nextSearchGeneration + 1);
         SolverOverlay.Hide();
         // 战斗重置隐藏界面，并登记下一个可操作边界的初始化请求。
         SolverOverlay.MarkInitializationPending();

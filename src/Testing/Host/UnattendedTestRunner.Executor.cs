@@ -3,6 +3,7 @@ using Godot;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Settings;
@@ -83,6 +84,8 @@ internal sealed partial class UnattendedTestRunner
             if (request.ScenarioId == "BUG-REPORT-UPLOAD")
             {
                 await runner.AssertBugReportUploadBoundariesAsync();
+                await SolverOverlay.ExerciseTextInputHotkeysForTesting(NGame.Instance!);
+                runner._completedChecks.Add("BugReportUpload:TextInputHotkeys");
                 return Observation(combatEnded: false);
             }
             if (request.ScenarioId is "WORLDLINE-COMPARISON" or "WORLDLINE-FLEE" or "WORLDLINE-DEPLOYMENT-DRIFT")
