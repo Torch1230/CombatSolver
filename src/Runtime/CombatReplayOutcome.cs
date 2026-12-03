@@ -47,6 +47,10 @@ internal sealed class CombatReplayOutcome : IDisposable
             _potionInputs[potion] = ((int)use.PotionIndex, SolverController.IsDeploying ? "solver" : "player");
     }
 
+    public bool HasExplicitPotionUse()
+        => CombatManager.Instance.History.Entries.Skip(_historyStart).OfType<PotionUsedEntry>()
+            .Any(entry => ReferenceEquals(entry.Actor, _player) && _potionInputs.ContainsKey(entry.Potion));
+
     public CombatReplayOutcomeSnapshot Capture(CombatState state, bool ended)
     {
         if (_finished != null)

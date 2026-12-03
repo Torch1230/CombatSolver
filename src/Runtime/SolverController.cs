@@ -6,12 +6,15 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Settings;
@@ -548,6 +551,7 @@ internal static partial class SolverController
         _combat.ContinuationSource = result.ResultScope == SolverResultScope.CurrentTurnAdoption
             ? null
             : result;
+        _combat.WorldlineRouteEventCursor = CombatReplayRecording.Pending?.EventCursor ?? long.MaxValue;
         if (!result.WasRestoredFromCache)
         {
             _combat.SearchesStarted++;
@@ -973,7 +977,11 @@ internal static partial class SolverController
             BattleDamageSnapshot battleDamage = BattleDamageTracker.Observe(state);
             setupStage = "live_stamp";
             LiveCombatStamp stamp = LiveCombatStamp.FromContinuation(capturedHotRoot.ContinuationStamp);
+            if (replanCause is ReplanCause.DeploymentDrift or ReplanCause.PlanExhausted)
+                _combat.Worldline.Invalidate(CauseToken(replanCause));
+            _combat.Worldline.ObserveSearchRoot(state, capturedHotRoot);
             if (replanCause == ReplanCause.ExplicitRequest
+                && _combat.Worldline.HasSettledPlayerDivergenceSince(_combat.WorldlineRouteEventCursor)
                 && _combat.LatestResult != null
                 && _combat.LatestStamp is { } previousStamp
                 && previousStamp != stamp)
@@ -1046,13 +1054,13 @@ internal static partial class SolverController
                     ? ["field=continuation expected={cached_turn_missing} actual={live_turn_present}"]
                     : expected.ExpectedState.DescribeDifferences(continuationStamp);
                 string difference = _combat.LastContinuationDifferences[0];
-                bool followedBySolver = _combat.LastSolverDeployedTurn == currentTurn - 1;
-                replanCause = !followedBySolver
+                bool playerDiverged = _combat.Worldline.HasSettledPlayerDivergenceSince(_combat.WorldlineRouteEventCursor);
+                replanCause = playerDiverged
                     ? ReplanCause.ManualDivergence
                     : expected == null
                         ? ReplanCause.ContinuationMissing
                         : ReplanCause.StateMismatch;
-                if (followedBySolver
+                if (!playerDiverged
                     && _combat.ContinuationSource.BoundaryReason == SearchBoundaryReason.None
                     && _combat.ContinuationSource.CombatEndedTurn.HasValue)
                 {
@@ -1125,6 +1133,7 @@ internal static partial class SolverController
                 $"/{rootSnapshot.PotionRewardOutlook.ForecastPotionId ?? "-"}" +
                 $"/credit={rootSnapshot.PotionRewardOutlook.ReplacementHpCredit}");
             search.PotionRewardOutlook = rootSnapshot.PotionRewardOutlook;
+            search.WorldlineInput = WorldlineSearchInput.Capture(rootSnapshot, battleDamage, searchPolicy, settings);
             _combat.State = state;
             _combat.LatestResult = null;
             _combat.LatestStamp = null;
@@ -1233,6 +1242,7 @@ internal static partial class SolverController
                     SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
                     SolverResult finalizedResult = search.Interaction.FinalizeWorkerResult(result);
                     token.ThrowIfCancellationRequested();
+                    search.CompletedCSharpSearch = true;
                     if (!search.Interaction.StopRequested && !finalizedResult.IsPreliminary)
                         routeCache?.StoreFirst(finalizedResult);
                     return finalizedResult;
@@ -2178,6 +2188,7 @@ internal static partial class SolverController
             SearchCompletionNotifier.Notify(SearchCompletionNotificationKind.Canceled);
         CancelDeployment();
         Task deploymentReferenceRelease = DrainDeploymentReferenceReleases();
+        _combat.Worldline.Dispose();
         _combat = new SolverCombatSession();
         _liveLastStopReason = null;
         ResetFullAutoDriftReplanState();
@@ -2522,6 +2533,37 @@ internal static partial class SolverController
         }
     }
 
+    internal static void RecordWorldlineAction(CombatReplayRecording recording, GameAction action,
+        INetAction netAction, string origin, long sequence)
+        => _combat.Worldline.RecordAction(recording, action, netAction, origin, sequence);
+
+    internal static void RecordWorldlineChoice(CombatReplayRecording recording,
+        NetPlayerChoiceResult result,
+        RecordedChoiceContext? context, string origin, long sequence, uint? duringActionId)
+        => _combat.Worldline.RecordChoice(recording, result, context, origin, sequence, duringActionId);
+
+    internal static void CaptureWorldlinePreEnd(CombatState state) => _combat.Worldline.CapturePreEnd(state);
+    internal static string? WorldlineAnchorCheckpointIdForTesting => _combat.Worldline.AnchorCheckpointId;
+
+    internal static string? CaptureWorldlineSetupRoot(CombatState state, CombatRootSnapshot root)
+        => !_combat.ShowcaseMode && _combat.Worldline.CanCaptureSetupRoot(state)
+            ? CombatBugReportExporter.RecordCheckpoint(state, "worldline_turn_setup_root", null,
+                DescribeReplanAudit(), root.ContinuationStamp.StateText)
+            : null;
+
+    internal static void ObserveWorldlineSetupSearch(CombatState state, WorldlineSearchInput input,
+        SolverResult result, string? checkpointId)
+        => _combat.Worldline.ObserveSearch(state, input, result, checkpointId);
+
+    internal static void ConfirmWorldlineVictory(CombatRoom room)
+    {
+        if (CombatManager.Instance.DebugOnlyGetState() is { } state && ReferenceEquals(state.RunState.CurrentRoom, room))
+            _combat.Worldline.ConfirmVictory(state);
+    }
+
+    internal static void RecordBetterWorldline()
+        => _combat.BugReportIssues.Record(CombatBugReportIssueKind.BetterWorldline);
+
     internal static void RecordSearchResultStale(SolverSearchSession search)
         => _combat.BugReportIssues.Record(
             search.PlayerInputObserved
@@ -2678,10 +2720,11 @@ internal static partial class SolverController
         _combat.LatestResult = result;
         _combat.LatestStamp = searchedStamp;
         _combat.ContinuationSource = currentTurnAdopted ? null : result;
+        _combat.WorldlineRouteEventCursor = CombatReplayRecording.Pending?.EventCursor ?? long.MaxValue;
         if (UnattendedTestRunner.IsActive)
             LastCompletedResultForTesting = result;
         BattleDamageTracker.RegisterPlan(searchedState, result);
-        CombatBugReportExporter.RecordCheckpoint(
+        string? completedCheckpointId = CombatBugReportExporter.RecordCheckpoint(
             searchedState,
             currentTurnAdopted
                 ? "search_current_turn_adopted"
@@ -2689,7 +2732,11 @@ internal static partial class SolverController
                     ? "search_route_adopted"
                     : "search_completed",
             result,
-            DescribeReplanAudit());
+            DescribeReplanAudit(),
+            precomputedStateText: search.WorldlineInput?.Root.ContinuationStamp.StateText);
+        if (!_combat.ShowcaseMode && search.CompletedCSharpSearch
+            && !search.PlayerInputObserved && search.WorldlineInput is { } comparison)
+            _combat.Worldline.ObserveSearch(searchedState, comparison, result, completedCheckpointId);
         SolverOverlaySnapshot completedSnapshot = currentTurnAdopted
             ? SolverOverlaySnapshot.CaptureCurrentTurn(SolverCurrentTurnPreview.FromResult(result))
             : SolverOverlaySnapshot.CaptureWithReviewedWorldlines(

@@ -190,6 +190,8 @@ internal static class CombatBugReportExporter
         public SolverSettingsSnapshot? CachedCombatProfiles { get; set; }
         public ForensicCombatCapture? CachedCombatCapture { get; set; }
         public List<ForensicCheckpoint> Checkpoints { get; } = [];
+        public string? WorldlineAnchorId { get; set; }
+        public volatile WorldlineWitness? Worldline;
         public long NextCheckpointSequence { get; set; }
         public CombatReplayRecording? Recording { get; init; }
         public required CombatReplayOutcome Outcome { get; set; }
@@ -278,7 +280,7 @@ internal static class CombatBugReportExporter
         CombatReplayRecording.TestCombatStartObserver?.Invoke(state);
     }
 
-    public static void RecordCheckpoint(
+    public static string? RecordCheckpoint(
         CombatState state,
         string label,
         SolverResult? result,
@@ -288,8 +290,58 @@ internal static class CombatBugReportExporter
         if (!NGame.IsMainThread())
             throw new InvalidOperationException("战斗取证只能从游戏主线程采集。");
         EnsureSession(state);
-        RecordCheckpointCore(state, label, result, replanAudit, precomputedStateText);
+        return RecordCheckpointCore(state, label, result, replanAudit, precomputedStateText);
     }
+
+    internal static bool HasCleanWorldlineRecording
+        => _currentSession?.Recording is { IncompleteReason: null };
+    internal static bool HasRecordedExplicitPotionUse() => _currentSession?.Outcome.HasExplicitPotionUse() == true;
+
+    internal static WorldlineWitness? CurrentWorldline => _currentSession?.Worldline;
+    internal static WorldlineWitness? SelectedWorldline => (_currentSession ?? _lastSession)?.Worldline;
+    internal static Task DrainCheckpointWritesForTesting() => QueueBackground(() => true);
+
+    internal static bool PinWorldlineAnchor(string checkpointId)
+    {
+        if (_currentSession is not { } session)
+            return false;
+        return QueueBackground(() =>
+        {
+            ForensicCheckpoint? checkpoint = FindWorldlineCheckpoint(session, checkpointId);
+            if (checkpoint == null || (!checkpoint.Searchable && checkpoint.Label != "worldline_turn_setup_root"))
+                return false;
+            session.WorldlineAnchorId = checkpointId;
+            return true;
+        }).GetAwaiter().GetResult();
+    }
+
+    internal static void ConfirmWorldline(string anchorId, string candidateId, long sequence,
+        WorldlineWitnessKind kind, int anchorRootTurn, int candidateRootTurn,
+        WorldlineValue anchor, WorldlineValue candidate)
+    {
+        if (_currentSession is not { } session)
+            return;
+        bool confirmed = QueueBackground(() =>
+        {
+            if (session.WorldlineAnchorId != anchorId || session.Recording is not { IncompleteReason: null }
+                || FindWorldlineCheckpoint(session, anchorId) is not { EventCursor: long anchorCursor }
+                || FindWorldlineCheckpoint(session, candidateId) is not
+                    { EventCursor: long candidateCursor } checkpoint
+                || sequence < anchorCursor || sequence >= candidateCursor
+                || (kind == WorldlineWitnessKind.ReSearch && !checkpoint.Searchable)
+                || (kind == WorldlineWitnessKind.CombatVictory && checkpoint.Label != "worldline_pre_end"))
+                return false;
+            WorldlineWitness witness = new(session.SessionId, anchorId, candidateId, sequence, kind,
+                anchorRootTurn, candidateRootTurn, anchor, candidate);
+            session.Worldline = witness;
+            return true;
+        }).GetAwaiter().GetResult();
+        if (confirmed)
+            SolverController.RecordBetterWorldline();
+    }
+
+    private static ForensicCheckpoint? FindWorldlineCheckpoint(ForensicSession session, string id)
+        => session.Checkpoints.Find(item => id == $"{session.SessionId}:{item.Sequence}");
 
     internal static ReplayCheckpointMaterial CaptureReplayCheckpoint(CombatState state)
     {
@@ -374,7 +426,7 @@ internal static class CombatBugReportExporter
         string reportId = submissionId ?? Guid.NewGuid().ToString("N");
         string reportJson = CombatBugReportMetadata.Serialize(reportId, playerDescription,
             (_currentSession ?? _lastSession)?.ReportCombat,
-            SolverController.CaptureBugReportClassificationForExport());
+            SolverController.CaptureBugReportClassificationForExport(), SelectedWorldline);
         string environmentJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 2,
@@ -570,7 +622,7 @@ internal static class CombatBugReportExporter
         BeginCombat(state);
     }
 
-    private static void RecordCheckpointCore(
+    private static string? RecordCheckpointCore(
         CombatState state, string label, SolverResult? result, string replanAudit, string? precomputedStateText = null)
     {
         ForensicSession session = _currentSession
@@ -583,19 +635,21 @@ internal static class CombatBugReportExporter
             Interlocked.Decrement(ref session.PendingCheckpointWrites);
             session.NextCheckpointSequence++;
             RegisterBackgroundFailure(session, label, new InvalidDataException("checkpoint_capture_backlog_limit"));
-            return;
+            return null;
         }
         session.PeakPendingCheckpointWrites = Math.Max(session.PeakPendingCheckpointWrites, pending);
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         bool queued = false;
         try
         {
-            CaptureCheckpointCore(state, label, result, replanAudit, precomputedStateText);
+            string? checkpointId = CaptureCheckpointCore(state, label, result, replanAudit, precomputedStateText);
             queued = true;
+            return checkpointId;
         }
         catch (Exception error) when (error is InvalidOperationException or NotSupportedException or JsonException or IOException)
         {
             RegisterBackgroundFailure(session, label, error);
+            return null;
         }
         finally
         {
@@ -607,7 +661,7 @@ internal static class CombatBugReportExporter
         }
     }
 
-    private static void CaptureCheckpointCore(
+    private static string? CaptureCheckpointCore(
         CombatState state,
         string label,
         SolverResult? result,
@@ -670,7 +724,7 @@ internal static class CombatBugReportExporter
                 finally { Interlocked.Decrement(ref session.PendingCheckpointWrites); }
                 return true;
             });
-            return;
+            return session.LastSearchableRootId;
         }
         DateTimeOffset capturedAt = DateTimeOffset.Now;
         SolverSettingsSnapshot profiles = SolverSettings.Capture();
@@ -774,6 +828,7 @@ internal static class CombatBugReportExporter
             session.LastSearchableEventCursor = session.Recording?.EventCursor ?? -1;
         }
         QueueCheckpointWrite(session, capture);
+        return $"{session.SessionId}:{sequence}";
     }
 
     private static ForensicMetadataStateCapture CaptureMetadataState(
@@ -1292,12 +1347,18 @@ internal static class CombatBugReportExporter
         HashSet<ForensicCheckpoint> retained = [];
         void Keep(ForensicCheckpoint? checkpoint)
         {
-            if (checkpoint != null)
+            if (checkpoint != null && retained.Count < MaximumCheckpoints)
                 retained.Add(checkpoint);
         }
+        if (session.WorldlineAnchorId is { } anchorId)
+            Keep(FindWorldlineCheckpoint(session, anchorId));
+        if (session.Worldline is { } witness)
+            Keep(FindWorldlineCheckpoint(session, witness.CandidateCheckpointId));
         Keep(checkpoints.FirstOrDefault(item => item.Label == "combat_start"));
-        Keep(checkpoints.FirstOrDefault(item => item.Searchable));
         Keep(checkpoints.LastOrDefault(item => item.Searchable));
+        Keep(checkpoints.LastOrDefault(item => item.Label == "combat_end"));
+        Keep(checkpoints.LastOrDefault(item => item.Label == "worldline_pre_end"));
+        Keep(checkpoints.FirstOrDefault(item => item.Searchable));
         Keep(checkpoints.FirstOrDefault(item => $"{session.SessionId}:{item.Sequence}" == session.FirstErrorRootId));
         string? reference = session.ComparisonReferenceRootId ?? session.LastCompletedSearchRootId;
         Keep(checkpoints.LastOrDefault(item => $"{session.SessionId}:{item.Sequence}" == reference));

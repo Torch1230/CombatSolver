@@ -40,9 +40,14 @@ internal static class CombatBugReportMetadata
     }
 
     internal static string Serialize(string reportId, string? description, BugReportCombat? combat,
-        CombatBugReportClassificationSnapshot classification)
+        CombatBugReportClassificationSnapshot classification, WorldlineWitness? worldline = null)
     {
         if (!Guid.TryParseExact(reportId, "N", out _)) throw new InvalidDataException("问题包编号格式无效。");
+        if (worldline?.SessionId != combat?.SessionId)
+            worldline = null;
+        WorldlineWitness? projection = worldline is { Kind: WorldlineWitnessKind.ReSearch } ? worldline : null;
+        WorldlineLegacyHpLoss? hpLoss = projection == null ? null
+            : WorldlineComparison.LegacyHpLoss(projection.Anchor, projection.Candidate);
         return JsonSerializer.Serialize(new
         {
             schemaVersion = 2,
@@ -57,6 +62,24 @@ internal static class CombatBugReportMetadata
             runStatisticsFailure = RunStatistics.Failure,
             combat,
             classification,
+            worldlineComparison = worldline == null ? null : WorldlineComparison.ToReportPayload(worldline),
+            comparisonKind = projection == null ? null : "projected_comparison",
+            manualProjectionComparison = projection == null || hpLoss is not { } legacy ? null : new
+            {
+                originalTurnNumber = projection.AnchorRootTurn,
+                currentTurnNumber = projection.CandidateRootTurn,
+                previousProjectedBattleHpLost = legacy.Before,
+                currentProjectedBattleHpLost = legacy.After,
+                previousProjectedBattlePotionCount = projection.Anchor.ProjectedBattlePotionCount,
+                currentProjectedBattlePotionCount = projection.Candidate.ProjectedBattlePotionCount,
+                legacy.AdditionalPotionCount,
+                legacy.PotionHpCost,
+                legacy.PotionAdjustedHpReduction,
+                stateDifference = $"player_divergence_event={projection.PlayerDivergenceEvent}",
+                originalCheckpointId = projection.AnchorCheckpointId,
+                currentCheckpointId = projection.CandidateCheckpointId,
+            },
+            hpLoss,
             bundle = new { schemaVersion = 2, checkpointIndexPath = "replay/checkpoint.json" },
         }, Json);
     }

@@ -87,7 +87,8 @@ internal sealed class CombatBugReportIssueLedger
 
     public bool RequiresPlayerUpload
         => _issues.Keys.Any(kind => kind is not (
-            CombatBugReportIssueKind.ManualHpLossIncreased
+            CombatBugReportIssueKind.BetterWorldline
+            or CombatBugReportIssueKind.ManualHpLossIncreased
             or CombatBugReportIssueKind.ManualSearchResultStale
             or CombatBugReportIssueKind.IncompatibleGameplayMod
             or CombatBugReportIssueKind.FullAutoStoppedAtDeathTurn));

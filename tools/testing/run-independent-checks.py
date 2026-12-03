@@ -13,6 +13,7 @@ CHECKS = (
     "PreCombatRequestChecks",
     "RunStatisticsTests",
     "StateFingerprintChecks",
+    "WorldlineComparisonTests",
 )
 EXCLUDED = {
     "PerformanceRecordingTests": "Requires an output directory or an existing EventPipe trace and a mode.",

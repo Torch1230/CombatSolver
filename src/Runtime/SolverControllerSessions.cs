@@ -1,5 +1,6 @@
 using CombatSolver.HotSearch;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Models;
 
 namespace CombatSolver;
 
@@ -53,10 +54,13 @@ internal sealed class SearchProgressDisplayState(long startedAtTick)
 
 internal sealed class SolverCombatSession
 {
+    public SolverCombatSession() => Worldline = new WorldlineAnchorTracker(UploadPolicy);
+
     public CombatState? State { get; set; }
     public SolverResult? LatestResult { get; set; }
     public LiveCombatStamp? LatestStamp { get; set; }
     public SolverResult? ContinuationSource { get; set; }
+    public long WorldlineRouteEventCursor { get; set; } = long.MaxValue;
     public SearchInteractionState? StoppedSearch { get; set; }
     public bool FullAutoEnabled { get; set; }
     public bool RouteFrozen { get; set; }
@@ -82,6 +86,18 @@ internal sealed class SolverCombatSession
     public bool ShowcaseMode { get; set; }
     public CombatBugReportIssueLedger BugReportIssues { get; } = new();
     public CombatBugReportUploadPolicy UploadPolicy { get; } = new();
+    public WorldlineAnchorTracker Worldline { get; }
+}
+
+internal sealed record WorldlineSearchInput(
+    CombatRootSnapshot Root, BattleDamageSnapshot Damage, SearchPolicySnapshot Policy,
+    SolverSettingsSnapshot Settings, PotionModel?[] Bottles, bool HasPriorExplicitPotion)
+{
+    public static WorldlineSearchInput Capture(CombatRootSnapshot root, BattleDamageSnapshot damage,
+        SearchPolicySnapshot policy, SolverSettingsSnapshot settings)
+        => new(root, damage, policy, settings, root.PlayerIdentity.PotionSlots.ToArray(),
+            policy.PotionPolicy == SolverPotionPolicy.RequireAtLeastOne
+                && CombatBugReportExporter.HasRecordedExplicitPotionUse());
 }
 
 internal sealed class SolverSearchSession(
@@ -98,6 +114,8 @@ internal sealed class SolverSearchSession(
     public int StartTurnNumber { get; init; }
     public PotionRewardOutlook PotionRewardOutlook { get; set; }
     public ReplanCause ReplanCause { get; init; }
+    public WorldlineSearchInput? WorldlineInput { get; set; }
+    public bool CompletedCSharpSearch { get; set; }
     public CombatState State { get; } = state;
     public LiveCombatStamp Stamp { get; } = stamp;
     public CancellationTokenSource Cancellation { get; } = new();

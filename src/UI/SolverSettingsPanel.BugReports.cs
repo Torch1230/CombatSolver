@@ -8,6 +8,7 @@ internal sealed partial class SolverSettingsPanel
     private CheckButton _detailedDiagnosticLogs = null!;
     private CheckButton _retainAllCombatLogs = null!;
     private Button _exportBugReport = null!;
+    private Label _verifiedWorldline = null!;
     private Button _uploadBugReport = null!;
     private ProgressBar _uploadProgress = null!;
     private BugReportUploadDialog? _uploadDialog;
@@ -151,6 +152,10 @@ internal sealed partial class SolverSettingsPanel
             CreateContactQqInput(),
             SolverText.Get("上传问题包时随附，方便开发者回访；只需填一次，上传弹窗会自动带上。"));
         content.AddChild(feedbackGrid);
+        _verifiedWorldline = new Label { Visible = false, AutowrapMode = TextServer.AutowrapMode.WordSmart };
+        _verifiedWorldline.AddThemeColorOverride("font_color", SolverUiTokens.Palette.Success);
+        content.AddChild(_verifiedWorldline);
+        RefreshVerifiedWorldline();
 
         HBoxContainer actions = new()
         {
@@ -188,6 +193,14 @@ internal sealed partial class SolverSettingsPanel
     {
         _detailedDiagnosticLogs.ButtonPressed = data.EnableDetailedDiagnosticLogs;
         _retainAllCombatLogs.ButtonPressed = data.RetainAllCombatLogs;
+        RefreshVerifiedWorldline();
+    }
+
+    private void RefreshVerifiedWorldline()
+    {
+        WorldlineWitness? witness = CombatBugReportExporter.SelectedWorldline;
+        _verifiedWorldline.Visible = witness != null;
+        _verifiedWorldline.Text = witness == null ? string.Empty : SolverOverlay.DescribeVerifiedWorldline(witness);
     }
 
     private LineEdit CreateContactQqInput()
@@ -432,6 +445,7 @@ internal sealed partial class SolverSettingsPanel
 
     private void RefreshBugReportControls()
     {
+        RefreshVerifiedWorldline();
         bool dialogOpen = HasOpenUploadDialog();
         _exportBugReport.Disabled = _exportInProgress || _uploadInProgress || dialogOpen;
         if (_uploadInProgress)

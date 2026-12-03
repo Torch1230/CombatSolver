@@ -138,7 +138,7 @@ internal sealed class CombatReplayRecording : IDisposable
                 playerId = action.OwnerId, eventType = CombatReplayEventType.GameAction,
                 action = action.ToNetAction(),
             }, action is ReadyToBeginEnemyTurnAction ? "system"
-                : SolverController.IsDeploying ? "solver" : "player", action.ToString());
+                : SolverController.IsDeploying ? "solver" : "player", action.ToString(), queuedAction: action);
         }
         else
         {
@@ -167,7 +167,8 @@ internal sealed class CombatReplayRecording : IDisposable
                 _choiceContexts.Remove(choiceId, out RecordedChoiceContext? context) ? context : null);
     }
 
-    private void Record(CombatReplayEvent value, string origin, string? description, RecordedChoiceContext? choiceContext = null)
+    private void Record(CombatReplayEvent value, string origin, string? description,
+        RecordedChoiceContext? choiceContext = null, GameAction? queuedAction = null)
     {
         SolverController.ObserveCombatInput(origin);
         long sequence = _eventCursor++;
@@ -183,6 +184,10 @@ internal sealed class CombatReplayRecording : IDisposable
         _events.TryAppend(captured, checked(payload.Length + (description?.Length ?? 0) * 2
             + (choiceContext?.Options.Sum(option => option.State.Length * 2 + 128) ?? 0)));
         _inputOrigins[origin] = _inputOrigins.GetValueOrDefault(origin) + 1;
+        if (queuedAction != null && value.action is { } netAction)
+            SolverController.RecordWorldlineAction(this, queuedAction, netAction, origin, sequence);
+        if (value.playerChoiceResult is { } choice)
+            SolverController.RecordWorldlineChoice(this, choice, choiceContext, origin, sequence, captured.DuringActionId);
         TestObserver?.Invoke(captured);
         long elapsed = Stopwatch.GetTimestamp() - started;
         _captureTicks += elapsed;

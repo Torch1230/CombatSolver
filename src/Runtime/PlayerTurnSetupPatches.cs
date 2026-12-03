@@ -118,7 +118,9 @@ internal static class PlayerTurnSetupCoordinator
         BattleDamageSnapshot BattleDamage,
         SearchPolicySnapshot SearchPolicy,
         CombatRootSnapshot RootSnapshot,
-        SolvedRouteCache? RouteCache);
+        SolvedRouteCache? RouteCache,
+        string? WorldlineCheckpointId,
+        WorldlineSearchInput? WorldlineInput);
 
     private sealed class ActivePlan(
         CombatState combat,
@@ -618,13 +620,17 @@ internal static class PlayerTurnSetupCoordinator
                 theftPolicy: SolverController.ResolveTheftPolicy(combat),
                 interaction: interaction);
             CombatRootSnapshot rootSnapshot = CombatRootSnapshot.Capture(combat, settings.PredictPotionReward);
+            string? worldlineCheckpointId = SolverController.CaptureWorldlineSetupRoot(combat, rootSnapshot);
             initialSearch = new InitialSearchContext(
                 displayNames,
                 settings,
                 battleDamage,
                 searchPolicy,
                 rootSnapshot,
-                SolvedRouteCache.CaptureHotKernel(combat, rootSnapshot, searchPolicy, battleDamage));
+                SolvedRouteCache.CaptureHotKernel(combat, rootSnapshot, searchPolicy, battleDamage),
+                worldlineCheckpointId,
+                worldlineCheckpointId == null ? null
+                    : WorldlineSearchInput.Capture(rootSnapshot, battleDamage, searchPolicy, settings));
         }
         catch
         {
@@ -937,7 +943,12 @@ internal static class PlayerTurnSetupCoordinator
             BattleDamageTracker.Observe(active.Combat),
             SolverController.CaptureSearchPolicy(settings, active.Combat, includeTurnSetup: true,
                 theftPolicy: SolverController.ResolveTheftPolicy(active.Combat), interaction: active.Interaction),
-            original.RootSnapshot, RouteCache: null);
+            original.RootSnapshot, RouteCache: null, original.WorldlineCheckpointId, original.WorldlineInput);
+        if (refreshed.WorldlineInput is { } input)
+            refreshed = refreshed with
+            {
+                WorldlineInput = input with { Policy = refreshed.SearchPolicy, Settings = settings },
+            };
         await SearchPendingChoiceAsync(active, host, phaseTask, refreshed, manual: true);
     }
 
@@ -1013,6 +1024,9 @@ internal static class PlayerTurnSetupCoordinator
             if (result.TurnSetupChoices.Count == 0)
                 throw new InvalidOperationException("原生页面已经请求选牌，但回合准备搜索没有返回计划选择。");
             SearchTakeoverRequest? completed = active.Interaction.CompleteTakeover();
+            if (!active.Interaction.StopRequested && completed?.StopAfterResult != true
+                && context.WorldlineInput is { } worldline)
+                SolverController.ObserveWorldlineSetupSearch(active.Combat, worldline, result, context.WorldlineCheckpointId);
             active.Result = result;
             if (manual)
             {

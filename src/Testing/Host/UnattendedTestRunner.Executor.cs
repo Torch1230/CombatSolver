@@ -85,6 +85,11 @@ internal sealed partial class UnattendedTestRunner
                 await runner.AssertBugReportUploadBoundariesAsync();
                 return Observation(combatEnded: false);
             }
+            if (request.ScenarioId is "WORLDLINE-COMPARISON" or "WORLDLINE-FLEE" or "WORLDLINE-DEPLOYMENT-DRIFT")
+            {
+                await runner.AssertWorldlineComparisonAsync(combatState, player);
+                return Observation(combatEnded: !CombatManager.Instance.IsInProgress);
+            }
             if (request.ScenarioId == "SHOWCASE-ROUTE-IMPORT-V0111")
             {
                 runner.SetStage("showcase_route_import");

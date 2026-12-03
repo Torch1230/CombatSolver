@@ -2763,6 +2763,11 @@ internal static class SolverOverlay
                    SolverUiTokens.BugReportUploadInstruction;
             tone = Danger;
         }
+        else if (CombatBugReportExporter.CurrentWorldline is { } witness)
+        {
+            text = DescribeVerifiedWorldline(witness) + SolverUiTokens.BugReportUploadInstruction;
+            tone = Success;
+        }
         else
         {
             text = null;
@@ -2773,7 +2778,7 @@ internal static class SolverOverlay
         {
             string notice = SolverText.Format($"求解器新版本 {latestVersion} 已发布，请更新 Mod 后重启游戏。");
             text = text == null ? notice : notice + "\n" + text;
-            if (tone != Danger)
+            if (tone == TextMuted)
                 tone = Warning;
         }
 
@@ -2793,6 +2798,11 @@ internal static class SolverOverlay
         if (visibilityChanged)
             QueueResponsiveLayout();
     }
+
+    internal static string DescribeVerifiedWorldline(WorldlineWitness witness)
+        => witness.Kind == WorldlineWitnessKind.CombatVictory
+            ? SolverText.Get("已验证实际胜利优于求解路线。")
+            : SolverText.Get("已验证手操后重算路线预计净优。");
 
     internal static void RefreshGuidanceHints(bool? speedXPresentForTesting = null)
     {
