@@ -1305,9 +1305,9 @@ internal static class HotSearchCoordinator
 
                 if (suffixPhase == SuffixPhaseEnhanced)
                 {
-                    // Wave 6 Post-Wave5 Enhanced Suffix LNS: runs after W640 + Wave 5 Enhanced so baseline/W640/Wave5
-                    // are never starved, while applying Wave 5 two-level SigCap + Floor+Merit retention across T1..T4,
-                    // eval-mode diversity (SetupAndSurvival / Offense), and distinct winning alternative anchors.
+                    // Wave 6 Post-Wave5 Enhanced Suffix LNS: runs after W640 + Wave 5 Enhanced with a lean primary-anchor
+                    // budget (noExtraPaid T1..T4 + primary T1..T3 bal480-enh) so baseline/W640/Wave5 AND W960+ widening
+                    // are never starved; speculative multi-mode & alt/secondary-anchor enhanced jobs run in SuffixPhaseDeep.
                     if (boundaryCount > 0 && bestKey.OptionalPaidPotionCount > 0 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         int latestPrePotionIdx = FindLatestPrePotionBoundary(in bestTrace, boundaries, boundaryCount, maxScan: 4);
@@ -1397,172 +1397,11 @@ internal static class HotSearchCoordinator
                         }
                     }
 
-                    // Mode-matched / SetupAndSurvival suffix passes on T1..T3 when substantial upside remains.
-                    if (HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
-                    {
-                        HotEvalMode altMode = bestTraceMode == HotEvalMode.Offense
-                            ? HotEvalMode.Offense
-                            : HotEvalMode.SetupAndSurvival;
-                        string altTag = altMode == HotEvalMode.Offense ? "off480" : "setup480";
-
-                        if (boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
-                        {
-                            HotStepTrace snapshot = bestTrace;
-                            if (RunSuffixJob(
-                                    in snapshot,
-                                    boundaries[0],
-                                    boundaryOrdinal: 1,
-                                    SolverSearchProfile.Wide(480, 180_000),
-                                    altMode,
-                                    allowAdditionalPaidPotions: true,
-                                    jobTag: $"primary-T1-{altTag}-enh",
-                                    enableEnhancedRetention: true))
-                            {
-                                boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
-                                    rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
-                            }
-                        }
-
-                        if (boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
-                        {
-                            HotStepTrace snapshot = bestTrace;
-                            if (RunSuffixJob(
-                                    in snapshot,
-                                    boundaries[1],
-                                    boundaryOrdinal: 2,
-                                    SolverSearchProfile.Wide(480, 160_000),
-                                    altMode,
-                                    allowAdditionalPaidPotions: true,
-                                    jobTag: $"primary-T2-{altTag}-enh",
-                                    enableEnhancedRetention: true))
-                            {
-                                boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
-                                    rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
-                            }
-                        }
-
-                        if (boundaryCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
-                        {
-                            HotStepTrace snapshot = bestTrace;
-                            if (RunSuffixJob(
-                                    in snapshot,
-                                    boundaries[2],
-                                    boundaryOrdinal: 3,
-                                    SolverSearchProfile.Wide(480, 140_000),
-                                    altMode,
-                                    allowAdditionalPaidPotions: true,
-                                    jobTag: $"primary-T3-{altTag}-enh",
-                                    enableEnhancedRetention: true))
-                            {
-                                boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
-                                    rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
-                            }
-                        }
-                    }
-
-                    // Distinct winning alternative anchor (divergent at T1 or T2) across T1..T3.
-                    if (hasAltWinTrace && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
-                    {
-                        Span<int> altBoundaries = stackalloc int[4];
-                        HotStepTrace altSnapshot = altWinTrace;
-                        int altCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
-                            rootBundle, in hotPolicy, rootPotionCosts, in altSnapshot, altBoundaries);
-                        if (altCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
-                        {
-                            RunSuffixJob(
-                                in altSnapshot,
-                                altBoundaries[0],
-                                boundaryOrdinal: 1,
-                                SolverSearchProfile.Wide(480, 180_000),
-                                HotEvalMode.Balanced,
-                                allowAdditionalPaidPotions: true,
-                                jobTag: "altwin-T1-bal480-enh",
-                                enableEnhancedRetention: true);
-                        }
-                        if (altCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
-                        {
-                            RunSuffixJob(
-                                in altSnapshot,
-                                altBoundaries[1],
-                                boundaryOrdinal: 2,
-                                SolverSearchProfile.Wide(480, 160_000),
-                                HotEvalMode.Balanced,
-                                allowAdditionalPaidPotions: true,
-                                jobTag: "altwin-T2-bal480-enh",
-                                enableEnhancedRetention: true);
-                        }
-                        if (altCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
-                        {
-                            RunSuffixJob(
-                                in altSnapshot,
-                                altBoundaries[2],
-                                boundaryOrdinal: 3,
-                                SolverSearchProfile.Wide(480, 140_000),
-                                HotEvalMode.Balanced,
-                                allowAdditionalPaidPotions: true,
-                                jobTag: "altwin-T3-bal480-enh",
-                                enableEnhancedRetention: true);
-                        }
-                    }
-
-                    // Secondary distinct-opening enhanced T1/T2 refinement.
-                    if (hasSecondaryTrace && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
-                    {
-                        Span<int> secBoundaries = stackalloc int[4];
-                        HotStepTrace secSnapshot = secondaryTrace;
-                        int secCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
-                            rootBundle, in hotPolicy, rootPotionCosts, in secSnapshot, secBoundaries);
-                        if (secCount >= 1)
-                        {
-                            if (bestKey.OptionalPaidPotionCount > 0
-                                && HotSuffixLns.TryReplayPrefixCheckpoint(
-                                    rootBundle, in hotPolicy, rootPotionCosts, in secSnapshot, secBoundaries[0], 1,
-                                    out HotSuffixCheckpointSeed secSeed)
-                                && secSeed.OptionalPaidPotionCount < bestKey.OptionalPaidPotionCount)
-                            {
-                                RunSuffixJob(
-                                    in secSnapshot,
-                                    secBoundaries[0],
-                                    boundaryOrdinal: 1,
-                                    SolverSearchProfile.Wide(480, 180_000),
-                                    HotEvalMode.Balanced,
-                                    allowAdditionalPaidPotions: false,
-                                    jobTag: "secondary-T1-noExtraPaid-enh",
-                                    enableEnhancedRetention: true);
-                            }
-
-                            if (canContinuePortfolio() && HasSuffixLnsUpside())
-                            {
-                                RunSuffixJob(
-                                    in secSnapshot,
-                                    secBoundaries[0],
-                                    boundaryOrdinal: 1,
-                                    SolverSearchProfile.Wide(480, 180_000),
-                                    HotEvalMode.Balanced,
-                                    allowAdditionalPaidPotions: true,
-                                    jobTag: "secondary-T1-bal480-enh",
-                                    enableEnhancedRetention: true);
-                            }
-
-                            if (secCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
-                            {
-                                RunSuffixJob(
-                                    in secSnapshot,
-                                    secBoundaries[1],
-                                    boundaryOrdinal: 2,
-                                    SolverSearchProfile.Wide(480, 160_000),
-                                    HotEvalMode.Balanced,
-                                    allowAdditionalPaidPotions: true,
-                                    jobTag: "secondary-T2-bal480-enh",
-                                    enableEnhancedRetention: true);
-                            }
-                        }
-                    }
-
                     return;
                 }
 
-                // Deep phase (budget-independent, scheduled after W960+): mid-route endgame, T4, and W640 suffix passes.
+                // Deep phase (budget-independent, scheduled after W960+): mid-route endgame, SetupAndSurvival, W640,
+                // T4, mode-matched T1..T3, and alternative/secondary anchor suffix passes.
                 bool deepEnhanced = CleanWin();
                 // Priority 5: Mid-route endgame refinement on long routes (>= 5 turn boundaries).
                 if (boundaryCount >= 5 && canContinuePortfolio() && HasSuffixLnsUpside())
@@ -1584,25 +1423,7 @@ internal static class HotSearchCoordinator
                     }
                 }
 
-                if (deepEnhanced && boundaryCount >= 4 && canContinuePortfolio() && HasSuffixLnsUpside())
-                {
-                    HotStepTrace snapshot = bestTrace;
-                    if (RunSuffixJob(
-                            in snapshot,
-                            boundaries[3],
-                            boundaryOrdinal: 4,
-                            SolverSearchProfile.Wide(480, 180_000),
-                            HotEvalMode.Balanced,
-                            allowAdditionalPaidPotions: true,
-                            jobTag: "primary-T4-bal480-enh",
-                            enableEnhancedRetention: true))
-                    {
-                        boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
-                            rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
-                    }
-                }
-
-                // Priority 6: T1-end SetupAndSurvival + wide W640 refinement.
+                // Priority 6: T1-end SetupAndSurvival + wide W640 refinement (runs first on W960-discovered openings).
                 if (boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
                 {
                     HotStepTrace snapshot = bestTrace;
@@ -1641,6 +1462,186 @@ internal static class HotSearchCoordinator
 
                 if (!deepEnhanced)
                     return;
+
+                if (boundaryCount >= 4 && canContinuePortfolio() && HasSuffixLnsUpside())
+                {
+                    HotStepTrace snapshot = bestTrace;
+                    if (RunSuffixJob(
+                            in snapshot,
+                            boundaries[3],
+                            boundaryOrdinal: 4,
+                            SolverSearchProfile.Wide(480, 180_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "primary-T4-bal480-enh",
+                            enableEnhancedRetention: true))
+                    {
+                        boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                            rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
+                    }
+                }
+
+                // Mode-matched / SetupAndSurvival suffix passes on T1..T3 when substantial upside remains.
+                if (HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
+                {
+                    HotEvalMode altMode = bestTraceMode == HotEvalMode.Offense
+                        ? HotEvalMode.Offense
+                        : HotEvalMode.SetupAndSurvival;
+                    string altTag = altMode == HotEvalMode.Offense ? "off480" : "setup480";
+
+                    if (boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        HotStepTrace snapshot = bestTrace;
+                        if (RunSuffixJob(
+                                in snapshot,
+                                boundaries[0],
+                                boundaryOrdinal: 1,
+                                SolverSearchProfile.Wide(480, 180_000),
+                                altMode,
+                                allowAdditionalPaidPotions: true,
+                                jobTag: $"primary-T1-{altTag}-enh",
+                                enableEnhancedRetention: true))
+                        {
+                            boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
+                        }
+                    }
+
+                    if (boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        HotStepTrace snapshot = bestTrace;
+                        if (RunSuffixJob(
+                                in snapshot,
+                                boundaries[1],
+                                boundaryOrdinal: 2,
+                                SolverSearchProfile.Wide(480, 160_000),
+                                altMode,
+                                allowAdditionalPaidPotions: true,
+                                jobTag: $"primary-T2-{altTag}-enh",
+                                enableEnhancedRetention: true))
+                        {
+                            boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
+                        }
+                    }
+
+                    if (boundaryCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        HotStepTrace snapshot = bestTrace;
+                        if (RunSuffixJob(
+                                in snapshot,
+                                boundaries[2],
+                                boundaryOrdinal: 3,
+                                SolverSearchProfile.Wide(480, 140_000),
+                                altMode,
+                                allowAdditionalPaidPotions: true,
+                                jobTag: $"primary-T3-{altTag}-enh",
+                                enableEnhancedRetention: true))
+                        {
+                            boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
+                        }
+                    }
+                }
+
+                // Distinct winning alternative anchor (divergent at T1 or T2) across T1..T3.
+                if (hasAltWinTrace && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
+                {
+                    Span<int> altBoundaries = stackalloc int[4];
+                    HotStepTrace altSnapshot = altWinTrace;
+                    int altCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in altSnapshot, altBoundaries);
+                    if (altCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in altSnapshot,
+                            altBoundaries[0],
+                            boundaryOrdinal: 1,
+                            SolverSearchProfile.Wide(480, 180_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "altwin-T1-bal480-enh",
+                            enableEnhancedRetention: true);
+                    }
+                    if (altCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in altSnapshot,
+                            altBoundaries[1],
+                            boundaryOrdinal: 2,
+                            SolverSearchProfile.Wide(480, 160_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "altwin-T2-bal480-enh",
+                            enableEnhancedRetention: true);
+                    }
+                    if (altCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        RunSuffixJob(
+                            in altSnapshot,
+                            altBoundaries[2],
+                            boundaryOrdinal: 3,
+                            SolverSearchProfile.Wide(480, 140_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "altwin-T3-bal480-enh",
+                            enableEnhancedRetention: true);
+                    }
+                }
+
+                // Secondary distinct-opening enhanced T1/T2 refinement.
+                if (hasSecondaryTrace && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
+                {
+                    Span<int> secBoundaries = stackalloc int[4];
+                    HotStepTrace secSnapshot = secondaryTrace;
+                    int secCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in secSnapshot, secBoundaries);
+                    if (secCount >= 1)
+                    {
+                        if (bestKey.OptionalPaidPotionCount > 0
+                            && HotSuffixLns.TryReplayPrefixCheckpoint(
+                                rootBundle, in hotPolicy, rootPotionCosts, in secSnapshot, secBoundaries[0], 1,
+                                out HotSuffixCheckpointSeed secSeed)
+                            && secSeed.OptionalPaidPotionCount < bestKey.OptionalPaidPotionCount)
+                        {
+                            RunSuffixJob(
+                                in secSnapshot,
+                                secBoundaries[0],
+                                boundaryOrdinal: 1,
+                                SolverSearchProfile.Wide(480, 180_000),
+                                HotEvalMode.Balanced,
+                                allowAdditionalPaidPotions: false,
+                                jobTag: "secondary-T1-noExtraPaid-enh",
+                                enableEnhancedRetention: true);
+                        }
+
+                        if (canContinuePortfolio() && HasSuffixLnsUpside())
+                        {
+                            RunSuffixJob(
+                                in secSnapshot,
+                                secBoundaries[0],
+                                boundaryOrdinal: 1,
+                                SolverSearchProfile.Wide(480, 180_000),
+                                HotEvalMode.Balanced,
+                                allowAdditionalPaidPotions: true,
+                                jobTag: "secondary-T1-bal480-enh",
+                                enableEnhancedRetention: true);
+                        }
+
+                        if (secCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                        {
+                            RunSuffixJob(
+                                in secSnapshot,
+                                secBoundaries[1],
+                                boundaryOrdinal: 2,
+                                SolverSearchProfile.Wide(480, 160_000),
+                                HotEvalMode.Balanced,
+                                allowAdditionalPaidPotions: true,
+                                jobTag: "secondary-T2-bal480-enh",
+                                enableEnhancedRetention: true);
+                        }
+                    }
+                }
 
                 // Priority 7 (CleanWin deep): Wide W640 T2/T3 + Setup640 + AltWin640 refinement.
                 if (boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
