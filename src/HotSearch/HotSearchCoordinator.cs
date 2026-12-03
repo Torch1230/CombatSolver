@@ -1067,7 +1067,8 @@ internal static class HotSearchCoordinator
                     bool enableEnhancedRetention = false,
                     bool disableTurnBoundaryRollouts = false,
                     bool forceRelaxZeroPotion = false,
-                    int minPaidPotionTurn = 0)
+                    int minPaidPotionTurn = 0,
+                    bool respectPostVictoryTurnCap = false)
                 {
                     hasLastVerifiedSuffix = false;
                     if (!canContinuePortfolio() || !HasSuffixLnsUpside())
@@ -1120,7 +1121,7 @@ internal static class HotSearchCoordinator
                     retention.EnableEnhancedSigAndBuckets = suffixEnhancedRetention;
 
                     int suffixLockedEndTurn = 0;
-                    if (mode == HotEvalMode.Offense)
+                    if (mode == HotEvalMode.Offense && !respectPostVictoryTurnCap)
                     {
                         int horizon = hotPolicy.StartTurnNumber + BossExtendedMaxSearchTurns - 1;
                         if (bestPass.HasVictory)
@@ -1450,7 +1451,7 @@ internal static class HotSearchCoordinator
                             in tSnap,
                             tBounds[0],
                             boundaryOrdinal: 1,
-                            SolverSearchProfile.Wide(480, 200_000),
+                            SolverSearchProfile.Wide(480, 48_000),
                             HotEvalMode.Balanced,
                             allowAdditionalPaidPotions: allowPaidTabu,
                             jobTag: "tabu-T1-bal480-enh",
@@ -1475,6 +1476,9 @@ internal static class HotSearchCoordinator
                         tCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
                             rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
                     }
+                    HotStepTrace t2SeedSnap = tSnap;
+                    int t2SeedBound = tCount >= 2 ? tBounds[1] : 0;
+                    bool hasT2Seed = tCount >= 2;
                     if (tCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         bool promotedT2 = RunSuffixJob(
@@ -1490,6 +1494,8 @@ internal static class HotSearchCoordinator
                         {
                             promotedTabu = true;
                             tSnap = bestTrace;
+                            bestTabuSuffixKey = bestKey;
+                            hasBestTabuSuffix = true;
                             tCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
                                 rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
                         }
@@ -1503,7 +1509,57 @@ internal static class HotSearchCoordinator
                                 rootBundle, in hotPolicy, rootPotionCosts, in tSnap, tBounds);
                         }
                     }
-                    if (promotedTabu && tCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    long bestNowVTabu = (long)bestKey.NetPersistentHpDeltaCenti - bestKey.NetPotionOpportunityCostCenti;
+                    long bestTabuV = hasBestTabuSuffix
+                        ? (long)bestTabuSuffixKey.NetPersistentHpDeltaCenti - bestTabuSuffixKey.NetPotionOpportunityCostCenti
+                        : long.MinValue;
+                    bool competitiveTabu = promotedTabu || (hasBestTabuSuffix && bestTabuV >= bestNowVTabu - 1500L);
+                    HotStepTrace offT2Trace = default;
+                    bool hasOffT2Trace = false;
+                    if (!promotedTabu && competitiveTabu && hasT2Seed && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        bool promotedT2Off = RunSuffixJob(
+                            in t2SeedSnap,
+                            t2SeedBound,
+                            boundaryOrdinal: 2,
+                            SolverSearchProfile.Wide(480, 180_000),
+                            HotEvalMode.Offense,
+                            allowAdditionalPaidPotions: allowPaidTabu,
+                            jobTag: "tabu-T2-off480-enh",
+                            enableEnhancedRetention: true,
+                            respectPostVictoryTurnCap: true);
+                        if (promotedT2Off)
+                        {
+                            promotedTabu = true;
+                            offT2Trace = bestTrace;
+                            hasOffT2Trace = true;
+                        }
+                        else if (hasLastVerifiedSuffix && lastVerifiedSuffixKey.Won && lastVerifiedSuffixKey.Survives)
+                        {
+                            offT2Trace = lastVerifiedSuffixTrace;
+                            hasOffT2Trace = true;
+                        }
+                    }
+                    bool promotedFromOffT3 = false;
+                    if (hasOffT2Trace && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        Span<int> offBounds = stackalloc int[8];
+                        int offCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                            rootBundle, in hotPolicy, rootPotionCosts, in offT2Trace, offBounds);
+                        if (offCount >= 3)
+                        {
+                            promotedFromOffT3 = RunSuffixJob(
+                                in offT2Trace,
+                                offBounds[2],
+                                boundaryOrdinal: 3,
+                                SolverSearchProfile.Wide(480, 160_000),
+                                HotEvalMode.Balanced,
+                                allowAdditionalPaidPotions: allowPaidTabu,
+                                jobTag: "tabu-T3-offseed-bal480-enh",
+                                enableEnhancedRetention: true);
+                        }
+                    }
+                    if ((promotedTabu || (!promotedFromOffT3 && competitiveTabu)) && tCount >= 3 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         RunSuffixJob(
                             in tSnap,
@@ -2763,6 +2819,7 @@ internal static class HotSearchCoordinator
                             HotEvalMode.Balanced,
                             zeroPaid: tabuZeroPaid,
                             enableEnhancedRetention: true,
+                            disableTurnBoundaryRollouts: true,
                             maxOptionalPaidPotions: tabuMaxPaid,
                             minPaidPotionTurn: tabuMinPotTurn,
                             turn1Tabu: t1Tabu);

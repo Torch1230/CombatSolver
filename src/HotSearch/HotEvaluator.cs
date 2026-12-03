@@ -2164,7 +2164,7 @@ internal static class HotEvaluator
         bool allReattachEncounter = reattachAliveCount > 0
             && (reattachAliveCount + summary.RevivingEnemyCount) >= summary.AliveEnemyCount;
 
-        if (allReattachEncounter && summary.AliveEnemyCount > 1)
+        if (allReattachEncounter && evalMode != HotEvalMode.Offense && summary.AliveEnemyCount > 1)
         {
             runningScore -= (long)highestAliveEnemyHp * 2_500L;
         }
