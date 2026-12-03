@@ -3812,6 +3812,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                         HpRecovered = summary.HpRecovered,
                         PlayerHp = summary.PlayerHp,
                         EnemyHp = summary.EnemyHpSum,
+                        EnemyDistSig = eval.EnemyDistSig,
+                        DeckStructSig = eval.DeckStructSig,
                         SetupScore = eval.SetupScore,
                         BoardInvestment = eval.BoardInvestment,
                         MaxDarkEvoke = eval.MaxDarkEvoke,

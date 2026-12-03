@@ -177,6 +177,7 @@ internal static class HotKernelChecks
         VerifyStructuralSpilloverPreference();
         VerifyTtDominance();
         VerifyWidenAfterPrefixMonotonicity();
+        VerifyTacticalSigAndBucketRetention();
         VerifyCoordinatorGuards();
         Check(HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.Smart, 0, false, 1)
             && !HotSearchCoordinator.CanWidenZeroPaid(true, SolverPotionPolicy.Smart, 0, false, 0)
@@ -620,6 +621,374 @@ internal static class HotKernelChecks
         }
         Check(HotSearchCoordinator.EarlyWidths(640) == (640, 640)
             && HotSearchCoordinator.EarlyWidths(960) == (1200, 1200), "Stage 4 early-width prefix changed.");
+    }
+
+    private static void VerifyTacticalSigAndBucketRetention()
+    {
+        HotCardDef[] cards = new HotCardDef[6];
+        for (ushort i = 0; i < cards.Length; i++)
+        {
+            cards[i] = new HotCardDef
+            {
+                DefId = i,
+                CanonicalDefId = i,
+                Entry = $"TEST_CARD_{i}",
+                Type = MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack,
+                Rarity = MegaCrit.Sts2.Core.Entities.Cards.CardRarity.Common,
+                Target = MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy,
+                BaseCost = 1,
+                UpgradedCost = 1,
+                BaseStarCost = 0,
+                BaseKeywords = 0,
+                BaseDamage = 6,
+                UpgradedDamage = 9,
+                BaseBlock = 0,
+                UpgradedBlock = 0,
+                BaseMagic = 0,
+                UpgradedMagic = 0,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = 0,
+                OpStart = 0,
+                OpCount = 0,
+                CalcVarKind = 0,
+                CustomHandlerId = 0,
+                OrderedVarNames = [],
+                BaseVarValues = [],
+                UpgradedVarValues = [],
+                IsAllowedInBlitz = true,
+            };
+        }
+
+        static HotPowerDef MakePowerDef(ushort id, string entry, HotPowerId pid, MegaCrit.Sts2.Core.Entities.Powers.PowerType type) => new()
+        {
+            DefId = id,
+            Entry = entry,
+            PowerId = pid,
+            Type = type,
+            HookMask = HotHookMask.None,
+            CanHealPlayer = false,
+            HasRelevantTurnStartAmount = false,
+            HasRelevantSkipDurationTick = false,
+            SetupWeight = 0,
+            OrderedVarNames = [],
+            DefaultVarValues = [],
+        };
+
+        HotPowerDef[] powers =
+        [
+            MakePowerDef(0, "NONE", HotPowerId.None, MegaCrit.Sts2.Core.Entities.Powers.PowerType.None),
+            MakePowerDef(1, "VULNERABLE_POWER", HotPowerId.VulnerablePower, MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff),
+            MakePowerDef(2, "WEAK_POWER", HotPowerId.WeakPower, MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff),
+            MakePowerDef(3, "STRENGTH_POWER", HotPowerId.StrengthPower, MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff),
+        ];
+
+        HotRules rules = new()
+        {
+            Cards = cards,
+            Powers = powers,
+            Relics = [],
+            Potions = [],
+            Orbs = [],
+            Enchantments = [],
+            Afflictions = [],
+            Monsters = [],
+            EffectOps = [],
+            MonsterMachines = [],
+            ActiveRelicDefIds = [],
+            ActiveRelics = [],
+            StatefulRelicOrder = [],
+            TrackedRelicOrder = [],
+            RelicHooksByBit = [],
+            RelicDefIdToStateSlot = new Dictionary<ushort, byte>(),
+            StaticRelicHookMask = 0UL,
+            RulesSnapshot = new HotCombatRulesSnapshot(MegaCrit.Sts2.Core.Runs.GameMode.Standard, 0, 0UL, null),
+            MaxHandSize = 10,
+            EncounterGoldForfeited = false,
+            BaseMaxEnergy = 3,
+            BaseHandDraw = 5,
+            EnemySlotNames = ["E0", "E1"],
+            EnemyMonsterEntries = ["M0", "M1"],
+            RootPets = [],
+            RootAllyOwnerSlots = [],
+            CoverageManifest = new HotCoverageManifest
+            {
+                SupportedCardDefs = [true, true, true, true, true, true],
+                SupportedPowerDefs = [true, true, true, true],
+                SupportedRelicDefs = [true],
+                SupportedMonsterDefs = [true, true],
+                IsRootFullySupported = true,
+                UnsupportedReasons = [],
+            },
+            CardDefIdByEntry = new Dictionary<string, ushort>(),
+            PowerDefIdByEntry = new Dictionary<string, ushort>(),
+            RelicDefIdByEntry = new Dictionary<string, ushort>(),
+            MonsterDefIdByEntry = new Dictionary<string, ushort>(),
+            VulnerablePowerDefId = 1,
+            WeakPowerDefId = 2,
+            StrengthPowerDefId = 3,
+        };
+        HotEvalLookup lookup = new(rules);
+        HotSearchPolicy policy = default;
+
+        static CombatHotState MakeTwoEnemyState(int hp0, int hp1, int blk0, int blk1)
+        {
+            CombatHotState s = default;
+            s.RoundNumber = 1;
+            s.PlayerTurnNumber = 1;
+            s.Energy = 2;
+            s.MaxHandSize = 10;
+            s.Player.CurrentHp = 70;
+            s.Player.MaxHp = 80;
+            s.Player.Flags = HotCreatureFlags.Alive;
+            s.EnemyCount = 2;
+            s.RosterCount = 2;
+            s.ActiveEnemyRoster[0] = 0;
+            s.ActiveEnemyRoster[1] = 1;
+            s.Enemies[0].Vital = new HotCreature { CombatId = 10, CurrentHp = hp0, MaxHp = 60, Block = blk0, Flags = HotCreatureFlags.Alive, SlotIdx = 0 };
+            s.Enemies[1].Vital = new HotCreature { CombatId = 11, CurrentHp = hp1, MaxHp = 60, Block = blk1, Flags = HotCreatureFlags.Alive, SlotIdx = 1 };
+            s.Enemies[0].MonsterDefId = 1;
+            s.Enemies[1].MonsterDefId = 1;
+            s.HandCount = 2;
+            s.DrawCount = 2;
+            s.DiscardCount = 2;
+            s.ExhaustCount = 1;
+            s.Cards[0] = new HotCard { CardDefId = 1, CardUid = 101 };
+            s.Cards[1] = new HotCard { CardDefId = 2, CardUid = 102 };
+            s.Cards[2] = new HotCard { CardDefId = 3, CardUid = 103 };
+            s.Cards[3] = new HotCard { CardDefId = 4, CardUid = 104 };
+            s.Cards[4] = new HotCard { CardDefId = 1, CardUid = 105 };
+            s.Cards[5] = new HotCard { CardDefId = 5, CardUid = 106 };
+            s.Cards[6] = new HotCard { CardDefId = 2, CardUid = 107 };
+            return s;
+        }
+
+        // 1. Multi-enemy HP/Block/Debuff distribution must NOT collide when total EnemyHp is equal.
+        CombatHotState hitEnemy0 = MakeTwoEnemyState(40, 50, 0, 0);
+        CombatHotState hitEnemy1 = MakeTwoEnemyState(50, 40, 0, 0);
+        HotFastSummary sum0 = HotEvaluator.ExtractStage1(in hitEnemy0, in policy);
+        HotFastSummary sum1 = HotEvaluator.ExtractStage1(in hitEnemy1, in policy);
+        Check(sum0.EnemyHpSum == sum1.EnemyHpSum && sum0.EnemyHpSum == 90, "Test setup expected equal EnemyHpSum.");
+
+        HotEvaluator.EvaluateState(in hitEnemy0, null, rules, in policy, in lookup, in sum0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures ev0, computeStructSigs: true);
+        HotEvaluator.EvaluateState(in hitEnemy1, null, rules, in policy, in lookup, in sum1, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures ev1, computeStructSigs: true);
+        HotEvaluator.EvaluateState(in hitEnemy0, null, rules, in policy, in lookup, in sum0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evOff, computeStructSigs: false);
+        Check(evOff.EnemyDistSig == 0 && evOff.DeckStructSig == 0, "Disabled computeStructSigs must leave struct signatures zero.");
+        Check(ev0.EnemyDistSig != ev1.EnemyDistSig, "Multi-enemy different HP splits collided in EnemyDistSig.");
+
+        HotSearchNode node0 = new() { EnemyHp = sum0.EnemyHpSum, PlayerHp = sum0.PlayerHp, AliveEnemyCount = 2, EnemyDistSig = ev0.EnemyDistSig, DeckStructSig = ev0.DeckStructSig };
+        HotSearchNode node1 = new() { EnemyHp = sum1.EnemyHpSum, PlayerHp = sum1.PlayerHp, AliveEnemyCount = 2, EnemyDistSig = ev1.EnemyDistSig, DeckStructSig = ev1.DeckStructSig };
+        ulong coarse0 = HotBeamRetention.ComputeTacticalSignature(in node0, false, false, false);
+        ulong coarse1 = HotBeamRetention.ComputeTacticalSignature(in node1, false, false, false);
+        ulong fine0 = HotBeamRetention.ComputeFineTacticalSignature(coarse0, in node0);
+        ulong fine1 = HotBeamRetention.ComputeFineTacticalSignature(coarse1, in node1);
+        Check(coarse0 == coarse1 && fine0 != fine1,
+            "Multi-enemy different HP splits must share coarse umbrella sig while distinguishing fine sig.");
+
+        CombatHotState blkEnemy0 = MakeTwoEnemyState(45, 45, 10, 0);
+        CombatHotState blkEnemy1 = MakeTwoEnemyState(45, 45, 0, 10);
+        HotFastSummary sumB0 = HotEvaluator.ExtractStage1(in blkEnemy0, in policy);
+        HotFastSummary sumB1 = HotEvaluator.ExtractStage1(in blkEnemy1, in policy);
+        HotEvaluator.EvaluateState(in blkEnemy0, null, rules, in policy, in lookup, in sumB0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evB0, computeStructSigs: true);
+        HotEvaluator.EvaluateState(in blkEnemy1, null, rules, in policy, in lookup, in sumB1, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evB1, computeStructSigs: true);
+        Check(evB0.EnemyDistSig != evB1.EnemyDistSig, "Multi-enemy different Block distributions collided in EnemyDistSig.");
+
+        CombatHotState debuffEnemy0 = MakeTwoEnemyState(45, 45, 0, 0);
+        debuffEnemy0.PowerCount = 1;
+        debuffEnemy0.Powers[0] = new HotPower { PowerDefId = 1, OwnerSlot = 3, Amount = 2 };
+        CombatHotState debuffEnemy1 = MakeTwoEnemyState(45, 45, 0, 0);
+        debuffEnemy1.PowerCount = 1;
+        debuffEnemy1.Powers[0] = new HotPower { PowerDefId = 1, OwnerSlot = 4, Amount = 2 };
+        HotFastSummary sumD0 = HotEvaluator.ExtractStage1(in debuffEnemy0, in policy);
+        HotFastSummary sumD1 = HotEvaluator.ExtractStage1(in debuffEnemy1, in policy);
+        HotEvaluator.EvaluateState(in debuffEnemy0, null, rules, in policy, in lookup, in sumD0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evD0, computeStructSigs: true);
+        HotEvaluator.EvaluateState(in debuffEnemy1, null, rules, in policy, in lookup, in sumD1, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evD1, computeStructSigs: true);
+        Check(evD0.EnemyDistSig != evD1.EnemyDistSig, "Multi-enemy different Debuff distributions collided in EnemyDistSig.");
+
+        // 2. DeckStructSig: DiscardPile/Hand permutation invariant, RNG invariant, pile-swap sensitive, and 0-alloc.
+        CombatHotState permDiscard = hitEnemy0;
+        (permDiscard.Cards[4], permDiscard.Cards[5]) = (permDiscard.Cards[5], permDiscard.Cards[4]);
+        (permDiscard.Cards[0], permDiscard.Cards[1]) = (permDiscard.Cards[1], permDiscard.Cards[0]);
+        permDiscard.Rng[0].S0 ^= 0xDEADBEEFCAFEBABEUL;
+        permDiscard.Rng[0].Counter += 17;
+        HotEvaluator.EvaluateState(in permDiscard, null, rules, in policy, in lookup, in sum0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evPerm, computeStructSigs: true);
+        Check(evPerm.EnemyDistSig == ev0.EnemyDistSig && evPerm.DeckStructSig == ev0.DeckStructSig,
+            "DiscardPile/Hand permutation or RNG change mutated EnemyDistSig/DeckStructSig.");
+
+        CombatHotState wishSwap = hitEnemy0;
+        (wishSwap.Cards[1], wishSwap.Cards[2]) = (wishSwap.Cards[2], wishSwap.Cards[1]); // Hand <-> Draw swap
+        HotEvaluator.EvaluateState(in wishSwap, null, rules, in policy, in lookup, in sum0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evWish, computeStructSigs: true);
+        Check(evWish.DeckStructSig != ev0.DeckStructSig, "Swapping cards between Hand and DrawPile collided in DeckStructSig.");
+
+        CombatHotState exhaustSwap = hitEnemy0;
+        (exhaustSwap.Cards[5], exhaustSwap.Cards[6]) = (exhaustSwap.Cards[6], exhaustSwap.Cards[5]); // Discard <-> Exhaust swap
+        HotEvaluator.EvaluateState(in exhaustSwap, null, rules, in policy, in lookup, in sum0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evExh, computeStructSigs: true);
+        Check(evExh.DeckStructSig != ev0.DeckStructSig, "Swapping cards between Discard and Exhaust collided in DeckStructSig.");
+
+        long evalAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        HotEvaluator.EvaluateState(in hitEnemy0, null, rules, in policy, in lookup, in sum0, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evRepeat, computeStructSigs: true);
+        long evalAllocDelta = GC.GetAllocatedBytesForCurrentThread() - evalAllocBefore;
+        Check(evalAllocDelta == 0 && evRepeat.EnemyDistSig == ev0.EnemyDistSig && evRepeat.DeckStructSig == ev0.DeckStructSig,
+            $"HotEvaluator.EvaluateState allocated {evalAllocDelta} bytes or was non-deterministic.");
+
+        // 3. Baseline fast path (EnableEnhancedSigAndBuckets=false) vs Wave 5 two-level SigCap + Floor+Merit.
+        using HotNodeArena arena = new();
+        using HotBeamRetention retention = new(512);
+        Span<int> allIds = stackalloc int[120];
+        for (int i = 0; i < 60; i++)
+        {
+            int enemyHp = i < 12 ? 90 : (91 + i);
+            uint enemySig = i < 3 ? 0x11111111u : i < 6 ? 0x22222222u : i < 9 ? 0x33333333u : i < 12 ? 0x44444444u : (uint)(0x50000000 + i);
+            uint deckSig = i < 12 ? 0x99999999u : (uint)(0x60000000 + i);
+            HotSearchNode n = new()
+            {
+                Hash = new HotHash128((ulong)(i + 1), 1UL),
+                Score = 1_000_000L - i * 1_000L,
+                PlayerHp = 70,
+                EnemyHp = enemyHp,
+                AliveEnemyCount = 2,
+                ExplicitPotionCount = 0,
+                PotionCount = 0,
+                EnemyDistSig = enemySig,
+                DeckStructSig = deckSig,
+            };
+            allIds[i] = arena.AddNode(in n);
+        }
+        for (int i = 0; i < 30; i++)
+        {
+            HotSearchNode n = new()
+            {
+                Hash = new HotHash128((ulong)(100 + i), 2UL),
+                Score = 200_000L - i * 1_000L,
+                PlayerHp = 70,
+                EnemyHp = 90 + i,
+                AliveEnemyCount = 2,
+                ExplicitPotionCount = 1,
+                PotionCount = 1,
+                PotionMask = 1,
+                EnemyDistSig = 0xBBBBBBBBu,
+                DeckStructSig = (uint)(0x30000000 + i),
+            };
+            allIds[60 + i] = arena.AddNode(in n);
+        }
+        for (int i = 0; i < 30; i++)
+        {
+            HotSearchNode n = new()
+            {
+                Hash = new HotHash128((ulong)(200 + i), 3UL),
+                Score = 100_000L - i * 1_000L,
+                PlayerHp = 70,
+                EnemyHp = 90 + i,
+                AliveEnemyCount = 2,
+                ExplicitPotionCount = 2,
+                PotionCount = 2,
+                PotionMask = 3,
+                EnemyDistSig = 0xCCCCCCCCu,
+                DeckStructSig = (uint)(0x40000000 + i),
+            };
+            allIds[90 + i] = arena.AddNode(in n);
+        }
+
+        Span<int> baseOut = stackalloc int[64];
+        Span<int> shortlistOut = stackalloc int[64];
+        Span<int> finalOut = stackalloc int[64];
+        Span<int> earlyOut = stackalloc int[64];
+
+        retention.EnableEnhancedSigAndBuckets = false;
+        _ = retention.PruneLayer(allIds, arena, 64, baseOut, in policy, isTurnBoundary: true, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 2, isPreRolloutShortlist: false);
+        retention.EnableEnhancedSigAndBuckets = true;
+        _ = retention.PruneLayer(allIds, arena, 64, shortlistOut, in policy, isTurnBoundary: true, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 2, isPreRolloutShortlist: true);
+        _ = retention.PruneLayer(allIds, arena, 64, finalOut, in policy, isTurnBoundary: true, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 2, isPreRolloutShortlist: false);
+        _ = retention.PruneLayer(allIds, arena, 64, earlyOut, in policy, isTurnBoundary: false, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 0, isPreRolloutShortlist: false);
+
+        long pruneAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        retention.EnableEnhancedSigAndBuckets = false;
+        int baseKept = retention.PruneLayer(allIds, arena, 64, baseOut, in policy, isTurnBoundary: true, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 2, isPreRolloutShortlist: false);
+        retention.EnableEnhancedSigAndBuckets = true;
+        int shortlistKept = retention.PruneLayer(allIds, arena, 64, shortlistOut, in policy, isTurnBoundary: true, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 2, isPreRolloutShortlist: true);
+        int finalKept = retention.PruneLayer(allIds, arena, 64, finalOut, in policy, isTurnBoundary: true, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 2, isPreRolloutShortlist: false);
+        int earlyKept = retention.PruneLayer(allIds, arena, 64, earlyOut, in policy, isTurnBoundary: false, preferPotionBuckets: true, useRolloutScores: false, turnLayer: 0, isPreRolloutShortlist: false);
+        long pruneAllocDelta = GC.GetAllocatedBytesForCurrentThread() - pruneAllocBefore;
+        Check(pruneAllocDelta == 0, $"HotBeamRetention.PruneLayer allocated {pruneAllocDelta} managed bytes.");
+        Check(baseKept == 64 && shortlistKept == 64 && finalKept == 64 && earlyKept == 64,
+            $"Expected 64 survivors, got base={baseKept}, shortlist={shortlistKept}, final={finalKept}, early={earlyKept}.");
+
+        int baseBkt0 = 0, baseCoarse = 0;
+        for (int i = 0; i < baseKept; i++)
+        {
+            ref readonly HotSearchNode n = ref arena.GetRef(baseOut[i]);
+            if (n.ExplicitPotionCount == 0)
+            {
+                baseBkt0++;
+                if (n.EnemyHp == 90) baseCoarse++;
+            }
+        }
+        Check(baseBkt0 == 17 && baseCoarse == 2, $"Baseline fast-path mismatch: bkt0={baseBkt0}, coarse={baseCoarse}.");
+
+        int shortlistCoarse = 0, shortlistFineA = 0, shortlistFineB = 0, shortlistFineC = 0, shortlistFineD = 0;
+        for (int i = 0; i < shortlistKept; i++)
+        {
+            ref readonly HotSearchNode n = ref arena.GetRef(shortlistOut[i]);
+            if (n.ExplicitPotionCount == 0 && n.EnemyHp == 90)
+            {
+                shortlistCoarse++;
+                if (n.EnemyDistSig == 0x11111111u) shortlistFineA++;
+                else if (n.EnemyDistSig == 0x22222222u) shortlistFineB++;
+                else if (n.EnemyDistSig == 0x33333333u) shortlistFineC++;
+                else if (n.EnemyDistSig == 0x44444444u) shortlistFineD++;
+            }
+        }
+        Check(shortlistCoarse == 8 && shortlistFineA == 2 && shortlistFineB == 2 && shortlistFineC == 2 && shortlistFineD == 2,
+            $"Shortlist two-level cap mismatch: coarse={shortlistCoarse}, A={shortlistFineA}, B={shortlistFineB}, C={shortlistFineC}, D={shortlistFineD}.");
+
+        int finalCoarse = 0, finalFineA = 0, finalFineB = 0;
+        int bkt0T3 = 0, bkt1T3 = 0, bkt2T3 = 0;
+        for (int i = 0; i < finalKept; i++)
+        {
+            ref readonly HotSearchNode n = ref arena.GetRef(finalOut[i]);
+            if (n.ExplicitPotionCount == 0)
+            {
+                bkt0T3++;
+                if (n.EnemyHp == 90)
+                {
+                    finalCoarse++;
+                    if (n.EnemyDistSig == 0x11111111u) finalFineA++;
+                    else if (n.EnemyDistSig == 0x22222222u) finalFineB++;
+                }
+            }
+            else if (n.ExplicitPotionCount == 1) bkt1T3++;
+            else bkt2T3++;
+        }
+        Check(finalCoarse == 3 && finalFineA == 2 && finalFineB == 1,
+            $"Final boundary two-level cap mismatch: coarse={finalCoarse}, A={finalFineA}, B={finalFineB}.");
+        Check(bkt0T3 >= 28, $"T3+ Floor+Merit failed to expand dominant bkt0 beyond rigid 26% cap: bkt0={bkt0T3}/64.");
+        Check(bkt1T3 >= 14 && bkt2T3 >= 10, $"T3+ Floor+Merit failed to protect 65% potion floors: bkt1={bkt1T3}, bkt2={bkt2T3}.");
+
+        int bkt0T1 = 0, bkt1T1 = 0, bkt2T1 = 0, midCoarse = 0, midFineA = 0, midFineB = 0, midFineC = 0;
+        for (int i = 0; i < earlyKept; i++)
+        {
+            ref readonly HotSearchNode n = ref arena.GetRef(earlyOut[i]);
+            if (n.ExplicitPotionCount == 0)
+            {
+                bkt0T1++;
+                if (n.EnemyHp == 90)
+                {
+                    midCoarse++;
+                    if (n.EnemyDistSig == 0x11111111u) midFineA++;
+                    else if (n.EnemyDistSig == 0x22222222u) midFineB++;
+                    else if (n.EnemyDistSig == 0x33333333u) midFineC++;
+                }
+            }
+            else if (n.ExplicitPotionCount == 1) bkt1T1++;
+            else bkt2T1++;
+        }
+        Check(midCoarse == 6 && midFineA == 2 && midFineB == 2 && midFineC == 2,
+            $"MidTurn two-level cap mismatch: coarse={midCoarse}, A={midFineA}, B={midFineB}, C={midFineC}.");
+        Check(bkt0T1 == 20 && bkt1T1 > bkt2T1 && bkt2T1 >= 15,
+            $"T1 paid-only merit mismatch: bkt0={bkt0T1}, bkt1={bkt1T1}, bkt2={bkt2T1}.");
     }
 
     private static void VerifyStagedRelocation(CombatRootSnapshot root, BattleDamageSnapshot damage, SearchPolicySnapshot snapshot)

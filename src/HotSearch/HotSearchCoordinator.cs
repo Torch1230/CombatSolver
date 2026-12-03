@@ -604,7 +604,7 @@ internal static class HotSearchCoordinator
                 SolverSearchProfile profile, HotEvalMode mode, bool allowPaid, bool allowFree, bool allowForced,
                 bool rescue, int rolloutHorizon, ref HotIncumbentBound bound, string phaseLabel,
                 int maxPotionUses = -1, int lockedEndTurn = 0, bool trackBaseline = false, bool paidPhase = false,
-                bool enableStructuralDedup = false)
+                bool enableStructuralDedup = false, bool enableEnhancedRetention = false)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PreserveIncumbent();
@@ -613,6 +613,7 @@ internal static class HotSearchCoordinator
 
                 retention.RelaxZeroPotionReserve = paidPhase && !CleanWin();
                 retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
+                retention.EnableEnhancedSigAndBuckets = enableEnhancedRetention;
                 HotSearchPolicy memberPolicy = hotPolicy;
                 short[] memberCosts = rootPotionCosts;
                 if (maxPotionUses == 0)
@@ -632,7 +633,8 @@ internal static class HotSearchCoordinator
                     progressCallback, phaseLabel, totalExpanded, policy.EnableTurnBoundaryRollouts, rolloutHorizon,
                     rescue, lockedEndTurn, previewPublished ? null : previewCallback,
                     enableChoiceLookahead: mode != HotEvalMode.BaseScoreOnly,
-                    enableStructuralDedup: enableStructuralDedup);
+                    enableStructuralDedup: enableStructuralDedup,
+                    enableEnhancedRetention: enableEnhancedRetention);
 
                 AccumulatePassTotals(pass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                     ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
@@ -818,7 +820,8 @@ internal static class HotSearchCoordinator
                 HotEvalMode mode,
                 bool zeroPaid = false,
                 bool paidPhaseOverride = false,
-                bool enableStructuralDedup = false)
+                bool enableStructuralDedup = false,
+                bool enableEnhancedRetention = false)
             {
                 HotIncumbentBound bound = HotIncumbentBound.None;
                 bool portfolioAllowsPaid = PortfolioAllowsPaid();
@@ -833,7 +836,8 @@ internal static class HotSearchCoordinator
                     mode == HotEvalMode.BaseScoreOnly ? 0 : Stage2RolloutHorizon, ref bound, "正在深度搜索路线",
                     lockedEndTurn: mode == HotEvalMode.Offense ? horizon : 0, trackBaseline: smart && !allowPaid,
                     paidPhase: paidPhaseOverride && allowPaid && !CleanWin(),
-                    enableStructuralDedup: enableStructuralDedup && mode != HotEvalMode.BaseScoreOnly);
+                    enableStructuralDedup: enableStructuralDedup && !enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
+                    enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly);
                 if (pass.Stats.HardCapacityLimitReached && !zeroPaid)
                     retiredPortfolioModes |= 1 << (int)mode;
                 SetCertification(CanCertifyPortfolioPass(pass.WasLosslesslyExhausted, paidPotions, portfolioAllowsPaid, allowPaid), in pass);
@@ -916,6 +920,7 @@ internal static class HotSearchCoordinator
 
                     retention.RelaxZeroPotionReserve = suffixAllowPaid && !CleanWin();
                     retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
+                    retention.EnableEnhancedSigAndBuckets = false;
 
                     HotIncumbentBound suffixBound = HotIncumbentBound.None;
                     HotPassOutcome suffixPass = RunBeamPass(
@@ -1328,6 +1333,40 @@ internal static class HotSearchCoordinator
                         return;
                 }
 
+                // Wave 5 Structural SigCap (two-level coarse/fine + EnemyDistSig/DeckStructSig) &
+                // Turn-Aware Floor+Merit potion bucketing passes:
+                // - Guarded by !HasCleanZeroLossPortfolioWin (via CanContinueWidening) and zero wall-clock branching
+                //   for strict prefix monotonicity across 15s/30s/60s/180s/600s budgets.
+                // - Scheduled after 4D Phase 1 & 4A dedicated no-win rescues; fights still without a CleanWin skip
+                //   this pre-W960 slot so W960+ first-win widening keeps 100% of its budget, then run Wave 5 after W960.
+                bool ranWave5Enhanced = false;
+                void RunWave5Enhanced()
+                {
+                    ranWave5Enhanced = true;
+                    if (!CanContinueWidening())
+                        return;
+                    if (PortfolioModeAvailable(HotEvalMode.Balanced))
+                        RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 240_000 },
+                            HotEvalMode.Balanced, enableEnhancedRetention: true);
+                    if (!CanContinueWidening())
+                        return;
+                    if (PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
+                        RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000),
+                            HotEvalMode.SetupAndSurvival, enableEnhancedRetention: true);
+                    if (!CanContinueWidening())
+                        return;
+                    if (PortfolioModeAvailable(HotEvalMode.Balanced))
+                        RunPortfolioMember(SolverSearchProfile.Wide(640, 520_000),
+                            HotEvalMode.Balanced, enableEnhancedRetention: true);
+                }
+
+                if (CleanWin() && CanContinueWidening())
+                {
+                    RunWave5Enhanced();
+                    if (!CanContinueWidening())
+                        return;
+                }
+
                 const int zeroPaidIndex = 1;
                 bool priorPaidUse = HasPriorPaidUse(battleDamage.PotionIdsUsedSoFar, rootBundle.Rules);
                 HotEvalMode[] modes = [HotEvalMode.Balanced, HotEvalMode.Balanced, HotEvalMode.SetupAndSurvival, HotEvalMode.BaseScoreOnly, HotEvalMode.Offense];
@@ -1379,7 +1418,9 @@ internal static class HotSearchCoordinator
 
                     if (!ranDeepSuffixLns && currentWidth >= 960 && CanContinueWidening())
                     {
-                        if (!ranPrimarySuffixLns)
+                        if (!ranWave5Enhanced && CanContinueWidening())
+                            RunWave5Enhanced();
+                        if (!ranPrimarySuffixLns && CanContinueWidening())
                         {
                             RunSuffixLns(CanContinueWidening, deepPhase: false);
                             ranPrimarySuffixLns = true;
@@ -1394,7 +1435,9 @@ internal static class HotSearchCoordinator
 
                 if (CanContinueWidening())
                 {
-                    if (!ranPrimarySuffixLns)
+                    if (!ranWave5Enhanced)
+                        RunWave5Enhanced();
+                    if (!ranPrimarySuffixLns && CanContinueWidening())
                         RunSuffixLns(CanContinueWidening, deepPhase: false);
                     if (!ranDeepSuffixLns && CanContinueWidening())
                         RunSuffixLns(CanContinueWidening, deepPhase: true);
@@ -1520,6 +1563,7 @@ internal static class HotSearchCoordinator
         RouteFoundCallback? firstRoute = null,
         bool enableChoiceLookahead = true,
         bool enableStructuralDedup = false,
+        bool enableEnhancedRetention = false,
         HotSuffixCheckpointSeed? checkpointSeed = null)
     {
         expander.PrepareBatch(ParentBatchSize);
@@ -1566,7 +1610,8 @@ internal static class HotSearchCoordinator
             netPotionCostCenti: seedNetPotionCostCenti,
             actionCount: seedActionCount,
             evalMode: evalMode,
-            out HotEvalFeatures rootEval);
+            out HotEvalFeatures rootEval,
+            computeStructSigs: enableEnhancedRetention);
 
         HotNodeFlags rootFlags = HotNodeFlags.IsRoot;
         if (rootSummary.DeathSaveUseCount > 0)
@@ -1593,6 +1638,8 @@ internal static class HotSearchCoordinator
             HpRecovered = rootSummary.HpRecovered,
             PlayerHp = rootSummary.PlayerHp,
             EnemyHp = rootSummary.EnemyHpSum,
+            EnemyDistSig = rootEval.EnemyDistSig,
+            DeckStructSig = rootEval.DeckStructSig,
             SetupScore = rootEval.SetupScore,
             BoardInvestment = rootEval.BoardInvestment,
             MaxDarkEvoke = rootEval.MaxDarkEvoke,
@@ -1653,7 +1700,8 @@ internal static class HotSearchCoordinator
             evalMode: evalMode,
             enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
             enableChoiceLookahead: enableChoiceLookahead,
-            enableStructuralDedup: enableStructuralDedup);
+            enableStructuralDedup: enableStructuralDedup,
+            computeStructSigs: enableEnhancedRetention);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -1666,7 +1714,8 @@ internal static class HotSearchCoordinator
             enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
             endTurnOnly: true,
             enableChoiceLookahead: enableChoiceLookahead,
-            enableStructuralDedup: enableStructuralDedup);
+            enableStructuralDedup: enableStructuralDedup,
+            computeStructSigs: enableEnhancedRetention);
 
         (int earlyTurnBoundaryWidth, int earlyMidTurnWidth) = EarlyWidths(beamWidth);
         int maxFrontierWidth = Math.Max(beamWidth, earlyTurnBoundaryWidth);
@@ -1767,7 +1816,8 @@ internal static class HotSearchCoordinator
                     allowEndTurn: false,
                     enableTurnBoundaryRollouts: turnBoundaryRolloutsActive,
                     enableChoiceLookahead: enableChoiceLookahead,
-                    enableStructuralDedup: enableStructuralDedup);
+                    enableStructuralDedup: enableStructuralDedup,
+                    computeStructSigs: enableEnhancedRetention);
 
                 HotIncumbentBound frozenIncumbent = incumbent;
                 Span<int> rootSlice = stackalloc int[1];
@@ -1834,7 +1884,8 @@ internal static class HotSearchCoordinator
                                 preferPotionBuckets: false,
                                 useRolloutScores: false,
                                 turnLayer: 0,
-                                allowDeathSaveRescue: allowDeathSaveRescue);
+                                allowDeathSaveRescue: allowDeathSaveRescue,
+                                isPreRolloutShortlist: true);
                         }
                         else
                         {
@@ -2205,7 +2256,8 @@ internal static class HotSearchCoordinator
                                 in hotPolicy, in evalLookup, evalMode, nextTurnCandidates, victories,
                                 ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats,
                                 budget.CancellationToken, maxPotionUses, tt: tt, disableTranspositionPruning: disableTt,
-                                enableStructuralDedup: enableStructuralDedup);
+                                enableStructuralDedup: enableStructuralDedup,
+                                computeStructSigs: enableEnhancedRetention);
                         }
 
                         stats.PeakNextTurnCandidates = Math.Max(stats.PeakNextTurnCandidates, nextTurnCandidates.Count);
@@ -2324,7 +2376,8 @@ internal static class HotSearchCoordinator
                             useRolloutScores: false,
                             turnLayer: turnLayer,
                             allowDeathSaveRescue: allowDeathSaveRescue,
-                            protectBossOffense: protectBossOffense);
+                            protectBossOffense: protectBossOffense,
+                            isPreRolloutShortlist: true);
                     }
                     else
                     {

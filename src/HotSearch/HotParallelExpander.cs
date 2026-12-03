@@ -253,6 +253,7 @@ internal readonly struct HotWaveExpansionConfig
     public readonly bool EndTurnOnly;
     public readonly bool EnableChoiceLookahead;
     public readonly bool EnableStructuralDedup;
+    public readonly bool ComputeStructSigs;
 
     public bool AllowAnyPotions => AllowPaidOptionalPotions || AllowZeroCostOptionalPotions || AllowForcedPotions;
 
@@ -269,7 +270,8 @@ internal readonly struct HotWaveExpansionConfig
         bool enableTurnBoundaryRollouts = true,
         bool endTurnOnly = false,
         bool enableChoiceLookahead = true,
-        bool enableStructuralDedup = false)
+        bool enableStructuralDedup = false,
+        bool computeStructSigs = false)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
@@ -284,6 +286,7 @@ internal readonly struct HotWaveExpansionConfig
         EndTurnOnly = endTurnOnly;
         EnableChoiceLookahead = enableChoiceLookahead;
         EnableStructuralDedup = enableStructuralDedup;
+        ComputeStructSigs = computeStructSigs;
     }
 }
 
@@ -378,6 +381,7 @@ internal sealed class HotParallelExpander : IDisposable
     private HotIncumbentBound _jobIncumbent;
     private HotEvalMode _jobEvalMode;
     private bool _jobEnableStructuralDedup;
+    private bool _jobComputeStructSigs;
     private CancellationToken _jobCancellation;
     private int _jobCount;
     private int _jobWorkers;
@@ -640,6 +644,8 @@ internal sealed class HotParallelExpander : IDisposable
                     HpRecovered = staged.Summary.HpRecovered,
                     PlayerHp = staged.Summary.PlayerHp,
                     EnemyHp = staged.Summary.EnemyHpSum,
+                    EnemyDistSig = staged.Eval.EnemyDistSig,
+                    DeckStructSig = staged.Eval.DeckStructSig,
                     SetupScore = staged.Eval.SetupScore,
                     BoardInvestment = staged.Eval.BoardInvestment,
                     MaxDarkEvoke = staged.Eval.MaxDarkEvoke,
@@ -734,7 +740,8 @@ internal sealed class HotParallelExpander : IDisposable
         int maxPotionUses,
         HotTranspositionTable? tt = null,
         bool disableTranspositionPruning = false,
-        bool enableStructuralDedup = false)
+        bool enableStructuralDedup = false,
+        bool computeStructSigs = false)
     {
         int count = candidateIds.Length;
         if (count == 0)
@@ -797,6 +804,7 @@ internal sealed class HotParallelExpander : IDisposable
             SetJob(nodeArena, mainStateArena, rules, in policy, in evalLookup, missCount, workers, cancellationToken);
             _jobEvalMode = evalMode;
             _jobEnableStructuralDedup = enableStructuralDedup;
+            _jobComputeStructSigs = computeStructSigs;
             Workers.Run(workers, _standPatWorker);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -889,7 +897,8 @@ internal sealed class HotParallelExpander : IDisposable
                         parentNetPotionCostCenti,
                         nextActionCount,
                         evalMode,
-                        out eval);
+                        out eval,
+                        computeStructSigs: computeStructSigs);
                 }
 
                 HotTtProbeData probe = new(cached.Hash, BuildTtQuality(
@@ -954,6 +963,8 @@ internal sealed class HotParallelExpander : IDisposable
                 HpRecovered = summary.HpRecovered,
                 PlayerHp = summary.PlayerHp,
                 EnemyHp = summary.EnemyHpSum,
+                EnemyDistSig = eval.EnemyDistSig,
+                DeckStructSig = eval.DeckStructSig,
                 SetupScore = eval.SetupScore,
                 BoardInvestment = eval.BoardInvestment,
                 MaxDarkEvoke = eval.MaxDarkEvoke,
@@ -1045,6 +1056,7 @@ internal sealed class HotParallelExpander : IDisposable
         in HotEvalLookup evalLookup,
         HotEvalMode evalMode,
         bool enableStructuralDedup,
+        bool computeStructSigs,
         out HotStagedChild staged)
     {
         ref readonly HotSearchNode parent = ref nodeArena.GetRef(parentNodeId);
@@ -1109,7 +1121,8 @@ internal sealed class HotParallelExpander : IDisposable
             netPotionCostCenti,
             parent.ActionCount + 1,
             evalMode,
-            out HotEvalFeatures eval);
+            out HotEvalFeatures eval,
+            computeStructSigs: computeStructSigs);
 
         bool tookExtraTurn = ws.WorkingState.PlayerTurnNumber > parentPlayerTurn
             && ws.WorkingState.RoundNumber == parentRound;
@@ -2928,7 +2941,8 @@ internal sealed class HotParallelExpander : IDisposable
             netPotionCostCenti,
             parent.ActionCount + 1,
             config.EvalMode,
-            out HotEvalFeatures eval);
+            out HotEvalFeatures eval,
+            computeStructSigs: config.ComputeStructSigs);
 
         bool tookExtraTurn = ws.WorkingState.PlayerTurnNumber > ws.ParentState.PlayerTurnNumber
             && ws.WorkingState.RoundNumber == ws.ParentState.RoundNumber;
@@ -3660,7 +3674,8 @@ internal sealed class HotParallelExpander : IDisposable
             netPotionCostCenti,
             parent.ActionCount + 1,
             config.EvalMode,
-            out HotEvalFeatures eval);
+            out HotEvalFeatures eval,
+            computeStructSigs: config.ComputeStructSigs);
 
         int choiceOffset = choices.Length > 0 ? ws.AppendStagedChoices(choices) : -1;
 
@@ -3829,7 +3844,7 @@ internal sealed class HotParallelExpander : IDisposable
         {
             _standPatOwnerWs[p] = index;
             _standPatExecuted[p] = RunSingleStandPat(ws, _standPatMissNodeIds[p], _jobNodes,
-                _jobStates, _jobRules, in _jobPolicy, in _jobLookup, _jobEvalMode, _jobEnableStructuralDedup, out _standPatResults[p]);
+                _jobStates, _jobRules, in _jobPolicy, in _jobLookup, _jobEvalMode, _jobEnableStructuralDedup, _jobComputeStructSigs, out _standPatResults[p]);
         }
         ws.WaveAllocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
     }

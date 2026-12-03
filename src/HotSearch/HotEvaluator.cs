@@ -155,6 +155,8 @@ internal readonly struct HotEvalFeatures
     public readonly short OptionalityScore;
     public readonly byte PlayableHandCount;
     public readonly bool HasTheftEscaped;
+    public readonly uint EnemyDistSig;
+    public readonly uint DeckStructSig;
 
     public HotEvalFeatures(
         long score,
@@ -165,7 +167,9 @@ internal readonly struct HotEvalFeatures
         short effectiveDefense,
         short optionalityScore,
         byte playableHandCount,
-        bool hasTheftEscaped = false)
+        bool hasTheftEscaped = false,
+        uint enemyDistSig = 0,
+        uint deckStructSig = 0)
     {
         Score = score;
         SetupScore = setupScore;
@@ -176,6 +180,8 @@ internal readonly struct HotEvalFeatures
         OptionalityScore = optionalityScore;
         PlayableHandCount = playableHandCount;
         HasTheftEscaped = hasTheftEscaped;
+        EnemyDistSig = enemyDistSig;
+        DeckStructSig = deckStructSig;
     }
 }
 
@@ -970,7 +976,8 @@ internal static class HotEvaluator
         int netPotionCostCenti,
         int actionCount,
         HotEvalMode evalMode,
-        out HotEvalFeatures features)
+        out HotEvalFeatures features,
+        bool computeStructSigs = false)
     {
         // 1. Terminal Defeat
         if (summary.IsDefeat)
@@ -1183,6 +1190,10 @@ internal static class HotEvaluator
         Span<byte> enemyIsMinion = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyEscapeArtist = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyFlutter = stackalloc byte[HotLimits.MaxEnemies];
+        Span<uint> enemyPowerHash = stackalloc uint[HotLimits.MaxEnemies];
+        if (computeStructSigs)
+            enemyPowerHash.Clear();
+        ulong playerPowerAcc = 0UL;
         bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
         int aliveRecoverableGold = 0;
         int aliveRecoverableCards = 0;
@@ -1232,9 +1243,10 @@ internal static class HotEvaluator
                     playerBuffStacks += 6 + Math.Min(p.Amount, 10_000);
                 }
 
+                uint nightmareTemplateKey = 0;
                 if (defId == lookup.NightmareDefId && p.Amount > 0)
                 {
-                    int nightmareWeight = EvaluateNightmareBonus(in s, cold, rules, in p, out bool resolvedNightmare);
+                    int nightmareWeight = EvaluateNightmareBonus(in s, cold, rules, in p, out bool resolvedNightmare, out nightmareTemplateKey);
                     playerSetup += resolvedNightmare
                         ? nightmareWeight
                         : ComputePlayerPowerSetupWeight(defId, p.Amount, rules, in lookup);
@@ -1246,6 +1258,12 @@ internal static class HotEvaluator
                     if (defId == lookup.NoDrawDefId && powerSetupWeight < 0)
                         noDrawSetupPenalty += powerSetupWeight;
                 }
+
+                if (computeStructSigs)
+                {
+                    playerPowerAcc += SplitMix64(
+                        (((ulong)defId << 32) | (uint)p.Amount) ^ ((ulong)nightmareTemplateKey * 0x9E3779B97F4A7C15UL));
+                }
             }
             else if (p.OwnerSlot >= 3)
             {
@@ -1255,6 +1273,12 @@ internal static class HotEvaluator
 
                 ref readonly HotEnemy ownerEnemy = ref s.Enemies[eSlot];
                 bool isAlive = (ownerEnemy.Vital.Flags & HotCreatureFlags.Alive) != 0;
+
+                if (computeStructSigs && (isAlive || ownerEnemy.DeathPhase == HotDeathPhase.Reviving))
+                {
+                    enemyPowerHash[eSlot] += MixSigU32(
+                        ((uint)defId << 16) ^ ((uint)p.Amount * 0x9E3779B1u) ^ ((uint)p.Flags << 12));
+                }
 
                 if (defId == lookup.ReattachDefId && p.Amount > 0)
                 {
@@ -1361,6 +1385,7 @@ internal static class HotEvaluator
         int frostPassiveBlock = 0;
         int darkEvokeSum = 0;
         int maxDarkEvoke = 0;
+        ulong orbAcc = 0UL;
         int orbCount = s.OrbCount;
         for (int o = 0; o < orbCount; o++)
         {
@@ -1368,6 +1393,13 @@ internal static class HotEvaluator
             HotOrbId orbId = HotCombatEngine.GetOrbId(rules, orb.OrbTypeId);
             if (orbId == HotOrbId.None)
                 continue;
+
+            if (computeStructSigs)
+            {
+                orbAcc = SplitMix64(orbAcc ^ ((ulong)orb.OrbTypeId
+                    | ((ulong)(ushort)orb.PassiveVal << 8)
+                    | ((ulong)(uint)orb.EvokeVal << 24)));
+            }
 
             int passiveVal = Math.Max(0, (int)orb.PassiveVal);
             int evokeVal = Math.Max(0, orb.EvokeVal);
@@ -1471,12 +1503,25 @@ internal static class HotEvaluator
         long poisonWeight = Math.Min(4_800L, (enemyHpWeight * 48L) / 100L);
         int clampedAccelerant = Math.Clamp(playerAccelerant, 0, 16);
         int rosterCount = s.RosterCount;
+        ulong enemyDistAcc = 0UL;
 
         for (int r = 0; r < rosterCount; r++)
         {
             byte eSlot = s.ActiveEnemyRoster[r];
             ref readonly HotEnemy enemy = ref s.Enemies[eSlot];
-            if ((enemy.Vital.Flags & HotCreatureFlags.Alive) == 0)
+            bool enemyAlive = (enemy.Vital.Flags & HotCreatureFlags.Alive) != 0;
+            int curHp = enemyAlive ? HotRouteQuality.EnemyHpForProgress(in enemy, policy.WaterfallGiantDefId) : 0;
+            if (computeStructSigs)
+            {
+                int enemyBlkForSig = enemyAlive ? Math.Max(0, enemy.Vital.Block) : 0;
+                ulong enemySigWord = ((ulong)eSlot << 56)
+                    | ((ulong)(byte)enemy.DeathPhase << 48)
+                    | ((ulong)(ushort)Math.Min(enemyBlkForSig, ushort.MaxValue) << 32)
+                    | (uint)Math.Max(0, curHp);
+                enemyDistAcc += SplitMix64(enemySigWord ^ ((ulong)enemyPowerHash[eSlot] * 0x9E3779B97F4A7C15UL));
+            }
+
+            if (!enemyAlive)
             {
                 if (enemy.DeathPhase == HotDeathPhase.Reviving)
                 {
@@ -1488,7 +1533,6 @@ internal static class HotEvaluator
                 continue;
             }
 
-            int curHp = HotRouteQuality.EnemyHpForProgress(in enemy, policy.WaterfallGiantDefId);
             bool hasReattach = enemyReattachHp[eSlot] > 0;
             bool isRevivingEnemy = hasReattach || enemyCanRevive[eSlot] != 0;
             if (hasReattach)
@@ -1821,12 +1865,16 @@ internal static class HotEvaluator
             playerSetup += SoftCapPositive(ostyHp / 4, knee: 12, secondKnee: 48);
 
         // Fool arrows & melodies (melodies scored regardless of arrow count)
+        ulong foolArrowAcc = 0UL;
         if (s.ArrowCount > 0)
         {
             int readyArrows = 0;
             for (int a = 0; a < s.ArrowCount; a++)
             {
-                int status = s.Fool.Arrows[a] & HotFoolState.ArrowStatusMask;
+                ushort validArrow = (ushort)(s.Fool.Arrows[a] & HotFoolState.ArrowValidMask);
+                if (computeStructSigs)
+                    foolArrowAcc = SplitMix64(foolArrowAcc ^ ((ulong)a << 16) ^ validArrow);
+                int status = validArrow & HotFoolState.ArrowStatusMask;
                 if (status == 0)
                     readyArrows++;
             }
@@ -1837,6 +1885,7 @@ internal static class HotEvaluator
 
         // Hand potential, retained cards, block-scalers, cost-zeroed plays, SovereignBlade, and deck clutter
         int handCount = s.HandCount;
+        ulong handAcc = 0UL;
         int playableCards = 0;
         int zeroCostPlayable = 0;
         int retainedCards = 0;
@@ -1860,6 +1909,29 @@ internal static class HotEvaluator
         for (int h = 0; h < handCount; h++)
         {
             ref readonly HotCard c = ref s.Cards[h];
+            if (computeStructSigs)
+            {
+                ulong handCardKey = (ulong)c.CardDefId
+                    | ((ulong)c.UpgradeLevel << 16)
+                    | ((ulong)(byte)c.LocalKeywordsMask << 24)
+                    | ((ulong)(ushort)(c.Flags & (HotCardFlags.SingleTurnRetain | HotCardFlags.IsClone)) << 32)
+                    | ((ulong)c.EnchId << 48)
+                    | ((ulong)c.AfflId << 56);
+                if (c.Var0Delta != 0 || c.CostModCount != 0 || c.TempStarCostPacked != 0)
+                {
+                    ulong modBits = ((ulong)(ushort)c.Var0Delta << 17)
+                        ^ ((ulong)c.CostModCount << 41)
+                        ^ ((ulong)c.TempStarCostPacked << 49);
+                    if (c.CostModCount > 0)
+                    {
+                        HotEnergyCostMod m0 = c.EnergyCostMods[0];
+                        modBits ^= ((ulong)(ushort)m0.Amount << 1) ^ ((ulong)m0.PackedFlags << 25);
+                    }
+                    handCardKey ^= modBits;
+                }
+                handAcc += SplitMix64(handCardKey ^ 0xA24BAED4963EE407UL);
+            }
+
             HotCardDef def = rules.Cards[c.CardDefId];
             if (def.Type is CardType.Status or CardType.Curse)
             {
@@ -2000,10 +2072,26 @@ internal static class HotEvaluator
 
         int deckClutter = handClutter;
         int maxUndrawnSetupWeight = 0;
-        int livePileEnd = s.DiscardStart + s.DiscardCount;
+        int discardStart = s.DiscardStart;
+        int livePileEnd = discardStart + s.DiscardCount;
+        ulong drawAcc = 0UL;
+        ulong discardAcc = 0UL;
         for (int idx = s.DrawStart; idx < livePileEnd; idx++)
         {
             ref readonly HotCard pileCard = ref s.Cards[idx];
+            if (computeStructSigs)
+            {
+                ulong pileKey = (ulong)pileCard.CardDefId
+                    | ((ulong)pileCard.UpgradeLevel << 16)
+                    | ((ulong)pileCard.EnchId << 24)
+                    | ((ulong)pileCard.AfflId << 32)
+                    | ((ulong)(ushort)pileCard.Var0Delta << 40);
+                if (idx < discardStart)
+                    drawAcc += SplitMix64(pileKey ^ 0x1B873593517CC1B7UL);
+                else
+                    discardAcc += SplitMix64(pileKey ^ 0x85EBCA6B9E3779B9UL);
+            }
+
             HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
             if (pileDef.Type is CardType.Status or CardType.Curse)
             {
@@ -2048,12 +2136,21 @@ internal static class HotEvaluator
         int goodThinnedCards = 0;
         int wastedEngineExhausts = 0;
         int exhaustedTheHunts = 0;
+        ulong exhaustAcc = 0UL;
         int exhaustEnd = s.ExhaustStart + s.ExhaustCount;
         for (int idx = s.ExhaustStart; idx < exhaustEnd; idx++)
         {
             ref readonly HotCard exCard = ref s.Cards[idx];
             if (exCard.CardDefId == 0 || exCard.CardDefId >= rules.Cards.Length)
                 continue;
+            if (computeStructSigs)
+            {
+                ulong exKey = (ulong)exCard.CardDefId
+                    | ((ulong)exCard.UpgradeLevel << 16)
+                    | ((ulong)exCard.EnchId << 24)
+                    | ((ulong)exCard.AfflId << 32);
+                exhaustAcc += SplitMix64(exKey ^ 0xC2B2AE3D27D4EB4FUL);
+            }
             if (policy.HasPureGrowthTargets && exCard.CardDefId == lookup.TheHuntCardDefId)
                 exhaustedTheHunts++;
             HotCardDef exDef = rules.Cards[exCard.CardDefId];
@@ -2225,6 +2322,36 @@ internal static class HotEvaluator
         int drawNextTurnTotal = Math.Max(0, s.DrawNextTurn) + nextTurnDraw;
         int rawOptionality = Math.Max(0, summary.Energy) + Math.Max(0, summary.Stars) + playableCards + drawNextTurnTotal;
 
+        uint enemyDistSig = 0;
+        uint deckStructSig = 0;
+        if (computeStructSigs)
+        {
+            ulong deckAcc = 0x243F6A8885A308D3UL;
+            deckAcc = SplitMix64(deckAcc ^ handAcc);
+            deckAcc = SplitMix64(deckAcc ^ drawAcc);
+            deckAcc = SplitMix64(deckAcc ^ discardAcc);
+            deckAcc = SplitMix64(deckAcc ^ exhaustAcc);
+            deckAcc = SplitMix64(deckAcc ^ playerPowerAcc);
+            if (orbAcc != 0UL)
+                deckAcc = SplitMix64(deckAcc ^ orbAcc);
+            ulong countsWord = (ulong)s.HandCount
+                | ((ulong)s.DrawCount << 16)
+                | ((ulong)s.DiscardCount << 32)
+                | ((ulong)s.ExhaustCount << 48);
+            deckAcc = SplitMix64(deckAcc ^ countsWord);
+            ulong auxWord = (ulong)(uint)Math.Max(0, summary.Stars)
+                | ((ulong)(ushort)Math.Clamp(ostyHp, 0, ushort.MaxValue) << 32)
+                | ((ulong)(ushort)Math.Clamp(wuppyHp, 0, ushort.MaxValue) << 48);
+            if (auxWord != 0UL || foolArrowAcc != 0UL || s.ArrowCount != 0 || s.Fool.MelodyCardsFinished != 0)
+            {
+                deckAcc = SplitMix64(deckAcc ^ auxWord ^ foolArrowAcc
+                    ^ ((ulong)s.ArrowCount << 12) ^ ((ulong)s.Fool.MelodyCardsFinished << 20));
+            }
+
+            enemyDistSig = FoldSig32(enemyDistAcc);
+            deckStructSig = FoldSig32(deckAcc);
+        }
+
         features = new HotEvalFeatures(
             score: runningScore,
             setupScore: totalSetup,
@@ -2234,7 +2361,41 @@ internal static class HotEvaluator
             effectiveDefense: (short)Math.Clamp(effectiveDefense, 0, short.MaxValue),
             optionalityScore: (short)Math.Clamp(rawOptionality, 0, short.MaxValue),
             playableHandCount: playableHandCount,
-            hasTheftEscaped: hasTheftEscaped);
+            hasTheftEscaped: hasTheftEscaped,
+            enemyDistSig: enemyDistSig,
+            deckStructSig: deckStructSig);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong SplitMix64(ulong x)
+    {
+        unchecked
+        {
+            x += 0x9E3779B97F4A7C15UL;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+            return x ^ (x >> 31);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint MixSigU32(uint x)
+    {
+        unchecked
+        {
+            x ^= x >> 16;
+            x *= 0x7FEB352Du;
+            x ^= x >> 15;
+            x *= 0x846CA68Bu;
+            return x ^ (x >> 16);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint FoldSig32(ulong acc)
+    {
+        ulong mixed = SplitMix64(acc);
+        return (uint)(mixed ^ (mixed >> 32));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2624,9 +2785,11 @@ internal static class HotEvaluator
         HotColdSidecar? cold,
         HotRules rules,
         in HotPower power,
-        out bool resolved)
+        out bool resolved,
+        out uint templateKey)
     {
         resolved = false;
+        templateKey = 0;
         HotCard template = default;
 
         if (power.AuxCardUid == 0
@@ -2661,6 +2824,8 @@ internal static class HotEvaluator
             resolved = false;
             return 0;
         }
+
+        templateKey = template.CardDefId | ((uint)template.UpgradeLevel << 16);
 
         HotCardDef def = rules.Cards[template.CardDefId];
         if (def.Type is CardType.Status or CardType.Curse)

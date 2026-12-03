@@ -51,7 +51,8 @@ internal struct HotSearchNode
     public HotHash128 Hash;             // 16 B
     public ulong StructuralHash;        // 8 B (complete zero-RNG order-invariant structural hash when enabled; 0 when disabled)
     public long Score;                  // 8 B
-    public ushort RolloutRank;
+    public ushort RolloutRank;          // 2 B
+    public uint EnemyDistSig;           // 4 B (sits inside former alignment padding before RolloutScore)
     public long RolloutScore;           // 8 B (valid iff HasRolloutScore is set; reserved for P1 rollouts)
     public HotColdSidecar? Cold;        // 8 B (null >99% of vanilla states)
     public HotStateHandle StateHandle;  // 12 B
@@ -65,6 +66,7 @@ internal struct HotSearchNode
     public int BoardInvestment;         // 4 B (Niche 4: unclamped domain-agnostic persistent board investment)
     public int MaxDarkEvoke;            // 4 B (unclamped max Dark orb evoke charge for progress tracking)
     public int TotalPoisonAndDoom;      // 4 B (unclamped sum of enemy Poison + Doom for progress tracking)
+    public uint DeckStructSig;          // 4 B (order-independent Hand/Draw/Discard/Exhaust/Power/Orb signature; 0 RNG)
     public short PlayerMaxHpDelta;      // 2 B (SIGNED: initialMaxHp - currentMaxHp; negative = MaxHp gain e.g. FruitJuice)
     public short PlayerBlock;           // 2 B (clamped to short.MaxValue)
     public short EffectiveDefense;      // 2 B (Niche 2: PlayerBlock + Plating/Metallicize + Frost + Wuppy + Osty)
