@@ -17,6 +17,11 @@ CombatSolver 是《杀戮尖塔 2》（Slay the Spire 2）战斗最优解辅助 
 - **串行构建、隔离验证**：并行改代码期间不在子代理内执行 `dotnet build` 或启动 `OfflineSearchHarness`；由主协调器统一回收改动并串行构建一次后，再按需并发运行只读测试。
 - **离线宿主并发上限**：多个 Agent 并发跑 `OfflineSearchHarness` 时，单个进程限制 `--dop 4`，输出目录隔离在 `.local/tool-tasks/<task>/`。任务收尾时及时停止子代理并清理 `.local/tmp/`、`.local/tool-tasks/` 等临时目录。
 
+### 快慢双轨迭代与审查分层
+
+- **探索试筛轨（追求速度）**：搜索质量、剪枝、评估与调度实验遵循「小步快跑」——改码后本地仅做 Release 编译与 `--check-hot-layout`（毫秒级）轻检，随即直接上 Vast.ai 跑试金石快筛（约 25–40 秒出结果）；有效即留、无效即弃，不对单次假设试错走重型双模型审批或反复冷启动大调研子代理。
+- **正式合入轨（守住严谨）**：整波方案在试金石上实证有效、准备提交 `main` 或发版前，集中做一次增量 Diff-First 异构审查（Codex 审核统一用 **`codex::gpt-6.2-sol`**，不默认用慢速 `astra`），并跑齐本地 `--verify-hot-parity --dop 8`、独立单测、策略校验与 Vast.ai 219 场黄金集门禁。
+
 ### 实机进程与环境安全
 
 - 不强杀正在运行的 `SlayTheSpire2.exe` 进程。
