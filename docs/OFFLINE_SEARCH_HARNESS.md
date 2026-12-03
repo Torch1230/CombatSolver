@@ -53,6 +53,8 @@ dotnet build tools\search\OfflineSearchHarness\OfflineSearchHarness.csproj -c Re
   - `--split all|dev|holdout`、`--tier`、`--slice`、`--limit`、`--deploy`、`--no-rollout`、`--dump-outcomes <path>`
 - **`--compare-outcomes <base.json> <cand.json> [--out PATH] [--check-exact] [--gate]`**：成对对比两次评测的经济价值 `V`、胜率、战损、中位/`p90` 延迟与重算变化。
 
+离线求解问题包或玩家语料时，可以设置 `OFFLINE_HARNESS_TRACE_SEARCH_MEMBERS=1` 输出各搜索成员的束宽、停止原因、节点数、当前最佳路线净值与进程累计峰值 RSS。该设置保留命令行指定的 DOP。
+
 ## 5. 单根即时求解（无子命令前缀）
 
 直接指定角色与遭遇或生成的测试请求 JSON，执行单次根捕获与搜索：

@@ -159,8 +159,136 @@ internal static class HotKernelChecks
         VerifyHotCostModifiers();
         Console.WriteLine("[PASS] 7. HotCostModifiers inline merge, >4 cold overflow, turn-end & after-play expiration");
 
+        VerifySearchRetention();
+        Console.WriteLine("[PASS] 8. Packed relocation (dynamic index + empty-handle guard), TT dominance, and WidenAfter prefix monotonicity");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
+    }
+
+    private static void VerifySearchRetention()
+    {
+        VerifyPackedRelocation();
+        VerifyTtDominance();
+        VerifyWidenAfterPrefixMonotonicity();
+    }
+
+    private static void VerifyPackedRelocation()
+    {
+        using HotNodeArena nodes = new();
+        using PackedStateArena source = new();
+        using PackedStateArena destination = new();
+        HotSearchNode root = new() { ParentId = -1 };
+        source.Reserve(HotLimits.MaxPackedStateBytes).Fill(0x52);
+        root.StateHandle = source.CommitReserved(HotLimits.MaxPackedStateBytes);
+        int rootId = nodes.AddNode(in root);
+        HotSearchNode middle = new() { ParentId = rootId };
+        source.Reserve(32).Fill(0x33);
+        middle.StateHandle = source.CommitReserved(32);
+        int middleId = nodes.AddNode(in middle);
+        HotSearchNode terminal = new() { ParentId = middleId, Flags = HotNodeFlags.IsTerminal };
+        int terminalId = nodes.AddNode(in terminal);
+        HotSearchNode tail = new() { ParentId = middleId };
+        source.Reserve(48).Fill(0x17);
+        tail.StateHandle = source.CommitReserved(48);
+        int tailId = nodes.AddNode(in tail);
+        destination.PrepareAdditionalBytes(root.StateHandle.Length + tail.StateHandle.Length);
+        Span<int> live = stackalloc int[4] { tailId, rootId, terminalId, tailId };
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        long liveBytes = nodes.MarkPackedStates(live);
+        nodes.MovePackedStates(source, destination, move: true);
+        long allocation = GC.GetAllocatedBytesForCurrentThread() - before;
+        Check(allocation == 0, $"Packed relocation allocated {allocation} managed bytes.");
+        Check(liveBytes == root.StateHandle.Length + tail.StateHandle.Length, "The packed live set counted an ID twice.");
+        Check((nodes.GetRef(terminalId).Flags & HotNodeFlags.LivePackedState) == 0,
+            "MarkPackedStates left LivePackedState set on an empty-handle node.");
+        Check(nodes.GetRef(middleId).StateHandle == default && nodes.GetRef(tailId).ParentId == middleId,
+            "Packed relocation changed an action link or retained a dropped handle.");
+        Check(nodes.GetRef(rootId).StateHandle.Offset == 0
+            && nodes.GetRef(tailId).StateHandle.Offset == root.StateHandle.Length
+            && destination.GetSpan(nodes.GetRef(rootId).StateHandle)[0] == 0x52
+            && destination.GetSpan(nodes.GetRef(tailId).StateHandle)[0] == 0x17,
+            "Packed relocation changed bytes or node order.");
+
+        // Verify _packedNodeIds grows cleanly beyond initial 16,384 capacity.
+        using HotNodeArena grown = new();
+        using PackedStateArena smallSource = new();
+        using PackedStateArena smallDest = new();
+        smallSource.Reserve(8).Fill(0x2A);
+        HotStateHandle sharedHandle = smallSource.CommitReserved(8);
+        const int extraCount = 16_500;
+        Check(grown.TryPrepareBatch(extraCount, 0), "TryPrepareBatch failed for dynamic packed-index growth.");
+        int lastId = -1;
+        for (int i = 0; i < extraCount; i++)
+        {
+            HotSearchNode n = new() { ParentId = lastId, StateHandle = sharedHandle };
+            lastId = grown.AddNode(in n);
+        }
+        Span<int> singleLive = stackalloc int[1] { lastId };
+        long grownBytes = grown.MarkPackedStates(singleLive);
+        smallDest.PrepareAdditionalBytes(grownBytes);
+        grown.MovePackedStates(smallSource, smallDest, move: true);
+        Check(grownBytes == 8 && grown.GetRef(lastId).StateHandle.Length == 8
+            && smallDest.GetSpan(grown.GetRef(lastId).StateHandle)[0] == 0x2A,
+            "Dynamic packed-index growth lost live state relocation.");
+    }
+
+    private static void VerifyTtDominance()
+    {
+        using PackedStateArena states = new();
+        using HotTranspositionTable tt = new();
+        states.Reserve(8).Fill(0x52);
+        HotStateHandle handle = states.CommitReserved(8);
+        HotHash128 hash = HotHash.ComputeHash(states.GetSpan(handle), null);
+        HotTtQuality existing = new(100, 0, 0, 0, 0, 48, 0b0010, 0, 2, 0, 0, 2, 1, 16);
+        HotTtProbeData probe = new(hash, existing);
+        tt.InsertAdmitted(in probe, handle, null, states, resolvedSlot: -1);
+
+        HotTtResult Classify(HotTtQuality candidate)
+        {
+            HotTtProbeData checkedProbe = new(hash, candidate);
+            return tt.CheckDominance(in checkedProbe, states.GetSpan(handle), null, states, out _);
+        }
+
+        Check(Classify(existing with { ActionCount = 47, Score = 90 }) == HotTtResult.Admitted,
+            "TT discarded a path with fewer total actions.");
+        Check(Classify(existing with { RemainingTurnActions = 17 }) == HotTtResult.Admitted,
+            "TT discarded the path with more remaining turn actions.");
+        Check(Classify(existing with { ExplicitPotionProgress = 1 }) == HotTtResult.Admitted
+            && Classify(existing with { ExplicitPotionProgress = 3 }) == HotTtResult.Admitted,
+            "TT combined distinct explicit-potion progress.");
+        Check(Classify(existing with { RemainingPotionUses = 2 }) == HotTtResult.Admitted,
+            "TT discarded the path with more remaining potion uses.");
+        Check(Classify(existing with { ForcedPotionMask = 0b0100 }) == HotTtResult.Admitted,
+            "TT combined different forced slots.");
+        Check(Classify(existing with { ActionCount = 49, ForcedPotionMask = 0 }) == HotTtResult.Dominated,
+            "TT failed to prune a state dominated on action count and forced progress.");
+    }
+
+    private static void VerifyWidenAfterPrefixMonotonicity()
+    {
+        SolverSearchProfile w960 = SolverSearchProfile.Wide(960, 780_000) with { MaxPileChoiceBranchesPerAction = 36 };
+        HotPassOutcome combinedLimit = default(HotPassOutcome) with
+        {
+            StopReason = SearchStopReason.PrunedFrontierExhausted,
+            Stats = new HotWaveStats { HitBeamLimit = true, HitPileChoiceLimit = true },
+        };
+
+        SolverSearchProfile? next30 = HotSearchCoordinator.WidenAfter(w960, in combinedLimit, widthCeiling: 960, victoryHasUpside: true);
+        SolverSearchProfile? next60 = HotSearchCoordinator.WidenAfter(w960, in combinedLimit, widthCeiling: 1_280, victoryHasUpside: true);
+        Check(next30 == next60 && next30 is { BeamWidth: 960, MaxPileChoiceBranchesPerAction: 44, MaxExpandedNodes: 780_000 },
+            $"WidenAfter diverged on combined beam+pile limit: 30s={next30}, 60s={next60}");
+
+        HotPassOutcome beamOnly = default(HotPassOutcome) with
+        {
+            StopReason = SearchStopReason.PostVictoryTurnLimit,
+            Stats = new HotWaveStats { HitBeamLimit = true },
+        };
+        SolverSearchProfile? rung30 = HotSearchCoordinator.WidenAfter(next30!, in beamOnly, widthCeiling: 960, victoryHasUpside: true);
+        SolverSearchProfile? rung60 = HotSearchCoordinator.WidenAfter(next60!, in beamOnly, widthCeiling: 1_280, victoryHasUpside: true);
+        Check(rung30 is null && rung60 is { BeamWidth: 1_280, MaxPileChoiceBranchesPerAction: 44 },
+            $"WidenAfter failed beam-rung gating after same-width retry: 30s={rung30}, 60s={rung60}");
     }
 
     private static CombatHotState BuildPopulated30CardState(ushort uidOffset, bool dirtyPadding)
@@ -598,8 +726,14 @@ internal static class HotKernelChecks
     public static int RunParityChecks(string[] args)
     {
         bool runA = true, runB1 = true, runB2 = true, runC = true;
+        int parallelDop = 8;
         for (int i = 0; i < args.Length; i++)
         {
+            if (args[i] == "--dop" && i + 1 < args.Length)
+            {
+                parallelDop = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture);
+                continue;
+            }
             if (args[i] == "--gate" && i + 1 < args.Length)
             {
                 string gate = args[++i].ToLowerInvariant();
@@ -619,6 +753,8 @@ internal static class HotKernelChecks
                 runC = gate.Contains('c');
             }
         }
+        parallelDop = Math.Clamp(parallelDop, 1,
+            Math.Min(Environment.ProcessorCount, HotSearchConstants.MaximumSearchMaxDegreeOfParallelism));
 
         string repoRoot = ResolveRepoRoot();
         string outDir = Path.Combine(repoRoot, ".local", "offline-harness", "hot-parity");
@@ -662,8 +798,8 @@ internal static class HotKernelChecks
             if (runB2)
             {
                 Console.WriteLine();
-                Console.WriteLine("=== Gate B2: HotSearch DOP=1 vs DOP=8 Determinism (dev-00 & dev-01) ===");
-                failures += RunGateB2Determinism(repoRoot, outDir, loop);
+                Console.WriteLine($"=== Gate B2: HotSearch DOP=1 vs DOP={parallelDop} Determinism (dev-00 & dev-01) ===");
+                failures += RunGateB2Determinism(repoRoot, outDir, loop, parallelDop);
             }
 
             if (runC)
@@ -967,8 +1103,14 @@ internal static class HotKernelChecks
         return totalFailures;
     }
 
-    private static int RunGateB2Determinism(string repoRoot, string outDir, MainLoopContext loop)
+    private static int RunGateB2Determinism(string repoRoot, string outDir, MainLoopContext loop, int parallelDop)
     {
+        if (parallelDop <= 1)
+        {
+            Console.WriteLine($"[FAIL] Gate B2 requires effective parallelDop > 1 (got {parallelDop}; pass --dop >= 2 on a multi-core host).");
+            return 1;
+        }
+
         string noveltyDir = Path.Combine(repoRoot, "coverage", "corpora", "novelty");
         string[] labels = ["dev-00-ironclad-elite", "dev-01-silent-elite"];
         int failures = 0;
@@ -1015,40 +1157,116 @@ internal static class HotKernelChecks
                 {
                     Profile = new SolverSearchProfile(60, 30_000, 32, 18, 24, 60_000),
                     FixedBudget = true,
-                    BudgetOverrideMilliseconds = 60_000,
+                    BudgetOverrideMilliseconds = 600_000,
+                    EnableAnytimePortfolio = false,
                 };
 
                 foreach (bool coordinator in new[] { false, true })
                 {
                     string mode = coordinator ? "Coordinator" : "Evaluate";
                     SearchPolicySnapshot p1 = basePolicy with { MaxDegreeOfParallelism = 1 };
-                    SearchPolicySnapshot p8 = basePolicy with { MaxDegreeOfParallelism = 8 };
+                    SearchPolicySnapshot parallelPolicy = basePolicy with { MaxDegreeOfParallelism = parallelDop };
                     SolverResult r1 = coordinator
                         ? HotSearchCoordinator.Solve(root, names, damage, p1, CancellationToken.None, null)
                         : HotSearchCoordinator.SolveSingleBeam(root, names, damage, p1, CancellationToken.None);
-                    SolverResult r8 = coordinator
-                        ? HotSearchCoordinator.Solve(root, names, damage, p8, CancellationToken.None, null)
-                        : HotSearchCoordinator.SolveSingleBeam(root, names, damage, p8, CancellationToken.None);
+                    SolverResult parallel = coordinator
+                        ? HotSearchCoordinator.Solve(root, names, damage, parallelPolicy, CancellationToken.None, null)
+                        : HotSearchCoordinator.SolveSingleBeam(root, names, damage, parallelPolicy, CancellationToken.None);
 
-                    string sig1 = RouteSignature(r1);
-                    string sig8 = RouteSignature(r8);
-                    bool exact = string.Equals(sig1, sig8, StringComparison.Ordinal)
-                        && r1.ProjectedBattleHpLost == r8.ProjectedBattleHpLost
-                        && r1.PotionCount == r8.PotionCount
-                        && r1.BestNode.Score == r8.BestNode.Score;
+                    bool exact = RouteSignature(r1) == RouteSignature(parallel)
+                        && r1.Continuations.SequenceEqual(parallel.Continuations)
+                        && r1.ExactTerminalRouteKey == parallel.ExactTerminalRouteKey
+                        && r1.TotalExpandedNodes == parallel.TotalExpandedNodes
+                        && r1.TotalTransitionCount == parallel.TotalTransitionCount
+                        && r1.TotalChoiceBranchesEvaluated == parallel.TotalChoiceBranchesEvaluated
+                        && r1.StopReason == parallel.StopReason
+                        && r1.ProjectedBattleHpLost == parallel.ProjectedBattleHpLost
+                        && r1.PotionCount == parallel.PotionCount
+                        && r1.BestNode.Score == parallel.BestNode.Score;
                     if (!exact)
                     {
                         Console.WriteLine(
-                            $"[FAIL] Gate B2 {label} ({mode}): DOP=1 vs DOP=8 diverged: " +
-                            $"dop1=(hp={r1.ProjectedBattleHpLost},pot={r1.PotionCount},score={r1.BestNode.Score},acts={r1.BestNode.Actions.Count}) " +
-                            $"dop8=(hp={r8.ProjectedBattleHpLost},pot={r8.PotionCount},score={r8.BestNode.Score},acts={r8.BestNode.Actions.Count})");
+                            $"[FAIL] Gate B2 {label} ({mode}): DOP=1 vs DOP={parallelDop} diverged: " +
+                            $"dop1=(hp={r1.ProjectedBattleHpLost},pot={r1.PotionCount},nodes={r1.TotalExpandedNodes},stop={r1.StopReason}) " +
+                            $"dop{parallelDop}=(hp={parallel.ProjectedBattleHpLost},pot={parallel.PotionCount},nodes={parallel.TotalExpandedNodes},stop={parallel.StopReason})");
                         failures++;
                     }
                     else
                     {
                         Console.WriteLine(
-                            $"[PASS] Gate B2 {label} ({mode}): DOP=1 == DOP=8 exact " +
+                            $"[PASS] Gate B2 {label} ({mode}): DOP=1 == DOP={parallelDop} exact " +
                             $"(hpLost={r1.ProjectedBattleHpLost}, pot={r1.PotionCount}, actions={r1.BestNode.Actions.Count}, score={r1.BestNode.Score:F0})");
+                    }
+                }
+
+                if (label == "dev-01-silent-elite")
+                {
+                    // Regression test for parent-tail buffer sizing: at W=96, earlyTurnBoundaryWidth (144) > maxMidTurnWidth (120).
+                    // Tight MaxExpandedNodes quotas force wave-0 truncation on a wide turn boundary so tail.Length can exceed 120.
+                    foreach (int tightNodes in new[] { 180, 260, 420 })
+                    {
+                        SearchPolicySnapshot tailPolicy = basePolicy with
+                        {
+                            Profile = new SolverSearchProfile(96, tightNodes, 32, 18, 24, 60_000),
+                            MaxDegreeOfParallelism = parallelDop,
+                        };
+                        _ = HotSearchCoordinator.SolveSingleBeam(root, names, damage, tailPolicy, CancellationToken.None);
+                    }
+
+                    bool sawWidened1 = false;
+                    bool sawWidenedParallel = false;
+                    SearchPolicySnapshot stage4Base = basePolicy with
+                    {
+                        EnableAnytimePortfolio = true,
+                        BudgetOverrideMilliseconds = 600_000,
+                        PortfolioMaxTotalExpandedNodes = 500_000,
+                        MeasurePhasePerformance = true,
+                    };
+                    SearchPolicySnapshot s4p1 = stage4Base with
+                    {
+                        MaxDegreeOfParallelism = 1,
+                        Diagnostics = new SearchDiagnosticsSink(
+                            line => { if (line.Contains("stage=4 ") && line.Contains("width=960 ")) sawWidened1 = true; },
+                            _ => { }),
+                    };
+                    SearchPolicySnapshot s4pN = stage4Base with
+                    {
+                        MaxDegreeOfParallelism = parallelDop,
+                        Diagnostics = new SearchDiagnosticsSink(
+                            line => { if (line.Contains("stage=4 ") && line.Contains("width=960 ")) sawWidenedParallel = true; },
+                            _ => { }),
+                    };
+                    SolverResult r1 = HotSearchCoordinator.Solve(root, names, damage, s4p1, CancellationToken.None, null);
+                    SolverResult parallel = HotSearchCoordinator.Solve(root, names, damage, s4pN, CancellationToken.None, null);
+
+                    bool exact = r1.EscalationStage == 4
+                        && parallel.EscalationStage == 4
+                        && sawWidened1
+                        && sawWidenedParallel
+                        && r1.StopReason == SearchStopReason.ConfiguredPassesCompleted
+                        && RouteSignature(r1) == RouteSignature(parallel)
+                        && r1.Continuations.SequenceEqual(parallel.Continuations)
+                        && r1.ExactTerminalRouteKey == parallel.ExactTerminalRouteKey
+                        && r1.TotalExpandedNodes == parallel.TotalExpandedNodes
+                        && r1.TotalTransitionCount == parallel.TotalTransitionCount
+                        && r1.TotalChoiceBranchesEvaluated == parallel.TotalChoiceBranchesEvaluated
+                        && r1.StopReason == parallel.StopReason
+                        && r1.ProjectedBattleHpLost == parallel.ProjectedBattleHpLost
+                        && r1.PotionCount == parallel.PotionCount
+                        && r1.BestNode.Score == parallel.BestNode.Score;
+                    if (!exact)
+                    {
+                        Console.WriteLine(
+                            $"[FAIL] Gate B2 {label} (CoordinatorStage4): DOP=1 vs DOP={parallelDop} diverged or missed Stage4/W960: " +
+                            $"dop1=(stage={r1.EscalationStage},w960={sawWidened1},hp={r1.ProjectedBattleHpLost},pot={r1.PotionCount},nodes={r1.TotalExpandedNodes},stop={r1.StopReason}) " +
+                            $"dop{parallelDop}=(stage={parallel.EscalationStage},w960={sawWidenedParallel},hp={parallel.ProjectedBattleHpLost},pot={parallel.PotionCount},nodes={parallel.TotalExpandedNodes},stop={parallel.StopReason})");
+                        failures++;
+                    }
+                    else
+                    {
+                        Console.WriteLine(
+                            $"[PASS] Gate B2 {label} (CoordinatorStage4): DOP=1 == DOP={parallelDop} exact " +
+                            $"(stage=4, w960=True, hpLost={r1.ProjectedBattleHpLost}, pot={r1.PotionCount}, nodes={r1.TotalExpandedNodes}, stop={r1.StopReason})");
                     }
                 }
             }
@@ -1069,8 +1287,7 @@ internal static class HotKernelChecks
     }
 
     private static string RouteSignature(SolverResult r)
-        => string.Join(";", r.BestNode.Actions.Select(a =>
-            $"{a.Turn}:{a.Kind}:{a.CardId}:{a.PotionId}:{a.TargetCombatId}:{a.CardOccurrence}:{a.Choice?.Cards.Count ?? 0}"));
+        => JsonSerializer.Serialize(new { r.BestNode.Actions, r.TurnSetupChoices });
 
     private static int RunGateC(MainLoopContext loop)
     {

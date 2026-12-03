@@ -1721,6 +1721,7 @@ internal static class PlayerBeatReplayRunner
             PotionPolicy = potionPolicy,
             EnableTurnBoundaryRollouts = !ModRuntime.DisableTurnBoundaryRolloutsOverride,
         };
+        policy = ApplyMemberTraceSwitch(policy);
 
         rootContext = CaptureRootCanonicalContext(root, damage, policy);
 
@@ -1733,6 +1734,17 @@ internal static class PlayerBeatReplayRunner
         return BenchmarkOutcomeHelper.FromSolverResult(
             fightId, tier, group, characterId, encounterId,
             root, policy, solved, sw.Elapsed.TotalMilliseconds);
+    }
+
+    private static SearchPolicySnapshot ApplyMemberTraceSwitch(SearchPolicySnapshot policy)
+    {
+        if (System.Environment.GetEnvironmentVariable("OFFLINE_HARNESS_TRACE_SEARCH_MEMBERS") != "1")
+            return policy;
+        return policy with
+        {
+            MeasurePhasePerformance = true,
+            Diagnostics = new SearchDiagnosticsSink(Console.WriteLine, policy.Diagnostics.Debug),
+        };
     }
 
     private static FightOutcomeRecord SolveAndDeployBundleCombat(
@@ -1846,7 +1858,7 @@ internal static class PlayerBeatReplayRunner
                 SolverDisplayNames names = SolverDisplayNames.Capture(combat);
                 SolverSettingsSnapshot settings = SolverSettings.Capture();
                 SolverTheftPolicy? theftPolicy = SolverController.ResolveTheftPolicy(combat);
-                SearchPolicySnapshot policy = SolverController.CaptureSearchPolicy(
+                SearchPolicySnapshot policy = ApplyMemberTraceSwitch(SolverController.CaptureSearchPolicy(
                     settings, combat, includeTurnSetup: false, theftPolicy: theftPolicy) with
                 {
                     Profile = resolvedProfile,
@@ -1855,7 +1867,7 @@ internal static class PlayerBeatReplayRunner
                     MaxDegreeOfParallelism = dop,
                     PotionPolicy = potionPolicy,
                     EnableTurnBoundaryRollouts = !ModRuntime.DisableTurnBoundaryRolloutsOverride,
-                };
+                });
 
                 if (!hasRootHotPolicy)
                 {

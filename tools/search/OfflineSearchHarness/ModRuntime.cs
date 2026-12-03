@@ -99,6 +99,7 @@ internal static class ModRuntime
             OnlineStatisticsEnabled = false,
             SearchCompletionNotificationsEnabled = false,
             PotionPolicy = Enum.Parse<SolverPotionPolicy>(options.PotionPolicy, ignoreCase: true),
+            PotionHpThresholdOverrides = resourceSettings?.PotionHpThresholdOverrides,
             GrowthBudgets = resourceSettings?.GrowthBudgets ?? default,
             RelicStrategyEnabled = resourceSettings?.RelicStrategyEnabled ?? true,
             RelicCounterRules = resourceSettings?.RelicCounterRules ?? [],

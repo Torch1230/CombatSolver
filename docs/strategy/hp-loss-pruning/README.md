@@ -32,7 +32,7 @@ Run the harness with --check-primary-incumbents for shared table contracts, or -
 
 Set OFFLINE_HARNESS_RESOURCE_BUCKET_CHECKS=1 and run --request coverage/fixtures/scenarios/state/royalties-resource-0170.json --milestone M1 for resource contracts. Set OFFLINE_HARNESS_THEFT_BUCKET_CHECKS=1 on an Ironclad combat for theft contracts. These are shadow-state assertions, not native actual/simulated acceptance.
 
-OFFLINE_HARNESS_RESOURCE_SETTINGS reads a test-only JSON containing GrowthBudgets, RelicStrategyEnabled and RelicCounterRules, for example {"growthBudgets":{"royalties":5}}. Other settings stay CLI-controlled; player settings are not modified.
+OFFLINE_HARNESS_RESOURCE_SETTINGS reads growth budgets, relic targets, and potion prices from a test-only JSON file. Set `potionHpThresholdOverrides` by potion ID to test a price, for example `{"potionHpThresholdOverrides":{"SWIFT_POTION":14}}`. The harness applies these settings within its own process.
 
 --disable-shared-incumbents retains new member-local equality behavior, so it is not the entire upstream baseline. --verify-shared-incumbent-reuse checks same-root reuse and policy invalidation on small Coordinator requests. --verify-incremental performs complete prefix replay and is excluded from performance samples.
 
