@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 using CombatSolver.HotKernel;
+using MegaCrit.Sts2.Core.Entities.Ascension;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Powers;
 
@@ -290,6 +291,8 @@ internal readonly struct HotEvalLookup
     public readonly ushort DisintegrationDefId;
     public readonly ushort ConstrictDefId;
     public readonly ushort DemiseDefId;
+    public readonly ushort SlothDefId;
+    public readonly ushort InfestedDefId;
     public readonly ushort MinionDefId;
     public readonly ushort ThieveryDefId;
     public readonly ushort HeistDefId;
@@ -299,6 +302,7 @@ internal readonly struct HotEvalLookup
     public readonly ushort ThievingHopperMonsterDefId;
     public readonly ushort GremlinMercMonsterDefId;
     public readonly ushort FatGremlinMonsterDefId;
+    public readonly int ExpectedInfestedSpawnHp;
     public readonly short ThievingHopperEscapeMoveNode;
     public readonly short FatGremlinFleeMoveNode;
     public readonly ushort SovereignBladeDefId;
@@ -376,6 +380,8 @@ internal readonly struct HotEvalLookup
         DisintegrationDefId = rules.GetPowerDefId(HotPowerId.DisintegrationPower);
         ConstrictDefId = rules.GetPowerDefId(HotPowerId.ConstrictPower);
         DemiseDefId = rules.GetPowerDefId(HotPowerId.DemisePower);
+        SlothDefId = rules.GetPowerDefId(HotPowerId.SlothPower);
+        InfestedDefId = rules.GetPowerDefId(HotPowerId.InfestedPower);
         MinionDefId = HotEvaluator.TryGetPowerDefIdByName(rules, "MinionPower");
         ThieveryDefId = rules.GetPowerDefId(HotPowerId.ThieveryPower);
         HeistDefId = rules.GetPowerDefId(HotPowerId.HeistPower);
@@ -385,6 +391,14 @@ internal readonly struct HotEvalLookup
         ThievingHopperMonsterDefId = rules.GetMonsterDefId(HotMonsterId.ThievingHopper);
         GremlinMercMonsterDefId = rules.GetMonsterDefId(HotMonsterId.GremlinMerc);
         FatGremlinMonsterDefId = rules.GetMonsterDefId(HotMonsterId.FatGremlin);
+        bool toughEnemies = (rules.AscensionsMask & (1UL << (int)AscensionLevel.ToughEnemies)) != 0;
+        ushort wrigglerDefId = rules.GetMonsterDefId(HotMonsterId.Wriggler);
+        int wrigglerMaxHp = wrigglerDefId != 0 && wrigglerDefId < rules.Monsters.Length && rules.Monsters[wrigglerDefId].MaxInitialHp > 0
+            ? rules.Monsters[wrigglerDefId].MaxInitialHp
+            : (toughEnemies ? 22 : 21);
+        // InfestedPower spawns 4 Wrigglers on death (HotMonsters.TriggerInfestedAfterDeath);
+        // using upper-bound spawn HP guarantees killing the host is a smooth monotonic gain with no cliff.
+        ExpectedInfestedSpawnHp = wrigglerMaxHp * 4;
         ThievingHopperEscapeMoveNode = ThievingHopperMonsterDefId != 0
             ? rules.GetMonsterMachine(ThievingHopperMonsterDefId)?.FindNode("ESCAPE_MOVE") ?? (short)-1
             : (short)-1;
@@ -1164,7 +1178,17 @@ internal static class HotEvaluator
 
         long ongoingHpWeight = hpWeightPerCenti;
         long nonLethalThreatWeight = threatWeight;
-        if (policy.StrategicBossHpRelief != BossHpRelief.None)
+        if (policy.StrategicBossHpRelief == BossHpRelief.RunEnding)
+        {
+            // On RunEnding final bosses, keep Balanced and SetupAndSurvival at 100% HP weight to preserve
+            // low-HP survival-critical wins, while deepening Offense/DesperateRescue non-lethal HP relief to 25%.
+            if (evalMode is HotEvalMode.Offense or HotEvalMode.DesperateRescue)
+            {
+                ongoingHpWeight = (hpWeightPerCenti * 25L) / 100L;
+                nonLethalThreatWeight = (threatWeight * 25L) / 100L;
+            }
+        }
+        else if (policy.StrategicBossHpRelief != BossHpRelief.None)
         {
             if (evalMode == HotEvalMode.Offense)
             {
@@ -1185,6 +1209,7 @@ internal static class HotEvaluator
         int playerDisintegration = 0;
         int playerConstrict = 0;
         int playerDemise = 0;
+        int playerSlothRemaining = int.MaxValue;
         int playerAccelerant = 0;
         int playerEndTurnBlock = 0;
         int playerRetainHand = 0;
@@ -1218,6 +1243,7 @@ internal static class HotEvaluator
         Span<int> enemyReattachHp = stackalloc int[HotLimits.MaxEnemies];
         Span<byte> enemyHasDamageCap = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyCanRevive = stackalloc byte[HotLimits.MaxEnemies];
+        Span<byte> enemyHasInfested = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyIsMinion = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyEscapeArtist = stackalloc byte[HotLimits.MaxEnemies];
         Span<byte> enemyFlutter = stackalloc byte[HotLimits.MaxEnemies];
@@ -1248,6 +1274,12 @@ internal static class HotEvaluator
                 else if (defId == lookup.DisintegrationDefId && p.Amount > 0) playerDisintegration += p.Amount;
                 else if (defId == lookup.ConstrictDefId && p.Amount > 0) playerConstrict += p.Amount;
                 else if (defId == lookup.DemiseDefId && p.Amount > 0) playerDemise += p.Amount;
+                else if (defId == lookup.SlothDefId && p.Amount > 0)
+                {
+                    int rem = Math.Max(0, p.Amount - p.Aux0);
+                    if (rem < playerSlothRemaining)
+                        playerSlothRemaining = rem;
+                }
                 else if (defId == lookup.AccelerantDefId) playerAccelerant += p.Amount;
                 else if ((defId == lookup.RetainHandDefId || defId == lookup.WellLaidPlansDefId) && p.Amount > 0) playerRetainHand += p.Amount;
                 else if (defId == lookup.CorruptionDefId && p.Amount > 0) hasPlayerCorruption = true;
@@ -1397,6 +1429,10 @@ internal static class HotEvaluator
                 {
                     enemyCanRevive[eSlot] = 1;
                 }
+                else if (p.Amount > 0 && defId == lookup.InfestedDefId)
+                {
+                    enemyHasInfested[eSlot] = 1;
+                }
 
                 if (preserveTheft || summary.OutstandingStolen > 0)
                 {
@@ -1531,6 +1567,8 @@ internal static class HotEvaluator
         int lowestEnemyHp = int.MaxValue;
         int highestAliveEnemyHp = 0;
         int revivingHpPenalty = 0;
+        int infestedPendingHp = 0;
+        int infestedAliveCount = 0;
         int reattachAliveCount = 0;
         int doomLethalCount = 0;
         int poisonLethalCount = 0;
@@ -1575,6 +1613,12 @@ internal static class HotEvaluator
 
             bool hasReattach = enemyReattachHp[eSlot] > 0;
             bool isRevivingEnemy = hasReattach || enemyCanRevive[eSlot] != 0;
+            bool hasInfested = enemyHasInfested[eSlot] != 0;
+            if (hasInfested)
+            {
+                infestedAliveCount++;
+                infestedPendingHp += lookup.ExpectedInfestedSpawnHp;
+            }
             if (hasReattach)
                 reattachAliveCount++;
             if (curHp > highestAliveEnemyHp)
@@ -1595,7 +1639,8 @@ internal static class HotEvaluator
 
             if (poisonLethalBeforeAttack)
             {
-                poisonLethalCount++;
+                if (!hasInfested)
+                    poisonLethalCount++;
                 poisonLethalHpOffset += curHp;
                 if (0 < lowestEnemyHp)
                     lowestEnemyHp = 0;
@@ -1608,7 +1653,8 @@ internal static class HotEvaluator
                 if (enemyDoom[eSlot] >= curHp && !isRevivingEnemy)
                 {
                     doomLethal = true;
-                    doomLethalCount++;
+                    if (!hasInfested)
+                        doomLethalCount++;
                     effectiveDoomValue += curHp;
                 }
                 else
@@ -1918,11 +1964,12 @@ internal static class HotEvaluator
         if (nextTurnSummon > 0)
             runningScore += (long)Math.Min(nextTurnSummon, 20) * 6_000L;
 
-        // Offense, permanent kills, reviving-enemy correction, Doom/Poison lethal, enemy Poison credit, and focus/AOE shaping
+        // Offense, permanent kills, reviving-enemy correction, Infested pending spawn HP, Doom/Poison lethal, enemy Poison credit, and focus/AOE shaping
         int remainingNonDead = summary.AliveEnemyCount + summary.RevivingEnemyCount;
-        int permanentKills = Math.Max(0, policy.InitialEnemyCount - remainingNonDead) + doomLethalCount + poisonLethalCount;
+        int effectiveRemainingNonDead = remainingNonDead + infestedAliveCount * 3;
+        int permanentKills = Math.Max(0, policy.InitialEnemyCount - effectiveRemainingNonDead) + doomLethalCount + poisonLethalCount;
         runningScore += (long)permanentKills * EnemyKillBonus;
-        runningScore -= (long)summary.EnemyHpSum * enemyHpWeight;
+        runningScore -= (long)(summary.EnemyHpSum + infestedPendingHp) * enemyHpWeight;
         runningScore -= (long)summary.EnemyBlockSum * EnemyBlockWeight;
 
         if (poisonLethalHpOffset > 0)
@@ -2156,7 +2203,7 @@ internal static class HotEvaluator
             int starCost = isStarCostsX
                 ? summary.Stars
                 : Math.Max(0, HotCostModifiers.GetEffectiveStarCost(in c, cold));
-            if (liveCost <= summary.Energy && starCost <= summary.Stars)
+            if (playerSlothRemaining > 0 && liveCost <= summary.Energy && starCost <= summary.Stars)
             {
                 playableCards++;
                 if (def.CardId is HotCustomCardId.Prolong or HotCustomCardId.Entrench or HotCustomCardId.BodySlam)
@@ -2176,7 +2223,14 @@ internal static class HotEvaluator
             }
         }
 
-        // Lethal guard gated on playableCards == 0 (respecting Stars > 0, 0-cost cards, and Energy > 0 with no playable cards).
+        if (playerSlothRemaining < playableCards)
+        {
+            playableCards = playerSlothRemaining;
+            if (zeroCostPlayable > playableCards)
+                zeroCostPlayable = playableCards;
+        }
+
+        // Lethal guard gated on playableCards == 0 (respecting Stars > 0, 0-cost cards, Sloth cap, and Energy > 0 with no playable cards).
         if (lethalIncoming)
             runningScore -= playableCards == 0 ? 4_000_000L : 800_000L;
 
@@ -3074,11 +3128,11 @@ internal static class HotEvaluator
                 HotPowerId.FrailPower => -mag * 3,
                 HotPowerId.WraithFormPower => -mag * 2,
                 HotPowerId.BiasedCognitionPower => -mag * 2,
-                HotPowerId.DisintegrationPower => -Math.Min(rawMag * 8, 80),
+                HotPowerId.DisintegrationPower => -Math.Min(rawMag * 2, 36),
                 HotPowerId.ConstrictPower => -Math.Min(rawMag * 8, 80),
-                HotPowerId.WasteAwayPower => -Math.Min(rawMag * 28, 84),
+                HotPowerId.WasteAwayPower => -Math.Min(rawMag * 56, 112),
                 HotPowerId.AmnesiaPower => -Math.Min(rawMag * 12, 36),
-                HotPowerId.MindRotPower => -Math.Min(rawMag * 5, 25),
+                HotPowerId.MindRotPower => -Math.Min(rawMag * 14, 42),
                 HotPowerId.NoBlockPower => -Math.Min(rawMag * 8, 32),
                 HotPowerId.HexPower => -10,
                 HotPowerId.TangledPower => -Math.Min(rawMag * 6, 18),
@@ -3086,7 +3140,7 @@ internal static class HotEvaluator
                 HotPowerId.NoEnergyGainPower => -6,
                 HotPowerId.BorrowedTimePower => -Math.Min(rawMag * 4, 16),
                 HotPowerId.ChainsOfBindingPower => -Math.Min(rawMag * 4, 16),
-                HotPowerId.SlothPower => -Math.Max(6, (6 - Math.Min(rawMag, 5)) * 5),
+                HotPowerId.SlothPower => -Math.Max(10, (7 - Math.Min(rawMag, 6)) * 16),
                 HotPowerId.SlowPower => -2,
                 HotPowerId.NeurosurgePower => -Math.Min(rawMag * 6, 30),
                 HotPowerId.DemisePower => -Math.Min(rawMag * 5, 40),

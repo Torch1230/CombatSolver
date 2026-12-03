@@ -138,6 +138,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public int PlayerDexterity;
         public int AliveEnemies;
         public int RevivingEnemies;
+        public int SlothPlaysRemaining;
         public bool PlayerWeak;
         public bool PlayerFrail;
         public bool HasActiveScaling;
@@ -2089,7 +2090,17 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private static int ComputeCardBaseQuality(HotCardDef def, HotRules rules)
     {
         if (def.Type is CardType.Curse or CardType.Status)
-            return -400;
+        {
+            return def.CardId switch
+            {
+                HotCustomCardId.Disintegration => -350,
+                HotCustomCardId.Amnesia => -360,
+                HotCustomCardId.MindRot => -380,
+                HotCustomCardId.WasteAway => -420,
+                HotCustomCardId.Sloth => -440,
+                _ => -400,
+            };
+        }
         if (def.IsStrikeTag || def.IsDefendTag)
             return 60;
 
@@ -2327,6 +2338,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         int playerAccelerant = 0;
         int playerEndTurnBlock = 0;
         int playerNextTurnBlock = 0;
+        int slothRemaining = int.MaxValue;
         bool hasActiveScaling = false;
         bool hasRetainHand = lookup.HasRunicPyramid;
         bool preservesExcessBlock = false;
@@ -2359,6 +2371,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 else if (defId == lookup.IntangibleDefId) playerIntangible += p.Amount;
                 else if (defId == lookup.BufferDefId) playerBuffer += p.Amount;
                 else if (defId == lookup.AccelerantDefId) playerAccelerant += p.Amount;
+                else if (defId == lookup.SlothDefId && p.Amount > 0)
+                {
+                    int rem = Math.Max(0, p.Amount - p.Aux0);
+                    if (rem < slothRemaining)
+                        slothRemaining = rem;
+                }
                 else if (defId == lookup.MetallicizeDefId || defId == lookup.PlatingDefId) playerEndTurnBlock += p.Amount;
                 else if (defId == lookup.BlockNextTurnDefId || defId == lookup.SelfFormingClayDefId || defId == lookup.ToricToughnessDefId) playerNextTurnBlock += p.Amount;
                 else if (defId == lookup.BarricadeDefId || defId == lookup.BlurDefId) preservesExcessBlock = true;
@@ -2537,6 +2555,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             PlayerDexterity = playerDex,
             AliveEnemies = aliveCount,
             RevivingEnemies = revivingCount,
+            SlothPlaysRemaining = slothRemaining,
             PlayerWeak = playerWeak > 0,
             PlayerFrail = playerFrail > 0,
             HasActiveScaling = hasActiveScaling || orbCount > 0,
@@ -2654,7 +2673,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
                 bool hasAffordableDraw = false;
                 int maxHand = s.MaxHandSize > 0 ? s.MaxHandSize : 10;
-                if (s.HandCount < maxHand && (s.DrawCount + s.DiscardCount) > 0)
+                if (ctx.SlothPlaysRemaining > 1 && s.HandCount < maxHand && (s.DrawCount + s.DiscardCount) > 0)
                 {
                     for (int i = 0; i < actionCount; i++)
                     {
@@ -3488,19 +3507,38 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 prio += 650;
         }
 
-        // Free resource / draw accelerators run early so the pilot sees the full hand & energy pool.
+        // Under SlothPower with only 1 card play left this turn, pure draw/energy accelerators yield zero immediate payoff.
+        if (ctx.SlothPlaysRemaining <= 1
+            && (hasDraw || hasEnergyOrStarGain)
+            && !hasAttackOp
+            && !hasBlockOp
+            && def.Type != CardType.Power
+            && !hasHeal
+            && !hasEngineOp
+            && !hasEnemyDebuff
+            && !hasSelfBuff
+            && !upgradesHand
+            && !isPlayableGrowth
+            && !advancesRelic)
+        {
+            return -200;
+        }
+
+        // Free resource / draw accelerators run early so the pilot sees the full hand & energy pool,
+        // unless card plays are tightly capped by SlothPower.
+        bool slothCapped = ctx.SlothPlaysRemaining <= 3;
         if (energyCost == 0 && starCost == 0)
         {
             if (hasEnergyOrStarGain)
-                prio += 2_400;
+                prio += (slothCapped && s.Energy >= 2) ? 150 : 2_400;
             else if (hasDraw && !hasSelfHpLoss)
-                prio += 1_800;
+                prio += slothCapped ? 300 : 1_800;
             else if (def.Type == CardType.Power)
                 prio += 2_200;
-            else
+            else if (!slothCapped)
                 prio += 250;
         }
-        else if (hasEnergyOrStarGain && energyCost <= 1)
+        else if (hasEnergyOrStarGain && energyCost <= 1 && !(slothCapped && s.Energy >= 2))
         {
             prio += 1_300;
         }
@@ -3519,6 +3557,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         if (upgradeCtx.Active && !lethalThreat)
         {
             if (hasDraw
+                && ctx.SlothPlaysRemaining > 1
                 && !hasSelfHpLoss
                 && !upgradesHand
                 && s.HandCount < rolloutMaxHand

@@ -50,7 +50,8 @@ internal readonly record struct HotPassOutcome(
     int Gen1,
     int Gen2,
     TimeSpan GcPause,
-    bool WasLosslesslyExhausted = false);
+    bool WasLosslesslyExhausted = false,
+    bool IsNoVictoryExhausted = false);
 
 /// <summary>Runs the bounded search prefix and deterministic portfolio under one request deadline.</summary>
 internal static class HotSearchCoordinator
@@ -531,6 +532,10 @@ internal static class HotSearchCoordinator
             bool prefixTruncated = false;
             bool prefixPruned = false;
             bool practical = false, certified = false, defeatProven = false;
+            bool zeroPotProvenDead = false, zeroPotLosslesslyExhausted = false, zeroPaidProvenDead = false;
+            bool hasZeroCostOptionalPotions = hotPolicy.ZeroCostOptionalPotionCount > 0
+                || hotPolicy.CanGenerateRockAtTurnSetup
+                || (hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu);
             SearchStopReason lastStop = SearchStopReason.None;
             int retiredPortfolioModes = 0;
 
@@ -765,20 +770,40 @@ internal static class HotSearchCoordinator
                 int phaseAWidth = firstPrefix ? Stage1AdaptiveWidth
                     : forced ? ResolveStagePotionBeamWidth(width) : width;
                 HotIncumbentBound bound = HotIncumbentBound.None;
-                SolverSearchProfile phaseAProfile = firstPrefix ? SolverSearchProfile.Default : policy.Profile;
-                HotPassOutcome phaseA = RunMember(phaseAProfile with { BeamWidth = phaseAWidth, MaxExpandedNodes = quota },
-                    mode, !strictZero && !smart && optional, !strictZero && optional, forced, rescue, horizon, ref bound,
-                    "正在搜索路线", maxPotionUses: strictZero ? 0 : -1, trackBaseline: strictZero,
-                    enableStructuralDedup: enableStructuralDedup);
-                bool phaseAExhausted = phaseA.WasLosslesslyExhausted;
-
-                bool smartNeedsPhaseB = SmartNeedsPaid(in baselineKey)
+                bool skipDeadZeroPhaseA = strictZero && zeroPotProvenDead && !singleMember
+                    && SmartNeedsPaid(in baselineKey)
                     && !IsUnimprovablePaidWin(number, bestPass.HasBest, in bestPass, in bestKey,
                         in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
-                if (singleMember || !smartNeedsPhaseB)
+
+                bool phaseAExhausted;
+                if (skipDeadZeroPhaseA)
                 {
-                    SetCertification(phaseAExhausted && !paidPotions, in phaseA);
-                    return phaseA.StopReason;
+                    phaseAExhausted = zeroPotLosslesslyExhausted;
+                }
+                else
+                {
+                    SolverSearchProfile phaseAProfile = firstPrefix ? SolverSearchProfile.Default : policy.Profile;
+                    HotPassOutcome phaseA = RunMember(phaseAProfile with { BeamWidth = phaseAWidth, MaxExpandedNodes = quota },
+                        mode, !strictZero && !smart && optional, !strictZero && optional, forced, rescue, horizon, ref bound,
+                        "正在搜索路线", maxPotionUses: strictZero ? 0 : -1, trackBaseline: strictZero,
+                        enableStructuralDedup: enableStructuralDedup);
+                    phaseAExhausted = phaseA.WasLosslesslyExhausted;
+                    if (strictZero && phaseA.IsNoVictoryExhausted)
+                    {
+                        zeroPotProvenDead = true;
+                        zeroPotLosslesslyExhausted |= phaseAExhausted;
+                        if (!hasZeroCostOptionalPotions)
+                            zeroPaidProvenDead = true;
+                    }
+
+                    bool smartNeedsPhaseB = SmartNeedsPaid(in baselineKey)
+                        && !IsUnimprovablePaidWin(number, bestPass.HasBest, in bestPass, in bestKey,
+                            in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
+                    if (singleMember || !smartNeedsPhaseB)
+                    {
+                        SetCertification(phaseAExhausted && !paidPotions, in phaseA);
+                        return phaseA.StopReason;
+                    }
                 }
 
                 available = (int)(ceiling - totalExpanded);
@@ -875,6 +900,8 @@ internal static class HotSearchCoordinator
                     enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly);
                 if (pass.Stats.HardCapacityLimitReached && !zeroPaid)
                     retiredPortfolioModes |= 1 << (int)mode;
+                if (zeroPaid && pass.IsNoVictoryExhausted)
+                    zeroPaidProvenDead = true;
                 SetCertification(CanCertifyPortfolioPass(pass.WasLosslesslyExhausted, paidPotions, portfolioAllowsPaid, allowPaid), in pass);
                 practical = PracticalZeroLoss();
                 return pass;
@@ -1909,8 +1936,9 @@ internal static class HotSearchCoordinator
                 bool priorPaidUse = HasPriorPaidUse(battleDamage.PotionIdsUsedSoFar, rootBundle.Rules);
                 HotEvalMode[] modes = [HotEvalMode.Balanced, HotEvalMode.Balanced, HotEvalMode.SetupAndSurvival, HotEvalMode.BaseScoreOnly, HotEvalMode.Offense];
                 bool Eligible(int i) => i == zeroPaidIndex
-                    ? CanWidenZeroPaid(PortfolioAllowsPaid(), hotPolicy.ConfiguredPotionPolicy, hotPolicy.ForcedPotionSlotMask,
-                        priorPaidUse, bestKey.OptionalPaidPotionCount)
+                    ? !zeroPaidProvenDead
+                        && CanWidenZeroPaid(PortfolioAllowsPaid(), hotPolicy.ConfiguredPotionPolicy, hotPolicy.ForcedPotionSlotMask,
+                            priorPaidUse, bestKey.OptionalPaidPotionCount)
                     : PortfolioModeAvailable(modes[i]) && (modes[i] != HotEvalMode.Offense || BossTempoEligible());
                 SolverSearchProfile?[] next =
                 [
@@ -3148,6 +3176,24 @@ internal static class HotSearchCoordinator
             && stats.UnverifiedChoicePrunes == 0
             && stats.IncumbentPrunes == 0
             && (hasVictory || hasBestFallback);
+        // Zero-truncation no-victory exhaustion: allows exact PackedEquals+Dominates TT deduplication
+        // (never drops a reachable win when zero beam/node/choice/action truncations occurred).
+        bool isNoVictoryExhausted = !hasVictory
+            && !anyLossyTruncation
+            && !anyTurnHitPerTurnNodeCap
+            && !stats.HitBeamLimit
+            && !stats.HitParentLimit
+            && !enableStructuralDedup
+            && !enableEnhancedRetention
+            && horizonStopReason == SearchStopReason.None
+            && !stopTargetReached
+            && !capacityBounded
+            && boundaryReason == SearchBoundaryReason.None
+            && stats.ActionLimitTruncations == 0
+            && stats.BranchTruncations == 0
+            && stats.UnverifiedChoicePrunes == 0
+            && stats.IncumbentPrunes == 0
+            && hasBestFallback;
         SearchStopReason stopReason = stats.HardCapacityLimitReached ? SearchStopReason.CapacityLimit
             : stopTargetReached ? SearchStopReason.PlayerTarget
             : wasLosslesslyExhausted ? SearchStopReason.CertifiedCompletion
@@ -3290,7 +3336,8 @@ internal static class HotSearchCoordinator
             Gen1: Math.Max(0, GC.CollectionCount(1) - gen1Start),
             Gen2: Math.Max(0, GC.CollectionCount(2) - gen2Start),
             GcPause: GC.GetTotalPauseDuration() - gcPauseStart,
-            WasLosslesslyExhausted: wasLosslesslyExhausted);
+            WasLosslesslyExhausted: wasLosslesslyExhausted,
+            IsNoVictoryExhausted: isNoVictoryExhausted);
     }
 
     private static bool EvaluateRolloutBatches(
