@@ -40,7 +40,8 @@ internal readonly record struct HotMaterializeMetrics(
     int PotionHpSaved,
     int PotionHpRequired,
     int PotionBranchesRejected,
-    bool WasLosslesslyExhausted = false);
+    bool WasLosslesslyExhausted = false,
+    SearchStopReason StopReason = SearchStopReason.None);
 
 /// <summary>
 /// Replays ONLY the single winning <see cref="HotAction"/> trace from the root <see cref="CombatHotState"/>
@@ -478,6 +479,10 @@ internal static class HotPlanMaterializer
                 CombatEndedTurn = combatEndedTurn,
             },
             ComparisonRootState = root.ContinuationStamp.StateText,
+            ExactTerminalRouteKey = finalSummary.Outcome != HotCombatOutcome.Ongoing && winningKey.HasCentiPrecision
+                ? winningKey
+                : null,
+            StopReason = metrics.StopReason,
             TotalSearchElapsed = metrics.TotalSearchElapsed,
             TotalWorkerAllocatedBytes = metrics.TotalWorkerAllocatedBytes,
             TotalGen0Collections = metrics.Gen0Collections,

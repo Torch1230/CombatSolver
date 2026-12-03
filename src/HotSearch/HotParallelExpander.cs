@@ -126,6 +126,8 @@ internal sealed class HotExpansionWorkspace : IDisposable
     public int WaveEndTurnPrefixReuses;
     public int WaveCapacityExceededDrops;
     public int WaveBranchTruncations;
+    public int WaveActionLimitTruncations;
+    public int WaveUnverifiedChoicePrunes;
     public long WaveAllocatedBytes;
 
     public void ResetWave()
@@ -145,6 +147,8 @@ internal sealed class HotExpansionWorkspace : IDisposable
         WaveEndTurnPrefixReuses = 0;
         WaveCapacityExceededDrops = 0;
         WaveBranchTruncations = 0;
+        WaveActionLimitTruncations = 0;
+        WaveUnverifiedChoicePrunes = 0;
         WaveAllocatedBytes = 0;
         StagingArena.Reset();
     }
@@ -187,6 +191,7 @@ internal readonly struct HotWaveExpansionConfig
     public readonly HotEvalMode EvalMode;
     public readonly bool AllowEndTurn;
     public readonly bool EnableTurnBoundaryRollouts;
+    public readonly bool EndTurnOnly;
 
     public bool AllowAnyPotions => AllowPaidOptionalPotions || AllowZeroCostOptionalPotions || AllowForcedPotions;
 
@@ -200,7 +205,8 @@ internal readonly struct HotWaveExpansionConfig
         int maxPileChoiceBranches,
         HotEvalMode evalMode = HotEvalMode.Balanced,
         bool allowEndTurn = true,
-        bool enableTurnBoundaryRollouts = true)
+        bool enableTurnBoundaryRollouts = true,
+        bool endTurnOnly = false)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
@@ -212,6 +218,7 @@ internal readonly struct HotWaveExpansionConfig
         EvalMode = evalMode;
         AllowEndTurn = allowEndTurn;
         EnableTurnBoundaryRollouts = enableTurnBoundaryRollouts;
+        EndTurnOnly = endTurnOnly;
     }
 }
 
@@ -228,6 +235,8 @@ internal struct HotWaveStats
     public int StandPatProbes;
     public int CapacityExceededDrops;
     public int BranchTruncations;
+    public int ActionLimitTruncations;
+    public int UnverifiedChoicePrunes;
     public int ParallelWaves;
     public int ParallelWorkItems;
     public int MaxConcurrency;
@@ -419,6 +428,8 @@ internal sealed class HotParallelExpander : IDisposable
 
         // Aggregate worker counters deterministically (sum over 0..workerCount-1)
         stats.ExpandedParents += parentCount;
+        if (config.EndTurnOnly)
+            stats.StandPatProbes += parentCount;
         for (int w = 0; w < workerCount; w++)
         {
             HotExpansionWorkspace ws = _workspaces[w];
@@ -430,6 +441,8 @@ internal sealed class HotParallelExpander : IDisposable
             stats.EndTurnPrefixReuses += ws.WaveEndTurnPrefixReuses;
             stats.CapacityExceededDrops += ws.WaveCapacityExceededDrops;
             stats.BranchTruncations += ws.WaveBranchTruncations;
+            stats.ActionLimitTruncations += ws.WaveActionLimitTruncations;
+            stats.UnverifiedChoicePrunes += ws.WaveUnverifiedChoicePrunes;
             stats.WorkerAllocatedBytes += ws.WaveAllocatedBytes;
         }
 
@@ -531,6 +544,7 @@ internal sealed class HotParallelExpander : IDisposable
                     : (byte)Math.Min(byte.MaxValue, parentActionsThisTurn + 1);
 
                 HotNodeFlags flags = staged.Flags;
+                if (config.EndTurnOnly) flags |= HotNodeFlags.StandPat;
                 if (endedTurn && staged.ChoiceCount == 0)
                     flags &= ~HotNodeFlags.HasChoiceLookahead;
                 if (endedTurn) flags |= HotNodeFlags.EndedTurn;
@@ -1084,19 +1098,28 @@ internal sealed class HotParallelExpander : IDisposable
         AssignDeterministicCardUids(ref ws.ParentState);
 
         int actionCount;
-        try
+        if (config.EndTurnOnly)
         {
-            actionCount = HotCombatEngine.EnumerateLegalActions(
-                in ws.ParentState,
-                parentCold,
-                rules,
-                ws.ActionBuf,
-                includePotions: allowPotions);
+            if (HotCombatEngine.HasPendingTurnSetup(in ws.ParentState))
+                return;
+            ws.ActionBuf[0] = HotAction.EndTurn();
+            actionCount = 1;
         }
-        catch (HotCapacityExceededException)
+        else
         {
-            ws.WaveCapacityExceededDrops++;
-            return;
+            try
+            {
+                actionCount = HotCombatEngine.EnumerateLegalActions(
+                    in ws.ParentState, parentCold, rules, ws.ActionBuf, includePotions: allowPotions);
+            }
+            catch (HotCapacityExceededException)
+            {
+                ws.WaveCapacityExceededDrops++;
+                return;
+            }
+
+            if (actionCount == ws.ActionBuf.Length && ws.ActionBuf[actionCount - 1].Kind != HotActionKind.EndTurn)
+                ws.WaveBranchTruncations++;
         }
 
         // Pre-compute duplicate unprotected potion slot mask (only expand lowest-index slot of identical
@@ -1181,9 +1204,6 @@ internal sealed class HotParallelExpander : IDisposable
                 continue;
             }
 
-            if (!canPlayMoreThisTurn)
-                continue;
-
             if (action.Kind == HotActionKind.PlayCard)
             {
                 byte handIdx = action.SlotOrHandIdx;
@@ -1202,6 +1222,11 @@ internal sealed class HotParallelExpander : IDisposable
                         if (!policy.AllowsBrightestFlame(ws.ParentState.BrightestFlameMaxHpSpent + flameCost))
                             continue;
                     }
+                }
+                if (!canPlayMoreThisTurn)
+                {
+                    ws.WaveActionLimitTruncations++;
+                    continue;
                 }
                 if (filterPlayCards)
                 {
@@ -1271,6 +1296,11 @@ internal sealed class HotParallelExpander : IDisposable
                 HotPotionDef pDef = rules.Potions[pDefId];
                 if (HotPotionPolicy.IsProvableNoOpPotionUse(in ws.ParentState, pDef, isForced, in policy, rules))
                     continue;
+                if (!canPlayMoreThisTurn)
+                {
+                    ws.WaveActionLimitTruncations++;
+                    continue;
+                }
 
                 byte isAmbergris = HotPotionPolicy.ResolvePotionId(pDef) == HotCustomPotionId.Ambergris
                     ? (byte)1
@@ -2793,7 +2823,10 @@ internal sealed class HotParallelExpander : IDisposable
 
         // Local per-action TT deduplicates equivalent completed post-choice states (e.g. {A,B} == {B,A}).
         if (!TryInsertLocalChoiceTt(ws, hash))
+        {
+            ws.WaveUnverifiedChoicePrunes++;
             return;
+        }
 
         HotEvaluator.EvaluateState(
             in ws.WorkingState,

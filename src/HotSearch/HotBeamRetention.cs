@@ -125,7 +125,8 @@ internal sealed class HotBeamRetention : IDisposable
         bool preferPotionBuckets = false,
         bool useRolloutScores = false,
         int turnLayer = 0,
-        bool allowDeathSaveRescue = false)
+        bool allowDeathSaveRescue = false,
+        bool protectBossOffense = false)
     {
         int n = candidates.Length;
         if (n == 0 || beamWidth <= 0)
@@ -207,6 +208,7 @@ internal sealed class HotBeamRetention : IDisposable
                 preferPotionBuckets,
                 useRolloutScores,
                 effectiveRescue,
+                protectBossOffense,
                 output.Slice(totalSelected, limit - totalSelected));
             totalSelected += picked;
         }
@@ -217,7 +219,7 @@ internal sealed class HotBeamRetention : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ComputePotionBucketIndex(in HotSearchNode node, in HotSearchPolicy policy)
+    internal static int ComputePotionBucketIndex(in HotSearchNode node, in HotSearchPolicy policy)
     {
         int count;
         if (policy.InitialPlayerMaxHp <= 0)
@@ -403,6 +405,7 @@ internal sealed class HotBeamRetention : IDisposable
         bool preferPotionBuckets,
         bool useRolloutScores,
         bool allowDeathSaveRescue,
+        bool protectBossOffense,
         Span<int> dst)
     {
         int count = bucketNodes.Length;
@@ -443,24 +446,35 @@ internal sealed class HotBeamRetention : IDisposable
 
         int selectedCount = 0;
 
+        if (protectBossOffense && quota >= 4)
+        {
+            selectedCount = SelectTopKUnmarked(
+                bucketNodes, marks, nodeSigs, sigKeys, sigCounts, sigMask, maxClonesPerSig, arena,
+                take: Math.Min(4, Math.Max(1, quota / 8)), paretoExtra: 0, dst, Span<int>.Empty, out _,
+                new TempoComparer(false, allowDeathSaveRescue, preserveTheft, hpCtx));
+        }
+
         // Pass 1: Enforce sigCount[sig] < maxClonesPerSig across potion-signature diversity, all MAP-Elites
         // niches, full-pool Pareto, and capped primary spillover.
 
         // 0. Non-starving potion-signature diversity inside potion buckets (b >= 1):
         // Cap strictly so at least 5 slots (and >= 75% of larger buckets) ALWAYS remain for the 5 MAP-Elites niches!
-        if (bucketIndex >= 1 && quota >= 6)
+        if (bucketIndex >= 1 && quota - selectedCount >= 6)
         {
             int pctCap = preferPotionBuckets ? (quota * 25) / 100 : (quota * 15) / 100;
             int potionDiversityQuota = Math.Min(
                 MaxDistinctPotionSignatures,
-                Math.Max(1, Math.Min(pctCap, quota - 5)));
+                Math.Max(1, Math.Min(pctCap, quota - selectedCount - 5)));
+            int potionDiversityLimit = selectedCount + potionDiversityQuota;
 
             Span<uint> seenKeys = stackalloc uint[MaxDistinctPotionSignatures];
             int seenCount = 0;
 
             // Round 1: pick best-PrimaryScore representative for each distinct (PotionMask, PotionStrategicCost).
-            for (int i = 0; i < count && selectedCount < potionDiversityQuota && seenCount < MaxDistinctPotionSignatures; i++)
+            for (int i = 0; i < count && selectedCount < potionDiversityLimit && seenCount < MaxDistinctPotionSignatures; i++)
             {
+                if (marks[i] != 0)
+                    continue;
                 ref readonly HotSearchNode node = ref arena.GetRef(bucketNodes[i]);
                 uint sig = ((uint)node.PotionMask << 16) | (ushort)node.PotionStrategicCost;
                 bool seen = false;
@@ -483,9 +497,9 @@ internal sealed class HotBeamRetention : IDisposable
             }
 
             // Round 2 (on wide buckets with multiple potion signatures): protect 2nd best-PrimaryScore rep per signature.
-            if (quota >= 16 && seenCount > 1 && selectedCount < potionDiversityQuota)
+            if (quota >= 16 && seenCount > 1 && selectedCount < potionDiversityLimit)
             {
-                for (int s = 0; s < seenCount && selectedCount < potionDiversityQuota; s++)
+                for (int s = 0; s < seenCount && selectedCount < potionDiversityLimit; s++)
                 {
                     uint targetSig = seenKeys[s];
                     for (int i = 0; i < count; i++)
