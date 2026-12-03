@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using CombatSolver.HotKernel;
+using MegaCrit.Sts2.Core.Entities.Cards;
 
 namespace CombatSolver.HotSearch;
 
@@ -74,6 +75,8 @@ internal readonly struct HotSearchPolicy
     public readonly int InitialPlayerMaxHp;
     public readonly int InitialEnemyCount;
     public readonly int InitialLiveDeckCount;
+    public readonly int InitialUpgradedCardCount;
+    public readonly bool HasRootUpgradeSource;
     public readonly int BattleHpLostSoFar;
     public readonly int BattlePotionsUsedSoFar;
     public readonly int AcceptableBattleHpLoss;
@@ -169,6 +172,57 @@ internal readonly struct HotSearchPolicy
         InitialPlayerMaxHp = root.InitialPlayerMaxHp;
         InitialEnemyCount = rootState.RosterCount;
         InitialLiveDeckCount = rootState.HandCount + rootState.DrawCount + rootState.DiscardCount;
+        int initUpgraded = 0;
+        bool hasUpgradeSource = false;
+        for (int i = 0; i < rootState.HandCount; i++)
+        {
+            ref readonly HotCard c = ref rootState.Cards[i];
+            if (c.CardDefId == 0 || c.CardDefId >= rules.Cards.Length)
+                continue;
+            HotCardDef d = rules.Cards[c.CardDefId];
+            if (!hasUpgradeSource && IsRootUpgradeCard(d))
+                hasUpgradeSource = true;
+            if (c.UpgradeLevel > 0
+                && (c.Flags & HotCardFlags.IsClone) == 0
+                && d.Domain != HotCardDomain.Token
+                && d.Type is not (CardType.Status or CardType.Curse))
+            {
+                initUpgraded += c.UpgradeLevel;
+            }
+        }
+        int initPileEnd = rootState.DiscardStart + rootState.DiscardCount;
+        for (int i = rootState.DrawStart; i < initPileEnd; i++)
+        {
+            ref readonly HotCard c = ref rootState.Cards[i];
+            if (c.CardDefId == 0 || c.CardDefId >= rules.Cards.Length)
+                continue;
+            HotCardDef d = rules.Cards[c.CardDefId];
+            if (!hasUpgradeSource && IsRootUpgradeCard(d))
+                hasUpgradeSource = true;
+            if (c.UpgradeLevel > 0
+                && (c.Flags & HotCardFlags.IsClone) == 0
+                && d.Domain != HotCardDomain.Token
+                && d.Type is not (CardType.Status or CardType.Curse))
+            {
+                initUpgraded += c.UpgradeLevel;
+            }
+        }
+        if (!hasUpgradeSource)
+        {
+            int pSlots = Math.Min((int)rootState.PotionSlotCount, HotLimits.MaxPotions);
+            for (int p = 0; p < pSlots; p++)
+            {
+                ushort pDefId = rootState.Potions[p];
+                if (pDefId != 0 && pDefId < rules.Potions.Length
+                    && HotPotionPolicy.ResolvePotionId(rules.Potions[pDefId]) == HotCustomPotionId.BlessingOfTheForge)
+                {
+                    hasUpgradeSource = true;
+                    break;
+                }
+            }
+        }
+        InitialUpgradedCardCount = initUpgraded;
+        HasRootUpgradeSource = hasUpgradeSource;
         BattleHpLostSoFar = battleDamage.HpLostSoFar;
         BattlePotionsUsedSoFar = battleDamage.PotionsUsedSoFar;
         AcceptableBattleHpLoss = policy.AcceptableBattleHpLoss;
@@ -498,6 +552,23 @@ internal readonly struct HotSearchPolicy
             && rewards.ForbiddenGrimoire >= required[8]
             && rewards.MadScience >= required[9]
             && rewards.ShowOff >= required[10];
+    }
+
+    private static bool IsRootUpgradeCard(HotCardDef def)
+    {
+        if (def.CardId is HotCustomCardId.Armaments or HotCustomCardId.Apotheosis)
+            return true;
+        string[] varNames = def.OrderedVarNames;
+        if (varNames != null)
+        {
+            for (int i = 0; i < varNames.Length; i++)
+            {
+                string? vn = varNames[i];
+                if (!string.IsNullOrEmpty(vn) && vn.Contains("Upgrade", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>

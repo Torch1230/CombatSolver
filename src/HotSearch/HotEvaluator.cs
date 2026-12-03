@@ -16,7 +16,7 @@ internal enum HotEvalMode : byte
 }
 
 [Flags]
-internal enum HotCardRoleFlags : byte
+internal enum HotCardRoleFlags : ushort
 {
     None = 0,
     HasDraw = 1 << 0,
@@ -27,6 +27,7 @@ internal enum HotCardRoleFlags : byte
     AppliesWeak = 1 << 5,
     HasBlock = 1 << 6,
     HasSelfHpLoss = 1 << 7,
+    UpgradesHand = 1 << 8,
 }
 
 /// <summary>
@@ -634,6 +635,8 @@ internal static class HotEvaluator
                             flags |= HotCardRoleFlags.HasSelfBuff;
                             break;
                         default:
+                            if (name.Contains("Upgrade", StringComparison.OrdinalIgnoreCase))
+                                flags |= HotCardRoleFlags.UpgradesHand;
                             if (PowerIdByName.TryGetValue(name, out HotPowerId powerId))
                             {
                                 if (powerId == HotPowerId.WeakPower)
@@ -742,6 +745,9 @@ internal static class HotEvaluator
                     break;
                 case HotCustomCardId.Entrench:
                     flags |= HotCardRoleFlags.HasBlock;
+                    break;
+                case HotCustomCardId.Armaments:
+                    flags |= HotCardRoleFlags.UpgradesHand;
                     break;
             }
         }
@@ -1889,6 +1895,8 @@ internal static class HotEvaluator
         int playableCards = 0;
         int zeroCostPlayable = 0;
         int retainedCards = 0;
+        bool trackCombatUpgrades = policy.HasRootUpgradeSource;
+        int liveUpgradedDeckCards = 0;
         int extraRetainedCandidates = 0;
         bool hasCopyOrPowerInHand = false;
         bool hasPlayableBlockScaler = false;
@@ -1937,6 +1945,14 @@ internal static class HotEvaluator
             {
                 handClutter++;
                 continue;
+            }
+
+            if (trackCombatUpgrades
+                && c.UpgradeLevel > 0
+                && (c.Flags & HotCardFlags.IsClone) == 0
+                && def.Domain != HotCardDomain.Token)
+            {
+                liveUpgradedDeckCards += c.UpgradeLevel;
             }
 
             if (trackOngoingGrowth)
@@ -2097,6 +2113,14 @@ internal static class HotEvaluator
             {
                 deckClutter++;
                 continue;
+            }
+
+            if (trackCombatUpgrades
+                && pileCard.UpgradeLevel > 0
+                && (pileCard.Flags & HotCardFlags.IsClone) == 0
+                && pileDef.Domain != HotCardDomain.Token)
+            {
+                liveUpgradedDeckCards += pileCard.UpgradeLevel;
             }
 
             if (trackOngoingGrowth)
@@ -2300,11 +2324,17 @@ internal static class HotEvaluator
 
         // Niche 4 (Generic Persistent Board Investment — UNCLAMPED):
         // PlayerBuffStacks + EnemyDebuffStacks + OrbCount + OrbCapacity + DarkEvokeCharge/6 + OstyHp/4
-        // + RetainedCards*3 + ThinDeckDelta + Melodies + Sandpit + ForgedBlade + PersistentStars
+        // + RetainedCards*3 + ThinDeckDelta + CombatUpgradeGain + Melodies + Sandpit + ForgedBlade + PersistentStars
         int currentLiveDeckCount = s.HandCount + s.DrawCount + s.DiscardCount;
         int rawThinDeckDelta = Math.Max(0, policy.InitialLiveDeckCount - currentLiveDeckCount);
         int netGoodThinned = Math.Max(0, Math.Min(rawThinDeckDelta, goodThinnedCards) - wastedEngineExhausts);
         int thinDeckDelta = Math.Min((netGoodThinned + 1) >> 1, 6);
+        int combatUpgradeGain = trackCombatUpgrades
+            ? Math.Max(0, liveUpgradedDeckCards - policy.InitialUpgradedCardCount)
+            : 0;
+        int upgradeCredit = Math.Min(combatUpgradeGain, 16);
+        if (upgradeCredit > 0)
+            runningScore += (long)upgradeCredit * 8_000L;
         int boardInvestment = playerBuffStacks
             + enemyDebuffStacks
             + orbCount
@@ -2313,6 +2343,7 @@ internal static class HotEvaluator
             + (ostyHp / 4)
             + (retainedCards * 3)
             + thinDeckDelta
+            + upgradeCredit
             + s.Fool.MelodyCardsFinished
             + sandpitBoardInvestment
             + Math.Min(totalForgedDelta / 3, 20)

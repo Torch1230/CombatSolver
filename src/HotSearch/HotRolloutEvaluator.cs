@@ -147,6 +147,15 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public bool HasLiveEscapingThief;
     }
 
+    private struct HandUpgradeContext
+    {
+        public bool Active;
+        public bool HasAffordableDraw;
+        public bool HasUpgradableTarget;
+        public int MinEnergyCost;
+        public int MinStarCost;
+    }
+
     private struct RolloutStrategyContext
     {
         public bool Active;
@@ -832,7 +841,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
             | HotCardRoleFlags.HasEngineOp
             | HotCardRoleFlags.HasDraw
             | HotCardRoleFlags.HasEnemyDebuff
-            | HotCardRoleFlags.AppliesWeak;
+            | HotCardRoleFlags.AppliesWeak
+            | HotCardRoleFlags.UpgradesHand;
 
         HotCardRoleFlags[]? cardRoles = evalLookup.CardRoles;
         int liveLimit = Math.Min(s.DiscardStart + s.DiscardCount, s.TotalCardCount);
@@ -2483,6 +2493,97 @@ internal sealed class HotRolloutEvaluator : IDisposable
         bool lethalThreat = ctx.UnblockedIncoming >= s.Player.CurrentHp;
         int missingHp = Math.Max(0, s.Player.MaxHp - s.Player.CurrentHp);
 
+        HandUpgradeContext upgradeCtx = default;
+        if (!lethalThreat && policy.HasRootUpgradeSource && evalLookup.CardRoles != null)
+        {
+            HotCardRoleFlags[] cardRoles = evalLookup.CardRoles;
+            int minUpgEnergy = int.MaxValue;
+            int minUpgStars = int.MaxValue;
+            int firstUpgradeHandIdx = -1;
+            int playableUpgradeCount = 0;
+
+            for (int i = 0; i < actionCount; i++)
+            {
+                if ((uint)i < 256u && (blockedBits[i >> 6] & (1UL << (i & 63))) != 0)
+                    continue;
+                HotAction act = actionBuf[i];
+                if (act.Kind != HotActionKind.PlayCard || act.SlotOrHandIdx >= s.HandCount)
+                    continue;
+                ref readonly HotCard hc = ref s.Cards[act.SlotOrHandIdx];
+                if ((uint)hc.CardDefId >= (uint)cardRoles.Length
+                    || (cardRoles[hc.CardDefId] & HotCardRoleFlags.UpgradesHand) == 0)
+                    continue;
+                int eCost = Math.Max(0, HotCombatEngine.GetEffectiveEnergyCost(in s, in hc, cold, rules, isInPlayablePile: true));
+                int sCost = Math.Max(0, HotCombatEngine.GetEffectiveStarCost(in s, in hc, cold, rules, isInPlayablePile: true));
+                if (eCost < minUpgEnergy || (eCost == minUpgEnergy && sCost < minUpgStars))
+                {
+                    minUpgEnergy = eCost;
+                    minUpgStars = sCost;
+                }
+                if (firstUpgradeHandIdx < 0)
+                    firstUpgradeHandIdx = act.SlotOrHandIdx;
+                playableUpgradeCount++;
+            }
+
+            if (playableUpgradeCount > 0)
+            {
+                bool hasUpgradableTarget = false;
+                for (int h = 0; h < s.HandCount; h++)
+                {
+                    if (playableUpgradeCount == 1 && h == firstUpgradeHandIdx)
+                        continue;
+                    ref readonly HotCard hc = ref s.Cards[h];
+                    if (hc.CardDefId == 0 || hc.CardDefId >= rules.Cards.Length)
+                        continue;
+                    HotCardDef hd = rules.Cards[hc.CardDefId];
+                    if (hd.Type is CardType.Status or CardType.Curse)
+                        continue;
+                    if (hc.UpgradeLevel < hd.MaxUpgradeLevel)
+                    {
+                        hasUpgradableTarget = true;
+                        break;
+                    }
+                }
+
+                bool hasAffordableDraw = false;
+                int maxHand = s.MaxHandSize > 0 ? s.MaxHandSize : 10;
+                if (s.HandCount < maxHand && (s.DrawCount + s.DiscardCount) > 0)
+                {
+                    for (int i = 0; i < actionCount; i++)
+                    {
+                        if ((uint)i < 256u && (blockedBits[i >> 6] & (1UL << (i & 63))) != 0)
+                            continue;
+                        HotAction act = actionBuf[i];
+                        if (act.Kind != HotActionKind.PlayCard || act.SlotOrHandIdx >= s.HandCount)
+                            continue;
+                        ref readonly HotCard hc = ref s.Cards[act.SlotOrHandIdx];
+                        if ((uint)hc.CardDefId >= (uint)cardRoles.Length)
+                            continue;
+                        HotCardRoleFlags rf = cardRoles[hc.CardDefId];
+                        if ((rf & HotCardRoleFlags.HasDraw) == 0
+                            || (rf & (HotCardRoleFlags.UpgradesHand | HotCardRoleFlags.HasSelfHpLoss)) != 0)
+                            continue;
+                        int dEnergy = Math.Max(0, HotCombatEngine.GetEffectiveEnergyCost(in s, in hc, cold, rules, isInPlayablePile: true));
+                        int dStars = Math.Max(0, HotCombatEngine.GetEffectiveStarCost(in s, in hc, cold, rules, isInPlayablePile: true));
+                        if (dEnergy + minUpgEnergy <= s.Energy && dStars + minUpgStars <= s.Stars)
+                        {
+                            hasAffordableDraw = true;
+                            break;
+                        }
+                    }
+                }
+
+                upgradeCtx = new HandUpgradeContext
+                {
+                    Active = true,
+                    HasAffordableDraw = hasAffordableDraw,
+                    HasUpgradableTarget = hasUpgradableTarget,
+                    MinEnergyCost = minUpgEnergy,
+                    MinStarCost = minUpgStars,
+                };
+            }
+        }
+
         RolloutStrategyContext strat = default;
         if (policy.HasAnyStrategyTargets)
         {
@@ -2530,6 +2631,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     act,
                     in ctx,
                     in strat,
+                    in upgradeCtx,
                     enemyHp,
                     enemyBlock,
                     enemyIncoming,
@@ -2925,6 +3027,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         HotAction act,
         in FastTurnContext ctx,
         in RolloutStrategyContext strat,
+        in HandUpgradeContext upgradeCtx,
         ReadOnlySpan<int> enemyHp,
         ReadOnlySpan<int> enemyBlock,
         ReadOnlySpan<int> enemyIncoming,
@@ -2954,6 +3057,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         bool hasSelfHpLoss = false;
         bool hasBlockOp = def.GainsBlock;
         bool hasAttackOp = def.Type == CardType.Attack;
+        bool upgradesHand = false;
         int effectiveSetupWeight = def.SetupWeight;
 
         HotCardRoleFlags[]? cardRoles = evalLookup.CardRoles;
@@ -2968,6 +3072,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             appliesWeak |= (roleFlags & HotCardRoleFlags.AppliesWeak) != 0;
             hasBlockOp |= (roleFlags & HotCardRoleFlags.HasBlock) != 0;
             hasSelfHpLoss |= (roleFlags & HotCardRoleFlags.HasSelfHpLoss) != 0;
+            upgradesHand |= (roleFlags & HotCardRoleFlags.UpgradesHand) != 0;
             if (appliesWeak)
                 hasEnemyDebuff = true;
         }
@@ -3083,7 +3188,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
             && !hasSelfBuff
             && !hasEnemyDebuff
             && !hasHeal
+            && !upgradesHand
             && def.Type != CardType.Power;
+        int rolloutMaxHand = s.MaxHandSize > 0 ? s.MaxHandSize : 10;
         if ((ctx.HasRetainHand || isRetained)
             && ctx.UnblockedIncoming == 0
             && !ctx.PreservesExcessBlock
@@ -3276,6 +3383,30 @@ internal sealed class HotRolloutEvaluator : IDisposable
             prio += killsCount * 1_600;
             if (killedIncoming > 0)
                 prio += Math.Min(killedIncoming, ctx.UnblockedIncoming + 10) * (lethalThreat ? 260 : 140);
+        }
+
+        // Generic draw-before-hand-upgrade ordering: play affordable draw before hand-wide upgrade so
+        // newly drawn cards receive the upgrade too; once no affordable draw remains, play the upgrade
+        // before ordinary attacks/skills.
+        if (upgradeCtx.Active && !lethalThreat)
+        {
+            if (hasDraw
+                && !hasSelfHpLoss
+                && !upgradesHand
+                && s.HandCount < rolloutMaxHand
+                && (s.DrawCount + s.DiscardCount) > 0
+                && energyCost + upgradeCtx.MinEnergyCost <= s.Energy
+                && starCost + upgradeCtx.MinStarCost <= s.Stars)
+            {
+                prio += 1_000;
+            }
+            else if (upgradesHand)
+            {
+                if (upgradeCtx.HasAffordableDraw)
+                    prio -= 350;
+                else if (upgradeCtx.HasUpgradableTarget)
+                    prio += 650;
+            }
         }
 
         // Healing when wounded
