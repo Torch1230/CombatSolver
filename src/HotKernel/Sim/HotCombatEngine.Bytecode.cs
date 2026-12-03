@@ -483,63 +483,10 @@ internal static partial class HotCombatEngine
         int hits,
         bool powered)
     {
-        if (IsOverOrEnding(in s) || (s.Player.Flags & HotCreatureFlags.Alive) == 0)
+        if ((s.Player.Flags & HotCreatureFlags.Alive) == 0)
             return;
-        if (hits < 0)
-            hits = 0;
-
-        ushort cardUid = (uint)cardIdx < (uint)s.TotalCardCount ? s.Cards[cardIdx].CardUid : (ushort)0;
-        ushort cardDefId = (uint)cardIdx < (uint)s.TotalCardCount ? s.Cards[cardIdx].CardDefId : (ushort)0;
-        hits = ApplyModifyAttackHitCount(rules, cardDefId, hits);
-        Span<byte> targets = stackalloc byte[HotLimits.MaxEnemies];
-
-        HotAttackCommandScope scope = EnterAttackCommand(scratch, dealerSlot: 0);
-        try
-        {
-            BeginAttackHooks(ref s, ref cold, rules, scratch, dealerSlot: 0, cardIdx, cardDefId, powered);
-            scratch.AttackActive = true;
-            for (int h = 0; h < hits; h++)
-            {
-                if ((s.Player.Flags & HotCreatureFlags.Alive) == 0 || IsOverOrEnding(in s) || scratch.NeedsChoice)
-                    break;
-
-                int targetCount = SnapshotLivingEnemies(in s, targets);
-                if (targetCount == 0)
-                    break;
-
-                for (int t = 0; t < targetCount; t++)
-                {
-                    if ((s.Player.Flags & HotCreatureFlags.Alive) == 0 || scratch.NeedsChoice)
-                        break;
-                    byte enemySlot = targets[t];
-                    if ((s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) == 0)
-                        continue;
-                    cardIdx = RefreshCardIdxByUid(in s, cardIdx, cardUid);
-                    DealDamageInternal(ref s, ref cold, rules, scratch, dealerSlot: 0, targetSlot: (byte)(3 + enemySlot), baseDamage: baseDamage, isPoweredAttack: powered, isUnblockable: false, cardIdx: cardIdx, cardDefId: cardDefId, deferKill: true);
-                }
-                for (int t = 0; t < targetCount; t++)
-                {
-                    if (scratch.NeedsChoice)
-                        break;
-                    byte enemySlot = targets[t];
-                    if ((s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0
-                        && s.Enemies[enemySlot].Vital.CurrentHp <= 0)
-                    {
-                        KillCreature(ref s, ref cold, rules, scratch, (byte)(3 + enemySlot), force: false);
-                    }
-                }
-            }
-            scratch.AttackActive = false;
-            if (!scratch.NeedsChoice)
-            {
-                cardIdx = RefreshCardIdxByUid(in s, cardIdx, cardUid);
-                EndAttackHooks(ref s, ref cold, rules, scratch, dealerSlot: 0, cardIdx, cardDefId, powered);
-            }
-        }
-        finally
-        {
-            ExitAttackCommand(ref s, rules, scratch, in scope);
-        }
+        ExecuteDealerAllEnemiesAttack(ref s, ref cold, rules, scratch, dealerSlot: 0,
+            cardIdx, cardDefId: 0, baseDamage, hits, powered);
     }
 
     internal static void ExecuteRandomEnemiesAttack(

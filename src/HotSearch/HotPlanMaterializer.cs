@@ -52,6 +52,8 @@ internal readonly record struct HotMaterializeMetrics(
 /// </summary>
 internal static class HotPlanMaterializer
 {
+    internal const string RequiresSurfaceContextId = "RequiresSurface";
+
     public static SolverResult Materialize(
         CombatRootSnapshot root,
         SolverDisplayNames displayNames,
@@ -790,10 +792,14 @@ internal static class HotPlanMaterializer
         {
             CombatHotState probeState = stateBefore;
             HotColdSidecar? probeCold = coldBefore;
-            _ = HotCombatEngine.Step(ref probeState, ref probeCold, rules, probeScratch, action, choices[..cIdx]);
+            HotStepResult probe = HotCombatEngine.Step(ref probeState, ref probeCold, rules, probeScratch, action, choices[..cIdx]);
+            if (!probe.Executed)
+                throw new InvalidOperationException($"Choice prefix could not replay {action.Kind} at selection {cIdx}.");
+            if (!probe.NeedsChoice)
+                break;
 
             HotChoiceSelection sel = choices[cIdx];
-            HotChoiceKind pendingKind = probeScratch.NeedsChoice ? probeScratch.PendingChoiceKind : sel.Kind;
+            HotChoiceKind pendingKind = probeScratch.PendingChoiceKind;
             ushort sourceCardDefId = probeScratch.PendingChoiceSourceCardDefId;
             PlanChoiceTiming timing = ResolveChoiceTiming(in stateBefore, in probeState, action, timingOverride);
 
@@ -944,7 +950,7 @@ internal static class HotPlanMaterializer
                 MapPileType(pendingKind),
                 [token],
                 meta.SourceId,
-                string.Empty,
+                totalCandidates > (meta.IsOptional ? 0 : meta.MaxSelect) ? RequiresSurfaceContextId : string.Empty,
                 timing));
 
             int effectiveMax = totalCandidates > 0 ? Math.Min(meta.MaxSelect, totalCandidates) : meta.MaxSelect;

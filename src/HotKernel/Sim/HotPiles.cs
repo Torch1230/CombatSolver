@@ -221,7 +221,7 @@ internal static class HotPiles
                 allCards.Slice(drawStart, drawCount).CopyTo(buf.Slice(discardCount, drawCount));
 
             if (total > 1)
-                StableSortShuffleBuffer(scratch, total, in s, rules, cold);
+                StableSortShuffleBuffer(scratch, total, rules, cold);
         }
 
         HotRng.UnstableShuffle(buf, ref s.Rng[(int)HotRngStream.Shuffle]);
@@ -326,7 +326,6 @@ internal static class HotPiles
     private static void StableSortShuffleBuffer(
         HotExecScratch scratch,
         int count,
-        in CombatHotState s,
         HotRules? rules,
         HotColdSidecar? cold)
     {

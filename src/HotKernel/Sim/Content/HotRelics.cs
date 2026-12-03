@@ -2305,6 +2305,11 @@ internal static class HotRelics
                 }
                 break;
 
+            case HotRelicId.BoomingConch:
+                if (rules.IsEliteEncounter && s.PlayerTurnNumber <= 1)
+                    HotCombatEngine.GainEnergy(ref s, rules, 1);
+                break;
+
             case HotRelicId.BigHat:
                 if (s.PlayerTurnNumber <= 1 && rules.UnlockedCharacterCardPool.Length > 0)
                 {

@@ -234,6 +234,7 @@ internal struct HotWaveStats
     public int EndTurnPrefixReuses;
     public int StandPatProbes;
     public int CapacityExceededDrops;
+    public bool PackedStateLimitReached;
     public int BranchTruncations;
     public int ActionLimitTruncations;
     public int UnverifiedChoicePrunes;
@@ -252,6 +253,18 @@ internal struct HotWaveStats
 /// </summary>
 internal sealed class HotParallelExpander : IDisposable
 {
+    private const long PackedStateByteLimit = 256L * 1024 * 1024;
+
+    private static bool TryAdmitPackedState(PackedStateArena arena, int length, ref HotWaveStats stats)
+    {
+        if (arena.TotalCommittedBytes + ((length + 7) & ~7) <= PackedStateByteLimit)
+            return true;
+
+        stats.PackedStateLimitReached = true;
+        stats.CapacityExceededDrops++;
+        return false;
+    }
+
     private readonly int _maxWorkers;
     private readonly HotExpansionWorkspace[] _workspaces;
     private int[] _parentOwner;
@@ -513,6 +526,9 @@ internal sealed class HotParallelExpander : IDisposable
                         continue;
                     }
                 }
+
+                if (isOngoing && !TryAdmitPackedState(mainStateArena, stagedBytes.Length, ref stats))
+                    return;
 
                 int choiceOffset = -1;
                 if (staged.ChoiceCount > 0 && staged.ChoiceOffset >= 0)
@@ -869,6 +885,9 @@ internal sealed class HotParallelExpander : IDisposable
                 }
                 else
                 {
+                    if (!TryAdmitPackedState(mainStateArena, packedBytes.Length, ref stats))
+                        return;
+
                     Span<byte> mainDst = mainStateArena.Reserve(packedBytes.Length);
                     packedBytes.CopyTo(mainDst);
                     committed = mainStateArena.CommitReserved(packedBytes.Length);
@@ -2355,6 +2374,7 @@ internal sealed class HotParallelExpander : IDisposable
 
                 if (res.Executed && !res.NeedsChoice)
                 {
+                    greedyPfx.Count = checked((byte)ws.Scratch.ChoiceCursor);
                     ws.WaveTransitions++;
                     TryRecordResolvedChoice(
                         ws,

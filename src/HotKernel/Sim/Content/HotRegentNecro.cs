@@ -1907,8 +1907,13 @@ internal static class HotRegentNecro
                     args.HandDrawCount += amount;
                     return true;
                 }
-                if (hook == HotHookMask.AfterSideTurnStart && args.Side == HotCombatSide.Player && s.HandCount > 0)
+                if (hook == HotHookMask.AfterSideTurnStart && args.Side == HotCombatSide.Player)
                 {
+                    // FromHand signals its pause before it reads even the implicit-all hand.
+                    HotCombatEngine.FlushDeferredPlayerSideTurnStartIfInSetup(ref s, ref cold, rules, scratch);
+                    if (scratch.NeedsChoice || HotCombatEngine.IsOverOrEnding(in s) || s.HandCount == 0)
+                        return true;
+
                     Span<ushort> pickedUids = stackalloc ushort[HotLimits.MaxCards];
                     int pickedCount = 0;
                     if (s.HandCount <= amount)
@@ -2630,22 +2635,38 @@ internal static class HotRegentNecro
         if (creatureSlots.IsEmpty)
             return;
 
-        int fatalCount = 0;
-        for (int i = 0; i < creatureSlots.Length; i++)
+        bool hasBookRepairKnife = rules.HasRelic(HotRelicId.BookRepairKnife);
+        uint doomedMinionSlots = 0;
+        if (hasBookRepairKnife)
         {
-            byte slot = creatureSlots[i];
-            if (slot != 0 && ShouldDeathTriggerFatal(in s, rules, slot))
-                fatalCount++;
+            // Vanilla MinionPower survives death. Hot cleanup drops all powers on departed enemies.
+            foreach (byte slot in creatureSlots)
+            {
+                if (slot >= 3 && HotCombatEngine.GetPowerAmountById(in s, rules, slot, HotPowerId.MinionPower) > 0)
+                    doomedMinionSlots |= 1u << slot;
+            }
         }
 
-        for (int i = 0; i < creatureSlots.Length; i++)
+        foreach (byte slot in creatureSlots)
         {
-            HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, creatureSlots[i]);
+            HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, slot);
             if (scratch.NeedsChoice)
                 return;
         }
 
-        if (fatalCount > 0 && rules.HasRelic(HotRelicId.BookRepairKnife))
+        if (!hasBookRepairKnife)
+            return;
+
+        int fatalCount = 0;
+        foreach (byte slot in creatureSlots)
+        {
+            if (slot >= 3 && (doomedMinionSlots & (1u << slot)) == 0
+                && HotCombatEngine.ShouldEnemyDeathTriggerFatal(in s, rules, slot - 3))
+            {
+                fatalCount++;
+            }
+        }
+        if (fatalCount > 0)
         {
             ushort relicDefId = rules.GetRelicDefId(HotRelicId.BookRepairKnife);
             int healPerKill = relicDefId != 0 && rules.Relics[relicDefId].PrimaryValue > 0
@@ -2973,21 +2994,6 @@ internal static class HotRegentNecro
         }
 
         return count;
-    }
-
-    private static bool ShouldDeathTriggerFatal(in CombatHotState s, HotRules rules, byte creatureSlot)
-    {
-        int powerCount = s.PowerCount;
-        for (int i = 0; i < powerCount; i++)
-        {
-            ref readonly HotPower p = ref s.Powers[i];
-            if (p.OwnerSlot != creatureSlot || p.Amount == 0 || p.PowerDefId >= rules.Powers.Length)
-                continue;
-            HotPowerId id = rules.Powers[p.PowerDefId].PowerId;
-            if (id is HotPowerId.MinionPower or HotPowerId.ReattachPower or HotPowerId.AdaptablePower or HotPowerId.IllusionPower)
-                return false;
-        }
-        return true;
     }
 
     private static bool IsTemporaryPowerId(HotPowerId id)

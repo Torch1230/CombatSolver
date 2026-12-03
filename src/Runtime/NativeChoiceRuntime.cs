@@ -19,6 +19,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using STS2RitsuLib.Patching.Models;
 using CombatSolver.HotKernel;
+using CombatSolver.HotSearch;
 
 namespace CombatSolver;
 
@@ -662,7 +663,8 @@ internal sealed class NativeChoiceSession : IDisposable
         out IReadOnlyList<CardModel> selected)
     {
         selected = [];
-        if (!IsImplicitPlanSourceCompatible(request, plan)
+        if (plan.ContextId == HotPlanMaterializer.RequiresSurfaceContextId
+            || !IsImplicitPlanSourceCompatible(request, plan)
             || !IsImplicitPlanPileCompatible(request, plan))
         {
             return false;
@@ -868,6 +870,7 @@ internal sealed class NativeChoiceSession : IDisposable
 internal sealed class NativeChoiceSurfaceLock(
     NativeChoiceRequest request,
     Node surface,
+    Task<IEnumerable<CardModel>> completion,
     Control blocker,
     NPlayerHand? hand,
     bool handUnhandledInput) : IDisposable
@@ -876,6 +879,7 @@ internal sealed class NativeChoiceSurfaceLock(
 
     public NativeChoiceRequest Request { get; } = request;
     public Node Surface { get; } = surface;
+    public Task<IEnumerable<CardModel>> Completion { get; } = completion;
 
     public void Dispose()
     {
@@ -905,6 +909,16 @@ internal static class NativeChoiceSurface
     private static readonly FieldInfo ChooseCardCompletionField = AccessTools.Field(typeof(NChooseACardSelectionScreen), "_completionSource")
         ?? throw new MissingFieldException(typeof(NChooseACardSelectionScreen).FullName, "_completionSource");
 
+    private static readonly FieldInfo OverlayEntriesField = AccessTools.Field(typeof(NOverlayStack), "_overlays")
+        ?? throw new MissingFieldException(typeof(NOverlayStack).FullName, "_overlays");
+    private static readonly FieldInfo GridCompletionField = AccessTools.Field(typeof(NCardGridSelectionScreen), "_completionSource")
+        ?? throw new MissingFieldException(typeof(NCardGridSelectionScreen).FullName, "_completionSource");
+    private static readonly FieldInfo HandCompletionField = AccessTools.Field(typeof(NPlayerHand), "_selectionCompletionSource")
+        ?? throw new MissingFieldException(typeof(NPlayerHand).FullName, "_selectionCompletionSource");
+
+    private static bool IsLive(Node node)
+        => GodotObject.IsInstanceValid(node) && !node.IsQueuedForDeletion() && node.IsInsideTree();
+
     public static bool IsVisible(NativeChoiceSurfaceKind kind)
         => GetState(kind, out _) == NativeChoiceSurfaceState.ExpectedVisible;
 
@@ -916,7 +930,7 @@ internal static class NativeChoiceSurface
         surface = FindSurface(kind);
         bool isHand = kind is NativeChoiceSurfaceKind.Hand or NativeChoiceSurfaceKind.HandUpgrade;
         bool expectedVisible = surface is CanvasItem canvas
-            && canvas.IsInsideTree()
+            && IsLive(canvas)
             && canvas.IsVisibleInTree()
             && (!isHand || overlayTop == null);
         bool covered = overlayTop != null
@@ -956,6 +970,7 @@ internal static class NativeChoiceSurface
             NativeChoiceSurfaceState state = GetState(request.Surface, out Node? surface);
             if (state == NativeChoiceSurfaceState.ExpectedVisible && surface != null)
             {
+                var completion = ReadSurfaceCompletion(surface);
                 Control blocker = new()
                 {
                     Name = $"CombatSolverChoiceBlocker{request.Sequence}",
@@ -969,7 +984,7 @@ internal static class NativeChoiceSurface
                 bool handUnhandledInput = hand?.IsProcessingUnhandledInput() ?? false;
                 hand?.SetProcessUnhandledInput(false);
                 blocker.CallDeferred(Control.MethodName.GrabFocus);
-                return new NativeChoiceSurfaceLock(request, surface, blocker, hand, handUnhandledInput);
+                return new NativeChoiceSurfaceLock(request, surface, completion, blocker, hand, handUnhandledInput);
             }
             if (state != previousState)
             {
@@ -987,6 +1002,17 @@ internal static class NativeChoiceSurface
         }
     }
 
+    private static Task<IEnumerable<CardModel>> ReadSurfaceCompletion(Node surface)
+    {
+        FieldInfo field = surface switch
+        {
+            NChooseACardSelectionScreen => ChooseCardCompletionField,
+            NPlayerHand => HandCompletionField,
+            _ => GridCompletionField,
+        };
+        return ((TaskCompletionSource<IEnumerable<CardModel>>)field.GetValue(surface)!).Task;
+    }
+
     public static async Task SelectAsync(
         NGame host,
         NativeChoiceSurfaceLock surfaceLock,
@@ -994,131 +1020,181 @@ internal static class NativeChoiceSurface
         IReadOnlyList<CardModel> selected,
         CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
+        long deadline = System.Environment.TickCount64 + SurfaceTimeoutMilliseconds;
         if (request.Surface == NativeChoiceSurfaceKind.ChooseCard)
         {
-            await SelectChooseCardAsync(host, surfaceLock.Surface, request, selected, token);
+            await SelectChooseCardAsync(host, surfaceLock, selected, deadline, token);
             return;
         }
-        ulong openedAt = Time.GetTicksMsec();
-        while (Time.GetTicksMsec() - openedAt < OtherSurfaceMinimumOpenMilliseconds)
-        {
-            token.ThrowIfCancellationRequested();
-            await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
-        }
+
+        await WaitMillisecondsAsync(host, OtherSurfaceMinimumOpenMilliseconds, deadline, token);
+        await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
         switch (request.Surface)
         {
             case NativeChoiceSurfaceKind.SimpleGrid:
             case NativeChoiceSurfaceKind.CombatPile:
-                await SelectGridAsync(host, surfaceLock.Surface, request, selected, token);
+                await SelectGridAsync(host, surfaceLock, selected, deadline, token);
                 break;
             case NativeChoiceSurfaceKind.Hand:
             case NativeChoiceSurfaceKind.HandUpgrade:
-                await SelectHandAsync(host, surfaceLock.Surface, request, selected, token);
+                await SelectHandAsync(host, surfaceLock, selected, deadline, token);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(request.Surface), request.Surface, null);
         }
+        RequireCompletedSelection(completion, selected);
         await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
+    }
+
+    private static NativeChoiceSurfaceState GetLockedSurfaceState(NativeChoiceSurfaceLock surfaceLock)
+    {
+        Node surface = surfaceLock.Surface;
+        NativeChoiceRequest request = surfaceLock.Request;
+        if (!IsLive(surface) || !request.IsPending
+            || (surface is NPlayerHand hand
+                && (!hand.IsInCardSelection || !ReferenceEquals(ReadSurfaceCompletion(hand), surfaceLock.Completion))))
+            throw new NativeChoiceSurfaceMismatchException("原生选牌页面在计划提交前发生变化。");
+
+        NativeChoiceSurfaceState state = GetState(request.Surface, out Node? current);
+        if (state == NativeChoiceSurfaceState.ExpectedVisible && ReferenceEquals(current, surface))
+            return state;
+
+        // The stack can hide this instance under another overlay and show it again later.
+        if (surface is IOverlayScreen overlay
+            && NOverlayStack.Instance is { } stack
+            && GodotObject.IsInstanceValid(stack)
+            && ((List<IOverlayScreen>)OverlayEntriesField.GetValue(stack)!).Contains(overlay))
+        {
+            return NativeChoiceSurfaceState.CoveredByOtherOverlay;
+        }
+        if (state == NativeChoiceSurfaceState.CoveredByOtherOverlay && ReferenceEquals(current, surface))
+            return state;
+
+        throw new NativeChoiceSurfaceMismatchException("原生选牌页面在计划提交前发生变化。");
+    }
+
+    private static void CheckCommitDeadline(long deadline, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (System.Environment.TickCount64 >= deadline)
+            throw new NativeChoiceSurfaceTimeoutException("原生选牌页面在 30 秒内仍无法提交选择。");
+    }
+
+    private static async Task WaitForLockedSurfaceAsync(
+        NGame host, NativeChoiceSurfaceLock surfaceLock, long deadline, CancellationToken token)
+    {
+        while (true)
+        {
+            CheckCommitDeadline(deadline, token);
+            if (GetLockedSurfaceState(surfaceLock) == NativeChoiceSurfaceState.ExpectedVisible)
+                return;
+            await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
     }
 
     private static async Task SelectChooseCardAsync(
         NGame host,
-        Node surface,
-        NativeChoiceRequest request,
+        NativeChoiceSurfaceLock surfaceLock,
         IReadOnlyList<CardModel> selected,
+        long deadline,
         CancellationToken token)
     {
-        var screen = (NChooseACardSelectionScreen)surface;
-        var options = (IReadOnlyList<CardModel>)ChooseCardOptionsField.GetValue(screen)!;
-        if (!options.SequenceEqual(request.Options, ReferenceEqualityComparer.Instance))
-            throw new NativeChoiceSurfaceMismatchException("原生三选一页面的候选实例与当前选择请求不一致。");
-        var completion = ((TaskCompletionSource<IEnumerable<CardModel>>)ChooseCardCompletionField.GetValue(screen)!).Task;
-        long started = System.Environment.TickCount64;
-        while (true)
+        var screen = (NChooseACardSelectionScreen)surfaceLock.Surface;
+        NativeChoiceRequest request = surfaceLock.Request;
+        Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
+        while (!completion.IsCompleted)
         {
-            token.ThrowIfCancellationRequested();
-            if (GetState(request.Surface, out Node? current) != NativeChoiceSurfaceState.ExpectedVisible
-                || !ReferenceEquals(current, screen))
-                throw new NativeChoiceSurfaceMismatchException("原生三选一页面在计划提交前发生变化。");
-            ulong openedAt = (ulong)ChooseCardOpenedTicksField.GetValue(screen)!;
-            if (Time.GetTicksMsec() - openedAt > ChooseCardMinimumOpenMilliseconds)
-                break;
-            if (System.Environment.TickCount64 - started >= SurfaceTimeoutMilliseconds)
-                throw new NativeChoiceSurfaceTimeoutException("原生三选一页面在 30 秒内仍未完成开启。");
+            CheckCommitDeadline(deadline, token);
+            if (GetLockedSurfaceState(surfaceLock) == NativeChoiceSurfaceState.ExpectedVisible)
+            {
+                ulong openedAt = (ulong)ChooseCardOpenedTicksField.GetValue(screen)!;
+                if (Time.GetTicksMsec() - openedAt > ChooseCardMinimumOpenMilliseconds)
+                    break;
+            }
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
-        if (selected.Count == 0)
-        {
-            if (!request.CanSkip)
-                throw new InvalidOperationException("原生三选一页面不可跳过，但计划没有选择卡牌。");
-            NChoiceSelectionSkipButton skip = surface.GetNode<NChoiceSelectionSkipButton>("SkipButton");
-            skip.EmitSignal(NClickableControl.SignalName.Released, skip);
-        }
-        else
-        {
-            if (selected.Count != 1)
-                throw new InvalidOperationException($"原生三选一页面计划选择了 {selected.Count} 张牌。");
-            NCardHolder holder = Descendants<NCardHolder>(surface)
-                .FirstOrDefault(candidate => ReferenceEquals(candidate.CardModel, selected[0]))
-                ?? throw new NativeChoicePlanMismatchException(
-                    $"原生三选一页面没有 {selected[0].Id.Entry} 的卡牌节点。");
-            holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
-        }
+
         if (!completion.IsCompleted)
+        {
+            var options = (IReadOnlyList<CardModel>)ChooseCardOptionsField.GetValue(screen)!;
+            if (!options.SequenceEqual(request.Options, ReferenceEqualityComparer.Instance))
+                throw new NativeChoiceSurfaceMismatchException("原生三选一页面的候选实例与当前选择请求不一致。");
+            if (selected.Count == 0)
+            {
+                if (!request.CanSkip)
+                    throw new InvalidOperationException("原生三选一页面不可跳过，但计划没有选择卡牌。");
+                NChoiceSelectionSkipButton skip = screen.GetNode<NChoiceSelectionSkipButton>("SkipButton");
+                skip.EmitSignal(NClickableControl.SignalName.Released, skip);
+            }
+            else
+            {
+                if (selected.Count != 1)
+                    throw new InvalidOperationException($"原生三选一页面计划选择了 {selected.Count} 张牌。");
+                NCardHolder holder = Descendants<NCardHolder>(screen)
+                    .FirstOrDefault(candidate => ReferenceEquals(candidate.CardModel, selected[0]))
+                    ?? throw new NativeChoicePlanMismatchException(
+                        $"原生三选一页面没有 {selected[0].Id.Entry} 的卡牌节点。");
+                holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
+            }
+        }
+
+        if (!completion.IsCompletedSuccessfully)
             throw new NativeChoiceSurfaceMismatchException("原生三选一页面未接受计划选择。");
-        if (!(await completion).SequenceEqual(selected, ReferenceEqualityComparer.Instance))
-            throw new NativeChoicePlanMismatchException("原生三选一页面接受的卡牌实例与计划不一致。");
+        RequireCompletedSelection(completion, selected);
+    }
+
+    private static void RequireCompletedSelection(Task<IEnumerable<CardModel>> completion, IReadOnlyList<CardModel> selected)
+    {
+        if (!completion.IsCompletedSuccessfully)
+            throw new NativeChoiceSurfaceMismatchException("原生选牌页面未接受计划选择。");
+        CardModel[] accepted = completion.GetAwaiter().GetResult().ToArray();
+        if (accepted.Length != selected.Count || !accepted.All(card => selected.Contains(card, ReferenceEqualityComparer.Instance)))
+            throw new NativeChoicePlanMismatchException("原生选牌页面接受的卡牌实例与计划不一致。");
     }
 
     private static async Task SelectGridAsync(
         NGame host,
-        Node surface,
-        NativeChoiceRequest request,
+        NativeChoiceSurfaceLock surfaceLock,
         IReadOnlyList<CardModel> selected,
+        long deadline,
         CancellationToken token)
     {
+        Node surface = surfaceLock.Surface;
         NCardGrid grid = Descendants<NCardGrid>(surface).Single();
+        Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
         var highlighted = (IEnumerable<CardModel>)AccessTools.Field(surface.GetType(), "_selectedCards").GetValue(surface)!;
         foreach (CardModel card in highlighted.ToArray())
         {
-            NGridCardHolder holder = await FindGridCardHolderAsync(host, grid, request, card, token);
+            NGridCardHolder holder = await FindGridCardHolderAsync(host, surfaceLock, grid, card, deadline, token);
             grid.EmitSignal(NCardGrid.SignalName.HolderPressed, holder);
         }
-        foreach (CardModel card in selected)
+        for (int i = 0; i < selected.Count && !completion.IsCompleted; i++)
         {
-            NGridCardHolder holder = await FindGridCardHolderAsync(
-                host,
-                grid,
-                request,
-                card,
-                token);
+            if (i != 0)
+                await WaitMillisecondsAsync(host, MultiSelectStepMilliseconds, deadline, token);
+            NGridCardHolder holder = await FindGridCardHolderAsync(host, surfaceLock, grid, selected[i], deadline, token);
             grid.EmitSignal(NCardGrid.SignalName.HolderPressed, holder);
-            token.ThrowIfCancellationRequested();
-            await WaitMillisecondsAsync(host, MultiSelectStepMilliseconds, token);
         }
-        if (request.RequireManualConfirmation)
+
+        if (surfaceLock.Request.RequireManualConfirmation && !completion.IsCompleted)
         {
-            NConfirmButton confirm = surface.GetNode<NConfirmButton>("%Confirm");
-            await WaitForConfirmationAsync(
-                host,
-                confirm,
-                () => surface.IsInsideTree()
-                    && surface is CanvasItem canvas
-                    && canvas.IsVisibleInTree(),
-                "原生网格页面在选择完成后关闭，确认计划无法提交。",
-                "原生网格页面选择完成后确认按钮在 30 秒内仍不可用。",
-                token);
-            confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
+            await ConfirmSelectionAsync(host, surfaceLock, "%Confirm", deadline, token);
         }
     }
 
     private static async Task<NGridCardHolder> FindGridCardHolderAsync(
         NGame host,
+        NativeChoiceSurfaceLock surfaceLock,
         NCardGrid grid,
-        NativeChoiceRequest request,
         CardModel card,
+        long deadline,
         CancellationToken token)
     {
+        await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
+        if (!IsLive(grid))
+            throw new NativeChoiceSurfaceMismatchException("原生网格页面在计划提交前发生变化。");
         NGridCardHolder? holder = grid.CurrentlyDisplayedCardHolders
             .FirstOrDefault(candidate => ReferenceEquals(candidate.CardModel, card));
         if (holder != null)
@@ -1126,13 +1202,15 @@ internal static class NativeChoiceSurface
 
         float top = grid.Get(NCardGrid.PropertyName.ScrollLimitTop).AsSingle();
         float bottom = grid.Get(NCardGrid.PropertyName.ScrollLimitBottom).AsSingle();
-        int sweepSteps = Math.Max(1, request.Options.Count);
+        int sweepSteps = Math.Max(1, surfaceLock.Request.Options.Count);
         for (int step = 1; step <= sweepSteps; step++)
         {
-            token.ThrowIfCancellationRequested();
             grid.SetScrollPosition(Mathf.Lerp(top, bottom, step / (float)sweepSteps));
             grid.Call(NCardGrid.MethodName.AllocateCardHolders);
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
+            await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
+            if (!IsLive(grid))
+                throw new NativeChoiceSurfaceMismatchException("原生网格页面在计划提交前发生变化。");
             holder = grid.CurrentlyDisplayedCardHolders
                 .FirstOrDefault(candidate => ReferenceEquals(candidate.CardModel, card));
             if (holder != null)
@@ -1145,78 +1223,64 @@ internal static class NativeChoiceSurface
 
     private static async Task SelectHandAsync(
         NGame host,
-        Node surface,
-        NativeChoiceRequest request,
+        NativeChoiceSurfaceLock surfaceLock,
         IReadOnlyList<CardModel> selected,
+        long deadline,
         CancellationToken token)
     {
-        NPlayerHand hand = (NPlayerHand)surface;
+        var hand = (NPlayerHand)surfaceLock.Surface;
+        Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
         hand.PeekButton.SetPeeking(false);
-        // The player may have highlighted cards while the solver was observing the page.
-        // Rebuild the selection through native deselection before applying the ordered plan.
+        // Rebuild a selection that was highlighted before the solver locked the hand.
         var highlighted = (List<CardModel>)AccessTools.Field(typeof(NPlayerHand), "_selectedCards").GetValue(hand)!;
         foreach (CardModel card in highlighted.ToArray())
         {
-            if (request.Surface == NativeChoiceSurfaceKind.HandUpgrade)
+            if (surfaceLock.Request.Surface == NativeChoiceSurfaceKind.HandUpgrade)
                 hand.DeselectCard(NCard.Create(card) ?? throw new InvalidOperationException("原生升级选择无法创建取消选择的卡牌节点。"));
             else
                 hand.GetNode<NSelectedHandCardContainer>("%SelectedHandCardContainer").DeselectCard(card);
         }
-        foreach (CardModel card in selected)
+        for (int i = 0; i < selected.Count && !completion.IsCompleted; i++)
         {
+            if (i != 0)
+                await WaitMillisecondsAsync(host, MultiSelectStepMilliseconds, deadline, token);
+            if (completion.IsCompleted)
+                break;
+            await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
+            CardModel card = selected[i];
             NCardHolder holder = hand.GetCardHolder(card)
-                ?? throw new NativeChoicePlanMismatchException(
-                    $"原生手牌选择没有 {card.Id.Entry} 的卡牌节点。");
+                ?? throw new NativeChoicePlanMismatchException($"原生手牌选择没有 {card.Id.Entry} 的卡牌节点。");
             holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
-            token.ThrowIfCancellationRequested();
-            await WaitMillisecondsAsync(host, MultiSelectStepMilliseconds, token);
         }
-        if (!hand.IsInCardSelection)
+        if (!completion.IsCompleted)
         {
-            if (request.RequireManualConfirmation)
-                throw new InvalidOperationException("原生手牌选择在手动确认前已经结束。");
-            return;
+            await ConfirmSelectionAsync(host, surfaceLock, "%SelectModeConfirmButton", deadline, token);
         }
-        NConfirmButton confirm = hand.GetNode<NConfirmButton>("%SelectModeConfirmButton");
-        await WaitForConfirmationAsync(
-            host,
-            confirm,
-            () => hand.IsInsideTree() && hand.IsInCardSelection,
-            "原生手牌选择页面在确认前关闭，确认计划无法提交。",
-            "原生手牌选择完成后确认按钮在 30 秒内仍不可用。",
-            token);
-        confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
     }
 
-    private static async Task WaitForConfirmationAsync(
-        NGame host,
-        NConfirmButton confirm,
-        Func<bool> surfaceIsActive,
-        string closedMessage,
-        string timeoutMessage,
-        CancellationToken token)
+    private static async Task ConfirmSelectionAsync(
+        NGame host, NativeChoiceSurfaceLock surfaceLock, string buttonPath,
+        long deadline, CancellationToken token)
     {
-        long deadline = System.Environment.TickCount64 + SurfaceTimeoutMilliseconds;
-        while (!confirm.IsEnabled)
+        while (!surfaceLock.Completion.IsCompleted)
         {
-            token.ThrowIfCancellationRequested();
-            if (!surfaceIsActive())
-                throw new NativeChoiceSurfaceMismatchException(closedMessage);
-            if (System.Environment.TickCount64 >= deadline)
-                throw new NativeChoiceSurfaceTimeoutException(timeoutMessage);
+            await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
+            NConfirmButton confirm = surfaceLock.Surface.GetNode<NConfirmButton>(buttonPath);
+            if (confirm.IsEnabled)
+            {
+                confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
+                return;
+            }
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
     }
 
-    private static async Task WaitMillisecondsAsync(
-        NGame host,
-        ulong milliseconds,
-        CancellationToken token)
+    private static async Task WaitMillisecondsAsync(NGame host, ulong milliseconds, long deadline, CancellationToken token)
     {
         ulong startedAt = Time.GetTicksMsec();
         while (Time.GetTicksMsec() - startedAt < milliseconds)
         {
-            token.ThrowIfCancellationRequested();
+            CheckCommitDeadline(deadline, token);
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
     }
@@ -1245,7 +1309,7 @@ internal static class NativeChoiceSurface
             NativeChoiceSurfaceKind.SimpleGrid => NOverlayStack.Instance?.Peek() as NSimpleCardSelectScreen,
             NativeChoiceSurfaceKind.CombatPile => NOverlayStack.Instance?.Peek() as NCombatPileCardSelectScreen,
             NativeChoiceSurfaceKind.Hand or NativeChoiceSurfaceKind.HandUpgrade
-                when NPlayerHand.Instance?.IsInCardSelection == true => NPlayerHand.Instance,
+                when NPlayerHand.Instance is { } hand && IsLive(hand) && hand.IsInCardSelection => hand,
             _ => null,
         };
 

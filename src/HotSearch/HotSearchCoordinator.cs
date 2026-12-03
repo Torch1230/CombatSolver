@@ -374,6 +374,7 @@ internal static class HotSearchCoordinator
             int completedEscalationStage = 1;
             SearchBoundaryReason postBestBoundary = SearchBoundaryReason.None;
             SearchStopReason lastPassStopReason = SearchStopReason.None;
+            bool packedStateLimitReached = false;
             bool lastPassOnlyDeathRoutes = false;
             int actionLimitTruncations = 0;
             bool stage1PhaseBTimedOut = false;
@@ -385,7 +386,7 @@ internal static class HotSearchCoordinator
 
             bool CanStartStage(int nodeCeiling, long minimumRemainingMilliseconds = 1)
             {
-                if (!canScaleAdaptiveStages || fullBudget.IsCanceled)
+                if (!canScaleAdaptiveStages || packedStateLimitReached || fullBudget.IsCanceled)
                     return false;
                 if (fullBudget.RemainingMilliseconds < minimumRemainingMilliseconds)
                 {
@@ -562,6 +563,7 @@ internal static class HotSearchCoordinator
                     phaseAWasLosslesslyExhausted = phaseA.WasLosslesslyExhausted;
                     phaseABoundaryReason = phaseA.BoundaryReason;
                     lastPassStopReason = phaseA.StopReason;
+                    packedStateLimitReached = phaseA.Stats.PackedStateLimitReached;
                     lastPassOnlyDeathRoutes = phaseA.OnlyDeathRoutes;
                     actionLimitTruncations += phaseA.Stats.ActionLimitTruncations;
 
@@ -613,6 +615,7 @@ internal static class HotSearchCoordinator
                     rootBundle.Rules);
 
                 bool smartNeedsPhaseB = smartMode
+                    && !packedStateLimitReached
                     && !bestPassUnimprovablePaidWin
                     && HotPotionPolicy.ShouldRunSmartPotionPass(in baselineKey, in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
 
@@ -734,6 +737,7 @@ internal static class HotSearchCoordinator
                 retention.MinZeroPotionReservePercent = 0;
                 retention.AllowDeathSaveRescue = false;
                 lastPassStopReason = phaseB.StopReason;
+                packedStateLimitReached = phaseB.Stats.PackedStateLimitReached;
                 lastPassOnlyDeathRoutes = phaseB.OnlyDeathRoutes;
                 actionLimitTruncations += phaseB.Stats.ActionLimitTruncations;
 
@@ -977,15 +981,18 @@ internal static class HotSearchCoordinator
             ValidateHardPotionConstraints(in bestPassKey, bestPass.HasBest, in hotPolicy, policy.PotionStrategy);
 
             bool reachedGlobalStopTarget = ReachedPlayerTarget();
-            SearchStopReason finalStopReason = reachedGlobalStopTarget ? SearchStopReason.PlayerTarget
+            SearchStopReason finalStopReason = packedStateLimitReached ? SearchStopReason.CapacityLimit
+                : reachedGlobalStopTarget ? SearchStopReason.PlayerTarget
                 : searchCertified ? SearchStopReason.CertifiedCompletion
                 : lastPassStopReason is SearchStopReason.CertifiedCompletion or SearchStopReason.PlayerTarget ? SearchStopReason.ConfiguredPassesCompleted
                 : lastPassStopReason;
-            SearchBoundaryReason finalBoundaryReason = ResolveEffectiveBoundaryReason(
-                in bestPass,
-                postBestBoundary,
-                overallTimeExpired: finalStopReason == SearchStopReason.TimeLimit,
-                overallNodeLimitReached: finalStopReason == SearchStopReason.NodeLimit);
+            SearchBoundaryReason finalBoundaryReason = packedStateLimitReached && !bestPass.HasVictory
+                ? SearchBoundaryReason.DynamicResolution
+                : ResolveEffectiveBoundaryReason(
+                    in bestPass,
+                    postBestBoundary,
+                    overallTimeExpired: finalStopReason == SearchStopReason.TimeLimit,
+                    overallNodeLimitReached: finalStopReason == SearchStopReason.NodeLimit);
 
             SolverResult finalResult;
             if (bestPassInArena && hasBestPass)
@@ -1261,8 +1268,8 @@ internal static class HotSearchCoordinator
         List<int> nextTurnCandidates = new(maxFrontierWidth * 4);
         List<int> turnSetupEndedTurnNodes = [];
         List<int> victories = new(64);
-        int[] pruneOutBuf = ArrayPool<int>.Shared.Rent(Math.Max(maxFrontierWidth * 2, 128));
-        int[] shortlistBuf = ArrayPool<int>.Shared.Rent(Math.Max(maxFrontierWidth * 2, 128));
+        int[]? pruneOutBuf = null;
+        int[]? shortlistBuf = null;
         Span<int> standPatBuf = stackalloc int[StandPatTopK];
         Span<int> unexpandedParents = stackalloc int[maxFrontierWidth];
 
@@ -1313,6 +1320,9 @@ internal static class HotSearchCoordinator
 
         try
         {
+            pruneOutBuf = ArrayPool<int>.Shared.Rent(maxFrontierWidth);
+            shortlistBuf = ArrayPool<int>.Shared.Rent(Math.Max(maxFrontierWidth * 2, 128));
+
             // ---- DEPTH-0 TURN SETUP EXPANSION (GamblingChip / ToolsOfTheTrade / HistoryCourse / Dread / Entropy / Toolbox) ----
             if (hotPolicy.IncludeTurnSetup && HotCombatEngine.HasPendingTurnSetup(in rootState))
             {
@@ -1384,7 +1394,7 @@ internal static class HotSearchCoordinator
                     ref hasCompletedTurnOngoing);
 
                 currentTurnFrontier.Clear();
-                if (!stopTargetReached && nextStepCandidates.Count > 0)
+                if (!stopTargetReached && !stats.PackedStateLimitReached && nextStepCandidates.Count > 0)
                 {
                     ReadOnlySpan<int> setupInput = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(nextStepCandidates);
                     bool useSetupRollout = false;
@@ -1397,12 +1407,6 @@ internal static class HotSearchCoordinator
                         && budget.RemainingMilliseconds >= 150L)
                     {
                         int shortlistCap = Math.Min(setupInput.Length, beamWidth * 2);
-                        if (shortlistBuf.Length < shortlistCap)
-                        {
-                            ArrayPool<int>.Shared.Return(shortlistBuf, clearArray: false);
-                            shortlistBuf = ArrayPool<int>.Shared.Rent(shortlistCap);
-                        }
-
                         int shortlistCount;
                         if (setupInput.Length > shortlistCap)
                         {
@@ -1461,12 +1465,6 @@ internal static class HotSearchCoordinator
 
                     if (!stopTargetReached)
                     {
-                        if (pruneOutBuf.Length < beamWidth)
-                        {
-                            ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
-                            pruneOutBuf = ArrayPool<int>.Shared.Rent(beamWidth);
-                        }
-
                         int setupKept = retention.PruneLayer(
                             setupInput,
                             nodeArena,
@@ -1486,7 +1484,7 @@ internal static class HotSearchCoordinator
                 }
             }
 
-            for (int turnLayer = 0; turnLayer < maxTurnsForPass; turnLayer++)
+            for (int turnLayer = 0; turnLayer < maxTurnsForPass && !stats.PackedStateLimitReached; turnLayer++)
             {
                 if ((currentTurnFrontier.Count == 0 && (turnLayer > 0 || turnSetupEndedTurnNodes.Count == 0)) || stopTargetReached)
                     break;
@@ -1633,6 +1631,8 @@ internal static class HotSearchCoordinator
                         break;
 
                     UpdateBestOngoing(nextStepCandidates, nodeArena, in hotPolicy, ref bestMidTurnOngoingId, ref bestMidTurnOngoingKey, ref hasMidTurnOngoing);
+                    if (stats.PackedStateLimitReached)
+                        break;
 
                     if (nextStepCandidates.Count == 0)
                     {
@@ -1645,12 +1645,6 @@ internal static class HotSearchCoordinator
                     int effectiveMidTurnWidth = keepEarlyMidTurnWidth
                         ? earlyMidTurnWidth
                         : beamWidth;
-
-                    if (pruneOutBuf.Length < effectiveMidTurnWidth)
-                    {
-                        ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
-                        pruneOutBuf = ArrayPool<int>.Shared.Rent(effectiveMidTurnWidth);
-                    }
 
                     int kept = retention.PruneLayer(
                         System.Runtime.InteropServices.CollectionsMarshal.AsSpan(nextStepCandidates),
@@ -1707,7 +1701,7 @@ internal static class HotSearchCoordinator
                     && KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy))
                     ? earlyTurnBoundaryWidth
                     : beamWidth;
-                bool timeExpiredAtBoundary = budget.IsTimeExpired;
+                bool timeExpiredAtBoundary = !stats.PackedStateLimitReached && budget.IsTimeExpired;
                 bool hasStandPatCandidates = activeFrontier.Count > 0 || unexpandedParentCount > 0;
                 if (timeExpiredAtBoundary && !stopTargetReached && (hasStandPatCandidates || nextTurnCandidates.Count > 0))
                     boundaryReason = SearchBoundaryReason.TimeLimit;
@@ -1716,6 +1710,7 @@ internal static class HotSearchCoordinator
                     && !hasCompletedTurnOngoing
                     && turnLayer == 0;
                 if (!stopTargetReached
+                    && !stats.PackedStateLimitReached
                     && hasStandPatCandidates
                     && !budget.IsCanceled
                     && (closeCappedTurn || (nextTurnCandidates.Count < effectiveTurnBoundaryWidth && !timeExpiredAtBoundary)
@@ -1776,7 +1771,7 @@ internal static class HotSearchCoordinator
                 // fallback routes always end cleanly with EndTurn (never truncating mid-turn before enemy attacks).
                 // If a deeper turn layer was cut short mid-turn by TimeLimit/NodeLimit while an earlier turn layer
                 // already completed cleanly, retain that earlier fully-explored completed-turn plan.
-                bool turnLayerCompleted = !stopTargetReached
+                bool turnLayerCompleted = !stopTargetReached && !stats.PackedStateLimitReached
                     && boundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit);
                 if ((turnLayerCompleted || !hasCompletedTurnOngoing) && nextTurnCandidates.Count > 0)
                 {
@@ -1790,7 +1785,8 @@ internal static class HotSearchCoordinator
                         ref hasCompletedTurnOngoing);
                 }
 
-                if (stopTargetReached || boundaryReason is SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit)
+                if (stopTargetReached || stats.PackedStateLimitReached
+                    || boundaryReason is SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit)
                     break;
 
                 if (nextTurnCandidates.Count == 0)
@@ -1815,12 +1811,6 @@ internal static class HotSearchCoordinator
                     && KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy))
                     ? earlyTurnBoundaryWidth
                     : beamWidth;
-
-                if (pruneOutBuf.Length < effectiveTurnBoundaryWidth)
-                {
-                    ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
-                    pruneOutBuf = ArrayPool<int>.Shared.Rent(effectiveTurnBoundaryWidth);
-                }
 
                 // Stage 8C (Lever P1) Turn-Boundary 2-Pilot Fast Rollouts + Exact Victory Promotion:
                 // - Require >=150ms remaining budget before launching rollouts.
@@ -1856,12 +1846,6 @@ internal static class HotSearchCoordinator
                     int shortlistCap = needsTurnBoundaryPrune
                         ? Math.Min(turnBoundaryInput.Length, effectiveTurnBoundaryWidth * 2)
                         : Math.Min(turnBoundaryInput.Length, nonPruneRolloutCap);
-                    if (shortlistBuf.Length < shortlistCap)
-                    {
-                        ArrayPool<int>.Shared.Return(shortlistBuf, clearArray: false);
-                        shortlistBuf = ArrayPool<int>.Shared.Rent(shortlistCap);
-                    }
-
                     int shortlistCount;
                     if (turnBoundaryInput.Length > shortlistCap)
                     {
@@ -1944,11 +1928,6 @@ internal static class HotSearchCoordinator
                     && KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy))
                     ? earlyTurnBoundaryWidth
                     : beamWidth;
-                if (pruneOutBuf.Length < effectiveTurnBoundaryWidth)
-                {
-                    ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
-                    pruneOutBuf = ArrayPool<int>.Shared.Rent(effectiveTurnBoundaryWidth);
-                }
 
                 int nextKept = retention.PruneLayer(
                     turnBoundaryInput,
@@ -2043,8 +2022,10 @@ internal static class HotSearchCoordinator
         finally
         {
             retention.AllowDeathSaveRescue = prevAllowDeathSaveRescue;
-            ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
-            ArrayPool<int>.Shared.Return(shortlistBuf, clearArray: false);
+            if (pruneOutBuf != null)
+                ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
+            if (shortlistBuf != null)
+                ArrayPool<int>.Shared.Return(shortlistBuf, clearArray: false);
         }
 
         bool capacityBounded = stats.CapacityExceededDrops > 0;
@@ -2061,7 +2042,8 @@ internal static class HotSearchCoordinator
             && stats.UnverifiedChoicePrunes == 0
             && stats.IncumbentPrunes == 0
             && (hasVictory || hasBestFallback);
-        SearchStopReason stopReason = stopTargetReached ? SearchStopReason.PlayerTarget
+        SearchStopReason stopReason = stats.PackedStateLimitReached ? SearchStopReason.CapacityLimit
+            : stopTargetReached ? SearchStopReason.PlayerTarget
             : wasLosslesslyExhausted ? SearchStopReason.CertifiedCompletion
             : horizonStopReason != SearchStopReason.None ? horizonStopReason
             : boundaryReason == SearchBoundaryReason.TimeLimit ? SearchStopReason.TimeLimit
