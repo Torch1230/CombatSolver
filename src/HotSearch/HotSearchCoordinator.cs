@@ -642,14 +642,15 @@ internal static class HotSearchCoordinator
                 bool rescue, int rolloutHorizon, ref HotIncumbentBound bound, string phaseLabel,
                 int maxPotionUses = -1, int lockedEndTurn = 0, bool trackBaseline = false, bool paidPhase = false,
                 bool enableStructuralDedup = false, bool enableEnhancedRetention = false,
-                bool relaxRunEndingOngoingHp = false, byte choiceScreeningTier = 0)
+                bool relaxRunEndingOngoingHp = false, byte choiceScreeningTier = 0,
+                bool disableTurnBoundaryRollouts = false, bool forceRelaxZeroPotion = false)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PreserveIncumbent();
                 if (passCount > 0)
                     ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
 
-                retention.RelaxZeroPotionReserve = paidPhase && !CleanWin();
+                retention.RelaxZeroPotionReserve = (paidPhase && !CleanWin()) || forceRelaxZeroPotion;
                 retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
                 retention.EnableEnhancedSigAndBuckets = enableEnhancedRetention;
                 HotSearchPolicy memberPolicy = hotPolicy;
@@ -664,11 +665,12 @@ internal static class HotSearchCoordinator
                     memberPolicy = new(root, battleDamage, zeroPolicy, rootBundle.Rules, in rootState, memberCosts);
                 }
 
+                bool useTurnBoundaryRollouts = policy.EnableTurnBoundaryRollouts && !disableTurnBoundaryRollouts;
                 HotPassOutcome pass = RunBeamPass(rootBundle, in memberPolicy, in evalLookup, memberCosts,
                     profile, fullBudget, nodeArena, ref mainStateArena, ref compactStateArena, tt, retention, expander,
                     rolloutEvaluator, profile.BeamWidth, profile.MaxExpandedNodes, allowPaid, allowFree, allowForced,
                     maxPotionUses, disableTt, mode, allowPaid && hotPolicy.PaidOptionalPotionCount > 0, ref bound,
-                    progressCallback, phaseLabel, totalExpanded, policy.EnableTurnBoundaryRollouts, rolloutHorizon,
+                    progressCallback, phaseLabel, totalExpanded, useTurnBoundaryRollouts, rolloutHorizon,
                     rescue, lockedEndTurn, previewPublished ? null : previewCallback,
                     enableChoiceLookahead: mode != HotEvalMode.BaseScoreOnly,
                     enableStructuralDedup: enableStructuralDedup,
@@ -916,7 +918,9 @@ internal static class HotSearchCoordinator
                 bool paidPhaseOverride = false,
                 bool enableStructuralDedup = false,
                 bool enableEnhancedRetention = false,
-                bool relaxRunEndingOngoingHp = false)
+                bool relaxRunEndingOngoingHp = false,
+                bool disableTurnBoundaryRollouts = false,
+                bool forceRelaxZeroPotion = false)
             {
                 HotIncumbentBound bound = HotIncumbentBound.None;
                 bool portfolioAllowsPaid = PortfolioAllowsPaid();
@@ -933,7 +937,9 @@ internal static class HotSearchCoordinator
                     paidPhase: paidPhaseOverride && allowPaid && !CleanWin(),
                     enableStructuralDedup: enableStructuralDedup && !enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
                     enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
-                    relaxRunEndingOngoingHp: relaxRunEndingOngoingHp && mode != HotEvalMode.BaseScoreOnly);
+                    relaxRunEndingOngoingHp: relaxRunEndingOngoingHp && mode != HotEvalMode.BaseScoreOnly,
+                    disableTurnBoundaryRollouts: disableTurnBoundaryRollouts,
+                    forceRelaxZeroPotion: forceRelaxZeroPotion && allowPaid);
                 if (pass.Stats.HardCapacityLimitReached && !zeroPaid)
                     retiredPortfolioModes |= 1 << (int)mode;
                 if (zeroPaid && pass.IsNoVictoryExhausted)
@@ -958,13 +964,28 @@ internal static class HotSearchCoordinator
                     || (hotPolicy.HasAnyStrategyTargets && !bestKey.AllStrategyTargetsSatisfied);
             }
 
-            List<(HotHash128 Hash, ushort PotionMask, int PotionCost, bool AllowPaid, HotEvalMode Mode, int BeamWidth, bool EnhancedRetention)> suffixExecutedJobs = new(24);
+            bool HasZeroHpLossPaidOnlyUpside() => CleanWin()
+                && bestKey.OptionalPaidPotionCount == 1
+                && bestKey.ProjectedBattleHpLost <= hotPolicy.BattleHpLostSoFar
+                && bestKey.NetPersistentHpDeltaCenti >= 0
+                && bestKey.StrategicHpDeficit == 0
+                && bestKey.AllStrategyTargetsSatisfied
+                && !hotPolicy.HasPureGrowthTargets
+                && !(hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu)
+                && bestKey.GrowthRewardCount == 0;
+
+            List<(HotHash128 Hash, ushort PotionMask, int PotionCost, bool AllowPaid, HotEvalMode Mode, int BeamWidth, bool EnhancedRetention, bool NoRoll)> suffixExecutedJobs = new(24);
 
             const int SuffixPhaseBaseline = 0;
             const int SuffixPhaseEnhanced = 1;
             const int SuffixPhaseDeep = 2;
+            const int SuffixPhasePromotedNoRolloutRefine = 3;
 
-            void RunSuffixLns(Func<bool> canContinuePortfolio, int suffixPhase)
+            void RunSuffixLns(
+                Func<bool> canContinuePortfolio,
+                int suffixPhase,
+                HotEvalMode promotedRefineMode = HotEvalMode.Balanced,
+                bool promotedRelaxZeroPotion = false)
             {
                 if (!canContinuePortfolio() || !HasSuffixLnsUpside())
                     return;
@@ -977,7 +998,9 @@ internal static class HotSearchCoordinator
                     HotEvalMode mode,
                     bool allowAdditionalPaidPotions,
                     string jobTag,
-                    bool enableEnhancedRetention = false)
+                    bool enableEnhancedRetention = false,
+                    bool disableTurnBoundaryRollouts = false,
+                    bool forceRelaxZeroPotion = false)
                 {
                     if (!canContinuePortfolio() || !HasSuffixLnsUpside())
                         return false;
@@ -1009,7 +1032,7 @@ internal static class HotSearchCoordinator
                     if (forced && profile.BeamWidth < HotSearchConstants.MaxBeamWidth)
                         profile = profile with { BeamWidth = ResolveStagePotionBeamWidth(profile.BeamWidth) };
 
-                    var jobKey = (seed.StateHash, seed.PotionMask, seed.PotionStrategicCost, suffixAllowPaid, mode, profile.BeamWidth, suffixEnhancedRetention);
+                    var jobKey = (seed.StateHash, seed.PotionMask, seed.PotionStrategicCost, suffixAllowPaid, mode, profile.BeamWidth, suffixEnhancedRetention, disableTurnBoundaryRollouts);
                     for (int i = 0; i < suffixExecutedJobs.Count; i++)
                     {
                         if (suffixExecutedJobs[i].Equals(jobKey))
@@ -1022,7 +1045,7 @@ internal static class HotSearchCoordinator
                     if (passCount > 0)
                         ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
 
-                    retention.RelaxZeroPotionReserve = suffixAllowPaid && !CleanWin();
+                    retention.RelaxZeroPotionReserve = (suffixAllowPaid && !CleanWin()) || (forceRelaxZeroPotion && suffixAllowPaid);
                     retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
                     retention.EnableEnhancedSigAndBuckets = suffixEnhancedRetention;
 
@@ -1063,7 +1086,7 @@ internal static class HotSearchCoordinator
                         progressCallback,
                         phaseLabel: "正在后缀精修路线",
                         reviewedOffset: totalExpanded,
-                        enableTurnBoundaryRollouts: policy.EnableTurnBoundaryRollouts,
+                        enableTurnBoundaryRollouts: policy.EnableTurnBoundaryRollouts && !disableTurnBoundaryRollouts,
                         rolloutHorizonTurns: Stage2RolloutHorizon,
                         allowDeathSaveRescue: !CleanWin(),
                         lockedEndTurn: suffixLockedEndTurn,
@@ -1219,6 +1242,48 @@ internal static class HotSearchCoordinator
                     return promoted;
                 }
 
+                if (suffixPhase == SuffixPhasePromotedNoRolloutRefine)
+                {
+                    Span<int> pBounds = stackalloc int[HotSuffixLns.MaxExtractedBoundaries];
+                    int pCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                        rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, pBounds);
+                    bool allowPaidSuffix = bestKey.OptionalPaidPotionCount > 0;
+                    bool useEnh = promotedRefineMode != HotEvalMode.DesperateRescue;
+                    if (pCount >= 5 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        int midIdx = pCount / 2;
+                        HotStepTrace snap = bestTrace;
+                        if (RunSuffixJob(
+                                in snap, pBounds[midIdx], midIdx + 1,
+                                SolverSearchProfile.Wide(480, 200_000), promotedRefineMode,
+                                allowAdditionalPaidPotions: allowPaidSuffix,
+                                jobTag: $"promoted-T{midIdx + 1}-mid480",
+                                enableEnhancedRetention: useEnh,
+                                disableTurnBoundaryRollouts: true,
+                                forceRelaxZeroPotion: promotedRelaxZeroPotion))
+                        {
+                            pCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
+                                rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, pBounds);
+                            allowPaidSuffix = bestKey.OptionalPaidPotionCount > 0;
+                        }
+                    }
+                    if (pCount >= 5 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        int midIdx = pCount / 2;
+                        int earlierIdx = Math.Max(1, midIdx - 1);
+                        HotStepTrace snap = bestTrace;
+                        RunSuffixJob(
+                            in snap, pBounds[earlierIdx], earlierIdx + 1,
+                            SolverSearchProfile.Wide(480, 200_000), promotedRefineMode,
+                            allowAdditionalPaidPotions: allowPaidSuffix,
+                            jobTag: $"promoted-T{earlierIdx + 1}-roll480",
+                            enableEnhancedRetention: useEnh,
+                            disableTurnBoundaryRollouts: promotedRefineMode == HotEvalMode.DesperateRescue,
+                            forceRelaxZeroPotion: promotedRelaxZeroPotion);
+                    }
+                    return;
+                }
+
                 Span<int> boundaries = stackalloc int[HotSuffixLns.MaxExtractedBoundaries];
                 int boundaryCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
                     rootBundle, in hotPolicy, rootPotionCosts, in bestTrace, boundaries);
@@ -1270,8 +1335,11 @@ internal static class HotSearchCoordinator
                         }
                     }
 
+                    // Skip mathematically impossible allowPaid=true suffix jobs when incumbent already has
+                    // 0 avoidable HP loss, 0 MaxHp loss, no growth/alchemize upside, and all strategy targets satisfied
+                    // (only remaining upside is dropping the single optional paid potion).
                     // Priority 2: Primary incumbent T1-end full suffix refinement (legacy retention to preserve 100% of Wave 4D wins).
-                    if (boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    if (!HasZeroHpLossPaidOnlyUpside() && boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         HotStepTrace snapshot = bestTrace;
                         if (RunSuffixJob(
@@ -1290,7 +1358,7 @@ internal static class HotSearchCoordinator
                     }
 
                     // Priority 3: Primary incumbent T2-end full suffix refinement (legacy retention to preserve 100% of Wave 4D wins).
-                    if (boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    if (!HasZeroHpLossPaidOnlyUpside() && boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         HotStepTrace snapshot = bestTrace;
                         if (RunSuffixJob(
@@ -1309,7 +1377,9 @@ internal static class HotSearchCoordinator
                     }
 
                     // Priority 4: Optional secondary distinct-opening T1-end checkpoint when substantial upside remains.
-                    if (hasSecondaryTrace && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
+                    // When incumbent already has 0 avoidable HP loss with 1 paid potion, defer secondary T1-noExtraPaid
+                    // so full-tree StrictFewerPaid isolation runs before spending budget on a single secondary T1 prefix.
+                    if (!HasZeroHpLossPaidOnlyUpside() && hasSecondaryTrace && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         Span<int> secBoundaries = stackalloc int[4];
                         int secCount = HotSuffixLns.CollectCleanTurnBoundaryStepCounts(
@@ -1334,7 +1404,7 @@ internal static class HotSearchCoordinator
                                     enableEnhancedRetention: false);
                             }
 
-                            if (canContinuePortfolio() && HasSuffixLnsUpside())
+                            if (!HasZeroHpLossPaidOnlyUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
                             {
                                 RunSuffixJob(
                                     in secSnapshot,
@@ -1392,7 +1462,7 @@ internal static class HotSearchCoordinator
                         }
                     }
 
-                    if (boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    if (!HasZeroHpLossPaidOnlyUpside() && boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         HotStepTrace snapshot = bestTrace;
                         if (RunSuffixJob(
@@ -1410,7 +1480,7 @@ internal static class HotSearchCoordinator
                         }
                     }
 
-                    if (boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    if (!HasZeroHpLossPaidOnlyUpside() && boundaryCount >= 2 && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         HotStepTrace snapshot = bestTrace;
                         if (RunSuffixJob(
@@ -1428,7 +1498,7 @@ internal static class HotSearchCoordinator
                         }
                     }
 
-                    if (boundaryCount >= 3 && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
+                    if (!HasZeroHpLossPaidOnlyUpside() && boundaryCount >= 3 && HasSubstantialUpside() && canContinuePortfolio() && HasSuffixLnsUpside())
                     {
                         HotStepTrace snapshot = bestTrace;
                         if (RunSuffixJob(
@@ -1451,6 +1521,8 @@ internal static class HotSearchCoordinator
 
                 // Deep phase (budget-independent, scheduled after W960+): mid-route endgame, SetupAndSurvival, W640,
                 // T4, mode-matched T1..T3, and alternative/secondary anchor suffix passes.
+                if (HasZeroHpLossPaidOnlyUpside())
+                    return;
                 bool deepEnhanced = CleanWin();
                 // Priority 5: Mid-route endgame refinement on long routes (>= 5 turn boundaries).
                 if (boundaryCount >= 5 && canContinuePortfolio() && HasSuffixLnsUpside())
@@ -1791,7 +1863,8 @@ internal static class HotSearchCoordinator
                 RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 240, MaxExpandedNodes = 100_000 },
                     HotEvalMode.BaseScoreOnly);
                 if (!CanContinuePortfolio()) return;
-                RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000), HotEvalMode.Balanced);
+                HotPassOutcome bal480Pass = RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000), HotEvalMode.Balanced);
+                bool balanced480Won = bal480Pass.HasVictory;
                 if (!CanContinuePortfolio()) return;
                 if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.Offense))
                 {
@@ -1833,6 +1906,33 @@ internal static class HotSearchCoordinator
                 }
                 if (!CanContinuePortfolio()) return;
 
+                // When Balanced W480 could not even win a high-strategic-loss Boss fight (only Offense rescued a win
+                // with >= 15 strategic HP deficit after boss HP relief), immediately run a fast no-rollout
+                // DesperateRescue W480 pass before Suffix LNS spends budget refining Balanced-mode suffixes.
+                if (CleanWin()
+                    && !balanced480Won
+                    && hotPolicy.IsBossEncounter
+                    && bestKey.StrategicHpDeficit >= 15
+                    && PortfolioModeAvailable(HotEvalMode.DesperateRescue)
+                    && CanContinueWidening())
+                {
+                    HotRouteKey beforeRescueKey = bestKey;
+                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 480, MaxExpandedNodes = 360_000 },
+                        HotEvalMode.DesperateRescue,
+                        disableTurnBoundaryRollouts: true,
+                        forceRelaxZeroPotion: bestKey.OptionalPaidPotionCount > 0);
+                    if (bestKey != beforeRescueKey && CanContinueWidening())
+                    {
+                        RunSuffixLns(
+                            CanContinueWidening,
+                            SuffixPhasePromotedNoRolloutRefine,
+                            promotedRefineMode: HotEvalMode.DesperateRescue,
+                            promotedRelaxZeroPotion: bestKey.OptionalPaidPotionCount > 0);
+                    }
+                    if (!CanContinueWidening())
+                        return;
+                }
+
                 // Wave 4D Phase 1 (Checkpoint Re-Rooting / Suffix LNS):
                 // When W480 already established a clean victory with remaining economic upside (!HasCleanZeroLossPortfolioWin),
                 // refine T1/T2 suffixes before W640 Balanced (zero wall-clock / budget branching for strict prefix monotonicity)
@@ -1862,6 +1962,37 @@ internal static class HotSearchCoordinator
                         HotEvalMode.Balanced, enableEnhancedRetention: true);
                     if (!CanContinueWidening())
                         return;
+                }
+
+                bool priorPaidUse = HasPriorPaidUse(battleDamage.PotionIdsUsedSoFar, rootBundle.Rules);
+                bool canRunUnpaidIsolation = PortfolioAllowsPaid()
+                    && hotPolicy.PaidOptionalPotionCount > 0
+                    && hotPolicy.ConfiguredPotionPolicy != SolverPotionPolicy.RequireAtLeastOne
+                    && hotPolicy.ForcedPotionSlotMask == 0
+                    && !priorPaidUse
+                    && !zeroPaidProvenDead;
+
+                // When W480 already achieved a 0-avoidable-HP-loss 1-paid-potion win, the primary remaining
+                // economic upside is finding a 0-paid-potion victory. Run a fast no-rollout enhanced 0-paid
+                // pass before W640 Balanced so heavy fights do not time out in paid-bucket W640 before isolating
+                // the unpaid frontier.
+                if (HasZeroHpLossPaidOnlyUpside()
+                    && canRunUnpaidIsolation
+                    && PortfolioModeAvailable(HotEvalMode.Balanced)
+                    && CanContinueWidening())
+                {
+                    HotRouteKey beforeZeroKey = bestKey;
+                    RunPortfolioMember(SolverSearchProfile.Wide(640, 520_000),
+                        HotEvalMode.Balanced,
+                        zeroPaid: true,
+                        enableEnhancedRetention: true,
+                        disableTurnBoundaryRollouts: true);
+                    if (bestKey != beforeZeroKey && CanContinueWidening())
+                    {
+                        RunSuffixLns(CanContinueWidening, SuffixPhasePromotedNoRolloutRefine);
+                        if (!CanContinueWidening())
+                            return;
+                    }
                 }
 
                 HotRouteKey preW640Key = bestKey;
@@ -1959,7 +2090,7 @@ internal static class HotSearchCoordinator
                     ranWave5Enhanced = true;
                     if (!CanContinueWidening())
                         return;
-                    if (!ranWave5Bal320 && !ranWave5Bal480 && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    if (!HasZeroHpLossPaidOnlyUpside() && !ranWave5Bal320 && !ranWave5Bal480 && PortfolioModeAvailable(HotEvalMode.Balanced))
                     {
                         ranWave5Bal320 = true;
                         RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 240_000 },
@@ -1967,7 +2098,7 @@ internal static class HotSearchCoordinator
                     }
                     if (!CanContinueWidening())
                         return;
-                    if (!ranWave5Setup480 && PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
+                    if (!HasZeroHpLossPaidOnlyUpside() && !ranWave5Setup480 && PortfolioModeAvailable(HotEvalMode.SetupAndSurvival))
                     {
                         ranWave5Setup480 = true;
                         RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000),
@@ -1975,7 +2106,7 @@ internal static class HotSearchCoordinator
                     }
                     if (!CanContinueWidening())
                         return;
-                    if (!ranWave5Bal640 && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    if (!HasZeroHpLossPaidOnlyUpside() && !ranWave5Bal640 && PortfolioModeAvailable(HotEvalMode.Balanced))
                     {
                         ranWave5Bal640 = true;
                         RunPortfolioMember(SolverSearchProfile.Wide(640, 520_000),
@@ -2025,7 +2156,6 @@ internal static class HotSearchCoordinator
                 }
 
                 const int zeroPaidIndex = 1;
-                bool priorPaidUse = HasPriorPaidUse(battleDamage.PotionIdsUsedSoFar, rootBundle.Rules);
                 HotEvalMode[] modes = [HotEvalMode.Balanced, HotEvalMode.Balanced, HotEvalMode.SetupAndSurvival, HotEvalMode.BaseScoreOnly, HotEvalMode.Offense];
                 bool Eligible(int i) => i == zeroPaidIndex
                     ? !zeroPaidProvenDead
