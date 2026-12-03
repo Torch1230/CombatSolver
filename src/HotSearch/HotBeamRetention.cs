@@ -778,24 +778,70 @@ internal sealed class HotBeamRetention : IDisposable
                 dst[selectedCount++] = bucketNodes[i];
             }
 
-            // Round 2 (on wide buckets with multiple potion signatures): protect 2nd best-PrimaryScore rep per signature.
+            // Round 2+ (on wide buckets with multiple potion signatures):
+            // Legacy mode preserves exact Round-2 2nd rep per signature; Enhanced mode orders signatures
+            // cheapest PotionStrategicCost first and round-robins up to potionDiversityLimit so cheaper
+            // potions (e.g. 9-HP Common vs 18-HP Rare in Bucket 1) retain a real multi-line beachhead.
             if (quota >= 16 && seenCount > 1 && selectedCount < potionDiversityLimit)
             {
-                for (int s = 0; s < seenCount && selectedCount < potionDiversityLimit; s++)
+                if (useTwoLevel)
                 {
-                    ulong targetSig = seenKeys[s];
-                    for (int i = 0; i < count; i++)
+                    for (int a = 1; a < seenCount; a++)
                     {
-                        if (marks[i] != 0)
-                            continue;
-                        ref readonly HotSearchNode cand = ref localNodes[i];
-                        ulong sig = ((ulong)cand.PotionMask << 32) | (uint)cand.PotionStrategicCost;
-                        if (sig == targetSig && TryConsumeTwoLevel(nodeSigs[i], useTwoLevel ? nodeFineSigs[i] : 0UL, cand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
+                        ulong key = seenKeys[a];
+                        uint keyCost = (uint)key;
+                        int j = a - 1;
+                        while (j >= 0 && (uint)seenKeys[j] > keyCost)
                         {
-                            marks[i] = 1;
-                            selectedLocalIdx[selectedCount] = i;
-                            dst[selectedCount++] = bucketNodes[i];
-                            break;
+                            seenKeys[j + 1] = seenKeys[j];
+                            j--;
+                        }
+                        seenKeys[j + 1] = key;
+                    }
+
+                    bool anyAdded = true;
+                    while (anyAdded && selectedCount < potionDiversityLimit)
+                    {
+                        anyAdded = false;
+                        for (int s = 0; s < seenCount && selectedCount < potionDiversityLimit; s++)
+                        {
+                            ulong targetSig = seenKeys[s];
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (marks[i] != 0)
+                                    continue;
+                                ref readonly HotSearchNode cand = ref localNodes[i];
+                                ulong sig = ((ulong)cand.PotionMask << 32) | (uint)cand.PotionStrategicCost;
+                                if (sig == targetSig && TryConsumeTwoLevel(nodeSigs[i], nodeFineSigs[i], cand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
+                                {
+                                    marks[i] = 1;
+                                    selectedLocalIdx[selectedCount] = i;
+                                    dst[selectedCount++] = bucketNodes[i];
+                                    anyAdded = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < seenCount && selectedCount < potionDiversityLimit; s++)
+                    {
+                        ulong targetSig = seenKeys[s];
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (marks[i] != 0)
+                                continue;
+                            ref readonly HotSearchNode cand = ref localNodes[i];
+                            ulong sig = ((ulong)cand.PotionMask << 32) | (uint)cand.PotionStrategicCost;
+                            if (sig == targetSig && TryConsumeTwoLevel(nodeSigs[i], 0UL, cand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
+                            {
+                                marks[i] = 1;
+                                selectedLocalIdx[selectedCount] = i;
+                                dst[selectedCount++] = bucketNodes[i];
+                                break;
+                            }
                         }
                     }
                 }

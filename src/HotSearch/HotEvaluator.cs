@@ -3403,6 +3403,7 @@ internal static class HotEvaluator
             HotPowerId.CrimsonMantlePower => Math.Min(posAmt, 8) * 3,
             HotPowerId.InfernoPower => Math.Min(posAmt, 8) * 3,
             HotPowerId.EntropyPower => Math.Min(posAmt, 4) * 5,
+            HotPowerId.SpectrumShiftPower => Math.Min(posAmt, 4) * 10,
             HotPowerId.DuplicationPower => Math.Min(posAmt, 4) * 8,
             HotPowerId.BurstPower => Math.Min(posAmt, 4) * 6,
             HotPowerId.SignalBoostPower => Math.Min(posAmt, 4) * 6,

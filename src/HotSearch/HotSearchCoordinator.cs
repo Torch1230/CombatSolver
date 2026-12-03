@@ -643,15 +643,19 @@ internal static class HotSearchCoordinator
                 int maxPotionUses = -1, int lockedEndTurn = 0, bool trackBaseline = false, bool paidPhase = false,
                 bool enableStructuralDedup = false, bool enableEnhancedRetention = false,
                 bool relaxRunEndingOngoingHp = false, byte choiceScreeningTier = 0,
-                bool disableTurnBoundaryRollouts = false, bool forceRelaxZeroPotion = false)
+                bool disableTurnBoundaryRollouts = false, bool forceRelaxZeroPotion = false,
+                int maxOptionalPaidPotions = -1, int maxOptionalPotionStrategicCost = -1)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 PreserveIncumbent();
                 if (passCount > 0)
                     ResetSearchStateForNextPass(nodeArena, mainStateArena, compactStateArena, tt, expander);
 
+                bool isPotionTightening = maxOptionalPaidPotions >= 0 || maxOptionalPotionStrategicCost >= 0;
                 retention.RelaxZeroPotionReserve = (paidPhase && !CleanWin()) || forceRelaxZeroPotion;
-                retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
+                retention.MinZeroPotionReservePercent = isPotionTightening
+                    ? 45
+                    : (retention.RelaxZeroPotionReserve ? 25 : 0);
                 retention.EnableEnhancedSigAndBuckets = enableEnhancedRetention;
                 HotSearchPolicy memberPolicy = hotPolicy;
                 short[] memberCosts = rootPotionCosts;
@@ -676,7 +680,9 @@ internal static class HotSearchCoordinator
                     enableStructuralDedup: enableStructuralDedup,
                     enableEnhancedRetention: enableEnhancedRetention,
                     relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
-                    choiceScreeningTier: choiceScreeningTier);
+                    choiceScreeningTier: choiceScreeningTier,
+                    maxOptionalPaidPotions: maxOptionalPaidPotions,
+                    maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
 
                 AccumulatePassTotals(pass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                     ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
@@ -791,7 +797,8 @@ internal static class HotSearchCoordinator
                 int phaseAWidth = firstPrefix ? Stage1AdaptiveWidth
                     : forced ? ResolveStagePotionBeamWidth(width) : width;
                 HotIncumbentBound bound = HotIncumbentBound.None;
-                bool skipDeadZeroPhaseA = strictZero && zeroPotProvenDead && !singleMember
+                bool skipDeadZeroPhaseA = strictZero && !singleMember
+                    && (zeroPotProvenDead || (number == 3 && !CleanWin() && !hasBaselineKey && paidPotions))
                     && SmartNeedsPaid(in baselineKey)
                     && !IsUnimprovablePaidWin(number, bestPass.HasBest, in bestPass, in bestKey,
                         in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
@@ -858,6 +865,7 @@ internal static class HotSearchCoordinator
                 return phaseB.StopReason;
             }
 
+            bool stage3SkippedHopelessZero = false;
             if (!practical)
             {
                 RunStage(1, stage1Width, stage1NodeCeiling, HotEvalMode.Balanced, rescue: false);
@@ -882,10 +890,20 @@ internal static class HotSearchCoordinator
                 {
                     if (CleanWin())
                     {
-                        SearchStopReason stage3Stop = RunStage(3, stage3Width, stage3NodeCeiling, HotEvalMode.Balanced, rescue: false,
-                            singleMember: widenCheapWin, enableStructuralDedup: widenCheapWin);
-                        if (widenCheapWin)
-                            practical = ShouldMarkPracticalAfterStage3Widen(stage3Stop, SmallTreeWin());
+                        stage3SkippedHopelessZero = sharedZeroPrefix
+                            && !widenCheapWin
+                            && hasBaselineKey
+                            && paidPotions
+                            && bestKey.OptionalPaidPotionCount > 0
+                            && (((long)bestKey.NetPersistentHpDeltaCenti - bestKey.NetPotionOpportunityCostCenti)
+                                - (long)baselineKey.NetPersistentHpDeltaCenti) >= 3500L;
+                        if (!stage3SkippedHopelessZero)
+                        {
+                            SearchStopReason stage3Stop = RunStage(3, stage3Width, stage3NodeCeiling, HotEvalMode.Balanced, rescue: false,
+                                singleMember: widenCheapWin, enableStructuralDedup: widenCheapWin);
+                            if (widenCheapWin)
+                                practical = ShouldMarkPracticalAfterStage3Widen(stage3Stop, SmallTreeWin());
+                        }
                     }
                     else
                     {
@@ -920,7 +938,9 @@ internal static class HotSearchCoordinator
                 bool enableEnhancedRetention = false,
                 bool relaxRunEndingOngoingHp = false,
                 bool disableTurnBoundaryRollouts = false,
-                bool forceRelaxZeroPotion = false)
+                bool forceRelaxZeroPotion = false,
+                int maxOptionalPaidPotions = -1,
+                int maxOptionalPotionStrategicCost = -1)
             {
                 HotIncumbentBound bound = HotIncumbentBound.None;
                 bool portfolioAllowsPaid = PortfolioAllowsPaid();
@@ -939,7 +959,9 @@ internal static class HotSearchCoordinator
                     enableEnhancedRetention: enableEnhancedRetention && mode != HotEvalMode.BaseScoreOnly,
                     relaxRunEndingOngoingHp: relaxRunEndingOngoingHp && mode != HotEvalMode.BaseScoreOnly,
                     disableTurnBoundaryRollouts: disableTurnBoundaryRollouts,
-                    forceRelaxZeroPotion: forceRelaxZeroPotion && allowPaid);
+                    forceRelaxZeroPotion: forceRelaxZeroPotion && allowPaid,
+                    maxOptionalPaidPotions: maxOptionalPaidPotions,
+                    maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
                 if (pass.Stats.HardCapacityLimitReached && !zeroPaid)
                     retiredPortfolioModes |= 1 << (int)mode;
                 if (zeroPaid && pass.IsNoVictoryExhausted)
@@ -976,6 +998,8 @@ internal static class HotSearchCoordinator
 
             List<(HotHash128 Hash, ushort PotionMask, int PotionCost, bool AllowPaid, HotEvalMode Mode, int BeamWidth, bool EnhancedRetention, bool NoRoll)> suffixExecutedJobs = new(24);
 
+            const int SuffixPhaseUnwonWinPolish = -2;
+            const int SuffixPhaseEarlyPotionTrim = -1;
             const int SuffixPhaseBaseline = 0;
             const int SuffixPhaseEnhanced = 1;
             const int SuffixPhaseDeep = 2;
@@ -1307,6 +1331,46 @@ internal static class HotSearchCoordinator
                         }
                     }
                     return -1;
+                }
+
+                if (suffixPhase == SuffixPhaseUnwonWinPolish)
+                {
+                    if (boundaryCount >= 1 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        HotStepTrace snapshot = bestTrace;
+                        RunSuffixJob(
+                            in snapshot,
+                            boundaries[0],
+                            boundaryOrdinal: 1,
+                            SolverSearchProfile.Wide(480, 200_000),
+                            HotEvalMode.Balanced,
+                            allowAdditionalPaidPotions: true,
+                            jobTag: "primary-T1-bal480-enh",
+                            enableEnhancedRetention: true);
+                    }
+                    return;
+                }
+
+                if (suffixPhase == SuffixPhaseEarlyPotionTrim)
+                {
+                    if (boundaryCount > 0 && bestKey.OptionalPaidPotionCount > 0 && canContinuePortfolio() && HasSuffixLnsUpside())
+                    {
+                        int latestPrePotionIdx = FindLatestPrePotionBoundary(in bestTrace, boundaries, boundaryCount, maxScan: 4);
+                        if (latestPrePotionIdx >= 0)
+                        {
+                            HotStepTrace snapshot = bestTrace;
+                            RunSuffixJob(
+                                in snapshot,
+                                boundaries[latestPrePotionIdx],
+                                latestPrePotionIdx + 1,
+                                SolverSearchProfile.Default with { BeamWidth = 320, MaxExpandedNodes = 180_000 },
+                                HotEvalMode.Balanced,
+                                allowAdditionalPaidPotions: false,
+                                jobTag: $"primary-T{latestPrePotionIdx + 1}-noExtraPaid320",
+                                enableEnhancedRetention: true);
+                        }
+                    }
+                    return;
                 }
 
                 if (suffixPhase == SuffixPhaseBaseline)
@@ -1860,32 +1924,88 @@ internal static class HotSearchCoordinator
                 bool CanContinueWidening() => CanContinuePortfolio()
                     && !HasCleanZeroLossPortfolioWin(bestPass.HasVictory, in bestKey, in hotPolicy);
                 if (!CanContinuePortfolio()) return;
-                RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 240, MaxExpandedNodes = 100_000 },
-                    HotEvalMode.BaseScoreOnly);
-                if (!CanContinuePortfolio()) return;
-                HotPassOutcome bal480Pass = RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000), HotEvalMode.Balanced);
-                bool balanced480Won = bal480Pass.HasVictory;
-                if (!CanContinuePortfolio()) return;
-                if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.Offense))
+                if (CleanWin()
+                    && hasBaselineKey
+                    && bestKey.OptionalPaidPotionCount >= 2
+                    && hotPolicy.EncounterBossHpRelief != BossHpRelief.RunEnding
+                    && CanContinueWidening())
                 {
-                    // Deep narrow Steam-Race pass after Balanced W480 (0 impact on fights that already won cleanly):
-                    // W192 / 220k reaches Turn 24-42 within ~2s instead of stalling at Turn 8-12 on W480.
-                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 192, MaxExpandedNodes = 220_000 },
-                        HotEvalMode.Offense,
-                        paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
-                        enableStructuralDedup: true);
+                    // When 0-potion already proved the fight is winnable (hasBaselineKey), yet the current
+                    // incumbent still spent >= 2 paid potions, run a single fast noExtraPaid suffix trim
+                    // before Balanced W480 so heavy fights don't time out before attempting potion reduction.
+                    RunSuffixLns(CanContinueWidening, SuffixPhaseEarlyPotionTrim);
                     if (!CanContinuePortfolio()) return;
                 }
-                if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.DesperateRescue))
+                bool ranPrimarySuffixLns = false;
+                bool ranEnhancedSuffixLns = false;
+                bool ranDeepSuffixLns = false;
+                bool ranWave5Bal320 = false;
+                bool ranWave5Bal480 = false;
+                bool ranWave5Setup480 = false;
+                bool ranWave5Bal640 = false;
+                bool balanced480Won;
+
+                if (!CleanWin() && !rootHasWaterfallGiant)
                 {
-                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 192, MaxExpandedNodes = 180_000 },
-                        HotEvalMode.DesperateRescue,
-                        paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
-                        enableStructuralDedup: true);
+                    // On unwon non-WaterfallGiant fights, run SetupAndSurvival W480 before Balanced W480 so
+                    // long-horizon scaling bosses (e.g. Knowledge Demon) complete their setup-focused W480 pass
+                    // well inside tight budgets; already-won fights and Waterfall Giant keep Balanced W480 first.
+                    RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000), HotEvalMode.SetupAndSurvival);
+                    if (!CanContinuePortfolio()) return;
+                    if (CleanWin() && CanContinueWidening())
+                    {
+                        // SetupAndSurvival W480 just flipped an unwon fight to a clean win: polish its T1
+                        // suffix with enhanced retention right away while budget remains before Balanced W480
+                        // (without suppressing SuffixPhaseEnhanced later; suffixExecutedJobs deduplicates it).
+                        RunSuffixLns(CanContinueWidening, SuffixPhaseUnwonWinPolish);
+                        if (!CanContinuePortfolio()) return;
+                    }
+                    HotPassOutcome bal480Pass = RunPortfolioMember(SolverSearchProfile.Wide(480, 360_000), HotEvalMode.Balanced);
+                    balanced480Won = bal480Pass.HasVictory;
                     if (!CanContinuePortfolio()) return;
                 }
-                RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000), HotEvalMode.SetupAndSurvival);
-                if (!CanContinuePortfolio()) return;
+                else
+                {
+                    if (stage3SkippedHopelessZero
+                        && PortfolioModeAvailable(HotEvalMode.Balanced)
+                        && CanContinueWidening())
+                    {
+                        // When Stage 3 was skipped because 0-pot is >= 35V behind the paid win, go straight into
+                        // Wave 5 Enhanced Balanced W640 first so deep scaling paid-potion boss fights reach W640
+                        // structural retention inside tight 15s budgets before legacy W480.
+                        ranWave5Bal640 = true;
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(640, 520_000),
+                            HotEvalMode.Balanced,
+                            enableEnhancedRetention: true);
+                        if (!CanContinuePortfolio()) return;
+                    }
+                    HotPassOutcome bal480Pass = RunPortfolioMember(
+                        SolverSearchProfile.Wide(480, 360_000),
+                        HotEvalMode.Balanced);
+                    balanced480Won = bal480Pass.HasVictory;
+                    if (!CanContinuePortfolio()) return;
+                    if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.Offense))
+                    {
+                        // Deep narrow Steam-Race pass after Balanced W480 (0 impact on fights that already won cleanly):
+                        // W192 / 220k reaches Turn 24-42 within ~2s instead of stalling at Turn 8-12 on W480.
+                        RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 192, MaxExpandedNodes = 220_000 },
+                            HotEvalMode.Offense,
+                            paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                            enableStructuralDedup: true);
+                        if (!CanContinuePortfolio()) return;
+                    }
+                    if (rootHasWaterfallGiant && !CleanWin() && PortfolioModeAvailable(HotEvalMode.DesperateRescue))
+                    {
+                        RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 192, MaxExpandedNodes = 180_000 },
+                            HotEvalMode.DesperateRescue,
+                            paidPhaseOverride: hotPolicy.PaidOptionalPotionCount > 0,
+                            enableStructuralDedup: true);
+                        if (!CanContinuePortfolio()) return;
+                    }
+                    RunPortfolioMember(SolverSearchProfile.Wide(480, 240_000), HotEvalMode.SetupAndSurvival);
+                    if (!CanContinuePortfolio()) return;
+                }
                 if (BossTempoEligible())
                 {
                     if (rootHasWaterfallGiant && !CleanWin())
@@ -1938,17 +2058,90 @@ internal static class HotSearchCoordinator
                 // refine T1/T2 suffixes before W640 Balanced (zero wall-clock / budget branching for strict prefix monotonicity)
                 // so heavy post-victory fights such as PB-089 receive suffix refinement before W640 can exhaust budget.
                 // Unresolved fights (!CleanWin) skip Phase 1 here so W640, 4A rescue & W960+ widening keep 100% of their budget.
-                bool ranPrimarySuffixLns = false;
-                bool ranEnhancedSuffixLns = false;
-                bool ranDeepSuffixLns = false;
-                bool ranWave5Bal320 = false;
-                bool ranWave5Bal480 = false;
-                bool ranWave5Setup480 = false;
-                bool ranWave5Bal640 = false;
                 if (CleanWin() && CanContinueWidening())
                 {
+                    // Generic multi-potion / heterogeneous-cost potion tightening (zero case-ID hardcoding):
+                    // When the winning incumbent spent >= 2 paid potions, run fewer-potion & cheapest-potion-tier
+                    // passes BEFORE SuffixPhaseBaseline so SuffixLns refines the reduced-potion route instead of
+                    // spending budget refining a dominated T1 expensive-potion prefix.
+                    bool ranCheapestTierTightening = false;
+                    void RunCheapestSinglePotionPass()
+                    {
+                        if (ranCheapestTierTightening
+                            || !PortfolioAllowsPaid()
+                            || bestKey.OptionalPaidPotionCount < 1
+                            || hotPolicy.EncounterBossHpRelief == BossHpRelief.RunEnding
+                            || !PortfolioModeAvailable(HotEvalMode.Balanced)
+                            || !CanContinueWidening())
+                        {
+                            return;
+                        }
+
+                        int minRootPaidCost = int.MaxValue;
+                        int maxUsedPaidCost = 0;
+                        int slotCount = Math.Min((int)rootState.PotionSlotCount, HotLimits.MaxPotions);
+                        for (int slot = 0; slot < slotCount; slot++)
+                        {
+                            ushort slotBit = (ushort)(1 << slot);
+                            if ((hotPolicy.PaidOptionalSlotMask & slotBit) == 0)
+                                continue;
+                            int c = (uint)slot < (uint)rootPotionCosts.Length && rootPotionCosts[slot] > 0
+                                ? rootPotionCosts[slot]
+                                : 0;
+                            if (c <= 0)
+                                continue;
+                            if (c < minRootPaidCost)
+                                minRootPaidCost = c;
+                            if ((bestKey.PotionMask & slotBit) != 0 && c > maxUsedPaidCost)
+                                maxUsedPaidCost = c;
+                        }
+
+                        if (minRootPaidCost < maxUsedPaidCost)
+                        {
+                            ranCheapestTierTightening = true;
+                            RunPortfolioMember(
+                                SolverSearchProfile.Wide(480, 240_000),
+                                HotEvalMode.Balanced,
+                                enableEnhancedRetention: true,
+                                maxOptionalPaidPotions: 1,
+                                maxOptionalPotionStrategicCost: minRootPaidCost);
+                        }
+                    }
+
+                    if (PortfolioAllowsPaid()
+                        && bestKey.OptionalPaidPotionCount >= 2
+                        && hotPolicy.EncounterBossHpRelief != BossHpRelief.RunEnding
+                        && PortfolioModeAvailable(HotEvalMode.Balanced))
+                    {
+                        int startPaidCount = bestKey.OptionalPaidPotionCount;
+                        RunPortfolioMember(
+                            SolverSearchProfile.Wide(480, 240_000),
+                            HotEvalMode.Balanced,
+                            enableEnhancedRetention: true,
+                            maxOptionalPaidPotions: 1,
+                            maxOptionalPotionStrategicCost: Math.Max(0, bestKey.OptionalPotionStrategicCost - 1));
+                        if (!CanContinueWidening())
+                            return;
+
+                        if (startPaidCount >= 3 && bestKey.OptionalPaidPotionCount >= 3)
+                        {
+                            RunPortfolioMember(
+                                SolverSearchProfile.Wide(480, 240_000),
+                                HotEvalMode.Balanced,
+                                enableEnhancedRetention: true,
+                                maxOptionalPaidPotions: startPaidCount - 1,
+                                maxOptionalPotionStrategicCost: Math.Max(0, bestKey.OptionalPotionStrategicCost - 1));
+                            if (!CanContinueWidening())
+                                return;
+                        }
+                    }
+
                     RunSuffixLns(CanContinueWidening, SuffixPhaseBaseline);
                     ranPrimarySuffixLns = true;
+                    if (!CanContinueWidening())
+                        return;
+
+                    RunCheapestSinglePotionPass();
                     if (!CanContinueWidening())
                         return;
                 }
@@ -1993,6 +2186,14 @@ internal static class HotSearchCoordinator
                         if (!CanContinueWidening())
                             return;
                     }
+                }
+
+                if (CanContinueWidening() && PortfolioModeAvailable(HotEvalMode.BaseScoreOnly))
+                {
+                    RunPortfolioMember(SolverSearchProfile.Default with { BeamWidth = 240, MaxExpandedNodes = 100_000 },
+                        HotEvalMode.BaseScoreOnly);
+                    if (!CanContinueWidening())
+                        return;
                 }
 
                 HotRouteKey preW640Key = bestKey;
@@ -2378,7 +2579,9 @@ internal static class HotSearchCoordinator
         bool enableEnhancedRetention = false,
         HotSuffixCheckpointSeed? checkpointSeed = null,
         bool relaxRunEndingOngoingHp = false,
-        byte choiceScreeningTier = 0)
+        byte choiceScreeningTier = 0,
+        int maxOptionalPaidPotions = -1,
+        int maxOptionalPotionStrategicCost = -1)
     {
         expander.PrepareBatch(ParentBatchSize);
         if (enableTurnBoundaryRollouts && rolloutHorizonTurns > 0)
@@ -2518,7 +2721,9 @@ internal static class HotSearchCoordinator
             enableStructuralDedup: enableStructuralDedup,
             computeStructSigs: enableEnhancedRetention,
             relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
-            choiceScreeningTier: choiceScreeningTier);
+            choiceScreeningTier: choiceScreeningTier,
+            maxOptionalPaidPotions: maxOptionalPaidPotions,
+            maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -2534,7 +2739,9 @@ internal static class HotSearchCoordinator
             enableStructuralDedup: enableStructuralDedup,
             computeStructSigs: enableEnhancedRetention,
             relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
-            choiceScreeningTier: choiceScreeningTier);
+            choiceScreeningTier: choiceScreeningTier,
+            maxOptionalPaidPotions: maxOptionalPaidPotions,
+            maxOptionalPotionStrategicCost: maxOptionalPotionStrategicCost);
 
         (int earlyTurnBoundaryWidth, int earlyMidTurnWidth) = EarlyWidths(beamWidth);
         int maxFrontierWidth = Math.Max(beamWidth, earlyTurnBoundaryWidth);
@@ -3437,8 +3644,10 @@ internal static class HotSearchCoordinator
         stats.HitTurnNodeLimit = anyTurnHitPerTurnNodeCap;
         stats.HitParentLimit = stats.ExpandedParents >= maxNodesForPass;
         bool capacityBounded = stats.HardCapacityLimitReached || stats.CapacityExceededDrops > 0;
+        bool hasPotionTighteningCap = maxOptionalPaidPotions >= 0 || maxOptionalPotionStrategicCost >= 0;
         // A pass that used heuristic dominance or hash-only choice dedup cannot certify exhaustion.
         bool wasLosslesslyExhausted = !anyLossyTruncation
+            && !hasPotionTighteningCap
             && !anyTurnHitPerTurnNodeCap
             && horizonStopReason == SearchStopReason.None
             && !stopTargetReached
@@ -3453,6 +3662,7 @@ internal static class HotSearchCoordinator
         // Zero-truncation no-victory exhaustion: allows exact PackedEquals+Dominates TT deduplication
         // (never drops a reachable win when zero beam/node/choice/action truncations occurred).
         bool isNoVictoryExhausted = !hasVictory
+            && !hasPotionTighteningCap
             && !anyLossyTruncation
             && !anyTurnHitPerTurnNodeCap
             && !stats.HitBeamLimit

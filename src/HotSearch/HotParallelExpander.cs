@@ -327,6 +327,8 @@ internal readonly struct HotWaveExpansionConfig
     public readonly bool AllowZeroCostOptionalPotions;
     public readonly bool AllowForcedPotions;
     public readonly int MaxPotionUses;
+    public readonly int MaxOptionalPaidPotions;
+    public readonly int MaxOptionalPotionStrategicCost;
     public readonly int MaxCardBranchesPerNode;
     public readonly int MaxHandChoiceBranches;
     public readonly int MaxPileChoiceBranches;
@@ -358,12 +360,16 @@ internal readonly struct HotWaveExpansionConfig
         bool enableStructuralDedup = false,
         bool computeStructSigs = false,
         bool relaxRunEndingOngoingHp = false,
-        byte choiceScreeningTier = 0)
+        byte choiceScreeningTier = 0,
+        int maxOptionalPaidPotions = -1,
+        int maxOptionalPotionStrategicCost = -1)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
         AllowForcedPotions = allowForcedPotions;
         MaxPotionUses = maxPotionUses;
+        MaxOptionalPaidPotions = maxOptionalPaidPotions;
+        MaxOptionalPotionStrategicCost = maxOptionalPotionStrategicCost;
         MaxCardBranchesPerNode = maxCardBranchesPerNode;
         MaxHandChoiceBranches = maxHandChoiceBranches;
         MaxPileChoiceBranches = maxPileChoiceBranches;
@@ -1364,7 +1370,15 @@ internal sealed class HotParallelExpander : IDisposable
         // Pre-compute duplicate unprotected potion slot mask (only expand lowest-index slot of identical
         // (PotionDefId, IsGenerated, IsForced) potions!).
         ushort duplicatePotionSlotMask = allowPotions
-            ? ComputeDuplicatePotionSlotMask(in ws.ParentState, rules, rootPotionCosts, in policy, in config, parent.ExplicitPotionCount)
+            ? ComputeDuplicatePotionSlotMask(
+                in ws.ParentState,
+                rules,
+                rootPotionCosts,
+                in policy,
+                in config,
+                parent.ExplicitPotionCount,
+                parent.OptionalPaidPotionCount,
+                parent.PotionStrategicCost)
             : (ushort)0;
 
         // Distinct-card-first capping with smart target & card priority ordering when branch count exceeds cap:
@@ -1527,7 +1541,11 @@ internal sealed class HotParallelExpander : IDisposable
                         out bool isForced,
                         out short optionalPaidCostDelta,
                         out byte optionalPaidCountDelta,
-                        out ushort rootPotionSlotBit))
+                        out ushort rootPotionSlotBit,
+                        parent.OptionalPaidPotionCount,
+                        config.MaxOptionalPaidPotions,
+                        parent.PotionStrategicCost,
+                        config.MaxOptionalPotionStrategicCost))
                 {
                     continue;
                 }
@@ -1918,7 +1936,9 @@ internal sealed class HotParallelExpander : IDisposable
         short[] rootPotionCosts,
         in HotSearchPolicy policy,
         in HotWaveExpansionConfig config,
-        int currentExplicitPotionCount)
+        int currentExplicitPotionCount,
+        int currentOptionalPaidPotionCount = 0,
+        int currentPotionStrategicCost = 0)
     {
         int slotCount = Math.Min((int)s.PotionSlotCount, HotLimits.MaxPotions);
         if (slotCount <= 1)
@@ -1952,7 +1972,11 @@ internal sealed class HotParallelExpander : IDisposable
                     out bool isForced,
                     out short costDelta,
                     out _,
-                    out _))
+                    out _,
+                    currentOptionalPaidPotionCount,
+                    config.MaxOptionalPaidPotions,
+                    currentPotionStrategicCost,
+                    config.MaxOptionalPotionStrategicCost))
             {
                 continue;
             }
@@ -3323,7 +3347,8 @@ internal sealed class HotParallelExpander : IDisposable
             };
             effectiveMaxBranches = Math.Min(maxBranches, nonStartOptionalCap);
         }
-        else if (!isStartTurn && isDrawPileMultiPick && action.Kind != HotActionKind.TurnSetup)
+        else if (!isStartTurn && isDrawPileMultiPick && action.Kind != HotActionKind.TurnSetup
+            && !(config.ChoiceScreeningTier == 0 && (config.MaxOptionalPaidPotions >= 0 || config.MaxOptionalPotionStrategicCost >= 0)))
         {
             int nonStartDrawMultiCap = config.ChoiceScreeningTier switch
             {
@@ -3414,7 +3439,8 @@ internal sealed class HotParallelExpander : IDisposable
                     _ => Math.Max(18, cap + 4),
                 };
             }
-            else if (!isStartTurn && isDrawPileMultiPick && action.Kind != HotActionKind.TurnSetup)
+            else if (!isStartTurn && isDrawPileMultiPick && action.Kind != HotActionKind.TurnSetup
+                && !(config.ChoiceScreeningTier == 0 && (config.MaxOptionalPaidPotions >= 0 || config.MaxOptionalPotionStrategicCost >= 0)))
             {
                 rawProbeBudget = config.ChoiceScreeningTier switch
                 {
@@ -3423,6 +3449,10 @@ internal sealed class HotParallelExpander : IDisposable
                     3 => Math.Max(12, cap + 2),
                     _ => maxBranches >= 36 ? Math.Max(24, cap + 6) : Math.Max(18, cap + 4),
                 };
+            }
+            else if (config.ChoiceScreeningTier == 0 && (config.MaxOptionalPaidPotions >= 0 || config.MaxOptionalPotionStrategicCost >= 0))
+            {
+                rawProbeBudget = Math.Max(16, effectiveMaxBranches * 2);
             }
             else if (!isMultiPickCommit && firstKind == HotChoiceKind.DrawPile && config.ChoiceScreeningTier is 0 or 3)
             {

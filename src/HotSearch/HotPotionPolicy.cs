@@ -201,7 +201,11 @@ internal static class HotPotionPolicy
         out bool isForced,
         out short optionalPaidCostDelta,
         out byte optionalPaidCountDelta,
-        out ushort rootPotionSlotBit)
+        out ushort rootPotionSlotBit,
+        int currentOptionalPaidPotionCount = 0,
+        int maxOptionalPaidPotions = -1,
+        int currentPotionStrategicCost = 0,
+        int maxOptionalPotionStrategicCost = -1)
     {
         isGenerated = false;
         isForced = false;
@@ -227,8 +231,12 @@ internal static class HotPotionPolicy
         {
             if (PotionValuationRegistry.HasZeroCarryValue(ResolvePotionId(pDef), pDef.Rarity))
                 return allowZeroCostOptionalPotions;
+            if (!allowPaidOptionalPotions)
+                return false;
+            if (maxOptionalPaidPotions >= 0 && currentOptionalPaidPotionCount >= maxOptionalPaidPotions)
+                return false;
             optionalPaidCountDelta = 1;
-            return allowPaidOptionalPotions;
+            return true;
         }
 
         // Original root potion at slot: respect root Disabled/Forced masks and root cost.
@@ -251,6 +259,10 @@ internal static class HotPotionPolicy
             return allowZeroCostOptionalPotions;
 
         if (!allowPaidOptionalPotions)
+            return false;
+        if (maxOptionalPaidPotions >= 0 && currentOptionalPaidPotionCount >= maxOptionalPaidPotions)
+            return false;
+        if (maxOptionalPotionStrategicCost >= 0 && currentPotionStrategicCost + slotCost > maxOptionalPotionStrategicCost)
             return false;
 
         optionalPaidCostDelta = slotCost;
