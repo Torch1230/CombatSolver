@@ -192,6 +192,7 @@ internal static partial class SolverController
     internal static bool HasActiveSearchSessionForTesting => _search != null;
     internal static SolverResult? LastTurnSetupResultForTesting { get; private set; }
     internal static Exception? LastSearchFailureForTesting { get; private set; }
+    internal static Action<SearchPolicySnapshot>? BeforeHotKernelSearchForTesting { get; set; }
     internal static bool LastFullAutoStoppedForWorseRecalculationForTesting { get; private set; }
     internal static bool LastFullAutoStoppedAtLiveRiskForTesting { get; private set; }
     internal static bool LastFullAutoPausedForConsecutiveDriftForTesting { get; private set; }
@@ -972,7 +973,7 @@ internal static partial class SolverController
             BattleDamageSnapshot battleDamage = BattleDamageTracker.Observe(state);
             setupStage = "live_stamp";
             LiveCombatStamp stamp = LiveCombatStamp.FromContinuation(capturedHotRoot.ContinuationStamp);
-            if (reason != SearchReason.AutoTurnStart
+            if (replanCause == ReplanCause.ExplicitRequest
                 && _combat.LatestResult != null
                 && _combat.LatestStamp is { } previousStamp
                 && previousStamp != stamp)
@@ -1159,7 +1160,7 @@ internal static partial class SolverController
                 settings.Profile));
 
             setupStage = "worker_schedule";
-            SolvedRouteCache routeCache = SolvedRouteCache.Capture(state, rootSnapshot, searchPolicy, battleDamage);
+            SolvedRouteCache? routeCache = SolvedRouteCache.CaptureHotKernel(state, rootSnapshot, searchPolicy, battleDamage);
             PreparedInCombatRustKernelSearch? preparedRust = PrepareInCombatRustKernel(
                 generation,
                 state,
@@ -1175,9 +1176,9 @@ internal static partial class SolverController
                 : null;
             Task<SolverResult> solveTask = Task.Run(() =>
             {
-                if (!searchPolicy.VerifyIncrementalSearch && !searchPolicy.MeasurePhasePerformance
+                if (preparedRust is null
                     && reason is SearchReason.AutoTurnStart or SearchReason.Deploy or SearchReason.FullAuto
-                    && routeCache.Read(rootSnapshot.Forecast) is { } cached)
+                    && routeCache?.Read(rootSnapshot.Forecast) is { } cached)
                 {
                     token.ThrowIfCancellationRequested();
                     return cached;
@@ -1186,7 +1187,6 @@ internal static partial class SolverController
                 Thread worker = Thread.CurrentThread;
                 ThreadPriority previousPriority = worker.Priority;
                 worker.Priority = ThreadPriority.BelowNormal;
-                Stopwatch solveDeadlineClock = Stopwatch.StartNew();
                 try
                 {
                     if (preparedRust is not null
@@ -1198,7 +1198,6 @@ internal static partial class SolverController
                             battleDamage,
                             searchPolicy,
                             preparedRust,
-                            solveDeadlineClock,
                             token,
                             out SolverResult? rustResult)
                         && rustResult is not null)
@@ -1206,38 +1205,21 @@ internal static partial class SolverController
                         SolverResult finalizedRust = search.Interaction.FinalizeWorkerResult(rustResult);
                         if (!search.StoppedByUser)
                             token.ThrowIfCancellationRequested();
-                        if (!search.Interaction.StopRequested && !search.StoppedByUser && !finalizedRust.IsPreliminary)
-                            routeCache.StoreFirst(finalizedRust);
                         return finalizedRust;
                     }
 
-                    SearchPolicySnapshot hotSearchPolicy = searchPolicy;
-                    if (preparedRust is not null)
-                    {
-                        long remainingMs = Math.Max(
-                            250L,
-                            (long)preparedRust.SearchBudgetMilliseconds - solveDeadlineClock.ElapsedMilliseconds);
-                        double remainingSeconds = Math.Clamp(
-                            remainingMs / 1000d,
-                            0.25d,
-                            SearchPolicySnapshot.MaxMaxCombatSolveSeconds);
-                        hotSearchPolicy = searchPolicy with
-                        {
-                            BudgetOverrideMilliseconds = (int)Math.Clamp(remainingMs, 250L, int.MaxValue),
-                            MaxCombatSolveSeconds = remainingSeconds,
-                        };
-                    }
-
-                    InCombatSolverBackendState.BeginActiveHotKernel(generation, hotSearchPolicy.MaxDegreeOfParallelism);
+                    token.ThrowIfCancellationRequested();
+                    InCombatSolverBackendState.BeginActiveHotKernel(generation, searchPolicy.MaxDegreeOfParallelism);
                     SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
                     SolverResult result;
                     try
                     {
+                        BeforeHotKernelSearchForTesting?.Invoke(searchPolicy);
                         result = HotSearchCoordinator.Solve(
                             rootSnapshot,
                             displayNames,
                             battleDamage,
-                            hotSearchPolicy,
+                            searchPolicy,
                             token,
                             progress => PublishSearchProgress(search, progress),
                             onPreliminaryResult);
@@ -1247,12 +1229,12 @@ internal static partial class SolverController
                         InCombatSolverBackendState.ClearActive(generation);
                         throw;
                     }
-                    InCombatSolverBackendState.RecordHotKernelCompleted(generation, hotSearchPolicy.MaxDegreeOfParallelism);
+                    InCombatSolverBackendState.RecordHotKernelCompleted(generation, searchPolicy.MaxDegreeOfParallelism);
                     SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
                     SolverResult finalizedResult = search.Interaction.FinalizeWorkerResult(result);
                     token.ThrowIfCancellationRequested();
                     if (!search.Interaction.StopRequested && !finalizedResult.IsPreliminary)
-                        routeCache.StoreFirst(finalizedResult);
+                        routeCache?.StoreFirst(finalizedResult);
                     return finalizedResult;
                 }
                 finally
@@ -4058,11 +4040,11 @@ internal static partial class SolverController
         BattleDamageSnapshot battleDamage,
         SearchPolicySnapshot searchPolicy,
         PreparedInCombatRustKernelSearch prepared,
-        Stopwatch solveDeadlineClock,
         CancellationToken token,
         out SolverResult? finalizedResult)
     {
         finalizedResult = null;
+        Stopwatch rustClock = Stopwatch.StartNew();
 
         RustKernelAvailability availability =
             InCombatRustKernelBridge.EnsureActivated(out string? activationError);
@@ -4200,7 +4182,7 @@ internal static partial class SolverController
                         searchPolicy,
                         stoppedCandidate,
                         response.EffectiveDegreeOfParallelism,
-                        solveDeadlineClock.Elapsed,
+                        rustClock.Elapsed,
                         out SolverResult? stoppedResult,
                         out string? stopFailCode,
                         out string? stopFailDetail)
@@ -4241,7 +4223,7 @@ internal static partial class SolverController
                 searchPolicy,
                 response.Result,
                 response.EffectiveDegreeOfParallelism,
-                solveDeadlineClock.Elapsed,
+                rustClock.Elapsed,
                 out SolverResult? materialized,
                 out string? failCode,
                 out string? failDetail)

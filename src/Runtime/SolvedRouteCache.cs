@@ -17,6 +17,7 @@ namespace CombatSolver;
 internal sealed class SolvedRouteCache
 {
     private const int MaximumEntries = 64;
+    private const int IdentitySchema = 2;
     private readonly Lazy<string> _path;
 
     internal SolvedRouteCache(string path)
@@ -37,8 +38,6 @@ internal sealed class SolvedRouteCache
         ModLoadState state,
         Guid[] Assemblies);
 
-    // Property names, casing, and declaration order must match the original anonymous
-    // cache-identity object exactly so persisted route cache filenames remain compatible.
     private sealed record CacheIdentityPayload(
         int Schema,
         Guid Solver,
@@ -71,14 +70,23 @@ internal sealed class SolvedRouteCache
         int AcceptableBattleHpLoss,
         bool StopAtAcceptableBattleHpLoss,
         bool PredictPotionReward,
+        bool EnableTurnBoundaryRollouts,
+        int TranspositionEntryLimit,
         int TranspositionPruningDisabledMask,
+        bool DetailedDiagnostics,
+        int MaxDegreeOfParallelism,
         bool FixedBudget,
-        int? BudgetOverrideMilliseconds);
+        int? BudgetOverrideMilliseconds,
+        bool AdaptiveEscalationEnabled,
+        double MaxCombatSolveSeconds)
+    {
+        public InCombatBackendKind Backend => InCombatBackendKind.HotKernel;
+    }
 
     internal static void WarmUpSerializer()
     {
         CacheIdentityPayload dummy = new(
-            Schema: 1,
+            Schema: IdentitySchema,
             Solver: typeof(SolvedRouteCache).Module.ModuleVersionId,
             Game: typeof(CombatState).Module.ModuleVersionId,
             Mods: Array.Empty<ModIdentity>(),
@@ -109,19 +117,28 @@ internal sealed class SolvedRouteCache
             AcceptableBattleHpLoss: 0,
             StopAtAcceptableBattleHpLoss: true,
             PredictPotionReward: false,
+            EnableTurnBoundaryRollouts: true,
+            TranspositionEntryLimit: SearchPolicySnapshot.DefaultTranspositionEntryLimit,
             TranspositionPruningDisabledMask: 0,
+            DetailedDiagnostics: false,
+            MaxDegreeOfParallelism: 1,
             FixedBudget: false,
-            BudgetOverrideMilliseconds: null);
+            BudgetOverrideMilliseconds: null,
+            AdaptiveEscalationEnabled: true,
+            MaxCombatSolveSeconds: SearchPolicySnapshot.DefaultMaxCombatSolveSeconds);
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(dummy);
         _ = SHA256.HashData(bytes);
     }
 
-    public static SolvedRouteCache Capture(
+    public static SolvedRouteCache? CaptureHotKernel(
         CombatState state,
         CombatRootSnapshot root,
         SearchPolicySnapshot policy,
         BattleDamageSnapshot damage)
     {
+        if (policy.VerifyIncrementalSearch || policy.MeasurePhasePerformance)
+            return null;
+
         PacketWriter writer = new() { WarnOnGrow = false };
         NetFullCombatState native = NetFullCombatState.FromRun(state.RunState, justFinishedAction: null);
         // These network sequencing counters change on reload without changing combat.
@@ -136,7 +153,7 @@ internal sealed class SolvedRouteCache
         // JSON serialization + SHA256 hashing until Path is first read on the worker thread.
         string cacheDirectory = ProjectSettings.GlobalizePath("user://combat-solver-routes");
         CacheIdentityPayload payload = new(
-            Schema: 1,
+            Schema: IdentitySchema,
             Solver: typeof(SolvedRouteCache).Module.ModuleVersionId,
             Game: typeof(CombatState).Module.ModuleVersionId,
             Mods: ModManager.Mods.Select(mod => new ModIdentity(
@@ -171,9 +188,15 @@ internal sealed class SolvedRouteCache
             AcceptableBattleHpLoss: policy.AcceptableBattleHpLoss,
             StopAtAcceptableBattleHpLoss: policy.StopAtAcceptableBattleHpLoss,
             PredictPotionReward: policy.PredictPotionReward,
+            EnableTurnBoundaryRollouts: policy.EnableTurnBoundaryRollouts,
+            TranspositionEntryLimit: policy.TranspositionEntryLimit,
             TranspositionPruningDisabledMask: policy.TranspositionPruningDisabledMask,
+            DetailedDiagnostics: policy.DetailedDiagnostics,
+            MaxDegreeOfParallelism: policy.MaxDegreeOfParallelism,
             FixedBudget: policy.FixedBudget,
-            BudgetOverrideMilliseconds: policy.BudgetOverrideMilliseconds);
+            BudgetOverrideMilliseconds: policy.BudgetOverrideMilliseconds,
+            AdaptiveEscalationEnabled: policy.AdaptiveEscalationEnabled,
+            MaxCombatSolveSeconds: policy.MaxCombatSolveSeconds);
 
         return new SolvedRouteCache(() =>
         {

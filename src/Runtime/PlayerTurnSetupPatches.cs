@@ -118,7 +118,7 @@ internal static class PlayerTurnSetupCoordinator
         BattleDamageSnapshot BattleDamage,
         SearchPolicySnapshot SearchPolicy,
         CombatRootSnapshot RootSnapshot,
-        SolvedRouteCache RouteCache);
+        SolvedRouteCache? RouteCache);
 
     private sealed class ActivePlan(
         CombatState combat,
@@ -624,7 +624,7 @@ internal static class PlayerTurnSetupCoordinator
                 battleDamage,
                 searchPolicy,
                 rootSnapshot,
-                SolvedRouteCache.Capture(combat, rootSnapshot, searchPolicy, battleDamage));
+                SolvedRouteCache.CaptureHotKernel(combat, rootSnapshot, searchPolicy, battleDamage));
         }
         catch
         {
@@ -937,7 +937,7 @@ internal static class PlayerTurnSetupCoordinator
             BattleDamageTracker.Observe(active.Combat),
             SolverController.CaptureSearchPolicy(settings, active.Combat, includeTurnSetup: true,
                 theftPolicy: SolverController.ResolveTheftPolicy(active.Combat), interaction: active.Interaction),
-            original.RootSnapshot, original.RouteCache);
+            original.RootSnapshot, RouteCache: null);
         await SearchPendingChoiceAsync(active, host, phaseTask, refreshed, manual: true);
     }
 
@@ -978,8 +978,7 @@ internal static class PlayerTurnSetupCoordinator
         Task<SolverResult> solveTask = Task.Run(() =>
         {
             BeforeChoiceSearchForTesting?.Invoke(searchToken);
-            if (!manual && !context.SearchPolicy.VerifyIncrementalSearch && !context.SearchPolicy.MeasurePhasePerformance
-                && context.RouteCache.Read(context.RootSnapshot.Forecast) is { } cached)
+            if (context.RouteCache?.Read(context.RootSnapshot.Forecast) is { } cached)
             {
                 searchToken.ThrowIfCancellationRequested();
                 Entry.Logger.Info($"[CombatSolver/Test] ROUTE_CACHE_HIT turn={cached.StartTurnNumber} phase=setup validation=exact_root");
@@ -994,7 +993,8 @@ internal static class PlayerTurnSetupCoordinator
                     context.BattleDamage, context.SearchPolicy, searchToken, active.Interaction.PublishProgress);
                 SolverResult finalized = active.Interaction.FinalizeWorkerResult(result);
                 searchToken.ThrowIfCancellationRequested();
-                if (!manual && !active.Interaction.StopRequested) context.RouteCache.StoreFirst(finalized);
+                if (!active.Interaction.StopRequested)
+                    context.RouteCache?.StoreFirst(finalized);
                 return finalized;
             }
             finally { worker.Priority = priority; }

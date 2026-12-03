@@ -15,6 +15,8 @@ internal sealed partial class UnattendedTestRunner
         CombatState combatState,
         Player player)
     {
+        VerifyRustSettingsMigration();
+
         NGame host = NGame.Instance
             ?? throw new InvalidOperationException("战斗内 Rust 内核合同测试要求活动宿主 NGame。");
         if (!InCombatRustKernelBridge.HasInstalledBackendArtifact())
@@ -103,7 +105,8 @@ internal sealed partial class UnattendedTestRunner
 
             SetStage("verify_in_combat_rust_kernel_turn1");
             long successBeforeTurn1 = InCombatSolverBackendState.RustKernelSuccessCountForTesting;
-            SolverController.RequestSearch(host, combatState, SearchReason.Manual);
+            // The corrupt-DLL fallback already populated the C# cache for this root.
+            SolverController.RequestSearch(host, combatState, SearchReason.Deploy);
             SolverResult turn1Result = await WaitForManualSearchResultAsync(host, TimeSpan.FromSeconds(25));
 
             if (turn1Result.StartTurnNumber != startedTurn || turn1Result.BestNode.Actions.Count == 0)
@@ -163,6 +166,8 @@ internal sealed partial class UnattendedTestRunner
                     $"fallback={InCombatSolverBackendState.LastFallbackCodeForTesting}({InCombatSolverBackendState.LastFallbackDetailForTesting})。");
             }
 
+            await VerifyRustFallbackBudgetAndCancellationAsync(host, combatState, contractSettings);
+
             SetStage("verify_in_combat_rust_kernel_disabled_fallback");
             long successBeforeDisabled = InCombatSolverBackendState.RustKernelSuccessCountForTesting;
             SolverSettings.ApplyForTesting(contractSettings with { UseRustCombatKernel = false });
@@ -184,12 +189,115 @@ internal sealed partial class UnattendedTestRunner
 
             _completedChecks.Add(string.Create(
                 CultureInfo.InvariantCulture,
-                $"InCombatRustKernelContract:Turn1Dop={actualDop}:Turn2Transplant=RustKernel:DisabledFallback={InCombatSolverBackendState.LastUsedBackendForTesting}:CorruptFallback=Verified"));
+                $"InCombatRustKernelContract:Turn1Dop={actualDop}:Turn2Transplant=RustKernel:DisabledFallback={InCombatSolverBackendState.LastUsedBackendForTesting}:CorruptFallback=Verified:SettingsMigration=Verified:TimeoutFallbackBudget=Verified:UserCancellation=Verified"));
         }
         finally
         {
             SolverSettings.ApplyForTesting(savedSettings);
             _protocolHost.SetAutomaticTurnSearchEnabledForTesting(prevAutoTurn);
+        }
+    }
+
+    private static void VerifyRustSettingsMigration()
+    {
+        SolverSettingsData fresh = new();
+        if (fresh.UseRustCombatKernel
+            || SolverSettings.ApplyCurrentPerformanceMigrationForTesting(fresh).UseRustCombatKernel)
+            throw new InvalidOperationException("新设置应默认关闭 Rust 内核。");
+
+        SolverSettingsData legacy = SolverSettings.RoundTripForTesting(fresh with
+        {
+            PerformanceMigrationVersion = 248,
+            UseRustCombatKernel = true,
+            PerformancePreset = SolverPerformancePreset.Custom,
+            MaxCombatSolveSeconds = 17,
+            SearchTimeLimitSeconds = 14,
+            SearchBeamWidth = 73,
+            SearchMaxExpandedNodes = 80_000,
+            SearchMaxDegreeOfParallelism = 3,
+        });
+        SolverSettingsData migrated = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(legacy);
+        if (migrated != (legacy with { PerformanceMigrationVersion = 249, UseRustCombatKernel = false }))
+            throw new InvalidOperationException("248 应迁移到 249，关闭 Rust 并保留其他设置。");
+
+        SolverSettingsData optedIn = SolverSettings.RoundTripForTesting(migrated with { UseRustCombatKernel = true });
+        if (!optedIn.UseRustCombatKernel || SolverSettings.ApplyCurrentPerformanceMigrationForTesting(optedIn) != optedIn)
+            throw new InvalidOperationException("249 应保留玩家重新启用 Rust 的设置。");
+    }
+
+    private async Task VerifyRustFallbackBudgetAndCancellationAsync(
+        NGame host, CombatState combatState, SolverSettingsData settings)
+    {
+        var previousRustHook = InCombatRustKernelBridge.RunInCombatHookForTesting;
+        var previousHotHook = SolverController.BeforeHotKernelSearchForTesting;
+        try
+        {
+            SetStage("verify_in_combat_rust_kernel_timeout_fallback");
+            SolverSettings.ApplyForTesting(settings with { MaxCombatSolveSeconds = 1, SearchTimeLimitSeconds = 1 });
+            SolverSettingsSnapshot expected = SolverSettings.Capture();
+            int? expectedBudgetOverride = SearchBudgetOverrideMilliseconds;
+            var hotPolicy = new TaskCompletionSource<SearchPolicySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            SolverController.BeforeHotKernelSearchForTesting = policy => hotPolicy.TrySetResult(policy);
+            InCombatRustKernelBridge.RunInCombatHookForTesting = async (request, _, token) =>
+            {
+                await Task.Delay(Math.Min(request.SearchBudgetMilliseconds, 1_000), token);
+                return new RustKernelResponseDto(
+                    RustKernelAbi.Version, "TimedOut", null, null, null, null, null,
+                    request.MaxDegreeOfParallelism, request.SearchBudgetMilliseconds);
+            };
+
+            SolverController.RequestSearch(host, combatState, SearchReason.Manual);
+            SolverResult fallback = await WaitForManualSearchResultAsync(host, TimeSpan.FromSeconds(25));
+            fallback.AssertCompleteTurnOutcomes();
+            if (InCombatSolverBackendState.LastFallbackCodeForTesting != "rust_kernel_timeout"
+                || InCombatSolverBackendState.LastUsedBackendForTesting != InCombatBackendKind.HotKernel
+                || !hotPolicy.Task.IsCompletedSuccessfully)
+                throw new InvalidOperationException("注入 Rust 超时后应进入 HotKernel 搜索。");
+
+            SearchPolicySnapshot actual = await hotPolicy.Task;
+            if (actual.BudgetOverrideMilliseconds != expectedBudgetOverride
+                || actual.MaxCombatSolveSeconds != expected.MaxCombatSolveSeconds
+                || actual.Profile != (CheckpointProfileOverride ?? expected.Profile)
+                || actual.FixedBudget != FixedSearchBudget
+                || actual.AdaptiveEscalationEnabled != expected.AdaptiveEscalationEnabled)
+                throw new InvalidOperationException("Rust 超时回退后 HotKernel 应取得原始搜索预算。");
+
+            SetStage("verify_in_combat_rust_kernel_user_cancellation");
+            long fallbacksBeforeCancellation = InCombatSolverBackendState.RustKernelFallbackCountForTesting;
+            var rustStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var canceledSearchFallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SolverController.BeforeHotKernelSearchForTesting = _ => canceledSearchFallback.TrySetResult();
+            InCombatRustKernelBridge.RunInCombatHookForTesting = async (_, _, token) =>
+            {
+                rustStarted.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                throw new InvalidOperationException("注入的 Rust 搜索应由取消令牌终止。");
+            };
+
+            SolverController.RequestSearch(host, combatState, SearchReason.Manual);
+            Stopwatch wait = Stopwatch.StartNew();
+            while (!rustStarted.Task.IsCompleted && SolverController.IsSearching && wait.Elapsed < TimeSpan.FromSeconds(5))
+                await host.ToSignal(host.GetTree(), Godot.SceneTree.SignalName.ProcessFrame);
+            if (!rustStarted.Task.IsCompleted)
+                throw new InvalidOperationException("取消测试未进入 Rust 搜索。");
+
+            SolverController.StopSearchByUser(host);
+            wait.Restart();
+            while (SolverController.IsSearching && wait.Elapsed < TimeSpan.FromSeconds(5))
+                await host.ToSignal(host.GetTree(), Godot.SceneTree.SignalName.ProcessFrame);
+            if (SolverController.IsSearching || canceledSearchFallback.Task.IsCompleted
+                || SolverController.LastCompletedResultForTesting is not null
+                || SolverController.LastSearchFailureForTesting is not null
+                || InCombatSolverBackendState.ActiveBackendForTesting != InCombatBackendKind.None
+                || InCombatSolverBackendState.RustKernelFallbackCountForTesting != fallbacksBeforeCancellation)
+                throw new InvalidOperationException("用户停止 Rust 搜索后应直接取消。");
+        }
+        finally
+        {
+            if (SolverController.IsSearching)
+                SolverController.CancelSearchForTesting();
+            InCombatRustKernelBridge.RunInCombatHookForTesting = previousRustHook;
+            SolverController.BeforeHotKernelSearchForTesting = previousHotHook;
         }
     }
 

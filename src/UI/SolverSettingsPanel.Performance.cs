@@ -90,7 +90,7 @@ internal sealed partial class SolverSettingsPanel
             performanceGrid,
             SolverText.Get("战斗最大求解时长（秒）"),
             _maxCombatSolveSeconds,
-            SolverText.Get("默认 30 秒（范围 1–600 秒）。简单战斗通常瞬间完成；复杂战斗自动逐级深化，最长不超过此设定。下次搜索生效。"));
+            SolverText.Get("单次求解的时间预算，默认 30 秒（范围 1–600 秒）。下次搜索生效。"));
         _searchParallelism = CreateSearchParallelismInput();
         AddBasicRow(
             performanceGrid,
@@ -106,19 +106,19 @@ internal sealed partial class SolverSettingsPanel
             SolverOverlay.RefreshControls();
             SetStatus(
                 enabled
-                    ? SolverText.Get("战斗内优先使用 Rust 内核已启用，下次搜索生效")
+                    ? SolverText.Get("Rust 战斗内核（实验性）已启用，下次搜索生效")
                     : SolverText.Get("已关闭战斗内 Rust 内核，将使用 HotKernel 引擎"),
                 SolverUiTokens.Palette.Success);
         };
         AddBasicRow(
             performanceGrid,
-            SolverText.Get("战斗内优先使用 Rust 内核"),
+            SolverText.Get("Rust 战斗内核（实验性）"),
             _useRustCombatKernel,
-            SolverText.Get("开启后，单人原版战斗（含标准、恐惧与极速模式）会优先使用原生 Rust 内核并行求解，并在采纳前由 HotKernel 逐动作回放验证；遇到不支持的 Mod、策略或异常时自动回退至 HotKernel。"));
+            SolverText.Get("实验功能，默认关闭。手动开启后，受支持的战斗会先尝试 Rust。回退时 C# 使用完整的原始预算，整次搜索可能超过单次 C# 求解的时间上限。"));
         AddSettingsSection(
             content,
             SolverText.Get("搜索性能"),
-            SolverText.Get("简单战斗通常瞬间完成；遇到复杂或高战损战斗时自动逐级深化，最长不超过设定求解时长。"),
+            SolverText.Get("简单战斗通常瞬间完成。复杂或高战损战斗会在单次求解的时间预算内自动逐级深化。"),
             performanceGrid);
         return CreatePageScroll(content);
     }
