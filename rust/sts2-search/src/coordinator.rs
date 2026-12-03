@@ -7,6 +7,7 @@ use crate::boss_tempo::{
     retain_boss_tempo_prefixes, BossTempoPendingItem, BossTempoPrefix, BossTempoSearchOptions,
     BossTempoTranspositions,
 };
+use crate::choice_pruning::keeps_hand_lookahead_local;
 use crate::early_turn::{
     interleave_potion_frontiers, select_early_turn_continuation_incumbent,
     select_early_turn_frontier, EARLY_TURN_EXPLORATION_INITIAL_RANK_LIMIT,
@@ -3319,21 +3320,11 @@ fn commit_resolved_choices(
         return;
     }
 
-    let max_branches = if is_turn_setup {
-        profile.beam_width.max(64).min(CHOICE_RESOLVED_CAPACITY)
-    } else if first_pile == PileType::Hand {
-        profile.max_hand_choice_branches_per_action
-    } else {
-        profile.max_pile_choice_branches_per_action
-    }
-    .max(1);
-
-    let is_delayed_or_end_turn = is_end_turn
-        || is_turn_setup
-        || matches!(
-            first_pile,
-            PileType::Draw | PileType::Discard | PileType::Exhaust
-        );
+    let (is_delayed_or_end_turn, max_branches) =
+        choice_probe_limits(profile, first_pile, is_end_turn, is_turn_setup);
+    let local_lookahead_only = first_pile == PileType::Hand
+        && !is_delayed_or_end_turn
+        && keeps_hand_lookahead_local(max_branches, resolved_count, profile.beam_width);
     let run_mini_rollout =
         resolved_count >= 2 && (resolved_count > max_branches || is_delayed_or_end_turn);
 
@@ -3623,6 +3614,11 @@ fn commit_resolved_choices(
 
     for (choice_ord, &idx) in selected_indices[..selected_len].iter().enumerate() {
         let cand = scratch.choice_resolved[idx];
+        let mut full_eval = cand.full_eval;
+        if local_lookahead_only && let Some(eval) = full_eval.as_mut() {
+            eval.has_choice_lookahead = false;
+            eval.choice_lookahead_score = None;
+        }
         let (state_slab_idx, state_off, state_len) = if cand.is_terminal {
             (0, 0, 0)
         } else if cand.state_len > 0 {
@@ -3664,8 +3660,7 @@ fn commit_resolved_choices(
         } else {
             cand.state_hash.shard_index() as u16
         });
-        let fast_beam_score = cand
-            .full_eval
+        let fast_beam_score = full_eval
             .as_ref()
             .map_or(cand.base_score, |f| f.beam_rank_score);
         scratch.cand_fast_meta.push(WorkerCandFastMeta {
@@ -3703,7 +3698,7 @@ fn commit_resolved_choices(
             is_terminal: cand.is_terminal,
             base_score: cand.base_score,
             fast_eval: cand.fast_eval,
-            full_eval: cand.full_eval,
+            full_eval,
             rare_eval: cand.rare_eval,
             label: cand.label,
         });
