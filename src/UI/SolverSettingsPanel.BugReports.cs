@@ -3,8 +3,22 @@ using MegaCrit.Sts2.Core.Helpers;
 
 namespace CombatSolver;
 
+internal enum BugReportUploadUiState
+{
+    Idle,
+    DialogOpen,
+    InProgress,
+    Succeeded,
+    Failed,
+    Canceled,
+}
+
 internal sealed partial class SolverSettingsPanel
 {
+    public event Action<BugReportUploadUiState>? BugReportUploadStateChanged;
+
+    internal bool IsUploadBusy => _uploadInProgress || _exportInProgress || HasOpenUploadDialog();
+
     private CheckButton _detailedDiagnosticLogs = null!;
     private CheckButton _retainAllCombatLogs = null!;
     private Button _exportBugReport = null!;
@@ -153,7 +167,7 @@ internal sealed partial class SolverSettingsPanel
             SolverText.Get("上传问题包时随附，方便开发者回访；只需填一次，上传弹窗会自动带上。"));
         content.AddChild(feedbackGrid);
         _verifiedWorldline = new Label { Visible = false, AutowrapMode = TextServer.AutowrapMode.WordSmart };
-        _verifiedWorldline.AddThemeColorOverride("font_color", SolverUiTokens.Palette.Success);
+        _verifiedWorldline.AddThemeColorOverride("font_color", SolverUiTokens.Palette.WorldlineGold);
         content.AddChild(_verifiedWorldline);
         RefreshVerifiedWorldline();
 
@@ -280,6 +294,14 @@ internal sealed partial class SolverSettingsPanel
         }
     }
 
+    internal bool TriggerUploadDialogFromBanner()
+    {
+        if (_uploadInProgress || _exportInProgress || HasOpenUploadDialog())
+            return false;
+        OpenUploadBugReportDialog();
+        return true;
+    }
+
     private void OnUploadBugReportPressed()
     {
         if (_uploadInProgress)
@@ -294,6 +316,11 @@ internal sealed partial class SolverSettingsPanel
         }
         if (_exportInProgress || HasOpenUploadDialog())
             return;
+        OpenUploadBugReportDialog();
+    }
+
+    private void OpenUploadBugReportDialog()
+    {
         _uploadProgress.Visible = false;
         BugReportUploadDialog dialog = new(SolverSettings.Current.ReporterContactQq ?? string.Empty);
         _uploadDialog = dialog;
@@ -301,6 +328,7 @@ internal sealed partial class SolverSettingsPanel
         dialog.DialogClosed += () => OnUploadDialogClosed(dialog);
         GetTree().Root.AddChild(dialog);
         RefreshBugReportControls();
+        BugReportUploadStateChanged?.Invoke(BugReportUploadUiState.DialogOpen);
     }
 
     private void OnUploadConfirmed(string description)
@@ -319,6 +347,7 @@ internal sealed partial class SolverSettingsPanel
         _uploadProgress.Visible = true;
         SetProcess(true);
         RefreshBugReportControls();
+        BugReportUploadStateChanged?.Invoke(BugReportUploadUiState.InProgress);
         SetStatus(SolverText.Get("正在打包问题包…"), SolverUiTokens.Palette.TextSecondary);
         string submissionId = Guid.NewGuid().ToString("N");
         _uploadSubmissionId = submissionId;
@@ -426,6 +455,12 @@ internal sealed partial class SolverSettingsPanel
                 _ => SolverUiTokens.Palette.Danger,
             });
         RefreshBugReportControls();
+        BugReportUploadStateChanged?.Invoke(completion.Kind switch
+        {
+            UploadCompletionKind.Succeeded => BugReportUploadUiState.Succeeded,
+            UploadCompletionKind.Canceled => BugReportUploadUiState.Canceled,
+            _ => BugReportUploadUiState.Failed,
+        });
         Entry.Logger.Info(
             $"[CombatSolver/Test] BUG_REPORT_UPLOAD_UI_COMPLETED submission_id={submissionId} kind={completion.Kind} confirmed_bytes={completion.ConfirmedBytes}");
         return true;
@@ -438,6 +473,8 @@ internal sealed partial class SolverSettingsPanel
         _uploadDialog = null;
         if (CanUpdateUi())
             RefreshBugReportControls();
+        if (!_uploadInProgress)
+            BugReportUploadStateChanged?.Invoke(BugReportUploadUiState.Idle);
     }
 
     private bool HasOpenUploadDialog()

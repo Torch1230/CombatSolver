@@ -9,6 +9,7 @@ internal enum SolverButtonStyle
     Primary,
     Positive,
     Danger,
+    Highlight,
 }
 
 internal static class SolverUiTokens
@@ -114,6 +115,11 @@ internal static class SolverUiTokens
         public static Color Success => Pick("69b77dff", "0f7b0fff");
         public static Color Positive => Pick("34764fff", "107c10ff");
         public static Color PositiveHover => Pick("428d60ff", "0e6e0eff");
+        public static Color WorldlineGold => Pick("f5c55eff", "9a6200ff");
+        public static Color WorldlineBannerBackground => Pick("2d2618fb", "fff8e6ff");
+        public static Color WorldlineBannerBorder => Pick("e6b44cff", "d99a1aff");
+        public static Color Highlight => Pick("966718ff", "b87400ff");
+        public static Color HighlightHover => Pick("b07a1eff", "cf8400ff");
 
         public static Color Attack => Pick("d96363ff", "c42b1cff");
         public static Color Skill => Pick("5b91d1ff", "0067c0ff");
@@ -266,6 +272,11 @@ internal static class SolverUiTokens
                     Palette.Danger,
                     Palette.Danger.Lightened(0.08f),
                     Palette.Danger.Darkened(0.32f)),
+                SolverButtonStyle.Highlight => (
+                    Palette.Highlight,
+                    Palette.WorldlineGold,
+                    Palette.HighlightHover,
+                    Palette.Highlight.Darkened(0.20f)),
                 _ => (
                     Palette.SurfaceRaised,
                     Palette.BorderSubtle,
@@ -310,6 +321,12 @@ internal static class SolverUiTokens
                 Palette.Danger,
                 Palette.Danger.Lightened(0.08f),
                 Palette.Danger.Darkened(0.18f),
+                Godot.Colors.White),
+            SolverButtonStyle.Highlight => (
+                Palette.Highlight,
+                Palette.WorldlineGold,
+                Palette.HighlightHover,
+                Palette.Highlight.Darkened(0.18f),
                 Godot.Colors.White),
             _ => (
                 Palette.Surface,

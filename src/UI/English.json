@@ -1,6 +1,10 @@
 {
-  "已验证实际胜利优于求解路线。": "Verified combat victory improved on the solver route.",
-  "已验证手操后重算路线预计净优。": "Verified projection improved after your play.",
+  "你打出了比求解器更优的世界线！欢迎一键提交，帮求解器继续进化！": "You found a better worldline than the solver! One-click submit to help it improve!",
+  "你打出了比求解器更优的世界线！（手操路线预计更优，欢迎一键提交）": "You found a better worldline than the solver! (Manual line projects better — quick submit to share)",
+  "一键提交": "Quick Submit",
+  "提交中…": "Submitting...",
+  "已提交": "Submitted",
+  "重试提交": "Retry Submit",
   "知识恶魔领域": "Knowledge Demon's Dominion",
   "手动操作改变了战斗状态，已丢弃过期结果，请重新计算。": "Manual input changed the combat state. The outdated result was discarded. Recalculate to continue.",
   "战斗状态在计算期间发生变化，已丢弃过期结果。": "The combat state changed during calculation. The outdated result was discarded.",

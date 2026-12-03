@@ -98,8 +98,21 @@ internal static class SolverOverlay
     private static Control? _rightResizeHandle;
     private static Control? _bottomResizeHandle;
     private static Control? _cornerResizeHandle;
+    private enum FeedbackUploadOutcome
+    {
+        None,
+        Succeeded,
+        Failed,
+    }
+
     private static PanelContainer? _feedbackBanner;
     private static Label? _feedbackBannerLabel;
+    private static Button? _feedbackUploadButton;
+    private static SolverButtonStyle? _renderedFeedbackUploadButtonStyle;
+    private static string? _activeFeedbackPromptKey;
+    private static FeedbackUploadOutcome _feedbackUploadOutcome;
+    private static bool _feedbackUploadInProgress;
+    private static bool _feedbackUploadDialogOpen;
     private static HBoxContainer? _theftPolicyControls;
     private static Button? _preserveResourcesButton;
     private static Button? _letEscapeButton;
@@ -170,6 +183,13 @@ internal static class SolverOverlay
     internal static void MarkInitializationPending()
     {
         _initializationPending = true;
+        ResetFeedbackUploadState();
+    }
+
+    private static void ResetFeedbackUploadState()
+    {
+        _activeFeedbackPromptKey = null;
+        _feedbackUploadOutcome = FeedbackUploadOutcome.None;
     }
 
     internal static bool TheftPolicyVisibleForTesting
@@ -182,6 +202,9 @@ internal static class SolverOverlay
             && _feedbackBannerLabel.Text.Contains(
                 SolverUiTokens.BugReportUploadInstruction,
                 StringComparison.Ordinal);
+    internal static bool FeedbackQuickSubmitButtonVisibleForTesting
+        => _feedbackBanner?.Visible == true
+            && _feedbackUploadButton?.Visible == true;
     internal static string? ExecuteButtonTextForTesting => _executeButton?.Text;
     internal static bool ExecuteButtonDisabledForTesting => _executeButton?.Disabled ?? true;
     internal static void PressExecuteButtonForTesting()
@@ -1768,6 +1791,12 @@ internal static class SolverOverlay
         _renderedExecuteButtonStyle = null;
         _renderedAdoptRouteButtonStyle = null;
         _renderedTheftPolicy = null;
+        _feedbackBanner = null;
+        _feedbackBannerLabel = null;
+        _feedbackUploadButton = null;
+        _renderedFeedbackUploadButtonStyle = null;
+        _feedbackUploadInProgress = false;
+        _feedbackUploadDialogOpen = false;
 
         if (_lastSnapshot is { } snapshot)
         {
@@ -2118,6 +2147,7 @@ internal static class SolverOverlay
         };
         _settingsPanel.ResetPositionRequested += ResetOverlayPosition;
         _settingsPanel.PotionRewardPredictionChanged += OnPotionRewardPredictionChanged;
+        _settingsPanel.BugReportUploadStateChanged += OnBugReportUploadStateChanged;
         _primaryColumn.AddChild(_settingsPanel);
         return _settingsPanel;
     }
@@ -2248,6 +2278,14 @@ internal static class SolverOverlay
             MouseFilter = Control.MouseFilterEnum.Ignore,
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
         };
+        HBoxContainer row = new()
+        {
+            Name = "FeedbackBannerRow",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
+        row.AddThemeConstantOverride("separation", SolverUiTokens.Spacing.Sm);
+
         _feedbackBannerLabel = CreateTextLabel(
             string.Empty,
             SolverUiTokens.Type.Body,
@@ -2255,7 +2293,22 @@ internal static class SolverOverlay
             FontType.Bold);
         _feedbackBannerLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         _feedbackBannerLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _feedbackBanner.AddChild(_feedbackBannerLabel);
+        _feedbackBannerLabel.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        row.AddChild(_feedbackBannerLabel);
+
+        _feedbackUploadButton = SolverUiTokens.CreateButton(
+            SolverText.Get("一键提交"),
+            SolverButtonStyle.Primary);
+        _feedbackUploadButton.Name = "FeedbackQuickSubmitButton";
+        _feedbackUploadButton.Visible = false;
+        _feedbackUploadButton.CustomMinimumSize = new Vector2(0, 30);
+        _feedbackUploadButton.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        _feedbackUploadButton.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        _feedbackUploadButton.Pressed += OnFeedbackQuickSubmitPressed;
+        _renderedFeedbackUploadButtonStyle = SolverButtonStyle.Primary;
+        row.AddChild(_feedbackUploadButton);
+
+        _feedbackBanner.AddChild(row);
         return _feedbackBanner;
     }
 
@@ -2744,6 +2797,50 @@ internal static class SolverOverlay
         SetDetailsVisible(false);
     }
 
+    private static void OnFeedbackQuickSubmitPressed()
+    {
+        if (_feedbackUploadInProgress || _feedbackUploadDialogOpen
+            || _feedbackUploadOutcome == FeedbackUploadOutcome.Succeeded)
+        {
+            return;
+        }
+        if (EnsureSettingsPanel()?.TriggerUploadDialogFromBanner() == true)
+            Entry.Logger.Info("[CombatSolver/Test] UI_ACTION action=feedback_quick_submit_dialog");
+    }
+
+    private static void OnBugReportUploadStateChanged(BugReportUploadUiState state)
+    {
+        switch (state)
+        {
+            case BugReportUploadUiState.DialogOpen:
+                _feedbackUploadDialogOpen = true;
+                break;
+            case BugReportUploadUiState.InProgress:
+                _feedbackUploadDialogOpen = false;
+                _feedbackUploadInProgress = true;
+                break;
+            case BugReportUploadUiState.Succeeded:
+                _feedbackUploadDialogOpen = false;
+                _feedbackUploadInProgress = false;
+                _feedbackUploadOutcome = FeedbackUploadOutcome.Succeeded;
+                break;
+            case BugReportUploadUiState.Failed:
+                _feedbackUploadDialogOpen = false;
+                _feedbackUploadInProgress = false;
+                _feedbackUploadOutcome = FeedbackUploadOutcome.Failed;
+                break;
+            case BugReportUploadUiState.Canceled:
+                _feedbackUploadDialogOpen = false;
+                _feedbackUploadInProgress = false;
+                _feedbackUploadOutcome = FeedbackUploadOutcome.None;
+                break;
+            default:
+                _feedbackUploadDialogOpen = false;
+                break;
+        }
+        RefreshFeedbackBanner();
+    }
+
     private static void RefreshFeedbackBanner()
     {
         if (_feedbackBanner == null || _feedbackBannerLabel == null)
@@ -2751,22 +2848,33 @@ internal static class SolverOverlay
 
         string? text;
         Color tone;
+        bool canQuickSubmit = false;
+        bool isWorldlineBanner = false;
+        string? promptKey = null;
+
         if (SolverController.AllowsPlayerUploadGuidance && SolverController.UnexpectedReplanCount > 0)
         {
             text = SolverText.Get("出现计划外重算，可能是模拟或算法问题。") +
                    SolverUiTokens.BugReportUploadInstruction;
             tone = Danger;
+            canQuickSubmit = true;
+            promptKey = $"replan:{SolverController.UnexpectedReplanCount}";
         }
         else if (SolverController.BugReportUploadRecommended)
         {
             text = SolverText.Get("求解器记录到需要反馈的异常。") +
                    SolverUiTokens.BugReportUploadInstruction;
             tone = Danger;
+            canQuickSubmit = true;
+            promptKey = "recommended";
         }
         else if (CombatBugReportExporter.CurrentWorldline is { } witness)
         {
-            text = DescribeVerifiedWorldline(witness) + SolverUiTokens.BugReportUploadInstruction;
-            tone = Success;
+            text = DescribeVerifiedWorldline(witness);
+            tone = SolverUiTokens.Palette.WorldlineGold;
+            canQuickSubmit = true;
+            isWorldlineBanner = true;
+            promptKey = $"worldline:{witness.SessionId}:{witness.Kind}:{witness.CandidateCheckpointId}";
         }
         else
         {
@@ -2782,27 +2890,93 @@ internal static class SolverOverlay
                 tone = Warning;
         }
 
+        if (!string.Equals(_activeFeedbackPromptKey, promptKey, StringComparison.Ordinal))
+        {
+            _activeFeedbackPromptKey = promptKey;
+            if (!_feedbackUploadInProgress)
+                _feedbackUploadOutcome = FeedbackUploadOutcome.None;
+        }
+
         bool visibilityChanged = _feedbackBanner.Visible != (text != null);
         _feedbackBanner.Visible = text != null;
         if (text != null)
         {
             _feedbackBannerLabel.Text = text;
             _feedbackBannerLabel.AddThemeColorOverride("font_color", tone);
+            Color bannerBackground = isWorldlineBanner
+                ? SolverUiTokens.Palette.WorldlineBannerBackground
+                : SolverUiTokens.Palette.SurfaceRaised;
+            Color bannerBorder = isWorldlineBanner
+                ? SolverUiTokens.Palette.WorldlineBannerBorder
+                : SolverUiTokens.Palette.BorderSubtle;
             _feedbackBanner.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
-                SolverUiTokens.Palette.SurfaceRaised,
-                SolverUiTokens.Palette.BorderSubtle,
+                bannerBackground,
+                bannerBorder,
                 SolverUiTokens.Radius.Small,
                 SolverUiTokens.Spacing.Md,
                 SolverUiTokens.Spacing.Sm));
         }
+
+        if (_feedbackUploadButton != null)
+        {
+            bool buttonVisible = text != null && canQuickSubmit;
+            if (_feedbackUploadButton.Visible != buttonVisible)
+                visibilityChanged = true;
+            _feedbackUploadButton.Visible = buttonVisible;
+            if (buttonVisible)
+            {
+                bool busy = _feedbackUploadInProgress || _feedbackUploadDialogOpen
+                    || _settingsPanel?.IsUploadBusy == true;
+                string buttonText;
+                bool disabled;
+                SolverButtonStyle buttonStyle;
+                if (_feedbackUploadInProgress)
+                {
+                    buttonText = SolverText.Get("提交中…");
+                    disabled = true;
+                    buttonStyle = SolverButtonStyle.Secondary;
+                }
+                else if (_feedbackUploadOutcome == FeedbackUploadOutcome.Succeeded)
+                {
+                    buttonText = SolverText.Get("已提交");
+                    disabled = true;
+                    buttonStyle = SolverButtonStyle.Positive;
+                }
+                else if (_feedbackUploadOutcome == FeedbackUploadOutcome.Failed)
+                {
+                    buttonText = SolverText.Get("重试提交");
+                    disabled = busy;
+                    buttonStyle = isWorldlineBanner
+                        ? SolverButtonStyle.Highlight
+                        : SolverButtonStyle.Danger;
+                }
+                else
+                {
+                    buttonText = SolverText.Get("一键提交");
+                    disabled = busy;
+                    buttonStyle = isWorldlineBanner
+                        ? SolverButtonStyle.Highlight
+                        : SolverButtonStyle.Primary;
+                }
+
+                _feedbackUploadButton.Text = buttonText;
+                _feedbackUploadButton.Disabled = disabled;
+                if (_renderedFeedbackUploadButtonStyle != buttonStyle)
+                {
+                    SolverUiTokens.ApplyButtonStyle(_feedbackUploadButton, buttonStyle);
+                    _renderedFeedbackUploadButtonStyle = buttonStyle;
+                }
+            }
+        }
+
         if (visibilityChanged)
             QueueResponsiveLayout();
     }
 
     internal static string DescribeVerifiedWorldline(WorldlineWitness witness)
         => witness.Kind == WorldlineWitnessKind.CombatVictory
-            ? SolverText.Get("已验证实际胜利优于求解路线。")
-            : SolverText.Get("已验证手操后重算路线预计净优。");
+            ? SolverText.Get("你打出了比求解器更优的世界线！欢迎一键提交，帮求解器继续进化！")
+            : SolverText.Get("你打出了比求解器更优的世界线！（手操路线预计更优，欢迎一键提交）");
 
     internal static void RefreshGuidanceHints(bool? speedXPresentForTesting = null)
     {
