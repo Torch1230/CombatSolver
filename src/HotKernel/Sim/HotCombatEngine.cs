@@ -39,6 +39,9 @@ internal readonly record struct HotStepResult(
 /// </summary>
 internal static partial class HotCombatEngine
 {
+    [ThreadStatic]
+    internal static bool t_omitMonsterLogOverflow;
+
     public static ulong RecomputeActiveHookMask(in CombatHotState s, HotRules rules)
     {
         ulong mask = rules.StaticRelicHookMask;
@@ -214,6 +217,27 @@ internal static partial class HotCombatEngine
         HotRules rules,
         Span<HotAction> dst,
         bool includePotions = false)
+        => EnumerateLegalActionsCore(in s, cold, rules, dst, default, default, includePotions, writeCosts: false);
+
+    internal static int EnumerateLegalActionsWithCosts(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        Span<HotAction> dst,
+        Span<int> handEnergyCosts,
+        Span<int> handStarCosts,
+        bool includePotions = false)
+        => EnumerateLegalActionsCore(in s, cold, rules, dst, handEnergyCosts, handStarCosts, includePotions, writeCosts: true);
+
+    private static int EnumerateLegalActionsCore(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        Span<HotAction> dst,
+        Span<int> handEnergyCosts,
+        Span<int> handStarCosts,
+        bool includePotions,
+        bool writeCosts)
     {
         if (!IsInProgress(in s) || s.TerminalOutcome != HotCombatOutcome.Ongoing || dst.IsEmpty)
             return 0;
@@ -230,30 +254,348 @@ internal static partial class HotCombatEngine
         int handCount = s.HandCount;
         int rosterCount = s.RosterCount;
 
-        for (int handIdx = 0; handIdx < handCount; handIdx++)
+        Span<byte> aliveEnemies = stackalloc byte[HotLimits.MaxEnemies];
+        int aliveEnemyCount = 0;
+        for (int r = 0; r < rosterCount; r++)
         {
-            if (!CanPlayCard(in s, cold, rules, handIdx))
-                continue;
+            byte enemySlot = s.ActiveEnemyRoster[r];
+            if ((s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0)
+                aliveEnemies[aliveEnemyCount++] = enemySlot;
+        }
 
-            ref readonly HotCard handCard = ref s.Cards[handIdx];
-            HotCardDef def = rules.Cards[handCard.CardDefId];
-            if (GetEffectiveCardTargetType(in s, in handCard, def, rules) == TargetType.AnyEnemy)
+        if (handCount > 0)
+        {
+            int playStarts = s.Counters[(int)HotCounterSlot.CardPlayStartsThisTurn];
+            bool allCardsBlocked = false;
+
+            // Velvet Choker relic (default 6 cards per turn)
+            if (rules.HasRelic(HotRelicId.VelvetChoker))
             {
-                for (int r = 0; r < rosterCount; r++)
+                ushort vcDefId = rules.GetRelicDefId(HotRelicId.VelvetChoker);
+                int limit = vcDefId != 0 && rules.Relics[vcDefId].PrimaryValue > 0
+                    ? rules.Relics[vcDefId].PrimaryValue
+                    : 6;
+                if (playStarts >= limit)
+                    allCardsBlocked = true;
+            }
+
+            bool hasEnthralledInHand = false;
+            bool allHandAttacks = true;
+            if (!allCardsBlocked)
+            {
+                for (int i = 0; i < handCount; i++)
                 {
-                    byte enemySlot = s.ActiveEnemyRoster[r];
-                    if ((s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) == 0)
+                    ushort hDefId = s.Cards[i].CardDefId;
+                    if (hDefId >= rules.Cards.Length)
+                    {
+                        allHandAttacks = false;
                         continue;
-                    if (written >= dst.Length)
-                        return written;
-                    dst[written++] = HotAction.PlayCard(handIdx, enemySlot);
+                    }
+                    HotCardDef hDef = rules.Cards[hDefId];
+                    if (hDef.Type != CardType.Attack)
+                        allHandAttacks = false;
+                    if (hDef.CardId == HotCustomCardId.Enthralled)
+                        hasEnthralledInHand = true;
+                    else if (hDef.CardId == HotCustomCardId.Normality && playStarts >= 3)
+                    {
+                        allCardsBlocked = true;
+                        break;
+                    }
                 }
             }
-            else
+
+            bool modifyEnergyHook = (s.ActiveHookMask & (ulong)HotHookMask.ModifyEnergyCost) != 0;
+            bool modifyStarHook = (s.ActiveHookMask & (ulong)(HotHookMask.ModifyStarCost | HotHookMask.ModifyEnergyCost)) != 0;
+            bool blockSmog = false;
+            bool blockBound = false;
+            bool blockRinging = false;
+            int borrowedTimeDelta = 0;
+            int tangledDelta = 0;
+            bool hasCurious = false;
+            bool freeAllEnergy = false;
+            bool freeAllStars = false;
+            bool freeAttack = false;
+            bool freeSkill = false;
+            bool freePower = false;
+            bool hasVeilpiercer = false;
+            bool hasFanOfKnives = false;
+            bool hasSeekingEdge = false;
+
+            if (!allCardsBlocked)
             {
-                if (written >= dst.Length)
-                    return written;
-                dst[written++] = HotAction.PlayCard(handIdx, -1);
+                int powerCount = s.PowerCount;
+                for (int i = 0; i < powerCount; i++)
+                {
+                    ref readonly HotPower p = ref s.Powers[i];
+                    if (p.Amount <= 0 || p.PowerDefId >= rules.Powers.Length)
+                        continue;
+
+                    HotPowerId powerId = rules.Powers[p.PowerDefId].PowerId;
+                    if (p.OwnerSlot != 0)
+                    {
+                        if (modifyEnergyHook && powerId == HotPowerId.EnsemblePower)
+                            freeAllEnergy = true;
+                        continue;
+                    }
+
+                    switch (powerId)
+                    {
+                        case HotPowerId.SlothPower:
+                            if (p.Aux0 >= p.Amount)
+                            {
+                                allCardsBlocked = true;
+                                goto DonePowerScan;
+                            }
+                            break;
+
+                        case HotPowerId.EncorePower:
+                            if (p.Aux0 + p.Aux1 >= p.Amount)
+                            {
+                                allCardsBlocked = true;
+                                goto DonePowerScan;
+                            }
+                            break;
+
+                        case HotPowerId.SmoggyPower:
+                            blockSmog = true;
+                            break;
+
+                        case HotPowerId.ChainsOfBindingPower:
+                            if (p.Aux0 != 0)
+                                blockBound = true;
+                            break;
+
+                        case HotPowerId.RingingPower:
+                            if (playStarts > 0)
+                                blockRinging = true;
+                            break;
+
+                        case HotPowerId.FanOfKnivesPower:
+                            hasFanOfKnives = true;
+                            break;
+
+                        case HotPowerId.SeekingEdgePower:
+                            hasSeekingEdge = true;
+                            break;
+
+                        case HotPowerId.BorrowedTimePower:
+                            if (modifyEnergyHook)
+                                borrowedTimeDelta += p.Amount;
+                            break;
+
+                        case HotPowerId.TangledPower:
+                            if (modifyEnergyHook)
+                                tangledDelta += p.Amount;
+                            break;
+
+                        case HotPowerId.CuriousPower:
+                            if (modifyEnergyHook)
+                                hasCurious = true;
+                            break;
+
+                        case HotPowerId.CorruptionPower:
+                            if (modifyEnergyHook)
+                                freeSkill = true;
+                            break;
+
+                        case HotPowerId.FreeAttackPower:
+                            if (modifyEnergyHook)
+                                freeAttack = true;
+                            break;
+
+                        case HotPowerId.FreeSkillPower:
+                            if (modifyEnergyHook)
+                                freeSkill = true;
+                            break;
+
+                        case HotPowerId.FreePowerPower:
+                            if (modifyEnergyHook)
+                                freePower = true;
+                            break;
+
+                        case HotPowerId.VeilpiercerPower:
+                            if (modifyEnergyHook)
+                                hasVeilpiercer = true;
+                            break;
+
+                        case HotPowerId.VoidFormPower:
+                            if (p.Aux0 < p.Amount)
+                            {
+                                if (modifyEnergyHook)
+                                    freeAllEnergy = true;
+                                if (modifyStarHook)
+                                    freeAllStars = true;
+                            }
+                            break;
+                    }
+                }
+            }
+        DonePowerScan:
+
+            if (!allCardsBlocked)
+            {
+                bool brilliantScarfReady = (modifyEnergyHook || modifyStarHook) && IsBrilliantScarfFreePlayReady(in s, rules);
+                bool brilliantScarfEnergy = modifyEnergyHook && brilliantScarfReady;
+                bool brilliantScarfStar = modifyStarHook && brilliantScarfReady;
+                bool hasSpikedGauntlets = rules.HasRelic(HotRelicId.SpikedGauntlets);
+                bool anyAfflCheck = tangledDelta != 0 || blockSmog || blockBound || blockRinging;
+                bool hasAliveOsty = (s.CombatFlags & HotCombatFlags.HasOsty) != 0
+                    && (s.Osty.Flags & HotCreatureFlags.Alive) != 0;
+                int playerEnergy = s.Energy;
+                int playerStars = s.Stars;
+
+                for (int handIdx = 0; handIdx < handCount; handIdx++)
+                {
+                    ref readonly HotCard handCard = ref s.Cards[handIdx];
+                    if ((handCard.LocalKeywordsMask & HotCardKeywordMask.Unplayable) != 0)
+                        continue;
+
+                    HotCardDef def = rules.Cards[handCard.CardDefId];
+                    if (hasEnthralledInHand && def.CardId != HotCustomCardId.Enthralled)
+                        continue;
+
+                    HotAfflictionId cardAffl = HotAfflictionId.None;
+                    if (anyAfflCheck && handCard.AfflId != 0 && handCard.AfflId < rules.Afflictions.Length)
+                    {
+                        cardAffl = rules.Afflictions[handCard.AfflId].AfflictionId;
+                        if ((blockSmog && cardAffl == HotAfflictionId.Smog)
+                            || (blockBound && cardAffl == HotAfflictionId.Bound)
+                            || (blockRinging && cardAffl == HotAfflictionId.Ringing))
+                        {
+                            continue;
+                        }
+                    }
+
+                    int energyCost;
+                    if ((handCard.Flags & HotCardFlags.CostsX) != 0)
+                    {
+                        energyCost = playerEnergy;
+                    }
+                    else if (handCard.BaseEnergyCost < 0)
+                    {
+                        energyCost = handCard.BaseEnergyCost;
+                    }
+                    else if (hasCurious && def.Type == CardType.Power)
+                    {
+                        energyCost = GetEffectiveEnergyCost(in s, in handCard, cold, rules, isInPlayablePile: true);
+                    }
+                    else
+                    {
+                        int cost = Math.Max(0, HotCostModifiers.GetLocalEnergyCost(in handCard, cold));
+                        if (def.CardId == HotCustomCardId.Coda)
+                        {
+                            int melodies = CountStartedMelodies(in s);
+                            if (melodies > 0)
+                                cost = Math.Max(0, cost - 2 * melodies);
+                        }
+                        else if (def.CardId == HotCustomCardId.ChoLimbs)
+                        {
+                            if (s.Fool.MelodyStarted[0] > 0 || s.Fool.MelodyStarted[2] > 0)
+                                cost = Math.Max(0, cost - 2);
+                        }
+
+                        if (def.Type == CardType.Power && hasSpikedGauntlets)
+                            cost += 1;
+
+                        if (modifyEnergyHook)
+                        {
+                            if (freeAllEnergy
+                                || (freeAttack && def.Type == CardType.Attack)
+                                || (freeSkill && def.Type == CardType.Skill)
+                                || (freePower && def.Type == CardType.Power)
+                                || (hasVeilpiercer && IsCardEthereal(in s, in handCard, rules)))
+                            {
+                                cost = 0;
+                            }
+                            else
+                            {
+                                cost += borrowedTimeDelta;
+                                if (tangledDelta != 0 && cardAffl == HotAfflictionId.Entangled)
+                                    cost += tangledDelta;
+                                if (cost > 0 && brilliantScarfEnergy)
+                                    cost = 0;
+                            }
+                        }
+
+                        energyCost = Math.Max(0, cost);
+                    }
+
+                    if (energyCost > playerEnergy)
+                        continue;
+
+                    int starCost;
+                    if ((handCard.Flags & HotCardFlags.HasStarCostX) != 0)
+                    {
+                        starCost = playerStars;
+                    }
+                    else
+                    {
+                        int sc = Math.Max(0, HotCostModifiers.GetEffectiveStarCost(in handCard, cold));
+                        if (sc > 0 && (freeAllStars || brilliantScarfStar))
+                            sc = 0;
+                        starCost = sc;
+                    }
+
+                    if (starCost > playerStars)
+                        continue;
+
+                    if (def.CardId == HotCustomCardId.Clash && !allHandAttacks)
+                        continue;
+                    if (def.CardId == HotCustomCardId.GrandFinale && s.DrawCount != 0)
+                        continue;
+                    if (def.CardId == HotCustomCardId.HighFive && !hasAliveOsty)
+                        continue;
+
+                    TargetType effTarget;
+                    switch (def.CardId)
+                    {
+                        case HotCustomCardId.Shiv:
+                            effTarget = hasFanOfKnives ? TargetType.AllEnemies : TargetType.AnyEnemy;
+                            break;
+                        case HotCustomCardId.SovereignBlade:
+                            effTarget = hasSeekingEdge ? TargetType.AllEnemies : TargetType.AnyEnemy;
+                            break;
+                        case HotCustomCardId.MadScience:
+                        {
+                            CardType msType = (CardType)(handCard.CardPrivate & 0xFFFF);
+                            if (msType == CardType.None)
+                                msType = def.Type;
+                            effTarget = msType == CardType.Attack ? TargetType.AnyEnemy : TargetType.Self;
+                            break;
+                        }
+                        default:
+                            effTarget = def.Target;
+                            break;
+                    }
+
+                    if (effTarget == TargetType.AnyEnemy)
+                    {
+                        if (aliveEnemyCount == 0)
+                            continue;
+                        if (writeCosts && (uint)handIdx < (uint)handEnergyCosts.Length)
+                        {
+                            handEnergyCosts[handIdx] = Math.Max(0, energyCost);
+                            handStarCosts[handIdx] = Math.Max(0, starCost);
+                        }
+                        for (int a = 0; a < aliveEnemyCount; a++)
+                        {
+                            if (written >= dst.Length)
+                                return written;
+                            dst[written++] = HotAction.PlayCard(handIdx, aliveEnemies[a]);
+                        }
+                    }
+                    else
+                    {
+                        if (writeCosts && (uint)handIdx < (uint)handEnergyCosts.Length)
+                        {
+                            handEnergyCosts[handIdx] = Math.Max(0, energyCost);
+                            handStarCosts[handIdx] = Math.Max(0, starCost);
+                        }
+                        if (written >= dst.Length)
+                            return written;
+                        dst[written++] = HotAction.PlayCard(handIdx, -1);
+                    }
+                }
             }
         }
 
@@ -262,20 +604,22 @@ internal static partial class HotCombatEngine
             int potionSlots = Math.Min((int)s.PotionSlotCount, HotLimits.MaxPotions);
             for (int slot = 0; slot < potionSlots; slot++)
             {
-                if (!CanUsePotion(in s, rules, slot))
+                ushort potionDefId = s.Potions[slot];
+                if (potionDefId == 0 || potionDefId >= rules.Potions.Length)
+                    continue;
+                HotPotionDef pDef = rules.Potions[potionDefId];
+                if (!pDef.IsCombatUsable)
                     continue;
 
-                HotPotionDef pDef = rules.Potions[s.Potions[slot]];
                 if (pDef.Target == TargetType.AnyEnemy)
                 {
-                    for (int r = 0; r < rosterCount; r++)
+                    if (aliveEnemyCount == 0)
+                        continue;
+                    for (int a = 0; a < aliveEnemyCount; a++)
                     {
-                        byte enemySlot = s.ActiveEnemyRoster[r];
-                        if ((s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) == 0)
-                            continue;
                         if (written >= dst.Length)
                             return written;
-                        dst[written++] = HotAction.UsePotion(slot, enemySlot);
+                        dst[written++] = HotAction.UsePotion(slot, aliveEnemies[a]);
                     }
                 }
                 else
@@ -309,6 +653,8 @@ internal static partial class HotCombatEngine
         t_requestEndPlayerTurn = false;
 
         HotRules? prevRules = HotPiles.PushActiveRules(rules);
+        bool prevOmitMonsterLog = t_omitMonsterLogOverflow;
+        t_omitMonsterLogOverflow = scratch.OmitMonsterLogOverflow;
         try
         {
             bool executed;
@@ -358,6 +704,7 @@ internal static partial class HotCombatEngine
         }
         finally
         {
+            t_omitMonsterLogOverflow = prevOmitMonsterLog;
             HotPiles.PopActiveRules(prevRules);
         }
     }
@@ -438,15 +785,26 @@ internal static partial class HotCombatEngine
             ? rules.Afflictions[card.AfflId].AfflictionId
             : HotAfflictionId.None;
 
-        // 3. Early power pass (BorrowedTime, Tangled, Curious)
+        // 3+4. Combined single-pass power scan: every late-pass rule unconditionally sets cost to 0,
+        // so returning 0 immediately on any late-pass hit is 100% identical to running early then late passes.
         int powerCount = s.PowerCount;
         for (int i = 0; i < powerCount; i++)
         {
             ref readonly HotPower p = ref s.Powers[i];
-            if (p.OwnerSlot != 0 || p.Amount <= 0 || p.PowerDefId >= rules.Powers.Length)
+            if (p.Amount <= 0 || p.PowerDefId >= rules.Powers.Length)
                 continue;
 
-            switch (rules.Powers[p.PowerDefId].PowerId)
+            HotPowerId powerId = rules.Powers[p.PowerDefId].PowerId;
+            if (p.OwnerSlot != 0)
+            {
+                // STS2 0.114.0 EnsemblePower.cs:15-24,34-54: TryModifyEnergyCostInCombatLate sets cost to 0
+                // whenever card.Owner.Creature != base.Owner and card is in Hand or Play.
+                if (powerId == HotPowerId.EnsemblePower && isInPlayablePile)
+                    return 0;
+                continue;
+            }
+
+            switch (powerId)
             {
                 case HotPowerId.BorrowedTimePower:
                     cost += p.Amount;
@@ -461,59 +819,35 @@ internal static partial class HotCombatEngine
                     if (def.Type == CardType.Power && cost > 0)
                         cost = Math.Max(0, cost - p.Amount);
                     break;
-            }
-        }
 
-        // 4. Late power & relic pass (Corruption, FreeAttack/Skill/Power, Veilpiercer, VoidForm, Ensemble, BrilliantScarf)
-        for (int i = 0; i < powerCount; i++)
-        {
-            ref readonly HotPower p = ref s.Powers[i];
-            if (p.Amount <= 0 || p.PowerDefId >= rules.Powers.Length)
-                continue;
-
-            HotPowerId powerId = rules.Powers[p.PowerDefId].PowerId;
-            if (powerId == HotPowerId.EnsemblePower)
-            {
-                // STS2 0.114.0 EnsemblePower.cs:15-24,34-54: TryModifyEnergyCostInCombatLate sets cost to 0
-                // whenever card.Owner.Creature != base.Owner and card is in Hand or Play.
-                if (p.OwnerSlot != 0 && isInPlayablePile)
-                    cost = 0;
-                continue;
-            }
-
-            if (p.OwnerSlot != 0)
-                continue;
-
-            switch (powerId)
-            {
                 case HotPowerId.CorruptionPower:
                     if (def.Type == CardType.Skill)
-                        cost = 0;
+                        return 0;
                     break;
 
                 case HotPowerId.FreeAttackPower:
                     if (isInPlayablePile && def.Type == CardType.Attack)
-                        cost = 0;
+                        return 0;
                     break;
 
                 case HotPowerId.FreeSkillPower:
                     if (isInPlayablePile && def.Type == CardType.Skill)
-                        cost = 0;
+                        return 0;
                     break;
 
                 case HotPowerId.FreePowerPower:
                     if (isInPlayablePile && def.Type == CardType.Power)
-                        cost = 0;
+                        return 0;
                     break;
 
                 case HotPowerId.VeilpiercerPower:
                     if (isInPlayablePile && IsCardEthereal(in s, in card, rules))
-                        cost = 0;
+                        return 0;
                     break;
 
                 case HotPowerId.VoidFormPower:
                     if (isInPlayablePile && p.Aux0 < p.Amount)
-                        cost = 0;
+                        return 0;
                     break;
             }
         }

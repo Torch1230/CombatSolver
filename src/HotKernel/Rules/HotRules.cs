@@ -128,6 +128,54 @@ internal sealed class HotRules
     public bool HasPaperPhrog => HasPaperFrog || HasRelic(HotRelicId.PaperPhrog);
     public bool HasPaperKrane => HasRelic(HotRelicId.PaperKrane);
 
+    private int _canOmitMonsterLogOverflowState;
+
+    /// <summary>
+    /// True iff every compiled monster state machine in this encounter has at most 64 nodes (covered by
+    /// <c>HotEnemy.EverUsedMovesMask</c>) and all repeat/cooldown lookbacks fit inside
+    /// <c>HotEnemy.RecentMoves[8]</c>, making inline state a 100% exact sufficient statistic for AI rolls.
+    /// </summary>
+    public bool CanOmitMonsterLogOverflow
+    {
+        get
+        {
+            int state = Volatile.Read(ref _canOmitMonsterLogOverflowState);
+            if (state != 0)
+                return state > 0;
+            bool ok = ComputeCanOmitMonsterLogOverflow();
+            Volatile.Write(ref _canOmitMonsterLogOverflowState, ok ? 1 : -1);
+            return ok;
+        }
+    }
+
+    private bool ComputeCanOmitMonsterLogOverflow()
+    {
+        HotMonsterMachine[] machines = MonsterMachines;
+        for (int m = 0; m < machines.Length; m++)
+        {
+            HotMonsterNode[] nodes = machines[m].Nodes;
+            if (nodes.Length > 64)
+                return false;
+            for (int n = 0; n < nodes.Length; n++)
+            {
+                HotMonsterNode node = nodes[n];
+                byte[] maxTimes = node.BranchMaxTimes;
+                for (int b = 0; b < maxTimes.Length; b++)
+                {
+                    if (maxTimes[b] > HotLimits.MaxMonsterRecentMoves)
+                        return false;
+                }
+                byte[] cooldowns = node.BranchCooldowns;
+                for (int b = 0; b < cooldowns.Length; b++)
+                {
+                    if (cooldowns[b] > HotLimits.MaxMonsterRecentMoves)
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public bool IsRootEnemySlot(byte enemySlot, uint combatId)
         => enemySlot < EnemySlotNames.Length

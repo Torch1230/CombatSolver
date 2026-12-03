@@ -527,6 +527,15 @@ internal static partial class HotCombatEngine
         if (moveNodeId >= 0 && moveNodeId < 64)
             enemy.EverUsedMovesMask |= 1UL << moveNodeId;
 
+        if (t_omitMonsterLogOverflow)
+        {
+            if (enemy.RecentMoveCount < HotLimits.MaxMonsterRecentMoves)
+                enemy.RecentMoves[enemy.RecentMoveCount++] = (byte)moveNodeId;
+            else
+                ShiftRecentMovesAppend(ref enemy, (byte)moveNodeId);
+            return;
+        }
+
         // Check if this enemy already has an overflow log in HotColdSidecar.
         if (cold?.MonsterLogs is { Length: > 0 } existingLogs)
         {
@@ -599,7 +608,7 @@ internal static partial class HotCombatEngine
         HotColdSidecar? cold,
         out ushort[]? overflowLog)
     {
-        if (cold?.MonsterLogs is { Length: > 0 } logs)
+        if (!t_omitMonsterLogOverflow && cold?.MonsterLogs is { Length: > 0 } logs)
         {
             for (int i = 0; i < logs.Length; i++)
             {

@@ -32,6 +32,41 @@ internal enum HotCardRoleFlags : ushort
     CarryoverDefense = 1 << 9,
 }
 
+[Flags]
+internal enum HotRolloutCardMetaFlags : uint
+{
+    None = 0,
+    HasDraw = 1 << 0,
+    HasEnergyOrStarGain = 1 << 1,
+    HasEngineOp = 1 << 2,
+    HasSelfBuff = 1 << 3,
+    HasEnemyDebuff = 1 << 4,
+    AppliesWeak = 1 << 5,
+    HasHeal = 1 << 6,
+    HasSelfHpLoss = 1 << 7,
+    HasBlockOp = 1 << 8,
+    HasAttackOp = 1 << 9,
+    CanSkipPreStepCopyBase = 1 << 10,
+    HasSetupRelevantOp = 1 << 11,
+    OpHasDraw = 1 << 12,
+    OpHasEnergy = 1 << 13,
+    OpHasEnemyDebuff = 1 << 14,
+    UpgradesHand = 1 << 15,
+    CarryoverDefense = 1 << 16,
+}
+
+internal readonly struct HotRolloutCardMeta
+{
+    public readonly HotRolloutCardMetaFlags Flags;
+    public readonly short EffectiveSetupWeight;
+
+    public HotRolloutCardMeta(HotRolloutCardMetaFlags flags, short effectiveSetupWeight)
+    {
+        Flags = flags;
+        EffectiveSetupWeight = effectiveSetupWeight;
+    }
+}
+
 /// <summary>
 /// Stage 1 zero-allocation fast summary extracted directly from <see cref="CombatHotState"/>
 /// before transposition lookup, certified HP incumbent pruning, and Stage 2 heuristic scoring.
@@ -325,7 +360,11 @@ internal readonly struct HotEvalLookup
     public readonly bool HasPaperPhrog;
     public readonly bool HasGoldPlatedCables;
     public readonly bool HasRunicPyramid;
+    public readonly ushort WaterfallGiantDefId;
+    public readonly ushort StratagemDefId;
+    public readonly byte HexedAfflId;
     public readonly HotCardRoleFlags[] CardRoles;
+    public readonly HotRolloutCardMeta[] RolloutCardMeta;
 
     public HotEvalLookup(HotRules rules)
     {
@@ -425,7 +464,11 @@ internal readonly struct HotEvalLookup
         HasPaperPhrog = rules.HasPaperPhrog;
         HasGoldPlatedCables = rules.HasRelic(HotRelicId.GoldPlatedCables);
         HasRunicPyramid = rules.HasRelic(HotRelicId.RunicPyramid);
+        WaterfallGiantDefId = rules.GetMonsterDefId(HotMonsterId.WaterfallGiant);
+        StratagemDefId = rules.GetPowerDefId(HotPowerId.StratagemPower);
+        HexedAfflId = HexDefId != 0 ? rules.GetAfflictionDefId(HotAfflictionId.Hexed) : (byte)0;
         CardRoles = HotEvaluator.BuildCardRoles(rules);
+        RolloutCardMeta = HotEvaluator.BuildRolloutCardMeta(rules, CardRoles);
     }
 }
 
@@ -440,7 +483,17 @@ internal static class HotEvaluator
     private const long VictoryBaseScore = 10_000_000_000L;
     private const long DeathSavePenaltyScore = 500_000_000L;
     private const long TheftLossVictoryPenaltyScore = 150_000_000L;
-    private const long HpWeightPerCenti = 390L;       // 39_000L per 1.00 Persistent HP
+    internal const long HpWeightPerCenti = 390L;       // 39_000L per 1.00 Persistent HP
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static long GetOngoingPotionWeightPerCenti(HotEvalMode evalMode)
+        => evalMode switch
+        {
+            HotEvalMode.SetupAndSurvival => 420L,
+            HotEvalMode.Offense => 300L,
+            HotEvalMode.DesperateRescue => 240L,
+            _ => HpWeightPerCenti,
+        };
     private const long EnemyHpWeight = 10_000L;
     private const long EnemyBlockWeight = 2_000L;
     private const long EnemyKillBonus = 110_000L;
@@ -493,6 +546,123 @@ internal static class HotEvaluator
         for (int i = 1; i < cards.Length; i++)
             roles[i] = ComputeCardRoleFlags(rules, (ushort)i);
         return roles;
+    }
+
+    internal static HotRolloutCardMeta[] BuildRolloutCardMeta(HotRules rules, HotCardRoleFlags[] cardRoles)
+    {
+        HotCardDef[] cards = rules.Cards;
+        HotRolloutCardMeta[] meta = new HotRolloutCardMeta[cards.Length];
+        for (int i = 1; i < cards.Length; i++)
+        {
+            HotCardDef? def = cards[i];
+            if (def == null)
+                continue;
+
+            HotCardRoleFlags roleFlags = (uint)i < (uint)cardRoles.Length ? cardRoles[i] : HotCardRoleFlags.None;
+            HotRolloutCardMetaFlags flags = HotRolloutCardMetaFlags.None;
+            if ((roleFlags & HotCardRoleFlags.HasDraw) != 0) flags |= HotRolloutCardMetaFlags.HasDraw;
+            if ((roleFlags & HotCardRoleFlags.HasEnergyOrStarGain) != 0) flags |= HotRolloutCardMetaFlags.HasEnergyOrStarGain;
+            if ((roleFlags & HotCardRoleFlags.HasEngineOp) != 0) flags |= HotRolloutCardMetaFlags.HasEngineOp;
+            if ((roleFlags & HotCardRoleFlags.HasSelfBuff) != 0) flags |= HotRolloutCardMetaFlags.HasSelfBuff;
+            if ((roleFlags & HotCardRoleFlags.HasEnemyDebuff) != 0) flags |= HotRolloutCardMetaFlags.HasEnemyDebuff;
+            if ((roleFlags & HotCardRoleFlags.AppliesWeak) != 0) flags |= HotRolloutCardMetaFlags.AppliesWeak | HotRolloutCardMetaFlags.HasEnemyDebuff;
+            if ((roleFlags & HotCardRoleFlags.HasBlock) != 0 || def.GainsBlock) flags |= HotRolloutCardMetaFlags.HasBlockOp;
+            if ((roleFlags & HotCardRoleFlags.HasSelfHpLoss) != 0) flags |= HotRolloutCardMetaFlags.HasSelfHpLoss;
+            if ((roleFlags & HotCardRoleFlags.UpgradesHand) != 0) flags |= HotRolloutCardMetaFlags.UpgradesHand | HotRolloutCardMetaFlags.HasSetupRelevantOp;
+            if ((roleFlags & HotCardRoleFlags.CarryoverDefense) != 0) flags |= HotRolloutCardMetaFlags.CarryoverDefense;
+            if (def.CanHealPlayer) flags |= HotRolloutCardMetaFlags.HasHeal;
+            if (def.Type == CardType.Attack) flags |= HotRolloutCardMetaFlags.HasAttackOp;
+
+            int effectiveSetupWeight = def.SetupWeight;
+            bool canSkipPreStep = def.OpCount > 0
+                && def.CustomHandlerId == 0
+                && !def.CanGenerateUnknown
+                && def.CardId != HotCustomCardId.BrightestFlame;
+
+            if (def.OpCount > 0)
+            {
+                ReadOnlySpan<HotCardEffectOp> ops = rules.GetCardOps((ushort)i);
+                for (int k = 0; k < ops.Length; k++)
+                {
+                    switch (ops[k].Op)
+                    {
+                        case HotCardOpKind.Draw:
+                            flags |= HotRolloutCardMetaFlags.HasDraw | HotRolloutCardMetaFlags.HasSetupRelevantOp | HotRolloutCardMetaFlags.OpHasDraw;
+                            break;
+                        case HotCardOpKind.GainEnergy:
+                        case HotCardOpKind.GainStars:
+                            flags |= HotRolloutCardMetaFlags.HasEnergyOrStarGain | HotRolloutCardMetaFlags.OpHasEnergy;
+                            break;
+                        case HotCardOpKind.ChannelOrb:
+                        case HotCardOpKind.EvokeOrb:
+                        case HotCardOpKind.SummonOsty:
+                        case HotCardOpKind.Forge:
+                        case HotCardOpKind.ShootArrow:
+                            flags |= HotRolloutCardMetaFlags.HasEngineOp | HotRolloutCardMetaFlags.HasSetupRelevantOp;
+                            break;
+                        case HotCardOpKind.ApplyPowerSelf:
+                        {
+                            flags |= HotRolloutCardMetaFlags.HasSelfBuff | HotRolloutCardMetaFlags.HasSetupRelevantOp;
+                            ushort pDefId = (ushort)ops[k].Arg0;
+                            if (pDefId < rules.Powers.Length)
+                            {
+                                HotPowerDef pDef = rules.Powers[pDefId];
+                                if (pDef.SetupWeight > effectiveSetupWeight)
+                                    effectiveSetupWeight = pDef.SetupWeight;
+                                if (pDef.PowerId is HotPowerId.BlurPower
+                                    or HotPowerId.BarricadePower
+                                    or HotPowerId.BlockNextTurnPower
+                                    or HotPowerId.BufferPower
+                                    or HotPowerId.IntangiblePower
+                                    or HotPowerId.SelfFormingClayPower
+                                    or HotPowerId.ToricToughnessPower)
+                                {
+                                    flags |= HotRolloutCardMetaFlags.CarryoverDefense;
+                                }
+                            }
+                            break;
+                        }
+                        case HotCardOpKind.ApplyTempStat:
+                            flags |= HotRolloutCardMetaFlags.HasSelfBuff | HotRolloutCardMetaFlags.HasSetupRelevantOp;
+                            break;
+                        case HotCardOpKind.ApplyPowerTarget:
+                        case HotCardOpKind.ApplyPowerAllEnemies:
+                        {
+                            flags |= HotRolloutCardMetaFlags.HasEnemyDebuff | HotRolloutCardMetaFlags.HasSetupRelevantOp | HotRolloutCardMetaFlags.OpHasEnemyDebuff;
+                            ushort pDefId = (ushort)ops[k].Arg0;
+                            if (pDefId < rules.Powers.Length && rules.Powers[pDefId].PowerId == HotPowerId.WeakPower)
+                                flags |= HotRolloutCardMetaFlags.AppliesWeak;
+                            break;
+                        }
+                        case HotCardOpKind.Heal:
+                            flags |= HotRolloutCardMetaFlags.HasHeal;
+                            break;
+                        case HotCardOpKind.LoseHp:
+                            flags |= HotRolloutCardMetaFlags.HasSelfHpLoss;
+                            break;
+                        case HotCardOpKind.GainBlock:
+                            flags |= HotRolloutCardMetaFlags.HasBlockOp;
+                            break;
+                        case HotCardOpKind.Attack:
+                        case HotCardOpKind.AttackAll:
+                        case HotCardOpKind.AttackRandom:
+                        case HotCardOpKind.AttackOsty:
+                            flags |= HotRolloutCardMetaFlags.HasAttackOp;
+                            break;
+                        case HotCardOpKind.Custom:
+                        case HotCardOpKind.DiscardHand:
+                            canSkipPreStep = false;
+                            break;
+                    }
+                }
+            }
+
+            if (canSkipPreStep)
+                flags |= HotRolloutCardMetaFlags.CanSkipPreStepCopyBase;
+
+            meta[i] = new HotRolloutCardMeta(flags, (short)Math.Clamp(effectiveSetupWeight, short.MinValue, short.MaxValue));
+        }
+        return meta;
     }
 
     private static HotCardRoleFlags ComputeCardRoleFlags(HotRules rules, ushort cardDefId)
@@ -2074,7 +2244,7 @@ internal static class HotEvaluator
         int activeGrowthHandBudget = -1;
         int activeGrowthDeckBudget = -1;
         bool handRetainedAtTurnEnd = playerRetainHand > 0 || lookup.HasRunicPyramid;
-        byte hexedAfflId = lookup.HexDefId != 0 ? rules.GetAfflictionDefId(HotAfflictionId.Hexed) : (byte)0;
+        byte hexedAfflId = lookup.HexedAfflId;
         bool hasPlayerHex = hexedAfflId != 0 && s.ActiveHookMask != 0 && HasPlayerPower(in s, lookup.HexDefId);
 
         for (int h = 0; h < handCount; h++)

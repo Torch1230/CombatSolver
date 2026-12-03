@@ -152,13 +152,21 @@ internal static unsafe class HotStatePacker
             return;
         }
 
+        // Collect referenced CardUids once (O(PowerCount + ColdRefs)) instead of rescanning on every card.
+        Span<ushort> refUids = stackalloc ushort[256];
+        int refCount = CollectReferencedCardUids(in s, cold, powerCount, refUids);
+        bool refOverflow = refCount < 0;
+
         Span<ushort> remap = stackalloc ushort[HotLimits.MaxCards];
         int mapCount = 0;
 
         for (int i = 0; i < totalCards; i++)
         {
             ushort oldUid = s.Cards[i].CardUid;
-            if (oldUid != 0 && HasCardUidReference(in s, cold, powerCount, oldUid))
+            bool isRef = oldUid != 0 && (refOverflow
+                ? HasCardUidReference(in s, cold, powerCount, oldUid)
+                : ContainsRefUid(refUids[..refCount], oldUid));
+            if (isRef)
             {
                 ushort mapped = LookupMappedUid(remap, mapCount, oldUid);
                 if (mapped == 0)
@@ -186,7 +194,10 @@ internal static unsafe class HotStatePacker
                 ZeroCardPadding(ref c);
                 ushort oldUid = c.CardUid;
                 ushort newUid = 0;
-                if (oldUid != 0 && HasCardUidReference(in s, cold, powerCount, oldUid))
+                bool isRef = oldUid != 0 && (refOverflow
+                    ? HasCardUidReference(in s, cold, powerCount, oldUid)
+                    : ContainsRefUid(refUids[..refCount], oldUid));
+                if (isRef)
                 {
                     newUid = LookupMappedUid(remap, mapCount, oldUid);
                     if (newUid == 0)
@@ -243,6 +254,100 @@ internal static unsafe class HotStatePacker
                 return (ushort)(i + 1);
         }
         return 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ContainsRefUid(ReadOnlySpan<ushort> refs, ushort uid)
+    {
+        for (int i = 0; i < refs.Length; i++)
+        {
+            if (refs[i] == uid)
+                return true;
+        }
+        return false;
+    }
+
+    private static int CollectReferencedCardUids(in CombatHotState s, HotColdSidecar? cold, int powerCount, Span<ushort> dst)
+    {
+        int count = 0;
+        if (s.HistoryCourseUid != 0)
+            dst[count++] = s.HistoryCourseUid;
+
+        ReadOnlySpan<ushort> firstPlayUids = MemoryMarshal.CreateReadOnlySpan(
+            ref Unsafe.As<HotUShort3, ushort>(ref Unsafe.AsRef(in s.Fool.FirstPlayCardUid)),
+            3);
+        for (int i = 0; i < 3; i++)
+        {
+            ushort u = firstPlayUids[i];
+            if (u != 0)
+                dst[count++] = u;
+        }
+
+        if (powerCount > 0)
+        {
+            ReadOnlySpan<HotPower> powers = MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<HotPower96, HotPower>(ref Unsafe.AsRef(in s.Powers)),
+                powerCount);
+            for (int i = 0; i < powerCount; i++)
+            {
+                ushort u = powers[i].AuxCardUid;
+                if (u != 0)
+                {
+                    if (count >= dst.Length) return -1;
+                    dst[count++] = u;
+                }
+            }
+        }
+
+        if (cold != null)
+        {
+            if (cold.DecimalVars is { Length: > 0 } decs)
+            {
+                for (int i = 0; i < decs.Length; i++)
+                {
+                    if (decs[i].CardUid != 0)
+                    {
+                        if (count >= dst.Length) return -1;
+                        dst[count++] = decs[i].CardUid;
+                    }
+                }
+            }
+            if (cold.CostOverflow is { Length: > 0 } co)
+            {
+                for (int i = 0; i < co.Length; i++)
+                {
+                    if (co[i].CardUid != 0)
+                    {
+                        if (count >= dst.Length) return -1;
+                        dst[count++] = co[i].CardUid;
+                    }
+                }
+            }
+            if (cold.RuptureEntries is { Length: > 0 } ru)
+            {
+                for (int i = 0; i < ru.Length; i++)
+                {
+                    if (ru[i].CardUid != 0)
+                    {
+                        if (count >= dst.Length) return -1;
+                        dst[count++] = ru[i].CardUid;
+                    }
+                }
+            }
+            if (cold.DampenEntries is { Length: > 0 } da)
+            {
+                for (int i = 0; i < da.Length; i++)
+                {
+                    if (da[i].CardUid != 0)
+                    {
+                        if (count >= dst.Length) return -1;
+                        dst[count++] = da[i].CardUid;
+                    }
+                }
+            }
+        }
+
+        return count;
     }
 
     private static bool HasCardUidReference(in CombatHotState s, HotColdSidecar? cold, int powerCount, ushort uid)

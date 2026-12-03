@@ -37,6 +37,14 @@ internal sealed record HotColdSidecar(
         && (DampenEntries == null || DampenEntries.Length == 0)
         && (MonsterLogs == null || MonsterLogs.Length == 0);
 
+    public static HotColdSidecar? WithoutMonsterLogs(HotColdSidecar? cold)
+    {
+        if (cold == null || cold.MonsterLogs == null || cold.MonsterLogs.Length == 0)
+            return cold;
+        HotColdSidecar stripped = cold with { MonsterLogs = null };
+        return stripped.IsEmpty ? null : stripped;
+    }
+
     public static decimal GetDecimalVarDelta(HotColdSidecar? cold, ushort cardUid)
     {
         if (cardUid == 0 || cold?.DecimalVars is not { Length: > 0 } entries)

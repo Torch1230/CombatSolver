@@ -93,6 +93,8 @@ internal static partial class HotCombatEngine
             return new HotStepResult(Executed: false, NeedsChoice: false, Outcome: s.TerminalOutcome);
 
         HotRules? prevRules = HotPiles.PushActiveRules(rules);
+        bool prevOmitMonsterLog = t_omitMonsterLogOverflow;
+        t_omitMonsterLogOverflow = scratch.OmitMonsterLogOverflow;
         try
         {
             scratch.BeginAction(choices);
@@ -104,6 +106,7 @@ internal static partial class HotCombatEngine
         }
         finally
         {
+            t_omitMonsterLogOverflow = prevOmitMonsterLog;
             HotPiles.PopActiveRules(prevRules);
         }
     }
@@ -126,6 +129,8 @@ internal static partial class HotCombatEngine
             return new HotStepResult(Executed: false, NeedsChoice: false, Outcome: s.TerminalOutcome);
 
         HotRules? prevRules = HotPiles.PushActiveRules(rules);
+        bool prevOmitMonsterLog = t_omitMonsterLogOverflow;
+        t_omitMonsterLogOverflow = scratch.OmitMonsterLogOverflow;
         try
         {
             scratch.BeginAction(choices);
@@ -141,6 +146,7 @@ internal static partial class HotCombatEngine
         }
         finally
         {
+            t_omitMonsterLogOverflow = prevOmitMonsterLog;
             HotPiles.PopActiveRules(prevRules);
         }
     }

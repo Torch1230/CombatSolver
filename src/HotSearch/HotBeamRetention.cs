@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace CombatSolver.HotSearch;
 
@@ -28,8 +29,19 @@ internal sealed class HotBeamRetention : IDisposable
     private const int NicheSlotCount = 7; // 0=Primary, 1=Survival, 2=Tempo, 3=BoardInvestment, 4=Optionality, 5=PureRollout, 6=Strategy
     private const int MaxDistinctPotionSignatures = 16;
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PrimarySortKey
+    {
+        public long Score;
+        public int NodeId;
+        public ushort Rank;
+    }
+
     private int[] _bucketBuffer;
     private int[] _scratchIndices;
+    private int[] _selectedLocalIndices;
+    private PrimarySortKey[] _sortKeys;
+    private HotSearchNode[] _localNodes;
     private byte[] _selectedMarks;
     private ulong[] _nodeSigs;
     private ulong[] _nodeFineSigs;
@@ -82,6 +94,9 @@ internal sealed class HotBeamRetention : IDisposable
         _capacity = cap;
         _bucketBuffer = ArrayPool<int>.Shared.Rent(cap);
         _scratchIndices = ArrayPool<int>.Shared.Rent(cap);
+        _selectedLocalIndices = ArrayPool<int>.Shared.Rent(cap);
+        _sortKeys = ArrayPool<PrimarySortKey>.Shared.Rent(cap);
+        _localNodes = ArrayPool<HotSearchNode>.Shared.Rent(cap);
         _selectedMarks = ArrayPool<byte>.Shared.Rent(cap);
         _nodeSigs = ArrayPool<ulong>.Shared.Rent(cap);
         _nodeFineSigs = ArrayPool<ulong>.Shared.Rent(cap);
@@ -620,18 +635,25 @@ internal sealed class HotBeamRetention : IDisposable
             return quota;
         }
 
-        // Precompute deterministic tactical signatures once per bucket (zero node IDs, zero DiscardPile order).
-        // When EnableEnhancedSigAndBuckets is active, use two-level capping:
-        // - coarseSig (nodeSigs): 6 scalar macro words (anti-clone-explosion umbrella);
-        // - fineSig (nodeFineSigs): coarseSig + EnemyDistSig + order-independent DeckStructSig.
+        // Gather bucket HotSearchNodes into a single L2-cache-local contiguous array while computing tactical
+        // signatures and lookahead availability in ONE pass (eliminates scattered HotNodeArena chunk chases
+        // across all 6 niche SelectTopKUnmarked scans, Pareto, and Pass 1/2 spillover; 100% bit-exact).
         bool useTwoLevel = EnableEnhancedSigAndBuckets;
+        Span<HotSearchNode> localNodes = _localNodes.AsSpan(0, count);
         Span<ulong> nodeSigs = _nodeSigs.AsSpan(0, count);
         Span<ulong> nodeFineSigs = useTwoLevel ? _nodeFineSigs.AsSpan(0, count) : Span<ulong>.Empty;
+        bool hasRolloutCandidates = false;
+        bool hasChoiceLookaheadCandidates = false;
         if (useTwoLevel)
         {
             for (int i = 0; i < count; i++)
             {
                 ref readonly HotSearchNode n = ref arena.GetRef(bucketNodes[i]);
+                localNodes[i] = n;
+                if (useRolloutScores && n.HasRolloutScore)
+                    hasRolloutCandidates = true;
+                else if (!isTurnBoundary && n.HasChoiceLookahead)
+                    hasChoiceLookaheadCandidates = true;
                 ulong coarse = ComputeTacticalSignature(in n, hasPureGrowth, hasRelic, preserveTheft);
                 nodeSigs[i] = coarse;
                 nodeFineSigs[i] = ComputeFineTacticalSignature(coarse, in n);
@@ -640,8 +662,18 @@ internal sealed class HotBeamRetention : IDisposable
         else
         {
             for (int i = 0; i < count; i++)
-                nodeSigs[i] = ComputeTacticalSignature(in arena.GetRef(bucketNodes[i]), hasPureGrowth, hasRelic, preserveTheft);
+            {
+                ref readonly HotSearchNode n = ref arena.GetRef(bucketNodes[i]);
+                localNodes[i] = n;
+                if (useRolloutScores && n.HasRolloutScore)
+                    hasRolloutCandidates = true;
+                else if (!isTurnBoundary && n.HasChoiceLookahead)
+                    hasChoiceLookaheadCandidates = true;
+                nodeSigs[i] = ComputeTacticalSignature(in n, hasPureGrowth, hasRelic, preserveTheft);
+            }
         }
+        if (hasRolloutCandidates)
+            hasChoiceLookaheadCandidates = false;
 
         int sigTableSize = ComputeSigTableSize(quota);
         int sigMask = sigTableSize - 1;
@@ -672,6 +704,7 @@ internal sealed class HotBeamRetention : IDisposable
         // Mark values: 0 = unselected, 1 = selected into dst, 2 = queued in full-pool Pareto candidate set.
         Span<byte> marks = _selectedMarks.AsSpan(0, count);
         marks.Clear();
+        Span<int> selectedLocalIdx = _selectedLocalIndices.AsSpan(0, quota);
 
         int selectedCount = 0;
 
@@ -681,7 +714,7 @@ internal sealed class HotBeamRetention : IDisposable
             int progressQuota = Math.Max(1, quota / 4);
             for (int i = 0; i < count && selectedCount < progressQuota; i++)
             {
-                ref readonly HotSearchNode forcedCand = ref arena.GetRef(bucketNodes[i]);
+                ref readonly HotSearchNode forcedCand = ref localNodes[i];
                 int completed = BitOperations.PopCount((uint)(forcedCand.PotionMask & forcedPotionSlotMask));
                 uint progress = 1u << completed;
                 if ((progressSeen & progress) != 0
@@ -689,6 +722,7 @@ internal sealed class HotBeamRetention : IDisposable
                     continue;
                 progressSeen |= progress;
                 marks[i] = 1;
+                selectedLocalIdx[selectedCount] = i;
                 dst[selectedCount++] = bucketNodes[i];
             }
         }
@@ -696,8 +730,8 @@ internal sealed class HotBeamRetention : IDisposable
         if (protectBossOffense && quota >= 4 && selectedCount < quota)
         {
             selectedCount += SelectTopKUnmarked(
-                bucketNodes, marks, nodeSigs, nodeFineSigs, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones, arena,
-                take: Math.Min(quota - selectedCount, Math.Min(4, Math.Max(1, quota / 8))), paretoExtra: 0, dst[selectedCount..], Span<int>.Empty, out _,
+                bucketNodes, localNodes, marks, nodeSigs, nodeFineSigs, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones,
+                take: Math.Min(quota - selectedCount, Math.Min(4, Math.Max(1, quota / 8))), paretoExtra: 0, dst[selectedCount..], selectedLocalIdx[selectedCount..], Span<int>.Empty, out _,
                 new TempoComparer(false, preserveTheft, hpCtx));
         }
 
@@ -722,7 +756,7 @@ internal sealed class HotBeamRetention : IDisposable
             {
                 if (marks[i] != 0)
                     continue;
-                ref readonly HotSearchNode node = ref arena.GetRef(bucketNodes[i]);
+                ref readonly HotSearchNode node = ref localNodes[i];
                 ulong sig = ((ulong)node.PotionMask << 32) | (uint)node.PotionStrategicCost;
                 bool seen = false;
                 for (int s = 0; s < seenCount; s++)
@@ -740,6 +774,7 @@ internal sealed class HotBeamRetention : IDisposable
 
                 seenKeys[seenCount++] = sig;
                 marks[i] = 1;
+                selectedLocalIdx[selectedCount] = i;
                 dst[selectedCount++] = bucketNodes[i];
             }
 
@@ -753,11 +788,12 @@ internal sealed class HotBeamRetention : IDisposable
                     {
                         if (marks[i] != 0)
                             continue;
-                        ref readonly HotSearchNode cand = ref arena.GetRef(bucketNodes[i]);
+                        ref readonly HotSearchNode cand = ref localNodes[i];
                         ulong sig = ((ulong)cand.PotionMask << 32) | (uint)cand.PotionStrategicCost;
                         if (sig == targetSig && TryConsumeTwoLevel(nodeSigs[i], useTwoLevel ? nodeFineSigs[i] : 0UL, cand.StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
                         {
                             marks[i] = 1;
+                            selectedLocalIdx[selectedCount] = i;
                             dst[selectedCount++] = bucketNodes[i];
                             break;
                         }
@@ -825,11 +861,6 @@ internal sealed class HotBeamRetention : IDisposable
         Span<int> nicheParetoCounts = stackalloc int[NicheSlotCount];
         nicheParetoCounts.Clear();
 
-        bool hasRolloutCandidates = useRolloutScores && HasAnyRolloutCandidate(bucketNodes, arena);
-        bool hasChoiceLookaheadCandidates = !isTurnBoundary
-            && !hasRolloutCandidates
-            && HasAnyChoiceLookaheadCandidate(bucketNodes, arena);
-
         // Niche 1 — Primary Value (>=34% of post-carve non-strategy budget guaranteed for blended Primary,
         // while guaranteeing >=2 sidecar slots for PureRollout / ChoiceLookahead whenever eligible candidates
         // exist and primaryQuota >= 6 so strategy carve never starves choice/rollout lookahead).
@@ -857,9 +888,10 @@ internal sealed class HotBeamRetention : IDisposable
             ulong fineSig = useTwoLevel ? nodeFineSigs[i] : 0UL;
             if (primaryAdded < blendedPrimaryQuota && selectedCount < quota)
             {
-                if (!TryConsumeTwoLevel(sig, fineSig, arena.GetRef(bucketNodes[i]).StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
+                if (!TryConsumeTwoLevel(sig, fineSig, localNodes[i].StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
                     continue;
                 marks[i] = 1;
+                selectedLocalIdx[selectedCount] = i;
                 dst[selectedCount++] = bucketNodes[i];
                 primaryAdded++;
             }
@@ -898,6 +930,7 @@ internal sealed class HotBeamRetention : IDisposable
             int takeRollout = Math.Min(rolloutPureQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -910,10 +943,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 takeRollout,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(5 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[5],
                 new PureRolloutComparer(useRolloutScores, preserveTheft));
@@ -923,6 +956,7 @@ internal sealed class HotBeamRetention : IDisposable
             int takeLookahead = Math.Min(choiceLookaheadQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -935,10 +969,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 takeLookahead,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(5 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[5],
                 new ChoiceLookaheadComparer(useRolloutScores, preserveTheft));
@@ -950,6 +984,7 @@ internal sealed class HotBeamRetention : IDisposable
             int take = Math.Min(strategyQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -962,10 +997,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 take,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(6 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[6],
                 new StrategyComparer(useRolloutScores, preserveTheft, hpCtx));
@@ -978,6 +1013,7 @@ internal sealed class HotBeamRetention : IDisposable
             int take = Math.Min(survivalQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -990,10 +1026,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 take,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(1 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[1],
                 new SurvivalComparer(useRolloutScores, preserveTheft, hpCtx, hasAnyStrategy));
@@ -1005,6 +1041,7 @@ internal sealed class HotBeamRetention : IDisposable
             int take = Math.Min(tempoQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -1017,10 +1054,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 take,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(2 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[2],
                 new TempoComparer(useRolloutScores, preserveTheft, hpCtx));
@@ -1032,6 +1069,7 @@ internal sealed class HotBeamRetention : IDisposable
             int take = Math.Min(investmentQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -1044,10 +1082,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 take,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(3 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[3],
                 new BoardInvestmentComparer(useRolloutScores, preserveTheft, hpCtx));
@@ -1059,6 +1097,7 @@ internal sealed class HotBeamRetention : IDisposable
             int take = Math.Min(optionalityQuota, quota - selectedCount);
             selectedCount += SelectTopKUnmarked(
                 bucketNodes,
+                localNodes,
                 marks,
                 nodeSigs,
                 nodeFineSigs,
@@ -1071,10 +1110,10 @@ internal sealed class HotBeamRetention : IDisposable
                 sigMask,
                 maxClonesPerSig,
                 maxFineClones,
-                arena,
                 take,
                 paretoQuota > 0 ? PerNicheParetoTopK : 0,
                 dst[selectedCount..],
+                selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(4 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[4],
                 new OptionalityComparer(useRolloutScores, isTurnBoundary, preserveTheft, hpCtx));
@@ -1122,11 +1161,11 @@ internal sealed class HotBeamRetention : IDisposable
                     continue;
 
                 int candNodeId = bucketNodes[candIdx];
-                ref readonly HotSearchNode cand = ref arena.GetRef(candNodeId);
+                ref readonly HotSearchNode cand = ref localNodes[candIdx];
 
                 if (IsDominatedInFullPoolPareto(
                         in cand,
-                        bucketNodes,
+                        localNodes,
                         marks,
                         nodeSigs,
                         nodeFineSigs,
@@ -1137,10 +1176,9 @@ internal sealed class HotBeamRetention : IDisposable
                         sigMask,
                         maxClonesPerSig,
                         maxFineClones,
-                        dst[..selectedCount],
+                        selectedLocalIdx[..selectedCount],
                         paretoPool[..paretoPoolCount],
                         p,
-                        arena,
                         useRolloutScores,
                         allowDeathSaveRescue,
                         preserveTheft,
@@ -1157,6 +1195,7 @@ internal sealed class HotBeamRetention : IDisposable
                     continue;
 
                 marks[candIdx] = 1;
+                selectedLocalIdx[selectedCount] = candIdx;
                 dst[selectedCount++] = candNodeId;
                 paretoAdded++;
             }
@@ -1167,9 +1206,10 @@ internal sealed class HotBeamRetention : IDisposable
         {
             if (marks[i] == 1)
                 continue;
-            if (!TryConsumeTwoLevel(nodeSigs[i], useTwoLevel ? nodeFineSigs[i] : 0UL, arena.GetRef(bucketNodes[i]).StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
+            if (!TryConsumeTwoLevel(nodeSigs[i], useTwoLevel ? nodeFineSigs[i] : 0UL, localNodes[i].StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
                 continue;
             marks[i] = 1;
+            selectedLocalIdx[selectedCount] = i;
             dst[selectedCount++] = bucketNodes[i];
         }
 
@@ -1187,6 +1227,7 @@ internal sealed class HotBeamRetention : IDisposable
                     if (!TryConsumeSimpleSig(nodeFineSigs[i], fineSigKeys, fineSigCounts, sigMask, maxFineClones))
                         continue;
                     marks[i] = 1;
+                    selectedLocalIdx[selectedCount] = i;
                     dst[selectedCount++] = bucketNodes[i];
                 }
             }
@@ -1199,7 +1240,7 @@ internal sealed class HotBeamRetention : IDisposable
                 bool anyStructHash = false;
                 for (int s = 0; s < selectedCount; s++)
                 {
-                    if (arena.GetRef(dst[s]).StructuralHash != 0UL)
+                    if (localNodes[selectedLocalIdx[s]].StructuralHash != 0UL)
                     {
                         anyStructHash = true;
                         break;
@@ -1209,7 +1250,7 @@ internal sealed class HotBeamRetention : IDisposable
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        if (marks[i] != 1 && arena.GetRef(bucketNodes[i]).StructuralHash != 0UL)
+                        if (marks[i] != 1 && localNodes[i].StructuralHash != 0UL)
                         {
                             anyStructHash = true;
                             break;
@@ -1223,7 +1264,7 @@ internal sealed class HotBeamRetention : IDisposable
                     seenStructs.Clear();
                     for (int s = 0; s < selectedCount; s++)
                     {
-                        ulong h = arena.GetRef(dst[s]).StructuralHash;
+                        ulong h = localNodes[selectedLocalIdx[s]].StructuralHash;
                         if (h != 0UL)
                             TryInsertUniqueHash(h, seenStructs, sigMask);
                     }
@@ -1232,10 +1273,11 @@ internal sealed class HotBeamRetention : IDisposable
                     {
                         if (marks[i] == 1)
                             continue;
-                        ulong h = arena.GetRef(bucketNodes[i]).StructuralHash;
+                        ulong h = localNodes[i].StructuralHash;
                         if (h == 0UL || !TryInsertUniqueHash(h, seenStructs, sigMask))
                             continue;
                         marks[i] = 1;
+                        selectedLocalIdx[selectedCount] = i;
                         dst[selectedCount++] = bucketNodes[i];
                     }
                 }
@@ -1249,6 +1291,7 @@ internal sealed class HotBeamRetention : IDisposable
                 if (marks[i] == 1)
                     continue;
                 marks[i] = 1;
+                selectedLocalIdx[selectedCount] = i;
                 dst[selectedCount++] = bucketNodes[i];
             }
         }
@@ -1445,6 +1488,7 @@ internal sealed class HotBeamRetention : IDisposable
     /// </summary>
     private int SelectTopKUnmarked<TComparer>(
         ReadOnlySpan<int> bucketNodes,
+        ReadOnlySpan<HotSearchNode> localNodes,
         Span<byte> marks,
         ReadOnlySpan<ulong> nodeSigs,
         ReadOnlySpan<ulong> nodeFineSigs,
@@ -1457,10 +1501,10 @@ internal sealed class HotBeamRetention : IDisposable
         int sigMask,
         byte maxClonesPerSig,
         byte maxFineClones,
-        HotNodeArena arena,
         int take,
         int paretoExtra,
         Span<int> dst,
+        Span<int> selectedLocalIdxDst,
         Span<int> paretoOut,
         out int paretoCount,
         TComparer comparer)
@@ -1486,7 +1530,7 @@ internal sealed class HotBeamRetention : IDisposable
         {
             if (marks[i] != 0)
                 continue;
-            if (heapSize == totalK && !IsBetter(i, heap[0], bucketNodes, arena, comparer))
+            if (heapSize == totalK && !IsBetter(i, heap[0], bucketNodes, localNodes, comparer))
                 continue;
 
             ulong sig = nodeSigs[i];
@@ -1496,7 +1540,7 @@ internal sealed class HotBeamRetention : IDisposable
             if (!fineSigKeys.IsEmpty && GetSigCount(nodeFineSigs[i], fineSigKeys, fineSigCounts, sigMask) >= maxFineClones)
                 continue;
 
-            ulong candStruct = arena.GetRef(bucketNodes[i]).StructuralHash;
+            ulong candStruct = localNodes[i].StructuralHash;
             if (candStruct != 0UL && IsStructuralDuplicateInSelected(sig, candStruct, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, sigMask))
                 continue;
 
@@ -1521,7 +1565,7 @@ internal sealed class HotBeamRetention : IDisposable
                 int dupPos = -1;
                 for (int h = 0; h < heapSize; h++)
                 {
-                    if (nodeSigs[heap[h]] == sig && arena.GetRef(bucketNodes[heap[h]]).StructuralHash == candStruct)
+                    if (nodeSigs[heap[h]] == sig && localNodes[heap[h]].StructuralHash == candStruct)
                     {
                         dupPos = h;
                         break;
@@ -1530,10 +1574,10 @@ internal sealed class HotBeamRetention : IDisposable
 
                 if (dupPos >= 0)
                 {
-                    if (IsBetter(i, heap[dupPos], bucketNodes, arena, comparer))
+                    if (IsBetter(i, heap[dupPos], bucketNodes, localNodes, comparer))
                     {
                         heap[dupPos] = i;
-                        SiftDownHeap(heap, heapSize, dupPos, bucketNodes, arena, comparer);
+                        SiftDownHeap(heap, heapSize, dupPos, bucketNodes, localNodes, comparer);
                         heapSigWorstIdx[slot] = -1;
                     }
                     continue;
@@ -1550,7 +1594,7 @@ internal sealed class HotBeamRetention : IDisposable
                     {
                         int parent = (pos - 1) >> 1;
                         // Max-heap by "worse": keep WORST of top-K at heap[0].
-                        if (IsBetter(heap[parent], heap[pos], bucketNodes, arena, comparer))
+                        if (IsBetter(heap[parent], heap[pos], bucketNodes, localNodes, comparer))
                         {
                             (heap[parent], heap[pos]) = (heap[pos], heap[parent]);
                             pos = parent;
@@ -1571,7 +1615,7 @@ internal sealed class HotBeamRetention : IDisposable
                     {
                         heapSigCounts[slot] = (byte)(inHeap + 1);
                         int prevWorst = heapSigWorstIdx[slot];
-                        if (prevWorst >= 0 && IsBetter(prevWorst, i, bucketNodes, arena, comparer))
+                        if (prevWorst >= 0 && IsBetter(prevWorst, i, bucketNodes, localNodes, comparer))
                             heapSigWorstIdx[slot] = i;
                     }
                 }
@@ -1580,7 +1624,7 @@ internal sealed class HotBeamRetention : IDisposable
                     int evicted = heap[0];
                     ulong evictedSig = nodeSigs[evicted];
                     heap[0] = i;
-                    SiftDownHeap(heap, heapSize, 0, bucketNodes, arena, comparer);
+                    SiftDownHeap(heap, heapSize, 0, bucketNodes, localNodes, comparer);
 
                     if (evictedSig == sig)
                     {
@@ -1597,7 +1641,7 @@ internal sealed class HotBeamRetention : IDisposable
                             heapSigWorstIdx,
                             heapSigMask,
                             bucketNodes,
-                            arena,
+                            localNodes,
                             comparer);
                     }
                 }
@@ -1606,7 +1650,7 @@ internal sealed class HotBeamRetention : IDisposable
             {
                 // Heap already holds `rem` candidates for `sig`: only upgrade if `i` strictly beats the worst of `sig`.
                 int cachedWorst = heapSigWorstIdx[slot];
-                if (cachedWorst >= 0 && !IsBetter(i, cachedWorst, bucketNodes, arena, comparer))
+                if (cachedWorst >= 0 && !IsBetter(i, cachedWorst, bucketNodes, localNodes, comparer))
                     continue;
 
                 int worstPos = -1;
@@ -1614,11 +1658,11 @@ internal sealed class HotBeamRetention : IDisposable
                 {
                     if (nodeSigs[heap[h]] != sig)
                         continue;
-                    if (worstPos < 0 || IsBetter(heap[worstPos], heap[h], bucketNodes, arena, comparer))
+                    if (worstPos < 0 || IsBetter(heap[worstPos], heap[h], bucketNodes, localNodes, comparer))
                         worstPos = h;
                 }
 
-                if (worstPos < 0 || !IsBetter(i, heap[worstPos], bucketNodes, arena, comparer))
+                if (worstPos < 0 || !IsBetter(i, heap[worstPos], bucketNodes, localNodes, comparer))
                 {
                     if (worstPos >= 0)
                         heapSigWorstIdx[slot] = heap[worstPos];
@@ -1626,7 +1670,7 @@ internal sealed class HotBeamRetention : IDisposable
                 }
 
                 heap[worstPos] = i;
-                SiftDownHeap(heap, heapSize, worstPos, bucketNodes, arena, comparer);
+                SiftDownHeap(heap, heapSize, worstPos, bucketNodes, localNodes, comparer);
                 heapSigWorstIdx[slot] = rem == 1 ? i : -1;
             }
         }
@@ -1639,7 +1683,7 @@ internal sealed class HotBeamRetention : IDisposable
         {
             int key = heap[i];
             int j = i - 1;
-            while (j >= 0 && IsBetter(key, heap[j], bucketNodes, arena, comparer))
+            while (j >= 0 && IsBetter(key, heap[j], bucketNodes, localNodes, comparer))
             {
                 heap[j + 1] = heap[j];
                 j--;
@@ -1657,9 +1701,10 @@ internal sealed class HotBeamRetention : IDisposable
             int idx = heap[i];
             if (added < maxAdd)
             {
-                if (!TryConsumeTwoLevel(nodeSigs[idx], hasFine ? nodeFineSigs[idx] : 0UL, arena.GetRef(bucketNodes[idx]).StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
+                if (!TryConsumeTwoLevel(nodeSigs[idx], hasFine ? nodeFineSigs[idx] : 0UL, localNodes[idx].StructuralHash, sigKeys, sigCounts, sigFirstStruct, sigSecondStruct, fineSigKeys, fineSigCounts, sigMask, maxClonesPerSig, maxFineClones))
                     continue;
                 marks[idx] = 1;
+                selectedLocalIdxDst[added] = idx;
                 dst[added++] = bucketNodes[idx];
             }
             else if (extraCount < maxExtra)
@@ -1685,7 +1730,7 @@ internal sealed class HotBeamRetention : IDisposable
         int heapSize,
         int startPos,
         ReadOnlySpan<int> bucketNodes,
-        HotNodeArena arena,
+        ReadOnlySpan<HotSearchNode> localNodes,
         TComparer comparer)
         where TComparer : struct, INodeRankComparer
     {
@@ -1696,10 +1741,10 @@ internal sealed class HotBeamRetention : IDisposable
             if (left >= heapSize)
                 break;
             int worst = pos;
-            if (IsBetter(heap[worst], heap[left], bucketNodes, arena, comparer))
+            if (IsBetter(heap[worst], heap[left], bucketNodes, localNodes, comparer))
                 worst = left;
             int right = left + 1;
-            if (right < heapSize && IsBetter(heap[worst], heap[right], bucketNodes, arena, comparer))
+            if (right < heapSize && IsBetter(heap[worst], heap[right], bucketNodes, localNodes, comparer))
                 worst = right;
             if (worst == pos)
                 break;
@@ -1717,7 +1762,7 @@ internal sealed class HotBeamRetention : IDisposable
         Span<int> worstIdx,
         int mask,
         ReadOnlySpan<int> bucketNodes,
-        HotNodeArena arena,
+        ReadOnlySpan<HotSearchNode> localNodes,
         TComparer comparer)
         where TComparer : struct, INodeRankComparer
     {
@@ -1736,7 +1781,7 @@ internal sealed class HotBeamRetention : IDisposable
             {
                 counts[slot] = (byte)(counts[slot] + 1);
                 int prevWorst = worstIdx[slot];
-                if (prevWorst >= 0 && IsBetter(prevWorst, candIdx, bucketNodes, arena, comparer))
+                if (prevWorst >= 0 && IsBetter(prevWorst, candIdx, bucketNodes, localNodes, comparer))
                     worstIdx[slot] = candIdx;
                 return;
             }
@@ -1802,43 +1847,19 @@ internal sealed class HotBeamRetention : IDisposable
         int idxA,
         int idxB,
         ReadOnlySpan<int> bucketNodes,
-        HotNodeArena arena,
+        ReadOnlySpan<HotSearchNode> localNodes,
         TComparer comparer)
         where TComparer : struct, INodeRankComparer
     {
-        int idA = bucketNodes[idxA];
-        int idB = bucketNodes[idxB];
-        ref readonly HotSearchNode a = ref arena.GetRef(idA);
-        ref readonly HotSearchNode b = ref arena.GetRef(idB);
+        ref readonly HotSearchNode a = ref localNodes[idxA];
+        ref readonly HotSearchNode b = ref localNodes[idxB];
         int cmp = comparer.Compare(in a, in b);
-        return cmp < 0 || (cmp == 0 && TieBreakDeterministic(in a, idA, in b, idB) < 0);
+        return cmp < 0 || (cmp == 0 && TieBreakDeterministic(in a, bucketNodes[idxA], in b, bucketNodes[idxB]) < 0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long PrimaryScore(in HotSearchNode n, bool useRolloutScores)
         => useRolloutScores ? n.EffectiveTurnBoundaryScore() : n.Score;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool HasAnyRolloutCandidate(ReadOnlySpan<int> bucketNodes, HotNodeArena arena)
-    {
-        for (int i = 0; i < bucketNodes.Length; i++)
-        {
-            if (arena.GetRef(bucketNodes[i]).HasRolloutScore)
-                return true;
-        }
-        return false;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool HasAnyChoiceLookaheadCandidate(ReadOnlySpan<int> bucketNodes, HotNodeArena arena)
-    {
-        for (int i = 0; i < bucketNodes.Length; i++)
-        {
-            if (arena.GetRef(bucketNodes[i]).HasChoiceLookahead)
-                return true;
-        }
-        return false;
-    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsIrrecoverableTheftNode(in HotSearchNode n)
@@ -2171,7 +2192,7 @@ internal sealed class HotBeamRetention : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsDominatedInFullPoolPareto(
         in HotSearchNode candidate,
-        ReadOnlySpan<int> bucketNodes,
+        ReadOnlySpan<HotSearchNode> localNodes,
         ReadOnlySpan<byte> marks,
         ReadOnlySpan<ulong> nodeSigs,
         ReadOnlySpan<ulong> nodeFineSigs,
@@ -2182,10 +2203,9 @@ internal sealed class HotBeamRetention : IDisposable
         int sigMask,
         byte maxClonesPerSig,
         byte maxFineClones,
-        ReadOnlySpan<int> selectedNodeIds,
+        ReadOnlySpan<int> selectedLocalIndices,
         ReadOnlySpan<int> paretoPoolIndices,
         int candidatePoolPos,
-        HotNodeArena arena,
         bool useRolloutScores,
         bool allowDeathSaveRescue,
         bool preserveTheft,
@@ -2199,9 +2219,9 @@ internal sealed class HotBeamRetention : IDisposable
         int candRem = candidate.AliveEnemyCount + candidate.RevivingEnemyCount;
         long candPrimary = PrimaryScore(in candidate, useRolloutScores);
 
-        for (int s = 0; s < selectedNodeIds.Length; s++)
+        for (int s = 0; s < selectedLocalIndices.Length; s++)
         {
-            ref readonly HotSearchNode other = ref arena.GetRef(selectedNodeIds[s]);
+            ref readonly HotSearchNode other = ref localNodes[selectedLocalIndices[s]];
             if (DominatesCandidate(
                 in other, in candidate, candNetLoss, candRem, candPrimary,
                 useRolloutScores, allowDeathSaveRescue, preserveTheft, forcedPotionSlotMask, requireExplicitPotion,
@@ -2217,11 +2237,11 @@ internal sealed class HotBeamRetention : IDisposable
                 continue;
             int otherIdx = paretoPoolIndices[j];
             if (marks[otherIdx] == 1)
-                continue; // Already tested via selectedNodeIds.
+                continue; // Already tested via selectedLocalIndices.
             if (GetSigCount(nodeSigs[otherIdx], sigKeys, sigCounts, sigMask) >= maxClonesPerSig
                 || (!fineSigKeys.IsEmpty && GetSigCount(nodeFineSigs[otherIdx], fineSigKeys, fineSigCounts, sigMask) >= maxFineClones))
                 continue; // Saturated clone cannot be selected in Pass 1; do not let it block unsaturated lines.
-            ref readonly HotSearchNode other = ref arena.GetRef(bucketNodes[otherIdx]);
+            ref readonly HotSearchNode other = ref localNodes[otherIdx];
             if (DominatesCandidate(
                 in other, in candidate, candNetLoss, candRem, candPrimary,
                 useRolloutScores, allowDeathSaveRescue, preserveTheft, forcedPotionSlotMask, requireExplicitPotion,
@@ -2657,24 +2677,63 @@ internal sealed class HotBeamRetention : IDisposable
         }
     }
 
-    private static void SortByPrimaryScoreDeterministic(Span<int> nodeIds, HotNodeArena arena, bool useRolloutScores, bool preserveTheft)
+    private readonly struct PrimarySortKeyComparer(HotNodeArena arena) : IComparer<PrimarySortKey>
     {
-        if (nodeIds.Length <= 1)
-            return;
-
-        IntroSort(nodeIds, new PrimaryScoreNodeComparer(arena, useRolloutScores, preserveTheft));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int Compare(PrimarySortKey a, PrimarySortKey b)
+        {
+            int cmp = b.Rank.CompareTo(a.Rank);
+            if (cmp != 0) return cmp;
+            cmp = b.Score.CompareTo(a.Score);
+            if (cmp != 0) return cmp;
+            return TieBreakDeterministic(in arena.GetRef(a.NodeId), a.NodeId, in arena.GetRef(b.NodeId), b.NodeId);
+        }
     }
 
-    private static void IntroSort<TComparer>(Span<int> keys, TComparer comparer)
-        where TComparer : struct, IComparer<int>
+    private void SortByPrimaryScoreDeterministic(Span<int> nodeIds, HotNodeArena arena, bool useRolloutScores, bool preserveTheft)
+    {
+        int n = nodeIds.Length;
+        if (n <= 1)
+            return;
+
+        if (_sortKeys.Length < n)
+        {
+            int next = Math.Max(64, _sortKeys.Length);
+            while (next < n)
+                next <<= 1;
+            if (_sortKeys.Length > 0)
+                ArrayPool<PrimarySortKey>.Shared.Return(_sortKeys, clearArray: false);
+            _sortKeys = ArrayPool<PrimarySortKey>.Shared.Rent(next);
+        }
+
+        Span<PrimarySortKey> sortKeys = _sortKeys.AsSpan(0, n);
+        for (int i = 0; i < n; i++)
+        {
+            int id = nodeIds[i];
+            ref readonly HotSearchNode node = ref arena.GetRef(id);
+            sortKeys[i] = new PrimarySortKey
+            {
+                Score = PrimaryScore(in node, useRolloutScores),
+                NodeId = id,
+                Rank = node.SearchRank(useRolloutScores, preserveTheft),
+            };
+        }
+
+        IntroSort(sortKeys, new PrimarySortKeyComparer(arena));
+        for (int i = 0; i < n; i++)
+            nodeIds[i] = sortKeys[i].NodeId;
+    }
+
+    private static void IntroSort<T, TComparer>(Span<T> keys, TComparer comparer)
+        where TComparer : struct, IComparer<T>
     {
         if (keys.Length <= 1)
             return;
         IntroSortCore(keys, 2 * (BitOperations.Log2((uint)keys.Length) + 1), comparer);
     }
 
-    private static void IntroSortCore<TComparer>(Span<int> keys, int depthLimit, TComparer comparer)
-        where TComparer : struct, IComparer<int>
+    private static void IntroSortCore<T, TComparer>(Span<T> keys, int depthLimit, TComparer comparer)
+        where TComparer : struct, IComparer<T>
     {
         while (keys.Length > 16)
         {
@@ -2686,8 +2745,8 @@ internal sealed class HotBeamRetention : IDisposable
             depthLimit--;
 
             int p = PartitionMedianOfThree(keys, comparer);
-            Span<int> left = keys[..p];
-            Span<int> right = keys[(p + 1)..];
+            Span<T> left = keys[..p];
+            Span<T> right = keys[(p + 1)..];
             if (left.Length < right.Length)
             {
                 IntroSortCore(left, depthLimit, comparer);
@@ -2702,8 +2761,8 @@ internal sealed class HotBeamRetention : IDisposable
         InsertionSort(keys, comparer);
     }
 
-    private static int PartitionMedianOfThree<TComparer>(Span<int> keys, TComparer comparer)
-        where TComparer : struct, IComparer<int>
+    private static int PartitionMedianOfThree<T, TComparer>(Span<T> keys, TComparer comparer)
+        where TComparer : struct, IComparer<T>
     {
         int hi = keys.Length - 1;
         int mid = hi >> 1;
@@ -2711,7 +2770,7 @@ internal sealed class HotBeamRetention : IDisposable
         if (comparer.Compare(keys[hi], keys[0]) < 0) (keys[0], keys[hi]) = (keys[hi], keys[0]);
         if (comparer.Compare(keys[hi], keys[mid]) < 0) (keys[mid], keys[hi]) = (keys[hi], keys[mid]);
 
-        int pivot = keys[mid];
+        T pivot = keys[mid];
         (keys[mid], keys[hi - 1]) = (keys[hi - 1], keys[mid]);
         int left = 0;
         int right = hi - 1;
@@ -2727,8 +2786,8 @@ internal sealed class HotBeamRetention : IDisposable
         return left;
     }
 
-    private static void HeapSort<TComparer>(Span<int> keys, TComparer comparer)
-        where TComparer : struct, IComparer<int>
+    private static void HeapSort<T, TComparer>(Span<T> keys, TComparer comparer)
+        where TComparer : struct, IComparer<T>
     {
         int n = keys.Length;
         for (int i = (n >> 1) - 1; i >= 0; i--)
@@ -2741,8 +2800,8 @@ internal sealed class HotBeamRetention : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void HeapSortSiftDown<TComparer>(Span<int> keys, int root, int count, TComparer comparer)
-        where TComparer : struct, IComparer<int>
+    private static void HeapSortSiftDown<T, TComparer>(Span<T> keys, int root, int count, TComparer comparer)
+        where TComparer : struct, IComparer<T>
     {
         int i = root;
         while (true)
@@ -2761,12 +2820,12 @@ internal sealed class HotBeamRetention : IDisposable
         }
     }
 
-    private static void InsertionSort<TComparer>(Span<int> keys, TComparer comparer)
-        where TComparer : struct, IComparer<int>
+    private static void InsertionSort<T, TComparer>(Span<T> keys, TComparer comparer)
+        where TComparer : struct, IComparer<T>
     {
         for (int i = 1; i < keys.Length; i++)
         {
-            int key = keys[i];
+            T key = keys[i];
             int j = i - 1;
             while (j >= 0 && comparer.Compare(key, keys[j]) < 0)
             {
@@ -2824,6 +2883,12 @@ internal sealed class HotBeamRetention : IDisposable
                 ArrayPool<int>.Shared.Return(_bucketBuffer, clearArray: false);
             if (_scratchIndices.Length > 0)
                 ArrayPool<int>.Shared.Return(_scratchIndices, clearArray: false);
+            if (_selectedLocalIndices.Length > 0)
+                ArrayPool<int>.Shared.Return(_selectedLocalIndices, clearArray: false);
+            if (_sortKeys.Length > 0)
+                ArrayPool<PrimarySortKey>.Shared.Return(_sortKeys, clearArray: false);
+            if (_localNodes.Length > 0)
+                ArrayPool<HotSearchNode>.Shared.Return(_localNodes, clearArray: true);
             if (_selectedMarks.Length > 0)
                 ArrayPool<byte>.Shared.Return(_selectedMarks, clearArray: false);
             if (_nodeSigs.Length > 0)
@@ -2833,6 +2898,9 @@ internal sealed class HotBeamRetention : IDisposable
 
             _bucketBuffer = ArrayPool<int>.Shared.Rent(next);
             _scratchIndices = ArrayPool<int>.Shared.Rent(next);
+            _selectedLocalIndices = ArrayPool<int>.Shared.Rent(next);
+            _sortKeys = ArrayPool<PrimarySortKey>.Shared.Rent(next);
+            _localNodes = ArrayPool<HotSearchNode>.Shared.Rent(next);
             _selectedMarks = ArrayPool<byte>.Shared.Rent(next);
             _nodeSigs = ArrayPool<ulong>.Shared.Rent(next);
             _nodeFineSigs = ArrayPool<ulong>.Shared.Rent(next);
@@ -2889,6 +2957,21 @@ internal sealed class HotBeamRetention : IDisposable
         {
             ArrayPool<int>.Shared.Return(_scratchIndices, clearArray: false);
             _scratchIndices = [];
+        }
+        if (_selectedLocalIndices.Length > 0)
+        {
+            ArrayPool<int>.Shared.Return(_selectedLocalIndices, clearArray: false);
+            _selectedLocalIndices = [];
+        }
+        if (_sortKeys.Length > 0)
+        {
+            ArrayPool<PrimarySortKey>.Shared.Return(_sortKeys, clearArray: false);
+            _sortKeys = [];
+        }
+        if (_localNodes.Length > 0)
+        {
+            ArrayPool<HotSearchNode>.Shared.Return(_localNodes, clearArray: true);
+            _localNodes = [];
         }
         if (_selectedMarks.Length > 0)
         {

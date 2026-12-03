@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace CombatSolver.HotKernel;
@@ -115,6 +116,55 @@ internal struct CombatHotState
     public readonly int DiscardStart => HandCount + DrawCount;
     public readonly int ExhaustStart => HandCount + DrawCount + DiscardCount;
     public readonly int PlayStart => HandCount + DrawCount + DiscardCount + ExhaustCount;
+
+    /// <summary>
+    /// Copies only the active live slices of <paramref name="src"/> into <paramref name="dst"/>
+    /// (FixedCore + active Enemies/Powers/RelicStates/Cards), matching <see cref="HotStatePacker.Unpack"/>
+    /// and avoiding copying ~12-15 KiB of dead trailing card/power/enemy slots on every branch/step.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static unsafe void CopyLiveFrom(in CombatHotState src, ref CombatHotState dst)
+    {
+        ref byte srcRef = ref Unsafe.As<CombatHotState, byte>(ref Unsafe.AsRef(in src));
+        ref byte dstRef = ref Unsafe.As<CombatHotState, byte>(ref dst);
+        Unsafe.CopyBlockUnaligned(ref dstRef, ref srcRef, FixedCoreSize);
+
+        int enemyBytes = src.EnemyCount * sizeof(HotEnemy);
+        if (enemyBytes > 0)
+        {
+            Unsafe.CopyBlockUnaligned(
+                ref Unsafe.As<HotEnemy16, byte>(ref dst.Enemies),
+                ref Unsafe.As<HotEnemy16, byte>(ref Unsafe.AsRef(in src.Enemies)),
+                (uint)enemyBytes);
+        }
+
+        int powerBytes = src.PowerCount * sizeof(HotPower);
+        if (powerBytes > 0)
+        {
+            Unsafe.CopyBlockUnaligned(
+                ref Unsafe.As<HotPower96, byte>(ref dst.Powers),
+                ref Unsafe.As<HotPower96, byte>(ref Unsafe.AsRef(in src.Powers)),
+                (uint)powerBytes);
+        }
+
+        int relicBytes = src.RelicStateCount * sizeof(HotRelicState);
+        if (relicBytes > 0)
+        {
+            Unsafe.CopyBlockUnaligned(
+                ref Unsafe.As<HotRelicState64, byte>(ref dst.RelicStates),
+                ref Unsafe.As<HotRelicState64, byte>(ref Unsafe.AsRef(in src.RelicStates)),
+                (uint)relicBytes);
+        }
+
+        int cardBytes = src.TotalCardCount * sizeof(HotCard);
+        if (cardBytes > 0)
+        {
+            Unsafe.CopyBlockUnaligned(
+                ref Unsafe.As<HotCard256, byte>(ref dst.Cards),
+                ref Unsafe.As<HotCard256, byte>(ref Unsafe.AsRef(in src.Cards)),
+                (uint)cardBytes);
+        }
+    }
 
     public static unsafe void ValidateLayout()
     {

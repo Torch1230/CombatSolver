@@ -684,6 +684,56 @@ internal readonly struct HotSearchPolicy
         RelicCounterId.MeatOnTheBone => HotRelicId.MeatOnTheBone,
         _ => HotRelicId.None,
     };
+
+    /// <summary>
+    /// Deterministic 64-bit fingerprint distinguishing full policy variants (including paid-potion availability
+    /// used by defeat-scoring in rollouts).
+    /// </summary>
+    internal ulong ComputeCacheFingerprint()
+    {
+        unchecked
+        {
+            ulong h = ComputeEvalCacheFingerprint();
+            h = (h ^ ((ulong)(uint)EffectivePotionPolicy
+                | ((ulong)PaidOptionalPotionCount << 8)
+                | ((ulong)PaidOptionalSlotMask << 16)
+                | ((ulong)DisabledPotionSlotMask << 32))) * 0x94D049BB133111EBUL;
+            h ^= h >> 31;
+            return h;
+        }
+    }
+
+    /// <summary>
+    /// Deterministic 64-bit fingerprint of ONLY the policy fields read by <see cref="HotEvaluator.EvaluateState"/>
+    /// and ongoing rollout pilot execution (independent of <see cref="EffectivePotionPolicy"/> and optional paid-potion
+    /// belt masks), enabling 100% bit-exact cross-sharing between no-paid and paid portfolio passes.
+    /// </summary>
+    internal ulong ComputeEvalCacheFingerprint()
+    {
+        unchecked
+        {
+            ulong h = 0x9E3779B97F4A7C15UL;
+            h = (h ^ ((ulong)(uint)StrategicBossHpRelief
+                | ((ulong)(uint)(TheftPolicy ?? 0) << 8)
+                | ((ulong)(IgnoreLongTermRewards ? 1 : 0) << 16)
+                | ((ulong)(HasPureGrowthTargets ? 1 : 0) << 17)
+                | ((ulong)(HasRelicTargets ? 1 : 0) << 18)
+                | ((ulong)(HasRootUpgradeSource ? 1 : 0) << 19)
+                | ((ulong)ForcedDirectiveCount << 24)
+                | ((ulong)ForcedPotionSlotMask << 32))) * 0xBF58476D1CE4E5B9UL;
+            h = (h ^ ((ulong)(uint)ForcedStrategicHpCost
+                | ((ulong)(uint)InitialPlayerHp << 16)
+                | ((ulong)(uint)InitialPlayerMaxHp << 32)
+                | ((ulong)(uint)BattleHpLostSoFar << 48))) * 0x94D049BB133111EBUL;
+            h = (h ^ ((ulong)(uint)(BrightestFlameEffectiveMaxHpLimit ?? -1)
+                | ((ulong)(ushort)InitialUpgradedCardCount << 32)
+                | ((ulong)(ushort)InitialLiveDeckCount << 48))) * 0xBF58476D1CE4E5B9UL;
+            h = (h ^ ((ulong)(uint)InitialEnemyCount
+                | ((ulong)WaterfallGiantDefId << 16))) * 0x94D049BB133111EBUL;
+            h ^= h >> 31;
+            return h;
+        }
+    }
 }
 
 /// <summary>

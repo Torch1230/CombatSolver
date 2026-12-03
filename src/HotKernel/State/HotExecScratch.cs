@@ -103,6 +103,10 @@ internal sealed class HotExecScratch
     // Non-null only inside WhisperingEarring's Turn-1 Vakuu auto-play loop so RequestChoice* resolves
     // deterministically via VakuuCardSelector order (first matching option) without pausing search.
     public HotRules? VakuuAutoSelectRules;
+    // Persistent worker-level opt-in (NOT cleared by BeginAction): when true (only when HotRules.CanOmitMonsterLogOverflow
+    // proves RecentMoves[8] + EverUsedMovesMask is a 100% exact sufficient statistic for every monster machine),
+    // skips COW heap allocation of HotColdSidecar.MonsterLogs past turn 8 during search & rollouts.
+    public bool OmitMonsterLogOverflow;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void BeginChoiceGroup(HotChoiceGroupFlags flags = HotChoiceGroupFlags.None)
