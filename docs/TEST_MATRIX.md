@@ -1,5 +1,9 @@
 # CombatSolver 测试入口
 
+## Rust 仅返回死亡路线时回退
+
+运行 `VerifyInCombatRustKernelContract` 检查回退判据，并用 [真实检查点回放入口](../tools/testing/test-rust-death-route-fallback.ps1) 验证完整搜索。传入同一份可恢复的原始问题包和搜索检查点，要求 Rust 完成后触发一次 `rust_kernel_death_only`，C# 产出完整胜利路线。
+
 ## 1.0.7 Wave 3B/4A/4D/5 搜索内核升级、金色更优世界线横幅与热键隔离
 
 Vast.ai 219 场全量黄金集（`Medium / 15s / DOP=4`）总胜场 `207/219 (94.5%)`（0 硬错 / 0 非计划重算 / 0 选牌错配 / 0 胜转败；`0.x` 同起点 98 场 `97/98`、`89.8%` 优或平；Holdout 同起点 31 场 `31/31`、`93.5%` 优或平；`1.x` `38/49`）、`--verify-strategy-policies`（31/31）、`--verify-hot-parity --dop 8`（Gate A 19/19、Gate B1 246 步/6 角色、Gate B2 DOP1==DOP8 + 严格前缀单调、Gate C `0.0 B/step`, `1,610,596 trans/s`）、`--check-hot-layout`（9/9）、架构边界与 7/7 独立检查完整记录见[1.0.7 交接手册](archive/performance/handoff-mac-1.0.7.md)。

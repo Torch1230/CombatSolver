@@ -16,6 +16,7 @@ internal sealed partial class UnattendedTestRunner
         Player player)
     {
         VerifyRustSettingsMigration();
+        VerifyRustDeathOnlyFallbackDecision();
 
         NGame host = NGame.Instance
             ?? throw new InvalidOperationException("战斗内 Rust 内核合同测试要求活动宿主 NGame。");
@@ -196,6 +197,19 @@ internal sealed partial class UnattendedTestRunner
             SolverSettings.ApplyForTesting(savedSettings);
             _protocolHost.SetAutomaticTurnSearchEnabledForTesting(prevAutoTurn);
         }
+    }
+
+    private static void VerifyRustDeathOnlyFallbackDecision()
+    {
+        if (!InCombatRustKernelEligibility.ShouldRetryAfterVerifiedResult(
+                playerDead: true, onlyDeathRoutesFound: true, stoppedByUser: false)
+            || InCombatRustKernelEligibility.ShouldRetryAfterVerifiedResult(
+                playerDead: false, onlyDeathRoutesFound: false, stoppedByUser: false)
+            || InCombatRustKernelEligibility.ShouldRetryAfterVerifiedResult(
+                playerDead: true, onlyDeathRoutesFound: false, stoppedByUser: false)
+            || InCombatRustKernelEligibility.ShouldRetryAfterVerifiedResult(
+                playerDead: true, onlyDeathRoutesFound: true, stoppedByUser: true))
+            throw new InvalidOperationException("已核验的 Rust 死亡路线回退条件不正确。");
     }
 
     private static void VerifyRustSettingsMigration()

@@ -29,6 +29,10 @@ internal readonly record struct RustKernelEligibilityResult(
 
 internal static class InCombatRustKernelEligibility
 {
+    internal static bool ShouldRetryAfterVerifiedResult(
+        bool playerDead, bool onlyDeathRoutesFound, bool stoppedByUser)
+        => playerDead && onlyDeathRoutesFound && !stoppedByUser;
+
     private static readonly Assembly VanillaGameAssembly = typeof(RunState).Assembly;
 
     private static readonly PropertyInfo? BaseLibCardModifiersProperty = ResolveBaseLibCardModifiersProperty();
