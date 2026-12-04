@@ -104,6 +104,8 @@ internal readonly struct HotFastSummary
     public readonly byte FeedCount;
     public readonly bool AllGrowthTargetsSatisfied;
     public readonly bool AllRelicTargetsSatisfied;
+    public readonly int ActiveRegenStacks;
+    public readonly ushort CombatGeneratedPotionMask;
 
     public HotFastSummary(
         int playerHp,
@@ -135,7 +137,9 @@ internal readonly struct HotFastSummary
         byte feedCount = 0,
         bool allGrowthTargetsSatisfied = true,
         bool allRelicTargetsSatisfied = true,
-        int potionInventoryCreditHp = 0)
+        int potionInventoryCreditHp = 0,
+        int activeRegenStacks = 0,
+        ushort combatGeneratedPotionMask = 0)
     {
         PlayerHp = playerHp;
         PlayerMaxHp = playerMaxHp;
@@ -167,6 +171,8 @@ internal readonly struct HotFastSummary
         FeedCount = feedCount;
         AllGrowthTargetsSatisfied = allGrowthTargetsSatisfied;
         AllRelicTargetsSatisfied = allRelicTargetsSatisfied;
+        ActiveRegenStacks = activeRegenStacks;
+        CombatGeneratedPotionMask = combatGeneratedPotionMask;
     }
 
     public bool IsVictory => Outcome == HotCombatOutcome.Victory && PlayerHp > 0;
@@ -1096,6 +1102,19 @@ internal static class HotEvaluator
         bool allGrowthSatisfied = !policy.HasPureGrowthTargets
             || policy.AreBoundedGrowthTargetsSatisfied(in s);
 
+        int activeRegenStacks = 0;
+        ushort regenDefId = policy.RegenPowerDefId;
+        if (regenDefId != 0)
+        {
+            int powerCount = s.PowerCount;
+            for (int i = 0; i < powerCount; i++)
+            {
+                ref readonly HotPower p = ref s.Powers[i];
+                if (p.OwnerSlot == 0 && p.PowerDefId == regenDefId)
+                    activeRegenStacks += p.Amount;
+            }
+        }
+
         return new HotFastSummary(
             playerHp: s.Player.CurrentHp,
             playerMaxHp: s.Player.MaxHp,
@@ -1126,7 +1145,9 @@ internal static class HotEvaluator
             feedCount: (byte)Math.Clamp((int)s.Growth[2], 0, byte.MaxValue),
             allGrowthTargetsSatisfied: allGrowthSatisfied,
             allRelicTargetsSatisfied: allRelicSatisfied,
-            potionInventoryCreditHp: HotPotionPolicy.InventoryCreditHp(in s, emptyPotionSlots, in policy));
+            potionInventoryCreditHp: HotPotionPolicy.InventoryCreditHp(in s, emptyPotionSlots, in policy),
+            activeRegenStacks: activeRegenStacks,
+            combatGeneratedPotionMask: s.CombatGeneratedPotionMask);
     }
 
     /// <summary>
@@ -1296,7 +1317,10 @@ internal static class HotEvaluator
                 allowPaidOptionalPotions: allowPaidOptionalPotions,
                 in policy,
                 out long upperBoundValueCenti,
-                out int upperBoundHpDeltaCenti))
+                out int upperBoundHpDeltaCenti,
+                activeRegenStacks: summary.ActiveRegenStacks,
+                combatGeneratedPotionMask: summary.CombatGeneratedPotionMask,
+                isVictory: summary.IsVictory))
         {
             return false;
         }
@@ -1315,6 +1339,7 @@ internal static class HotEvaluator
                 return true;
             if (upperBoundHpDeltaCenti == bound.BestZeroPotionHpDeltaCenti
                 && !summary.IsVictory
+                && !policy.HasPotentialGrowthUpside
                 && (!policy.HasAnyStrategyTargets || bound.BestZeroPotionAllTargetsSatisfied)
                 && (projectedBattleHpLost > bound.BestZeroPotionBattleHpLost
                     || (projectedBattleHpLost == bound.BestZeroPotionBattleHpLost && summary.Turn > bound.BestZeroPotionEndTurn)))
@@ -1340,6 +1365,7 @@ internal static class HotEvaluator
                 int projectedBattlePotions = policy.BattlePotionsUsedSoFar + explicitPotionCount;
                 if (upperBoundHpDeltaCenti == bound.BestOverallHpDeltaCenti
                     && !summary.IsVictory
+                    && !policy.HasPotentialGrowthUpside
                     && (!policy.HasAnyStrategyTargets || bound.BestOverallAllTargetsSatisfied)
                     && projectedBattleHpLost >= bound.BestOverallBattleHpLost
                     && (projectedBattleHpLost > bound.BestOverallBattleHpLost

@@ -172,6 +172,7 @@ internal sealed class HotExpansionWorkspace : IDisposable
     public int WaveBranchTruncations;
     public int WaveActionLimitTruncations;
     public int WaveUnverifiedChoicePrunes;
+    public int WaveNoOpPotionsPruned;
     public bool HitHandChoiceLimit;
     public bool HitPileChoiceLimit;
     public long WaveAllocatedBytes;
@@ -208,6 +209,7 @@ internal sealed class HotExpansionWorkspace : IDisposable
         WaveBranchTruncations = 0;
         WaveActionLimitTruncations = 0;
         WaveUnverifiedChoicePrunes = 0;
+        WaveNoOpPotionsPruned = 0;
         HitHandChoiceLimit = false;
         HitPileChoiceLimit = false;
         WaveAllocatedBytes = 0;
@@ -332,6 +334,7 @@ internal sealed class HotExpansionWorkspace : IDisposable
 internal readonly struct HotWaveExpansionConfig
 {
     public readonly bool AllowPaidOptionalPotions;
+    public readonly bool AllowPaidOptionalPotionsInContinuation;
     public readonly bool AllowZeroCostOptionalPotions;
     public readonly bool AllowForcedPotions;
     public readonly int MaxPotionUses;
@@ -350,6 +353,8 @@ internal readonly struct HotWaveExpansionConfig
     public readonly bool ComputeStructSigs;
     public readonly bool RelaxRunEndingOngoingHp;
     public readonly byte ChoiceScreeningTier;
+    public readonly bool DisableDuplicateHandPruning;
+    public readonly bool DisableCertifiedIncumbentPruning;
 
     public bool AllowAnyPotions => AllowPaidOptionalPotions || AllowZeroCostOptionalPotions || AllowForcedPotions;
 
@@ -372,9 +377,13 @@ internal readonly struct HotWaveExpansionConfig
         byte choiceScreeningTier = 0,
         int maxOptionalPaidPotions = -1,
         int maxOptionalPotionStrategicCost = -1,
-        int minPaidPotionTurn = 0)
+        int minPaidPotionTurn = 0,
+        bool? allowPaidOptionalPotionsInContinuation = null,
+        bool disableDuplicateHandPruning = false,
+        bool disableCertifiedIncumbentPruning = false)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
+        AllowPaidOptionalPotionsInContinuation = allowPaidOptionalPotionsInContinuation ?? allowPaidOptionalPotions;
         AllowZeroCostOptionalPotions = allowZeroCostOptionalPotions;
         AllowForcedPotions = allowForcedPotions;
         MaxPotionUses = maxPotionUses;
@@ -393,6 +402,8 @@ internal readonly struct HotWaveExpansionConfig
         ComputeStructSigs = computeStructSigs;
         RelaxRunEndingOngoingHp = relaxRunEndingOngoingHp;
         ChoiceScreeningTier = choiceScreeningTier;
+        DisableDuplicateHandPruning = disableDuplicateHandPruning;
+        DisableCertifiedIncumbentPruning = disableCertifiedIncumbentPruning;
     }
 }
 
@@ -423,6 +434,7 @@ internal struct HotWaveStats
     public int BranchTruncations;
     public int ActionLimitTruncations;
     public int UnverifiedChoicePrunes;
+    public int NoOpPotionsPruned;
     public bool HitParentLimit;
     public bool HitTurnNodeLimit;
     public bool HitHandChoiceLimit;
@@ -629,6 +641,7 @@ internal sealed class HotParallelExpander : IDisposable
             stats.BranchTruncations += ws.WaveBranchTruncations;
             stats.ActionLimitTruncations += ws.WaveActionLimitTruncations;
             stats.UnverifiedChoicePrunes += ws.WaveUnverifiedChoicePrunes;
+            stats.NoOpPotionsPruned += ws.WaveNoOpPotionsPruned;
             stats.HitHandChoiceLimit |= ws.HitHandChoiceLimit;
             stats.HitPileChoiceLimit |= ws.HitPileChoiceLimit;
             stats.WorkerAllocatedBytes += ws.WaveAllocatedBytes;
@@ -1366,7 +1379,7 @@ internal sealed class HotParallelExpander : IDisposable
             && (config.MaxPotionUses < 0 || parent.ExplicitPotionCount < config.MaxPotionUses);
         bool canPlayMoreThisTurn = parent.ActionsThisTurn < HotBeamRetention.MaxActionsPerTurn;
 
-        ulong duplicateHandMask = canPlayMoreThisTurn
+        ulong duplicateHandMask = canPlayMoreThisTurn && !config.DisableDuplicateHandPruning
             ? ComputeDuplicateHandMask(in ws.ParentState, parentCold)
             : 0UL;
 
@@ -1584,8 +1597,12 @@ internal sealed class HotParallelExpander : IDisposable
                 }
 
                 HotPotionDef pDef = rules.Potions[pDefId];
-                if (HotPotionPolicy.IsProvableNoOpPotionUse(in ws.ParentState, pDef, isForced, in policy, rules))
+                if (HotPotionPolicy.IsProvableNoOpPotionUse(
+                        in ws.ParentState, pDef, isForced, in policy, rules, parent.ExplicitPotionCount))
+                {
+                    ws.WaveNoOpPotionsPruned++;
                     continue;
+                }
                 if (!canPlayMoreThisTurn)
                 {
                     ws.WaveActionLimitTruncations++;
@@ -3271,7 +3288,8 @@ internal sealed class HotParallelExpander : IDisposable
             nextOptionalPaid,
             in policy);
 
-        if (HotEvaluator.IsPrunedByCertifiedIncumbent(
+        if (!config.DisableCertifiedIncumbentPruning
+            && HotEvaluator.IsPrunedByCertifiedIncumbent(
                 in summary,
                 nextOptionalPaid,
                 nextExplicit,
@@ -3279,7 +3297,7 @@ internal sealed class HotParallelExpander : IDisposable
                 in frozenIncumbent,
                 in policy,
                 nextPotionMask,
-                config.AllowPaidOptionalPotions))
+                config.AllowPaidOptionalPotionsInContinuation))
         {
             ws.WaveIncumbentPrunes++;
             return;
@@ -4412,7 +4430,8 @@ internal sealed class HotParallelExpander : IDisposable
             nextOptionalPaid,
             in policy);
 
-        if (HotEvaluator.IsPrunedByCertifiedIncumbent(
+        if (!config.DisableCertifiedIncumbentPruning
+            && HotEvaluator.IsPrunedByCertifiedIncumbent(
                 in summary,
                 nextOptionalPaid,
                 nextExplicit,
@@ -4420,7 +4439,7 @@ internal sealed class HotParallelExpander : IDisposable
                 in frozenIncumbent,
                 in policy,
                 (ushort)(parent.PotionMask | potionSlotBit),
-                config.AllowPaidOptionalPotions))
+                config.AllowPaidOptionalPotionsInContinuation))
         {
             ws.WaveIncumbentPrunes++;
             return;

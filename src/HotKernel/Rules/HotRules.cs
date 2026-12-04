@@ -95,6 +95,20 @@ internal sealed class HotRules
         init => _hasNonPotionNonDeathSaveHeal = value;
     }
 
+    /// <summary>
+    /// True iff any card across live piles, <c>DetachedCards</c>, or <c>HistoryCourseCard</c> is <c>Alchemize</c>.
+    /// Guarantees paid-track <c>Dead</c> shortcuts stay consistent with detached/history sources.
+    /// </summary>
+    public bool HasAlchemizeSource { get; init; }
+
+    /// <summary>
+    /// True iff any card across live piles, <c>DetachedCards</c>, or <c>HistoryCourseCard</c> can increment
+    /// <c>CombatHotState.Growth[0..10]</c> (e.g. <c>HandOfGreed</c>, <c>TheHunt</c>, <c>Feed</c>, <c>Royalties</c>,
+    /// <c>Alchemize</c>, <c>GeneticAlgorithm</c>, <c>TheScythe</c>, <c>Goopy</c>, <c>ForbiddenGrimoire</c>,
+    /// <c>MadScience</c>, <c>ShowOff</c>).
+    /// </summary>
+    public bool HasGrowthSource { get; init; }
+
     public int PostCombatRelicUnconditionalHeal { get; init; }
     public int PostCombatRelicWoundedHeal { get; init; }
     public int PostCombatRelicWoundedHpPercent { get; init; }

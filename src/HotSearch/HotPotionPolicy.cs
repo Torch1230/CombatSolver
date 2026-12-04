@@ -312,10 +312,23 @@ internal static class HotPotionPolicy
             && optionalPaidCountDelta > 0
             && currentPotionStrategicCost + potionCostDelta > maxOptionalPotionStrategicCost;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasAnyEmptyPotionSlot(in CombatHotState s)
+    {
+        int slotCount = Math.Min((int)s.PotionSlotCount, HotLimits.MaxPotions);
+        for (int i = 0; i < slotCount; i++)
+        {
+            if (s.Potions[i] == 0)
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// Sound pre-expansion hygiene: returns <c>true</c> only when using <paramref name="def"/> in
-    /// <paramref name="s"/> is provably a zero-effect no-op (exempting forced directives and
-    /// <c>OnPotionUsed</c> relics such as <c>ReptileTrinket</c> / <c>BeltBuckle</c>).
+    /// <paramref name="s"/> is provably a zero-effect no-op, retaining the action whenever it can
+    /// advance a hard potion constraint (<c>Force</c> / <c>RequireAtLeastOne</c>), improve belt
+    /// replacement/procure credit on a full belt, or trigger any potion/empty-hand/heal hook.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsProvableNoOpPotionUse(
@@ -323,16 +336,44 @@ internal static class HotPotionPolicy
         HotPotionDef def,
         bool isForced,
         in HotSearchPolicy policy,
-        HotRules? rules = null)
+        HotRules? rules = null,
+        int currentExplicitPotionCount = 0)
     {
         if (isForced || policy.HasOnPotionUsedRelic)
             return false;
+
+        if (policy.EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne
+            && currentExplicitPotionCount < policy.MinimumRequiredPotionUses)
+        {
+            return false;
+        }
+
+        bool beltFullNow = s.PotionSlotCount > 0 && !HasAnyEmptyPotionSlot(in s);
+        if (beltFullNow && policy.ReplacementHpCredit > 0)
+            return false;
+
+        if (!policy.HasSozu
+            && (policy.HasPaidEntropicBrew
+                || policy.HasForcedEntropicBrew
+                || (policy.HasAlchemizeInDeck && beltFullNow)))
+        {
+            return false;
+        }
+
+        if (rules != null
+            && s.HandCount == 0
+            && (s.DrawCount > 0 || s.DiscardCount > 0)
+            && rules.HasRelic(HotRelicId.UnceasingTop))
+        {
+            return false;
+        }
 
         HotCustomPotionId id = ResolvePotionId(def);
         return id switch
         {
             HotCustomPotionId.Fortifier => s.Player.Block <= 0,
-            HotCustomPotionId.BloodPotion => s.Player.CurrentHp >= s.Player.MaxHp,
+            HotCustomPotionId.BloodPotion => s.Player.CurrentHp >= s.Player.MaxHp
+                && (s.ActiveHookMask & ((ulong)HotHookMask.ModifyHealAmount | (ulong)HotHookMask.AfterHeal)) == 0,
             HotCustomPotionId.DropletOfPrecognition => s.DrawCount == 0,
             HotCustomPotionId.LiquidMemories => s.DiscardCount == 0,
             HotCustomPotionId.TouchOfInsanity => s.HandCount == 0,
@@ -341,7 +382,6 @@ internal static class HotPotionPolicy
             HotCustomPotionId.SwiftPotion => s.DrawCount == 0 && s.DiscardCount == 0,
             HotCustomPotionId.DistilledChaos => s.DrawCount == 0 && s.DiscardCount == 0,
             HotCustomPotionId.BlessingOfTheForge => IsHandAllUpgraded(in s, rules),
-            HotCustomPotionId.EntropicBrew => policy.HasSozu,
             _ => false,
         };
     }
