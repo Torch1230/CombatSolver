@@ -38,6 +38,9 @@ internal static class HotFoolTarot
     [ThreadStatic]
     private static int t_aimStartingAmount;
 
+    internal static void WarmThreadStatics()
+        => t_isArrowAttackActive = false;
+
     public static bool TryExecuteCustomCard(
         ref CombatHotState s,
         ref HotColdSidecar? cold,

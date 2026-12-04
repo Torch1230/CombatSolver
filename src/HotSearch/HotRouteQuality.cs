@@ -3682,7 +3682,7 @@ internal static class HotEconomicUpperBounds
         HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
         int nodeGrowthHpCredit = 0,
         ushort nodeAlchemizeCount = 0,
-        byte nodeGrowthRewardCount = 0)
+        int nodeGrowthRewardCount = 0)
     {
         if (isDefeatOrEventDefeat || deathSaveUseCount > 0 || optionalPaidPotionCount > 0)
             return HotTrackUpperBound.Dead;
@@ -3784,7 +3784,7 @@ internal static class HotEconomicUpperBounds
         HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
         int nodeGrowthHpCredit = 0,
         ushort nodeAlchemizeCount = 0,
-        byte nodeGrowthRewardCount = 0)
+        int nodeGrowthRewardCount = 0)
     {
         if (isDefeatOrEventDefeat || deathSaveUseCount > 0)
             return HotTrackUpperBound.Dead;

@@ -42,6 +42,20 @@ internal static partial class HotCombatEngine
     [ThreadStatic]
     internal static bool t_omitMonsterLogOverflow;
 
+    /// <summary>
+    /// Eagerly materializes CLR per-thread <c>[ThreadStatic]</c> storage blocks across all HotKernel
+    /// simulation classes on a worker thread's startup so first-touch initialization never allocates
+    /// inside a measured search wave.
+    /// </summary>
+    internal static void WarmWorkerThreadStatics()
+    {
+        _ = GetPendingGeneratedChoiceOptions();
+        ClearPendingChoiceUidFilters();
+        HotPiles.PopActiveRules(HotPiles.PushActiveRules(null));
+        HotFoolTarot.WarmThreadStatics();
+        HotRegentNecro.ClearPendingEndTurnRequest();
+    }
+
     public static ulong RecomputeActiveHookMask(in CombatHotState s, HotRules rules)
     {
         ulong mask = rules.StaticRelicHookMask;

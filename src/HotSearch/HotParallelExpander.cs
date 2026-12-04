@@ -5698,6 +5698,7 @@ internal sealed class HotSearchWorkers : IDisposable
 
     private void Work(int index)
     {
+        HotCombatEngine.WarmWorkerThreadStatics();
         int generation = 0;
         while (true)
         {
