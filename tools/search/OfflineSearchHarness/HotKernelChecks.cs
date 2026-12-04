@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CombatSolver;
 using CombatSolver.HotKernel;
@@ -2737,6 +2738,11 @@ internal static class HotKernelChecks
                 combatGeneratedPotionMask: combatGeneratedPotionMask);
         }
 
+        RunSuites1To6();
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void RunSuites1To6()
+        {
         // =========================================================================
         // Suite 1: Screenshot-like scenario (90/90 + BurningBlood(6) + StableSerum(9) + exact tie-break dominance)
         // =========================================================================
@@ -3473,6 +3479,7 @@ internal static class HotKernelChecks
             long allocAfter = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
             Check(allocAfter == 0, $"Suite 6: lower-bound hot path allocated {allocAfter} managed bytes (expected 0).");
         }
+        }
 
         // =========================================================================
         // Suite 7: All 10 exact Astra mathematical soundness counterexample regressions + L0 guard
@@ -3823,6 +3830,66 @@ internal static class HotKernelChecks
                 IsCombatUsable = true,
             };
 
+            static SearchPolicySnapshot MakeCoordinatorTestPolicy(
+                SolverPotionPolicy potionPolicy = SolverPotionPolicy.Smart,
+                bool ignoreLongTermRewards = false,
+                int dop = 1) => new(
+                    Profile: SolverSearchProfile.Default,
+                    PotionPolicy: potionPolicy,
+                    PotionStrategy: new PotionStrategySnapshot(potionPolicy, []),
+                    DetailedDiagnostics: false,
+                    VerifyIncrementalSearch: false,
+                    FixedBudget: false,
+                    MeasurePhasePerformance: false,
+                    MaxDegreeOfParallelism: dop,
+                    BudgetOverrideMilliseconds: 10_000,
+                    IncludeTurnSetup: false,
+                    TheftPolicy: null,
+                    ActTransitionBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
+                    FinalBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
+                    AcceptableBattleHpLoss: 0,
+                    Diagnostics: new SearchDiagnosticsSink(static _ => { }, static _ => { }))
+                {
+                    AdaptiveEscalationEnabled = true,
+                    EnableAnytimePortfolio = false,
+                    EnableTurnBoundaryRollouts = false,
+                    IgnoreLongTermRewards = ignoreLongTermRewards,
+                };
+
+            RunSuite7CorePartA();
+            RunSuite7CorePartB(
+                out HotRootBundle fleeingMinionBundle,
+                out HotSearchPolicy fleeingMinionPol,
+                out HotRootBundle rockCoordBundle,
+                out HotSearchPolicy rockCoordPol,
+                out HotRootBundle burstAlchBundle,
+                out HotSearchPolicy burstAlchPol,
+                out HotRootBundle gaHorizonBundle,
+                out HotSearchPolicy gaHorizonPol);
+            RunSuite7Opt2(
+                out HotRootBundle opt2NarrowBeamBundle,
+                out HotSearchPolicy opt2NarrowBeamPol,
+                out HotRootBundle opt2BranchTruncBundle,
+                out HotSearchPolicy opt2BranchTruncPol);
+            RunSuite7Opt3();
+            RunSuite7Opt4(
+                out HotRootBundle forcedHighDmgBundle,
+                out HotSearchPolicy forcedHighDmgPol,
+                out HotRootBundle paidBlockPotBundle,
+                out HotSearchPolicy paidBlockPotPol);
+            RunSuite8(
+                fleeingMinionBundle, in fleeingMinionPol,
+                rockCoordBundle, in rockCoordPol,
+                burstAlchBundle, in burstAlchPol,
+                gaHorizonBundle, in gaHorizonPol,
+                opt2NarrowBeamBundle, in opt2NarrowBeamPol,
+                opt2BranchTruncBundle, in opt2BranchTruncPol,
+                forcedHighDmgBundle, in forcedHighDmgPol,
+                paidBlockPotBundle, in paidBlockPotPol);
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7CorePartA()
+            {
             // ---- P0-1: Strict no-potion pass MUST NOT export global zeroPaid ceiling when POTION_SHAPED_ROCK is held ----
             {
                 HotSearchPolicy origRockPol = new(
@@ -4238,36 +4305,20 @@ internal static class HotKernelChecks
                 Check(!HotEconomicUpperBounds.ComputeStaticPaidCeiling(in unknownNoPaidPol).IsBounded,
                     "Suite 7 (L0 Guard): Paid track with 0 paid slots and non-Sozu unknown generation MUST return Unbounded (never Dead).");
             }
+            }
 
-            static SearchPolicySnapshot MakeCoordinatorTestPolicy(
-                SolverPotionPolicy potionPolicy = SolverPotionPolicy.Smart,
-                bool ignoreLongTermRewards = false,
-                int dop = 1) => new(
-                    Profile: SolverSearchProfile.Default,
-                    PotionPolicy: potionPolicy,
-                    PotionStrategy: new PotionStrategySnapshot(potionPolicy, []),
-                    DetailedDiagnostics: false,
-                    VerifyIncrementalSearch: false,
-                    FixedBudget: false,
-                    MeasurePhasePerformance: false,
-                    MaxDegreeOfParallelism: dop,
-                    BudgetOverrideMilliseconds: 10_000,
-                    IncludeTurnSetup: false,
-                    TheftPolicy: null,
-                    ActTransitionBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
-                    FinalBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
-                    AcceptableBattleHpLoss: 0,
-                    Diagnostics: new SearchDiagnosticsSink(static _ => { }, static _ => { }))
-                {
-                    AdaptiveEscalationEnabled = true,
-                    EnableAnytimePortfolio = false,
-                    EnableTurnBoundaryRollouts = false,
-                    IgnoreLongTermRewards = ignoreLongTermRewards,
-                };
-
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7CorePartB(
+                out HotRootBundle fleeingMinionBundle,
+                out HotSearchPolicy fleeingMinionPol,
+                out HotRootBundle rockCoordBundle,
+                out HotSearchPolicy rockCoordPol,
+                out HotRootBundle burstAlchBundle,
+                out HotSearchPolicy burstAlchPol,
+                out HotRootBundle gaHorizonBundle,
+                out HotSearchPolicy gaHorizonPol)
+            {
             // ---- R2-1 (P0): CannotBeat MUST compare EnemyHp (Step 10) before Score (fleeing primary + surviving minion) ----
-            HotRootBundle fleeingMinionBundle;
-            HotSearchPolicy fleeingMinionPol;
             {
                 HotSearchPolicy enemyHpPol = new(90, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled, canStopAtHpTarget: true);
                 HotTrackUpperBound zeroCeil = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in enemyHpPol);
@@ -4365,8 +4416,6 @@ internal static class HotKernelChecks
             }
 
             // ---- R2-2 (P1): Coordinator Phase-B MUST still run free-potion track when IsPaidTrackRetired() is true ----
-            HotRootBundle rockCoordBundle;
-            HotSearchPolicy rockCoordPol;
             {
                 HotCardEffectOp[] rockOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
                 HotCardDef hit6 = MakeTestCard(1, "HIT6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
@@ -4416,8 +4465,6 @@ internal static class HotKernelChecks
             }
 
             // ---- R2-3 (P1): Half-empty belt [Fortifier, empty] + double-triggered Alchemize (BurstPower) ----
-            HotRootBundle burstAlchBundle;
-            HotSearchPolicy burstAlchPol;
             {
                 HotPotionDef fortDef = MakeTestPotion(1, HotCustomPotionId.Fortifier, "FORTIFIER", PotionRarity.Uncommon, TargetType.Self);
                 HotPotionDef fairyDef = MakeTestPotion(2, HotCustomPotionId.FairyInABottle, "FAIRY_IN_A_BOTTLE", PotionRarity.Rare, TargetType.Self);
@@ -4475,8 +4522,6 @@ internal static class HotKernelChecks
             }
 
             // ---- R2-4 (P1): Post-victory horizon MUST include HasPotentialGrowthUpside (Turn-1 lethal + Turn-3 zero-weight GeneticAlgorithm) ----
-            HotRootBundle gaHorizonBundle;
-            HotSearchPolicy gaHorizonPol;
             {
                 HotCardEffectOp[] gaOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
                 HotCardDef retainKill = MakeTestCard(1, "RETAIN_KILL", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, opStart: 0, opCount: 1, baseKeywords: HotCardKeywordMask.Retain);
@@ -4565,13 +4610,17 @@ internal static class HotKernelChecks
                 Check(!boundedExtremeNode || (extV >= termSatV && extH >= termSatH),
                     $"Suite 7 (R2-5): extreme paid node bound MUST be Unbounded or >= saturated terminal ({termSatV},{termSatH}), got bounded={boundedExtremeNode} ({extV},{extH}).");
             }
+            }
 
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7Opt2(
+                out HotRootBundle opt2NarrowBeamBundle,
+                out HotSearchPolicy opt2NarrowBeamPol,
+                out HotRootBundle opt2BranchTruncBundle,
+                out HotSearchPolicy opt2BranchTruncPol)
+            {
             // ---- Wave A Opt #2 (1/5): Narrow Beam truncation with dominated dropped nodes STILL certifies CertifiedCompletion ----
             // Also verifies No-Victory safety guard: dropped unproven-win node MUST block IsNoVictoryExhausted!
-            HotRootBundle opt2NarrowBeamBundle;
-            HotSearchPolicy opt2NarrowBeamPol;
-            HotRootBundle opt2BranchTruncBundle;
-            HotSearchPolicy opt2BranchTruncPol;
             {
                 HotCardEffectOp[] ops =
                 [
@@ -4809,7 +4858,11 @@ internal static class HotKernelChecks
                     && detBr8.Stats.WorkerAllocatedBytes == 0,
                     $"Suite 7 (Opt2-5b): Parent-fallback branch-truncation certification MUST have DOP=1 == DOP=8 bit-exact parity and 0 B worker alloc (nodes={detBr1.Stats.ExpandedParents}/{detBr8.Stats.ExpandedParents}, alloc={detBr1.Stats.WorkerAllocatedBytes}/{detBr8.Stats.WorkerAllocatedBytes}, stop={detBr1.StopReason}/{detBr8.StopReason}).");
             }
+            }
 
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7Opt3()
+            {
             // ---- Wave A Opt #3 (1): Full belt mixed [BloodPotion, FruitJuice, RegenPotion] + drop credit: strictly tighter & early Paid retirement ----
             {
                 // 1a: Full belt at 90/90 + IgnoreLongTermRewards=true + 9-HP drop credit:
@@ -5195,10 +5248,16 @@ internal static class HotKernelChecks
                 long allocOpt3 = GC.GetAllocatedBytesForCurrentThread() - allocBeforeOpt3;
                 Check(allocOpt3 == 0, $"Suite 7 (Opt3-6): exact potion subset hot path allocated {allocOpt3} managed bytes (expected 0).");
             }
+            }
 
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7Opt4(
+                out HotRootBundle forcedHighDmgBundle,
+                out HotSearchPolicy forcedHighDmgPol,
+                out HotRootBundle paidBlockPotBundle,
+                out HotSearchPolicy paidBlockPotPol)
+            {
             // ---- Opt4-1: GUARDS-style 36-damage forced EndTurn boundary -> exact -3600 bound, lethal Dead, & L3 prune ----
-            HotRootBundle forcedHighDmgBundle;
-            HotSearchPolicy forcedHighDmgPol;
             {
                 HotCardEffectOp[] gOps =
                 [
@@ -5353,8 +5412,6 @@ internal static class HotKernelChecks
             }
 
             // ---- Opt4-3: Paid BlockPotion counterexample protection (MUST NOT apply EndTurn-only lookahead on Paid track!) ----
-            HotRootBundle paidBlockPotBundle;
-            HotSearchPolicy paidBlockPotPol;
             {
                 HotCardEffectOp[] bpOps =
                 [
@@ -5605,7 +5662,27 @@ internal static class HotKernelChecks
                 Check(allocDelta == 0,
                     $"Suite 7 (Opt4-5): forced-EndTurn boundary check + pack + hash + cache hit + real-kernel lookahead MUST allocate 0 B on hot path, got {allocDelta} B.");
             }
+            }
 
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite8(
+                HotRootBundle fleeingMinionBundle,
+                in HotSearchPolicy fleeingMinionPol,
+                HotRootBundle rockCoordBundle,
+                in HotSearchPolicy rockCoordPol,
+                HotRootBundle burstAlchBundle,
+                in HotSearchPolicy burstAlchPol,
+                HotRootBundle gaHorizonBundle,
+                in HotSearchPolicy gaHorizonPol,
+                HotRootBundle opt2NarrowBeamBundle,
+                in HotSearchPolicy opt2NarrowBeamPol,
+                HotRootBundle opt2BranchTruncBundle,
+                in HotSearchPolicy opt2BranchTruncPol,
+                HotRootBundle forcedHighDmgBundle,
+                in HotSearchPolicy forcedHighDmgPol,
+                HotRootBundle paidBlockPotBundle,
+                in HotSearchPolicy paidBlockPotPol)
+            {
             // =========================================================================
             // Suite 8: Small-tree truly unpruned exhaustive oracle vs L0–L3 + policy-pruned exact full-comparator parity
             // =========================================================================
@@ -5964,6 +6041,7 @@ internal static class HotKernelChecks
             // 8m..8n: Exact true-unpruned-oracle parity for Opt4 forced high-damage turn & paid BlockPotion counterexample (DOP=1 & DOP=4)!
             AssertExactOracleParity("Opt4-ForcedHighDamageTurn-ZeroPaid", forcedHighDmgBundle, in forcedHighDmgPol, [], allowPaid: false, allowFree: false);
             AssertExactOracleParity("Opt4-PaidBlockPotion-Counterexample", paidBlockPotBundle, in paidBlockPotPol, [9], allowPaid: true, allowFree: true);
+            }
         }
     }
 
