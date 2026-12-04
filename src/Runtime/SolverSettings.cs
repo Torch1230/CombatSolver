@@ -143,6 +143,7 @@ internal sealed record SolverSettingsData
     public string? ReporterContactQq { get; init; }
     public SolverOverlayTheme OverlayTheme { get; init; } = SolverOverlayTheme.Dark;
     public float OverlayOpacity { get; init; } = 0.65f;
+    public bool ShowWorldlineVisualizer { get; init; } = true;
 }
 
 internal sealed record SolverSettingsSnapshot(
@@ -285,7 +286,8 @@ internal static class SolverSettings
             $"deployment_fast_mode={migrated.DeploymentFastMode} " +
             $"deployment_delay_seconds={migrated.DeploymentInterActionDelaySeconds ?? 0d:0.###} " +
             $"overlay_theme={migrated.OverlayTheme} " +
-            $"overlay_opacity={migrated.OverlayOpacity:0.##}");
+            $"overlay_opacity={migrated.OverlayOpacity:0.##} " +
+            $"show_worldline_visualizer={migrated.ShowWorldlineVisualizer.ToString().ToLowerInvariant()}");
     }
 
     private static string FormatGrowthBudgetsSummary(GrowthValues budgets)

@@ -131,11 +131,13 @@ internal sealed partial class UnattendedTestRunner
                     $"第 {startedTurn} 回合 RustKernel 有效并行度超出预期：{actualDop}（期望 {expectedMinDop}..4）。");
             }
             SolverOverlay.RefreshControls();
-            if (!SolverOverlay.InCombatBackendBadgeTextForTesting.Contains("Rust", StringComparison.Ordinal)
-                || !SolverOverlay.InCombatBackendBadgeTooltipForTesting.Contains("Rust", StringComparison.Ordinal))
+            InCombatBackendDisplaySnapshot rustBackendDisplay =
+                InCombatSolverBackendState.CaptureCachedDisplaySnapshot(SolverSettings.Current.UseRustCombatKernel);
+            if (rustBackendDisplay.LastUsedBackend != InCombatBackendKind.RustKernel
+                || rustBackendDisplay.EffectiveParallelism != actualDop)
             {
                 throw new InvalidOperationException(
-                    $"战斗内 Rust 内核徽章文本未显示 Rust：text='{SolverOverlay.InCombatBackendBadgeTextForTesting}', tooltip='{SolverOverlay.InCombatBackendBadgeTooltipForTesting}'");
+                    $"战斗内 Rust 内核遥测状态未记录 Rust：backend={rustBackendDisplay.LastUsedBackend}, dop={rustBackendDisplay.EffectiveParallelism}");
             }
 
             SetStage("verify_in_combat_rust_kernel_deploy_turn1");
@@ -181,10 +183,13 @@ internal sealed partial class UnattendedTestRunner
                     $"关闭 UseRustCombatKernel 后未回退到 HotKernel：last={InCombatSolverBackendState.LastUsedBackendForTesting}。");
             }
             SolverOverlay.RefreshControls();
-            if (SolverOverlay.InCombatBackendBadgeTextForTesting.Contains("Rust", StringComparison.Ordinal))
+            InCombatBackendDisplaySnapshot disabledBackendDisplay =
+                InCombatSolverBackendState.CaptureCachedDisplaySnapshot(SolverSettings.Current.UseRustCombatKernel);
+            if (disabledBackendDisplay.LastUsedBackend != InCombatBackendKind.HotKernel
+                || disabledBackendDisplay.UseRustKernel)
             {
                 throw new InvalidOperationException(
-                    $"关闭 Rust 内核后界面徽章仍显示 Rust：'{SolverOverlay.InCombatBackendBadgeTextForTesting}'");
+                    $"关闭 Rust 内核后遥测状态仍显示 Rust：backend={disabledBackendDisplay.LastUsedBackend}, useRust={disabledBackendDisplay.UseRustKernel}");
             }
 
             _completedChecks.Add(string.Create(

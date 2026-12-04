@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(CombatSolverRepositoryRoot)src/Runtime/SearchProgressGuards.cs" Link="SearchProgressGuards.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Runtime/SolverProgress.Telemetry.cs" Link="SolverProgress.Telemetry.cs" />
     <Compile Include="$(CombatSolverRepositoryRoot)src/UI/SearchPhaseText.cs" Link="SearchPhaseText.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/UI/WorldlineVisualizerState.cs" Link="WorldlineVisualizerState.cs" />
   </ItemGroup>
 </Project>

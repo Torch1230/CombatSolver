@@ -332,10 +332,10 @@ internal sealed record SolverOverlaySnapshot(
         string reviewSummaryText = result.WasRestoredFromCache
             ? SolverText.Get("已恢复本场战斗记录的路线")
             : result.WasReused
-            ? SolverText.Format($"路线已复用，共查阅了 {reviewedWorldlinesTotal:N0} 条世界线")
+            ? SolverText.Format($"路线已复用 · 已查阅 {reviewedWorldlinesTotal:N0} 条")
             : searchSpeed > 0
-            ? SolverText.Format($"花费了 {result.TotalSearchElapsed.TotalSeconds:F1} 秒，共查阅了 {reviewedWorldlinesTotal:N0} 条世界线（{searchSpeed:N0} 条/s）")
-            : SolverText.Format($"花费了 {result.TotalSearchElapsed.TotalSeconds:F1} 秒，共查阅了 {reviewedWorldlinesTotal:N0} 条世界线");
+            ? SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条 ({searchSpeed:N0}/s) · 已用 {result.TotalSearchElapsed.TotalSeconds:F1} s")
+            : SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条 · 已用 {result.TotalSearchElapsed.TotalSeconds:F1} s");
         bool projectedBattleHpLossKnown = result.CombatEndedTurn.HasValue;
         int alreadyLost = observedBattleDamage?.HpLostSoFar ?? result.BattleHpLostSoFar;
         int alreadyRecovered = observedBattleDamage?.HpRecoveredOrGainedSoFar
