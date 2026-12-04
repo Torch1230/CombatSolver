@@ -380,7 +380,7 @@
   "搜索性能": "Search performance",
   "简单战斗通常瞬间完成。复杂或高战损战斗会在单次求解的时间预算内自动逐级深化。": "Simple fights usually finish almost instantly. Complex or high-damage fights automatically deepen within the budget for a single solve.",
   "战斗最大求解时长（秒）": "Max combat solve time (s)",
-  "单次求解的时间预算，默认 30 秒（范围 1–600 秒）。下次搜索生效。": "Time budget for a single solve. Defaults to 30 seconds (range 1–600). Applies to the next search.",
+  "单次求解的时间预算，默认 300 秒（范围 1–600 秒）。下次搜索生效。": "Time budget for a single solve. Defaults to 300 seconds (range 1–600). Applies to the next search.",
   "战斗最大求解时长已设为 {0} 秒，下次搜索生效": "Max combat solve time set to {0} s for the next search",
   "最大并发线程数": "Max parallel threads",
   "默认选择自动，按可用逻辑处理器决定并发上限（16 核及以上 8 线程、4–15 核 4 线程、2–3 核 2 线程，其余单线程）。关闭时使用单线程；2–16 为并行上限。遇到疑似并行问题时请先上传问题包，再切换为关闭。": "Defaults to Auto based on available logical processors (8 threads for 16+, 4 for 4–15, 2 for 2–3, 1 otherwise). Off uses one thread; 2–16 caps parallel workers. If parallel search seems faulty, upload a report before switching it off.",
