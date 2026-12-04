@@ -295,6 +295,16 @@ internal sealed class SolverResult
         return copy;
     }
 
+    internal SolverResult CloneForAdoption(SolverResultScope scope)
+    {
+        SolverResult copy = (SolverResult)MemberwiseClone();
+        copy.ResultScope = scope;
+        copy.IsPreliminary = false;
+        copy.IsDefeatProven = false;
+        copy.StopReason = SearchStopReason.None;
+        return copy;
+    }
+
     public TimeSpan TotalSearchElapsed { get; internal set; }
     public long TotalWorkerAllocatedBytes { get; internal set; }
     public int TotalGen0Collections { get; internal set; }

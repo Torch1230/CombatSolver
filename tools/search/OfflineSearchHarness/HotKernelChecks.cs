@@ -167,8 +167,92 @@ internal static class HotKernelChecks
         VerifySuffixLnsContracts();
         Console.WriteLine("[PASS] 9. Wave 4D Suffix LNS trace concat & first-turn signature determinism");
 
+        VerifyLiveProgressInteractionState();
+        Console.WriteLine("[PASS] 10. SearchInteractionState & SearchProgressDisplayState live preview/takeover state machine");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
+    }
+
+    private static void VerifyLiveProgressInteractionState()
+    {
+        SearchInteractionState interaction = new();
+        interaction.ResetForSearch();
+        long t0 = interaction.ProgressDisplay.StartedAtTick;
+
+        SolverProgress p1 = new(
+            StartTurnNumber: 1,
+            CurrentTurnNumber: 1,
+            CompletedTurnLayers: 0,
+            PlayDepth: 1,
+            ExpandedNodes: 10,
+            ReviewedWorldlines: 10,
+            MaxNodes: 1000,
+            FrontierNodes: 5,
+            EndedNodes: 0,
+            ElapsedMilliseconds: 10,
+            Phase: "正在搜索路线",
+            PhaseKind: SearchPhaseKind.BaselineNoPotion,
+            PhaseFocusTurn: 0);
+        interaction.PublishProgress(p1);
+        Check(interaction.TryCreateDisplayProgress(t0 + 10, out SolverProgress d1),
+            "First progress tick should display immediately without waiting 200ms.");
+        Check(d1.PhaseKind == SearchPhaseKind.BaselineNoPotion, "First display progress should preserve PhaseKind.");
+
+        // Ordinary heartbeat within 200ms stays throttled
+        SolverProgress p2 = p1 with { ExpandedNodes = 20, ReviewedWorldlines = 20, ElapsedMilliseconds = 30 };
+        interaction.PublishProgress(p2);
+        Check(!interaction.TryCreateDisplayProgress(t0 + 30, out _),
+            "Steady-state heartbeat within 200ms must remain throttled.");
+
+        // First candidate arrival flushes immediately
+        SolverSpeculativeRoutePreview ongoingPreview = new(
+            CandidateVersion: 1,
+            StartTurnNumber: 1,
+            ProjectedBattlePotionCount: 0,
+            ProjectedBattleHpLost: 4,
+            CombatEnded: false,
+            OnlyDeathRoutesFound: false,
+            HasRisk: false,
+            Turns: [])
+        {
+            Won = false,
+            Survives = true,
+        };
+        SolverProgress p3 = p2 with { SpeculativeRoutePreview = ongoingPreview, ElapsedMilliseconds = 50 };
+        interaction.PublishProgress(p3);
+        Check(interaction.TryCreateDisplayProgress(t0 + 50, out SolverProgress d3)
+            && d3.SpeculativeRoutePreview?.CandidateVersion == 1,
+            "First speculative candidate should flush immediately.");
+
+        // First victory arrival flushes immediately
+        SolverSpeculativeRoutePreview wonPreview = ongoingPreview with
+        {
+            CandidateVersion = 2,
+            CombatEnded = true,
+            Won = true,
+            CombatEndedTurn = 3,
+        };
+        SolverProgress p4 = p3 with { SpeculativeRoutePreview = wonPreview, ElapsedMilliseconds = 80 };
+        interaction.PublishProgress(p4);
+        Check(interaction.TryCreateDisplayProgress(t0 + 80, out SolverProgress d4)
+            && d4.SpeculativeRoutePreview?.Won == true,
+            "First winning speculative candidate should flush immediately.");
+
+        // Takeover request & single-shot gating
+        SolverRouteAdoptionSeed seed = new(
+            candidateVersion: 2,
+            actions: [],
+            materialize: () => throw new InvalidOperationException("Lazy materialize should not run until invoked."));
+        Check(interaction.CanAcceptTakeover && interaction.CurrentTakeoverRequest == null,
+            "Interaction must initially accept takeover.");
+        Check(interaction.RequestAdoptRoute(seed), "First RequestAdoptRoute must succeed.");
+        Check(interaction.IsAdoptingRoute && interaction.CurrentTakeoverRequest?.Kind == SearchTakeoverKind.AdoptRoute,
+            "Interaction must expose active AdoptRoute takeover request.");
+        Check(!interaction.RequestAdoptRoute(seed), "Duplicate takeover request must be rejected.");
+        SearchTakeoverRequest? completed = interaction.CompleteTakeover();
+        Check(completed?.Kind == SearchTakeoverKind.AdoptRoute && !interaction.CanAcceptTakeover,
+            "CompleteTakeover must return active request and close takeover window.");
     }
 
     private static void VerifySearchRetention()
@@ -2483,6 +2567,102 @@ internal static class HotKernelChecks
             Console.WriteLine(
                 $"[PASS] Gate B2 {label} (CoordinatorSuffixLNS): DOP=1 == DOP={parallelDop} exact with Suffix LNS active " +
                 $"(hpLost={c1.ProjectedBattleHpLost}, pot={c1.PotionCount}, nodes={c1.TotalExpandedNodes}, stop={c1.StopReason})");
+        }
+
+        // 4. End-to-end live progress zero-interference exact parity + millisecond AdoptRoute takeover
+        List<SolverProgress> observedProgress = [];
+        SolverResult cWithProgress = HotSearchCoordinator.Solve(
+            root, names, damage, lnsP1, CancellationToken.None, p => observedProgress.Add(p));
+        HashSet<SearchPhaseKind> seenPhases = observedProgress
+            .Select(p => p.PhaseKind)
+            .Where(k => k != SearchPhaseKind.None)
+            .ToHashSet();
+        bool sawPreview = observedProgress.Any(p => p.SpeculativeRoutePreview is { Turns.Count: > 0 });
+        bool sawSeed = observedProgress.Any(p => p.RouteAdoptionSeed != null);
+        bool sawCurrentTurn = observedProgress.Any(p => p.CurrentTurnPreview != null);
+        bool sawFocusTurn = observedProgress.Any(p => p.PhaseKind == SearchPhaseKind.RefiningEndgame && p.PhaseFocusTurn > 0);
+        bool sawWonPreview = !c1.Snapshot.AllEnemiesDead || c1.Snapshot.PlayerDead
+            || observedProgress.Any(p => p.SpeculativeRoutePreview is { Won: true, CombatEndedTurn: not null });
+        bool progressExactParity = RouteSignature(c1) == RouteSignature(cWithProgress)
+            && c1.Continuations.SequenceEqual(cWithProgress.Continuations)
+            && c1.ExactTerminalRouteKey == cWithProgress.ExactTerminalRouteKey
+            && c1.TotalExpandedNodes == cWithProgress.TotalExpandedNodes
+            && c1.TotalTransitionCount == cWithProgress.TotalTransitionCount
+            && c1.TotalChoiceBranchesEvaluated == cWithProgress.TotalChoiceBranchesEvaluated
+            && c1.StopReason == cWithProgress.StopReason
+            && c1.ProjectedBattleHpLost == cWithProgress.ProjectedBattleHpLost
+            && c1.PotionCount == cWithProgress.PotionCount
+            && c1.BestNode.Score == cWithProgress.BestNode.Score
+            && cWithProgress.ResultScope == SolverResultScope.SearchCompletion
+            && sawPreview && sawSeed && sawCurrentTurn && sawWonPreview
+            && seenPhases.Count >= 2 && sawFocusTurn;
+        if (!progressExactParity)
+        {
+            Console.WriteLine(
+                $"[FAIL] Gate B2 {label} (LiveProgressParity): exact={RouteSignature(c1) == RouteSignature(cWithProgress)} " +
+                $"nodes=({c1.TotalExpandedNodes},{cWithProgress.TotalExpandedNodes}) stop=({c1.StopReason},{cWithProgress.StopReason}) " +
+                $"preview={sawPreview} seed={sawSeed} curTurn={sawCurrentTurn} wonPreview={sawWonPreview} " +
+                $"phases=[{string.Join(",", seenPhases)}] focusTurn={sawFocusTurn} count={observedProgress.Count}");
+            failures++;
+        }
+        else
+        {
+            Console.WriteLine(
+                $"[PASS] Gate B2 {label} (LiveProgressParity): progressCallback exact field-for-field parity " +
+                $"(events={observedProgress.Count}, phases=[{string.Join(",", seenPhases)}], focusTurn={sawFocusTurn})");
+        }
+
+        SearchInteractionState adoptInteraction = new();
+        adoptInteraction.ResetForSearch();
+        SearchPolicySnapshot adoptPolicy = lnsP1 with
+        {
+            Interaction = adoptInteraction,
+            PortfolioMaxTotalExpandedNodes = 1_500_000,
+        };
+        SolverRouteAdoptionSeed? adoptedSeed = null;
+        long adoptRequestedMs = -1;
+        Stopwatch adoptSw = Stopwatch.StartNew();
+        SolverResult adoptedResult = HotSearchCoordinator.Solve(
+            root, names, damage, adoptPolicy, CancellationToken.None, p =>
+            {
+                if (adoptedSeed == null && p.RouteAdoptionSeed is { } seed)
+                {
+                    adoptedSeed = seed;
+                    adoptRequestedMs = adoptSw.ElapsedMilliseconds;
+                    adoptInteraction.RequestAdoptRoute(seed);
+                }
+            });
+        adoptSw.Stop();
+        long takeoverLatencyMs = adoptRequestedMs >= 0 ? adoptSw.ElapsedMilliseconds - adoptRequestedMs : long.MaxValue;
+        bool adoptOk = adoptedSeed != null
+            && adoptedResult.ResultScope == SolverResultScope.RouteAdoption
+            && !adoptedResult.IsPreliminary
+            && adoptedResult.BestNode.Actions.Count == adoptedSeed.Actions.Count
+            && takeoverLatencyMs <= 500
+            && adoptedResult.TotalExpandedNodes <= c1.TotalExpandedNodes
+            && !SearchProgressGuards.ShouldStoreInRouteCache(
+                adoptedResult.ResultScope == SolverResultScope.SearchCompletion,
+                stopRequested: false,
+                isPreliminary: adoptedResult.IsPreliminary)
+            && !SearchProgressGuards.ShouldObserveForBetterWorldline(
+                showcaseMode: false,
+                completedCSharpSearch: true,
+                playerInputObserved: false,
+                isSearchCompletion: adoptedResult.ResultScope == SolverResultScope.SearchCompletion,
+                isPreliminary: adoptedResult.IsPreliminary);
+        if (!adoptOk)
+        {
+            Console.WriteLine(
+                $"[FAIL] Gate B2 {label} (AdoptRouteTakeover): seed={adoptedSeed != null} scope={adoptedResult.ResultScope} " +
+                $"actions={adoptedResult.BestNode.Actions.Count}/{adoptedSeed?.Actions.Count ?? -1} " +
+                $"latencyMs={takeoverLatencyMs} nodes={adoptedResult.TotalExpandedNodes}/{c1.TotalExpandedNodes}");
+            failures++;
+        }
+        else
+        {
+            Console.WriteLine(
+                $"[PASS] Gate B2 {label} (AdoptRouteTakeover): scope={adoptedResult.ResultScope} " +
+                $"takeoverLatency={takeoverLatencyMs} ms, nodes={adoptedResult.TotalExpandedNodes}/{c1.TotalExpandedNodes}");
         }
 
         return failures;

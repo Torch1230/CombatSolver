@@ -1,5 +1,19 @@
 namespace CombatSolver;
 
+internal enum SearchPhaseKind
+{
+    None = 0,
+    BaselineNoPotion = 1,
+    BaselineRoute = 2,
+    EvaluatingPotions = 3,
+    OptimizingPotions = 4,
+    SeekingSurvival = 5,
+    DeepeningStrategy = 6,
+    ExploringAltOpenings = 7,
+    RefiningEndgame = 8,
+    WideDeepening = 9,
+}
+
 internal enum SearchTakeoverKind
 {
     ApplyCurrentTurn,
@@ -263,10 +277,37 @@ internal sealed record SolverSpeculativeRoutePreview(
     bool HasRisk,
     IReadOnlyList<SolverFrontierTurn> Turns)
 {
+    public bool Won { get; init; }
+    public bool Survives { get; init; } = true;
+    public int? CombatEndedTurn { get; init; }
+    public int BattleHpLostSoFar { get; init; }
+    public int BattlePotionsUsedSoFar { get; init; }
+    public string[] BattlePotionIdsUsedSoFar { get; init; } = [];
+    public string[] PlannedPotionIds { get; init; } = [];
+    public int RouteHpRecovered { get; init; }
+    public int RoutePostCombatRelicHeal { get; init; }
+    public int OutstandingStolenResource { get; init; }
+    public int? UnrecoveredGold { get; init; }
+    public int? UnrecoveredCards { get; init; }
+    public bool ForfeitsEncounterGold { get; init; }
+    public PotionRewardOutlook PotionRewardOutlook { get; init; }
+    public RelicCounterEvaluation RelicCounters { get; init; }
+    public GrowthValues GrowthRewards { get; init; }
+    public bool AllEnemiesDead { get; init; }
+
     public static SolverSpeculativeRoutePreview FromResult(
         SolverResult result,
         int candidateVersion = 0)
-        => new(
+    {
+        bool won = result.CombatEndedTurn.HasValue
+            && result.Snapshot.AllEnemiesDead
+            && !result.Snapshot.PlayerDead;
+        bool survives = !result.Snapshot.PlayerDead;
+        int routeHpRecovered = result.BattleHpRecoveredOrGainedSoFar
+            + result.HpRecoveredByTurn
+                .Where(item => item.Key >= result.StartTurnNumber)
+                .Sum(item => item.Value);
+        return new(
             candidateVersion,
             result.StartTurnNumber,
             result.ProjectedBattlePotionCount,
@@ -274,7 +315,27 @@ internal sealed record SolverSpeculativeRoutePreview(
             result.CombatEndedTurn.HasValue,
             result.OnlyDeathRoutesFound,
             result.Snapshot.HasRisk,
-            SolverFrontierTurn.FromResult(result));
+            SolverFrontierTurn.FromResult(result))
+        {
+            Won = won,
+            Survives = survives,
+            CombatEndedTurn = result.CombatEndedTurn,
+            BattleHpLostSoFar = result.BattleHpLostSoFar,
+            BattlePotionsUsedSoFar = result.BattlePotionsUsedSoFar,
+            BattlePotionIdsUsedSoFar = result.BattlePotionIdsUsedSoFar,
+            PlannedPotionIds = result.PlannedPotionIds,
+            RouteHpRecovered = routeHpRecovered,
+            RoutePostCombatRelicHeal = result.PostCombatRelicHeal,
+            OutstandingStolenResource = result.OutstandingStolenResource,
+            UnrecoveredGold = result.Snapshot.UnrecoveredGold,
+            UnrecoveredCards = result.Snapshot.UnrecoveredCards,
+            ForfeitsEncounterGold = result.ForfeitsEncounterGold,
+            PotionRewardOutlook = result.PotionRewardOutlook,
+            RelicCounters = result.Snapshot.RelicCounters,
+            GrowthRewards = result.Snapshot.GrowthRewards,
+            AllEnemiesDead = result.Snapshot.AllEnemiesDead,
+        };
+    }
 }
 
 internal sealed record SolverProgress(
@@ -293,4 +354,6 @@ internal sealed record SolverProgress(
     SolverCurrentTurnPreview? CurrentTurnPreview = null,
     SolverSpeculativeRoutePreview? SpeculativeRoutePreview = null,
     SolverRouteAdoptionSeed? RouteAdoptionSeed = null,
-    int RequestBudgetMilliseconds = 0);
+    int RequestBudgetMilliseconds = 0,
+    SearchPhaseKind PhaseKind = SearchPhaseKind.None,
+    int PhaseFocusTurn = 0);

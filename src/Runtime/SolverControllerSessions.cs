@@ -31,8 +31,18 @@ internal sealed class SearchProgressDisplayState(long startedAtTick)
         long nowTick,
         out SolverProgress displayProgress)
     {
-        if (progress == null
-            || nowTick - LastRenderAtTick < HotSearchConstants.ProgressUiIntervalMilliseconds)
+        if (progress == null)
+        {
+            displayProgress = null!;
+            return false;
+        }
+        bool isFirstProgress = RenderedProgress == null;
+        bool isFirstCandidate = RenderedProgress?.SpeculativeRoutePreview == null
+            && progress.SpeculativeRoutePreview != null;
+        bool isFirstVictory = RenderedProgress?.SpeculativeRoutePreview?.Won != true
+            && progress.SpeculativeRoutePreview?.Won == true;
+        if (!isFirstProgress && !isFirstCandidate && !isFirstVictory
+            && nowTick - LastRenderAtTick < HotSearchConstants.ProgressUiIntervalMilliseconds)
         {
             displayProgress = null!;
             return false;

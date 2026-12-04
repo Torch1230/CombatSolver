@@ -87,6 +87,7 @@ internal sealed record SolverOverlaySnapshot(
     public string? PlannedPotionOutcomeText { get; init; }
     public bool PendingTurnSetup { get; init; }
     public bool IsPreliminary { get; init; }
+    public bool CandidateWon { get; init; }
     public InCombatBackendDisplaySnapshot? BackendDisplay { get; init; }
     public IReadOnlyList<SolverStrategyOutcome> StrategyOutcomes { get; init; } = [];
     public static SolverOverlaySnapshot Capture(SolverResult result, bool unexpectedReplan)
@@ -173,26 +174,80 @@ internal sealed record SolverOverlaySnapshot(
             .Select(BuildOverlayTurn)
             .ToArray();
         int furthestTurn = turns[^1].Turn;
-        string hpOutcomeText = preview.CombatEnded
-            ? SolverText.Format($"预计战损 {preview.ProjectedBattleHpLost} HP")
-            : SolverText.Get("预计战损 未知");
+        bool won = preview.Won && preview.CombatEndedTurn.HasValue;
+        string hpOutcomeText;
+        string summaryText;
+        SolverOverlayTone tone;
+        if (won)
+        {
+            int endedTurn = preview.CombatEndedTurn!.Value;
+            int totalPotions = preview.ProjectedBattlePotionCount;
+            string summaryColor = preview.ProjectedBattleHpLost == 0
+                ? SolverUiTokens.Palette.SuccessHex
+                : SolverUiTokens.Palette.WarningHex;
+            summaryText = totalPotions > 0
+                ? SolverText.Format($"[color={summaryColor}]当前最优胜局：第 {endedTurn} 回合结束 · 掉 {preview.ProjectedBattleHpLost} HP · 用 {totalPotions} 药[/color]")
+                : SolverText.Format($"[color={summaryColor}]当前最优胜局：第 {endedTurn} 回合结束 · 掉 {preview.ProjectedBattleHpLost} HP · 0 药[/color]");
+            hpOutcomeText = preview.ProjectedBattleHpLost > 0 || preview.BattleHpLostSoFar > 0
+                ? SolverText.Format($"本局扣血  已 {preview.BattleHpLostSoFar}    预计 {preview.ProjectedBattleHpLost} HP")
+                : SolverText.Get("本局扣血  0 HP");
+            tone = preview.ProjectedBattleHpLost == 0 ? SolverOverlayTone.Success : SolverOverlayTone.Accent;
+        }
+        else
+        {
+            bool deathOnly = !preview.Survives || preview.OnlyDeathRoutesFound;
+            summaryText = deathOnly
+                ? SolverText.Format($"[color={SolverUiTokens.Palette.DangerHex}]暂未找到生还路线[/color]")
+                : SolverText.Format($"[color={SolverUiTokens.Palette.TextSecondaryHex}]推演中（暂未完胜 · 已至第 {furthestTurn} 回合）[/color]");
+            hpOutcomeText = SolverText.Format($"本局已扣血 {preview.BattleHpLostSoFar} HP（终局待定）");
+            tone = deathOnly ? SolverOverlayTone.Danger : SolverOverlayTone.Accent;
+        }
+
+        string? rewardOutcomeText = won && preview.PotionRewardOutlook.Enabled
+            ? RewardOutcome(preview.PotionRewardOutlook)
+            : null;
+
         return new SolverOverlaySnapshot(
             preview.StartTurnNumber,
             SolverText.Format($"求解器当前考虑 · 已演化至第 {furthestTurn} 回合"),
-            SolverOverlayTone.Accent,
-            string.Empty,
+            tone,
+            summaryText,
             string.Empty,
             preview.ProjectedBattlePotionCount,
             preview.ProjectedBattleHpLost,
-            preview.CombatEnded,
+            ProjectedBattleHpLossKnown: won,
             hpOutcomeText,
-            RouteHpRecovered: turns.Sum(turn => turn.HpRecovered),
-            RoutePostCombatRelicHeal: 0,
-            preview.OnlyDeathRoutesFound,
+            RouteHpRecovered: preview.RouteHpRecovered > 0
+                ? preview.RouteHpRecovered
+                : turns.Sum(turn => turn.HpRecovered),
+            RoutePostCombatRelicHeal: preview.RoutePostCombatRelicHeal,
+            OnlyDeathRoutesFound: !won && (!preview.Survives || preview.OnlyDeathRoutesFound),
             turns,
             DetailsText: string.Empty,
             HasRisk: preview.HasRisk,
-            SearchLimitWarningText: null);
+            SearchLimitWarningText: null)
+        {
+            CandidateWon = won,
+            RewardOutcomeText = rewardOutcomeText,
+            UsedPotionOutcomeText = UsedPotionOutcome(
+                preview.BattlePotionsUsedSoFar,
+                preview.BattlePotionIdsUsedSoFar),
+            PlannedPotionOutcomeText = PlannedPotionOutcome(
+                preview.PlannedPotionIds,
+                preview.BattlePotionsUsedSoFar,
+                speculativeUnwon: !won),
+            StrategyOutcomes = won
+                ? SolverStrategyOutcomeText.Capture(
+                    preview.RelicCounters,
+                    preview.GrowthRewards,
+                    preview.AllEnemiesDead)
+                : [],
+            UnrecoveredLootText = DescribeUnrecoveredLoot(
+                preview.OutstandingStolenResource,
+                preview.UnrecoveredGold,
+                preview.UnrecoveredCards,
+                preview.ForfeitsEncounterGold),
+        };
     }
 
     private static SolverOverlayTurnSnapshot BuildOverlayTurn(SolverFrontierTurn frontier)
@@ -366,14 +421,20 @@ internal sealed record SolverOverlaySnapshot(
         };
     }
 
+    internal static string? UsedPotionOutcome(BattleDamageSnapshot battleDamage)
+        => UsedPotionOutcome(battleDamage.PotionsUsedSoFar, battleDamage.PotionIdsUsedSoFar);
+
     private static string? UsedPotionOutcome(SolverResult result)
+        => UsedPotionOutcome(result.BattlePotionsUsedSoFar, result.BattlePotionIdsUsedSoFar);
+
+    private static string? UsedPotionOutcome(int potionsUsedSoFar, string[] potionIdsUsedSoFar)
     {
-        if (result.BattlePotionsUsedSoFar == 0)
+        if (potionsUsedSoFar == 0)
             return null;
-        if (result.BattlePotionsUsedSoFar != result.BattlePotionIdsUsedSoFar.Length)
+        if (potionsUsedSoFar != potionIdsUsedSoFar.Length)
             throw new InvalidOperationException("已用药水数量与身份不一致。");
-        string names = string.Join("、", result.BattlePotionIdsUsedSoFar.Select(id => SolverUiModelNames.Potion(id, id)));
-        return SolverText.Format($"已用药：{result.BattlePotionsUsedSoFar}瓶（{names}）");
+        string names = string.Join("、", potionIdsUsedSoFar.Select(id => SolverUiModelNames.Potion(id, id)));
+        return SolverText.Format($"已用药：{potionsUsedSoFar}瓶（{names}）");
     }
 
     private static string? PlannedPotionOutcome(SolverResult result)
@@ -381,10 +442,17 @@ internal sealed record SolverOverlaySnapshot(
         string[] ids = result.PlannedPotionIds;
         if (ids.Length != result.PotionCount)
             throw new InvalidOperationException("路线用药数量与药水身份不一致。");
+        return PlannedPotionOutcome(ids, result.BattlePotionsUsedSoFar, speculativeUnwon: false);
+    }
+
+    private static string? PlannedPotionOutcome(string[] ids, int battlePotionsUsedSoFar, bool speculativeUnwon)
+    {
         if (ids.Length == 0)
             return null;
         string names = string.Join("、", ids.Select(id => SolverUiModelNames.Potion(id, id)));
-        return result.BattlePotionsUsedSoFar == 0
+        if (speculativeUnwon)
+            return SolverText.Format($"拟用药：{ids.Length}瓶（{names}）");
+        return battlePotionsUsedSoFar == 0
             ? SolverText.Format($"预计用药：{ids.Length}瓶（{names}）")
             : SolverText.Format($"还要用：{ids.Length}瓶（{names}）");
     }

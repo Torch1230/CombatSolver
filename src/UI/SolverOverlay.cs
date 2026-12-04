@@ -131,6 +131,7 @@ internal static class SolverOverlay
     private static SolverOverlaySnapshot? _preliminarySnapshot;
     private static SolverOverlaySnapshot? _searchBestSnapshot;
     private static PotionRewardOutlook _searchPotionRewardOutlook;
+    private static BattleDamageSnapshot? _searchBattleDamage;
     private static string? _lastMessageText;
     private static int _lastSearchingTurn;
     private static bool _lastSearchDeployWhenReady;
@@ -778,43 +779,21 @@ internal static class SolverOverlay
         _deployQueued = deployWhenReady;
         _lastSearchDeployWhenReady = deployWhenReady;
         _lastReviewedWorldlinesBeforeSearch = reviewedWorldlinesBeforeSearch;
-        bool showingPreliminary = _preliminarySnapshot != null;
-        if (!showingPreliminary && bestSnapshot != null)
+        _preliminarySnapshot = null;
+        if (bestSnapshot != null)
         {
             _searchBestSnapshot = bestSnapshot;
             PopulateRoute(bestSnapshot, resetScroll: false);
-            ShowSearchPotionReward();
+            if (bestSnapshot.RewardOutcomeText == null)
+                ShowSearchPotionReward();
         }
-        string routeContext = _searchBestSnapshot is { Turns.Count: > 0 } routeSnapshot
-            ? SolverText.Format($"已规划至第 {routeSnapshot.Turns[^1].Turn} 回合")
-            : SolverText.Get("等待候选路线");
-        bool reclaimingMemory = progress.Phase.EndsWith("正在整理内存", StringComparison.Ordinal);
-        bool changingPotionGradient = progress.Phase.StartsWith(
-            "切换用药路线",
-            StringComparison.Ordinal);
-        bool refiningRoute = string.Equals(progress.Phase, "正在精炼路线", StringComparison.Ordinal);
-        if (showingPreliminary)
-        {
-            SolverOverlaySnapshot preliminary = _preliminarySnapshot!;
-            Color preliminaryColor = preliminary.StatusTone == SolverOverlayTone.Danger ? Danger : Accent;
-            string preliminaryContext = deployWhenReady
-                ? SolverText.Format($"第 {preliminary.StartTurnNumber} 回合    已排队执行")
-                : SolverText.Format($"第 {preliminary.StartTurnNumber} 回合");
-            SetStatus(SolverText.Get("深化中…"), preliminaryColor, preliminaryContext);
-            if (_routeHeadingLabel != null)
-                _routeHeadingLabel.Text = SolverText.Get("推荐路线（深化中…）");
-        }
-        else
-        {
-            SetStatus(
-                reclaimingMemory
-                    ? changingPotionGradient ? SolverText.Get("切换用药路线") : SolverText.Get("正在整理内存")
-                    : refiningRoute ? SolverText.Get("正在精炼路线") : SolverText.Get("后台计算中"),
-                reclaimingMemory ? Warning : Accent,
-                deployWhenReady ? SolverText.Format($"{routeContext}    已排队执行") : routeContext);
-            if (_routeHeadingLabel != null)
-                _routeHeadingLabel.Text = SolverText.Get("求解器当前考虑（尚未验证）");
-        }
+        string phaseText = SearchPhaseText.Format(progress.PhaseKind, progress.PhaseFocusTurn);
+        string statusContext = deployWhenReady
+            ? SolverText.Format($"{phaseText}    已排队执行")
+            : phaseText;
+        SetStatus(SolverText.Get("后台计算中"), Accent, statusContext);
+        if (_routeHeadingLabel != null)
+            _routeHeadingLabel.Text = SolverText.Get("求解器当前考虑（尚未验证）");
         double reportedElapsedSeconds = progress.ElapsedMilliseconds / 1000d;
         // Elapsed time only runs backwards when a new request reports without ShowSearching first
         // (turn-setup searches); restart the clock there instead of holding the old request's time.
@@ -828,11 +807,6 @@ internal static class SolverOverlay
             _progressText.Visible = true;
             RenderSearchElapsed();
         }
-        string potionSearchPhase = progress.Phase.StartsWith("正在搜索", StringComparison.Ordinal)
-            || reclaimingMemory
-            || refiningRoute
-                ? progress.Phase
-                : string.Empty;
         long reviewedWorldlines = reviewedWorldlinesBeforeSearch + progress.ReviewedWorldlines;
         _reviewedWorldlinesTarget = reviewedWorldlines;
         // The rolling count starts at this search's baseline and never runs backwards; a lower total
@@ -859,29 +833,15 @@ internal static class SolverOverlay
             _lastProgressReviewedWorldlines = progress.ReviewedWorldlines;
             _lastProgressElapsedMilliseconds = progress.ElapsedMilliseconds;
         }
-        if (showingPreliminary)
+        SetReviewText(null);
+        if (_summaryText != null)
         {
-            _reviewedWorldlinesSummaryPrefix = null;
-            SetReviewText(SolverText.Format($"已查阅 {reviewedWorldlines:N0} 条世界线，后台正在深化更优解…"));
-        }
-        else
-        {
-            SetReviewText(SolverText.IsEnglish && potionSearchPhase.Length > 0
-                ? reclaimingMemory
-                    ? SolverText.Get("正在整理内存")
-                    : refiningRoute
-                        ? SolverText.Get("正在精炼路线")
-                        : SolverText.Get("后台计算中")
-                : potionSearchPhase);
-            if (_summaryText != null)
-            {
-                _summaryText.Visible = true;
-                _reviewedWorldlinesSummaryPrefix = _searchBestSnapshot is { } snapshot
-                    && !string.IsNullOrWhiteSpace(snapshot.SummaryText)
-                        ? SolverUiTokens.AdaptRichTextToActiveTheme(snapshot.SummaryText) + "  │  "
-                        : string.Empty;
-                RenderReviewedWorldlinesSummary();
-            }
+            _summaryText.Visible = true;
+            _reviewedWorldlinesSummaryPrefix = _searchBestSnapshot is { } snapshot
+                && !string.IsNullOrWhiteSpace(snapshot.SummaryText)
+                    ? SolverUiTokens.AdaptRichTextToActiveTheme(snapshot.SummaryText) + "  │  "
+                    : string.Empty;
+            RenderReviewedWorldlinesSummary();
         }
         if (_searchProgressBar != null)
         {
@@ -1005,7 +965,8 @@ internal static class SolverOverlay
         int turn,
         bool deployWhenReady,
         long reviewedWorldlinesBeforeSearch,
-        PotionRewardOutlook potionRewardOutlook = default)
+        PotionRewardOutlook potionRewardOutlook = default,
+        BattleDamageSnapshot? battleDamage = null)
     {
         if (Entry.IsLiveAutoPilotMode)
         {
@@ -1019,6 +980,7 @@ internal static class SolverOverlay
         _preliminarySnapshot = null;
         _searchBestSnapshot = null;
         _searchPotionRewardOutlook = potionRewardOutlook;
+        _searchBattleDamage = battleDamage;
         _lastMessageText = null;
         _lastSearchingTurn = turn;
         _lastSearchDeployWhenReady = deployWhenReady;
@@ -1059,6 +1021,23 @@ internal static class SolverOverlay
             _searchProgressBar.Value = 0;
         }
         SetRouteVisibility(true);
+        if (_strategyOutcomeRow != null)
+        {
+            foreach (Node child in _strategyOutcomeRow.GetChildren())
+            {
+                _strategyOutcomeRow.RemoveChild(child);
+                child.QueueFree();
+            }
+            _strategyOutcomeRow.Visible = false;
+        }
+        if (_usedPotionOutcomeLabel != null)
+        {
+            string? usedPotionText = battleDamage is { } observedDamage
+                ? SolverOverlaySnapshot.UsedPotionOutcome(observedDamage)
+                : null;
+            _usedPotionOutcomeLabel.Text = usedPotionText ?? string.Empty;
+            _usedPotionOutcomeLabel.Visible = usedPotionText != null;
+        }
         if (_potionOutcomeLabel != null)
             _potionOutcomeLabel.Visible = false;
         ShowSearchPotionReward();
@@ -1183,6 +1162,7 @@ internal static class SolverOverlay
         _lastSnapshot = snapshot;
         _searchBestSnapshot = null;
         _searchPotionRewardOutlook = default;
+        _searchBattleDamage = null;
         _lastMessageText = null;
         EnsureCreated(host);
         _deployQueued = false;
@@ -1603,12 +1583,18 @@ internal static class SolverOverlay
         _freezeRouteButton.TooltipText = SolverText.Get(SolverController.RouteFrozen
             ? "解除冻结；自动计算开启时，可从当前状态重新计算。"
             : "保留本场路线，暂停自动重算和全自动；失配路线仅供参考。");
-        SolverButtonStyle adoptRouteStyle = SolverButtonStyle.Secondary;
+        bool adoptingWonCandidate = searching && _searchBestSnapshot?.CandidateWon == true;
+        SolverButtonStyle adoptRouteStyle = adoptingWonCandidate
+            ? SolverButtonStyle.Primary
+            : SolverButtonStyle.Secondary;
         if (_renderedAdoptRouteButtonStyle != adoptRouteStyle)
         {
             SolverUiTokens.ApplyButtonStyle(_adoptRouteButton, adoptRouteStyle);
             _renderedAdoptRouteButtonStyle = adoptRouteStyle;
         }
+        _adoptRouteButton.TooltipText = SolverText.Get(searching && canAdoptRoute && !adoptingWonCandidate
+            ? "尚未算出完胜，将采用当前最优生存推演；已开启的全自动或排队执行仍按原设置继续。"
+            : "结束搜索并采用屏幕当前路线；已开启的全自动或排队执行仍按原设置继续。");
         _executeButton.Disabled = solverDisabled
             || SolverController.IsDeploying
             || SolverController.IsApplyingCurrentTurn
@@ -1837,7 +1823,8 @@ internal static class SolverOverlay
                     _lastSearchingTurn,
                     _lastSearchDeployWhenReady,
                     _lastReviewedWorldlinesBeforeSearch,
-                    _searchPotionRewardOutlook);
+                    _searchPotionRewardOutlook,
+                    _searchBattleDamage);
             }
         }
         else if (!SolverController.AutomaticCalculationEnabled)

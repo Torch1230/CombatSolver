@@ -14,6 +14,7 @@ CHECKS = (
     "RunStatisticsTests",
     "RuntimeReplanAndChoiceChecks",
     "StateFingerprintChecks",
+    "UiLiveProgressChecks",
     "WorldlineComparisonTests",
 )
 EXCLUDED = {

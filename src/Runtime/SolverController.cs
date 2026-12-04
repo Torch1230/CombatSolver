@@ -85,12 +85,13 @@ internal static partial class SolverController
         => _search?.Interaction.IsApplyingCurrentTurn == true
            || PlayerTurnSetupCoordinator.IsApplyingCurrentTurn;
     public static bool CanAdoptCurrentRoute
-        => _search is { } search
-               && search.Interaction.CurrentTakeoverRequest == null
-               && search.Interaction.RenderedRouteAdoptionSeed != null
-               && search.Interaction.CanAcceptTakeover
-           || HasCurrentStoppedRoute()
-           || PlayerTurnSetupCoordinator.CanAdoptCurrentRoute;
+        => SearchProgressGuards.CanAdoptCurrentRoute(
+            hasActiveSearch: _search != null,
+            hasTakeoverRequest: _search?.Interaction.CurrentTakeoverRequest != null,
+            canAcceptTakeover: _search?.Interaction.CanAcceptTakeover == true,
+            hasRenderedAdoptionSeed: _search?.Interaction.RenderedRouteAdoptionSeed != null,
+            hasCurrentStoppedRoute: HasCurrentStoppedRoute(),
+            canTurnSetupAdopt: PlayerTurnSetupCoordinator.CanAdoptCurrentRoute);
     public static bool IsAdoptingCurrentRoute
         => _search?.Interaction.IsAdoptingRoute == true
            || PlayerTurnSetupCoordinator.IsAdoptingCurrentRoute;
@@ -1144,7 +1145,8 @@ internal static partial class SolverController
                 turn,
                 deployWhenReady,
                 _combat.ReviewedWorldlinesTotal,
-                rootSnapshot.PotionRewardOutlook);
+                rootSnapshot.PotionRewardOutlook,
+                battleDamage);
             Entry.Logger.Info(
                 $"[CombatSolver/Test] SEARCH_REQUEST generation={generation} reason={reason} " +
                 $"cause={CauseToken(replanCause)} previous_boundary={previousBoundary?.ToString() ?? "-"} " +
@@ -1171,12 +1173,6 @@ internal static partial class SolverController
                 settings,
                 searchPolicy,
                 battleDamage);
-            bool allowPreliminaryPreview = !deployWhenReady
-                && !_combat.FullAutoEnabled
-                && reason is not (SearchReason.Deploy or SearchReason.FullAuto);
-            Action<SolverResult>? onPreliminaryResult = allowPreliminaryPreview
-                ? preliminary => SolverDispatcher.Post(() => HandlePreliminarySearchResult(host, search, preliminary))
-                : null;
             Task<SolverResult> solveTask = Task.Run(() =>
             {
                 if (preparedRust is null
@@ -1224,8 +1220,7 @@ internal static partial class SolverController
                             battleDamage,
                             searchPolicy,
                             token,
-                            progress => PublishSearchProgress(search, progress),
-                            onPreliminaryResult);
+                            progress => PublishSearchProgress(search, progress));
                     }
                     catch
                     {
@@ -1237,8 +1232,13 @@ internal static partial class SolverController
                     SolverResult finalizedResult = search.Interaction.FinalizeWorkerResult(result);
                     token.ThrowIfCancellationRequested();
                     search.CompletedCSharpSearch = true;
-                    if (!search.Interaction.StopRequested && !finalizedResult.IsPreliminary)
+                    if (SearchProgressGuards.ShouldStoreInRouteCache(
+                            finalizedResult.ResultScope == SolverResultScope.SearchCompletion,
+                            search.Interaction.StopRequested,
+                            finalizedResult.IsPreliminary))
+                    {
                         routeCache?.StoreFirst(finalizedResult);
+                    }
                     return finalizedResult;
                 }
                 finally
@@ -1432,7 +1432,8 @@ internal static partial class SolverController
                 player.PlayerCombatState!.TurnNumber,
                 deployWhenReady: true,
                 _combat.ReviewedWorldlinesTotal,
-                search.PotionRewardOutlook);
+                search.PotionRewardOutlook,
+                search.WorldlineInput?.Damage ?? BattleDamageTracker.Observe(state));
             Entry.Logger.Info($"[CombatSolver/Test] DEPLOY_WAIT generation={search.Generation}");
             return;
         }
@@ -2474,44 +2475,6 @@ internal static partial class SolverController
         Entry.Logger.Info($"[CombatSolver/Test] CONTROL_MODE_CHANGED mode=manual_plus_solver reason={reason}");
     }
 
-    private static void HandlePreliminarySearchResult(
-        NGame host,
-        SolverSearchSession search,
-        SolverResult preliminary)
-    {
-        AssertMainThread();
-        if (!ReferenceEquals(_search, search)
-            || search.Cancellation.IsCancellationRequested
-            || search.DeployWhenReady
-            || _combat.FullAutoEnabled
-            || search.Interaction.StopRequested
-            || search.Interaction.CurrentTakeoverRequest != null
-            || !preliminary.IsPreliminary)
-        {
-            return;
-        }
-
-        CombatState? currentState = CombatManager.Instance.DebugOnlyGetState();
-        if (!ReferenceEquals(currentState, search.State)
-            || !CanSolve(search.State, out _)
-            || LiveCombatStamp.Capture(search.State) != search.Stamp)
-        {
-            return;
-        }
-
-        search.PreliminaryResult = preliminary;
-        long displayWorldlines = checked(_combat.ReviewedWorldlinesTotal + preliminary.TotalExpandedNodes);
-        SolverOverlaySnapshot snapshot = SolverOverlaySnapshot.CaptureWithReviewedWorldlines(
-            preliminary,
-            UnexpectedReplanCount > 0,
-            displayWorldlines);
-        SolverOverlay.ShowPreliminaryResult(host, snapshot);
-        Entry.Logger.Info(
-            $"[CombatSolver/Test] PRELIMINARY_RESULT_SHOWN generation={search.Generation} " +
-            $"stage={preliminary.EscalationStage} turn={preliminary.StartTurnNumber} " +
-            $"actions={preliminary.BestNode.Actions.Count}");
-    }
-
     internal static void ObserveCombatInput(string origin)
     {
         _combat.Divergence.ObserveInput(origin);
@@ -2734,9 +2697,16 @@ internal static partial class SolverController
             result,
             DescribeReplanAudit(),
             precomputedStateText: search.WorldlineInput?.Root.ContinuationStamp.StateText);
-        if (!_combat.ShowcaseMode && search.CompletedCSharpSearch
-            && !search.PlayerInputObserved && search.WorldlineInput is { } comparison)
+        if (SearchProgressGuards.ShouldObserveForBetterWorldline(
+                _combat.ShowcaseMode,
+                search.CompletedCSharpSearch,
+                search.PlayerInputObserved,
+                result.ResultScope == SolverResultScope.SearchCompletion,
+                result.IsPreliminary)
+            && search.WorldlineInput is { } comparison)
+        {
             _combat.Worldline.ObserveSearch(searchedState, comparison, result, completedCheckpointId);
+        }
         SolverOverlaySnapshot completedSnapshot = currentTurnAdopted
             ? SolverOverlaySnapshot.CaptureCurrentTurn(SolverCurrentTurnPreview.FromResult(result))
             : SolverOverlaySnapshot.CaptureWithReviewedWorldlines(
@@ -2803,7 +2773,7 @@ internal static partial class SolverController
     private static SolverOverlaySnapshot MarkRouteAdopted(SolverOverlaySnapshot snapshot)
         => snapshot with
         {
-            StatusText = "方案就绪 · 已采用当前路线",
+            StatusText = SolverText.Get("方案就绪 · 已采用当前路线"),
             StatusTone = SolverOverlayTone.Success,
         };
 

@@ -488,7 +488,8 @@ internal static class PlayerTurnSetupCoordinator
             active.Player.PlayerCombatState!.TurnNumber,
             deployWhenReady: false,
             SolverController.ReviewedWorldlinesTotal,
-            active.InitialSearch.RootSnapshot.PotionRewardOutlook);
+            active.InitialSearch.RootSnapshot.PotionRewardOutlook,
+            active.InitialSearch.BattleDamage);
         Entry.Logger.Info(
             $"[CombatSolver/Test] TURN_SETUP_MANUAL_RECALCULATE_REQUESTED " +
             $"turn={active.Player.PlayerCombatState.TurnNumber} native_choice_pending=true");
@@ -991,7 +992,7 @@ internal static class PlayerTurnSetupCoordinator
         active.Interaction.ResetForSearch();
         int turn = active.Player.PlayerCombatState!.TurnNumber;
         SolverOverlay.ShowSearching(host, turn, active.DeployAfterSetup, SolverController.ReviewedWorldlinesTotal,
-            context.RootSnapshot.PotionRewardOutlook);
+            context.RootSnapshot.PotionRewardOutlook, context.BattleDamage);
         if (manual) Entry.Logger.Info($"[CombatSolver/Test] TURN_SETUP_MANUAL_RECALCULATE_START turn={turn} native_choice_pending=true");
         Task<SolverResult> solveTask = Task.Run(() =>
         {
@@ -1011,7 +1012,10 @@ internal static class PlayerTurnSetupCoordinator
                     context.BattleDamage, context.SearchPolicy, searchToken, active.Interaction.PublishProgress);
                 SolverResult finalized = active.Interaction.FinalizeWorkerResult(result);
                 searchToken.ThrowIfCancellationRequested();
-                if (!active.Interaction.StopRequested)
+                if (SearchProgressGuards.ShouldStoreInRouteCache(
+                        finalized.ResultScope == SolverResultScope.SearchCompletion,
+                        active.Interaction.StopRequested,
+                        finalized.IsPreliminary))
                     context.RouteCache?.StoreFirst(finalized);
                 return finalized;
             }
@@ -1032,6 +1036,12 @@ internal static class PlayerTurnSetupCoordinator
                 throw new InvalidOperationException("原生页面已经请求选牌，但回合准备搜索没有返回计划选择。");
             SearchTakeoverRequest? completed = active.Interaction.CompleteTakeover();
             if (!active.Interaction.StopRequested && completed?.StopAfterResult != true
+                && SearchProgressGuards.ShouldObserveForBetterWorldline(
+                    showcaseMode: false,
+                    completedCSharpSearch: true,
+                    playerInputObserved: false,
+                    result.ResultScope == SolverResultScope.SearchCompletion,
+                    result.IsPreliminary)
                 && context.WorldlineInput is { } worldline)
                 SolverController.ObserveWorldlineSetupSearch(active.Combat, worldline, result, context.WorldlineCheckpointId);
             active.Result = result;
