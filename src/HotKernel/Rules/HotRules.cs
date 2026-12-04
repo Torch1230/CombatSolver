@@ -57,6 +57,18 @@ internal sealed class HotRules
     public HotDominionId Dominion { get; init; }
     public bool HasAnyHealOrUnknownGeneration { get; init; }
     public bool HasNonPotionHealOrUnknownGeneration { get; init; }
+    private bool? _hasNonDeathSaveHealOrUnknown;
+    public bool HasNonDeathSaveHealOrUnknown
+    {
+        get => _hasNonDeathSaveHealOrUnknown ?? HasAnyHealOrUnknownGeneration;
+        init => _hasNonDeathSaveHealOrUnknown = value;
+    }
+    private bool? _hasNonPotionNonDeathSaveHealOrUnknown;
+    public bool HasNonPotionNonDeathSaveHealOrUnknown
+    {
+        get => _hasNonPotionNonDeathSaveHealOrUnknown ?? HasNonPotionHealOrUnknownGeneration;
+        init => _hasNonPotionNonDeathSaveHealOrUnknown = value;
+    }
     public bool HasRenewablePotionShapedRock { get; init; }
     public bool IsFurCoatActiveInCurrentRoom { get; init; }
     public bool IsBossEncounter { get; init; }
@@ -69,6 +81,20 @@ internal sealed class HotRules
     public int InitialEncounterMonsterCount { get; init; }
     public int CurrentActIndex { get; init; }
     public int TotalFloor { get; init; }
+    /// <summary>
+    /// True iff any card (including detached / HistoryCourse cards), power, or active non-death-save relic
+    /// (excluding <c>LizardTail</c>) has an actual healing channel (<c>CanHealPlayer</c>) or <c>Alchemize</c>,
+    /// independent of pure random card-generation cards like <c>Discovery</c>.
+    /// Used by <c>PracticalZeroLoss</c> so <c>0 HP loss, 0 potion</c> wins stop practically when no healing
+    /// or potion-generation upside exists, while L2/L3 certified bounds still use <see cref="HasNonPotionNonDeathSaveHealOrUnknown"/>.
+    /// </summary>
+    private readonly bool? _hasNonPotionNonDeathSaveHeal;
+    public bool HasNonPotionNonDeathSaveHeal
+    {
+        get => _hasNonPotionNonDeathSaveHeal ?? HasNonPotionNonDeathSaveHealOrUnknown;
+        init => _hasNonPotionNonDeathSaveHeal = value;
+    }
+
     public int PostCombatRelicUnconditionalHeal { get; init; }
     public int PostCombatRelicWoundedHeal { get; init; }
     public int PostCombatRelicWoundedHpPercent { get; init; }

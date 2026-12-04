@@ -601,10 +601,12 @@ internal static partial class HotRootBuilder
             hasRenewablePotionShapedRock: hasRenewablePotionShapedRock);
 
         byte baseOrbSlotCount = (byte)Math.Clamp(player.Character.BaseOrbSlotCount, 0, byte.MaxValue);
+        rootCold = ctx.MergeColdSidecar(rootCold);
 
         HotRules rules = FinalizeRules(
             ctx,
             ref hot,
+            rootCold,
             activeRelics,
             activeRelicDefIds,
             relicDefIdToStateSlot,
@@ -635,7 +637,6 @@ internal static partial class HotRootBuilder
             postWoundPct,
             madScienceUpgradeCapacity);
 
-        rootCold = ctx.MergeColdSidecar(rootCold);
         return new HotRootBundle(rules, hot, rootCold);
     }
 
@@ -645,6 +646,7 @@ internal static partial class HotRootBuilder
     private static HotRules FinalizeRules(
         BuilderContext ctx,
         ref CombatHotState hot,
+        HotColdSidecar? rootCold,
         List<HotActiveRelic> activeRelics,
         List<ushort> activeRelicDefIds,
         Dictionary<ushort, byte> relicDefIdToStateSlot,
@@ -777,45 +779,22 @@ internal static partial class HotRootBuilder
                 afflDefIdByAfflId[idx] = ctx.Afflictions[i].DefId;
         }
 
-        // Compute conservative 2-bit certified HP incumbent flag across active combat entities
-        bool hasAnyHealOrUnknown = false;
-        for (int i = 0; i < totalCards && !hasAnyHealOrUnknown; i++)
-        {
-            HotCardDef cd = ctx.Cards[hot.Cards[i].CardDefId];
-            if (cd.CanHealPlayer || cd.CanGenerateUnknown)
-                hasAnyHealOrUnknown = true;
-        }
-        for (int i = 0; i < hot.PowerCount && !hasAnyHealOrUnknown; i++)
-        {
-            if (hot.Powers[i].OwnerSlot != 0 || hot.Powers[i].Amount == 0)
-                continue;
-            HotPowerDef pd = ctx.Powers[hot.Powers[i].PowerDefId];
-            if (pd.CanHealPlayer || PowerCanGenerateUnknownInCombat(pd.PowerId))
-                hasAnyHealOrUnknown = true;
-        }
-        bool turn1SetupPending = hot.PlayerTurnNumber == 0
-            || (hot.PlayerTurnNumber == 1 && (hot.CombatFlags & HotCombatFlags.PendingTurnSetup) != 0);
-        for (int i = 0; i < activeRelics.Count && !hasAnyHealOrUnknown; i++)
-        {
-            HotActiveRelic ar = activeRelics[i];
-            HotRelicDef rd = ctx.Relics[ar.RelicDefId];
-            if ((rd.CanHealPlayer || rd.CanGenerateUnknown)
-                && RelicCanHealOrGenerateRemainingInCombat(in hot, in ar, rd, turn1SetupPending))
-            {
-                hasAnyHealOrUnknown = true;
-            }
-        }
-        bool hasNonPotionHealOrUnknown = hasAnyHealOrUnknown;
-        for (int s = 0; s < hot.PotionSlotCount && !hasAnyHealOrUnknown; s++)
-        {
-            ushort pId = hot.Potions[s];
-            if (pId != 0)
-            {
-                HotPotionDef pt = ctx.Potions[pId];
-                if (pt.CanHealPlayer || pt.CanGenerateUnknown)
-                    hasAnyHealOrUnknown = true;
-            }
-        }
+        // Compute conservative certified HP incumbent flags across active combat entities,
+        // including DetachedCards (Nightmare/Stasis/stolen) & HistoryCourseCard, while also
+        // separating death-save-only items (LizardTail / FairyInABottle) that always set DeathSaveUseCount > 0.
+        ComputeHealAndUnknownFlags(
+            in hot,
+            rootCold,
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ctx.Cards),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ctx.Powers),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ctx.Relics),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(activeRelics),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ctx.Potions),
+            out bool hasAnyHealOrUnknown,
+            out bool hasNonPotionHealOrUnknown,
+            out bool hasNonDeathSaveHealOrUnknown,
+            out bool hasNonPotionNonDeathSaveHealOrUnknown,
+            out bool hasNonPotionNonDeathSaveHeal);
 
         HotCoverageManifest coverage = BuildCoverageManifest(ctx);
 
@@ -862,6 +841,9 @@ internal static partial class HotRootBuilder
             Dominion = HotMonsterCatalog.FindDominionByEntry(rulesSnapshot.DominionId),
             HasAnyHealOrUnknownGeneration = hasAnyHealOrUnknown,
             HasNonPotionHealOrUnknownGeneration = hasNonPotionHealOrUnknown,
+            HasNonDeathSaveHealOrUnknown = hasNonDeathSaveHealOrUnknown,
+            HasNonPotionNonDeathSaveHealOrUnknown = hasNonPotionNonDeathSaveHealOrUnknown,
+            HasNonPotionNonDeathSaveHeal = hasNonPotionNonDeathSaveHeal,
             HasRenewablePotionShapedRock = hasRenewablePotionShapedRock,
             IsFurCoatActiveInCurrentRoom = isFurCoatActiveInCurrentRoom,
             IsBossEncounter = isBoss,
@@ -1769,6 +1751,131 @@ internal static partial class HotRootBuilder
                     break;
             }
         }
+    }
+
+    internal static void ComputeHealAndUnknownFlags(
+        in CombatHotState hot,
+        HotColdSidecar? rootCold,
+        ReadOnlySpan<HotCardDef> cards,
+        ReadOnlySpan<HotPowerDef> powers,
+        ReadOnlySpan<HotRelicDef> relics,
+        ReadOnlySpan<HotActiveRelic> activeRelics,
+        ReadOnlySpan<HotPotionDef> potions,
+        out bool hasAnyHealOrUnknown,
+        out bool hasNonPotionHealOrUnknown,
+        out bool hasNonDeathSaveHealOrUnknown,
+        out bool hasNonPotionNonDeathSaveHealOrUnknown,
+        out bool hasNonPotionNonDeathSaveHeal)
+    {
+        bool nonPotNonDeathSave = false;
+        bool nonPotIncludingDeathSave = false;
+        bool nonPotNonDeathSaveHealOnly = false;
+
+        int totalCards = hot.TotalCardCount;
+        for (int i = 0; i < totalCards && (!nonPotNonDeathSave || !nonPotNonDeathSaveHealOnly); i++)
+        {
+            ushort defId = hot.Cards[i].CardDefId;
+            if (defId != 0 && defId < cards.Length)
+            {
+                HotCardDef cd = cards[defId];
+                if (cd.CanHealPlayer || cd.CanGenerateUnknown)
+                    nonPotNonDeathSave = true;
+                if (cd.CanHealPlayer || cd.CardId == HotCustomCardId.Alchemize)
+                    nonPotNonDeathSaveHealOnly = true;
+            }
+        }
+
+        if ((!nonPotNonDeathSave || !nonPotNonDeathSaveHealOnly) && rootCold?.DetachedCards is { Length: > 0 } detached)
+        {
+            for (int i = 0; i < detached.Length && (!nonPotNonDeathSave || !nonPotNonDeathSaveHealOnly); i++)
+            {
+                ushort defId = detached[i].CardDefId;
+                if (defId != 0 && defId < cards.Length)
+                {
+                    HotCardDef cd = cards[defId];
+                    if (cd.CanHealPlayer || cd.CanGenerateUnknown)
+                        nonPotNonDeathSave = true;
+                    if (cd.CanHealPlayer || cd.CardId == HotCustomCardId.Alchemize)
+                        nonPotNonDeathSaveHealOnly = true;
+                }
+            }
+        }
+
+        if ((!nonPotNonDeathSave || !nonPotNonDeathSaveHealOnly)
+            && (hot.CombatFlags & HotCombatFlags.HasHistoryCourseCard) != 0
+            && hot.HistoryCourseCard.CardDefId != 0
+            && hot.HistoryCourseCard.CardDefId < cards.Length)
+        {
+            HotCardDef cd = cards[hot.HistoryCourseCard.CardDefId];
+            if (cd.CanHealPlayer || cd.CanGenerateUnknown)
+                nonPotNonDeathSave = true;
+            if (cd.CanHealPlayer || cd.CardId == HotCustomCardId.Alchemize)
+                nonPotNonDeathSaveHealOnly = true;
+        }
+
+        for (int i = 0; i < hot.PowerCount && (!nonPotNonDeathSave || !nonPotNonDeathSaveHealOnly); i++)
+        {
+            if (hot.Powers[i].OwnerSlot != 0 || hot.Powers[i].Amount == 0)
+                continue;
+            ushort defId = hot.Powers[i].PowerDefId;
+            if (defId != 0 && defId < powers.Length)
+            {
+                HotPowerDef pd = powers[defId];
+                if (pd.CanHealPlayer || PowerCanGenerateUnknownInCombat(pd.PowerId))
+                    nonPotNonDeathSave = true;
+                if (pd.CanHealPlayer)
+                    nonPotNonDeathSaveHealOnly = true;
+            }
+        }
+
+        nonPotIncludingDeathSave = nonPotNonDeathSave;
+        bool turn1SetupPending = hot.PlayerTurnNumber == 0
+            || (hot.PlayerTurnNumber == 1 && (hot.CombatFlags & HotCombatFlags.PendingTurnSetup) != 0);
+        for (int i = 0; i < activeRelics.Length && (!nonPotNonDeathSave || !nonPotIncludingDeathSave || !nonPotNonDeathSaveHealOnly); i++)
+        {
+            HotActiveRelic ar = activeRelics[i];
+            if (ar.RelicDefId == 0 || ar.RelicDefId >= relics.Length)
+                continue;
+            HotRelicDef rd = relics[ar.RelicDefId];
+            if ((rd.CanHealPlayer || rd.CanGenerateUnknown)
+                && RelicCanHealOrGenerateRemainingInCombat(in hot, in ar, rd, turn1SetupPending))
+            {
+                nonPotIncludingDeathSave = true;
+                if (rd.RelicId != HotRelicId.LizardTail)
+                {
+                    nonPotNonDeathSave = true;
+                    if (rd.CanHealPlayer)
+                        nonPotNonDeathSaveHealOnly = true;
+                }
+            }
+        }
+
+        bool anyIncludingDeathSave = nonPotIncludingDeathSave;
+        bool anyNonDeathSave = nonPotNonDeathSave;
+        int slotCount = Math.Min((int)hot.PotionSlotCount, HotLimits.MaxPotions);
+        for (int s = 0; s < slotCount && (!anyNonDeathSave || !anyIncludingDeathSave); s++)
+        {
+            ushort pId = hot.Potions[s];
+            if (pId != 0 && pId < potions.Length)
+            {
+                HotPotionDef pt = potions[pId];
+                if (pt.CanHealPlayer || pt.CanGenerateUnknown)
+                {
+                    anyIncludingDeathSave = true;
+                    HotCustomPotionId resolvedId = pt.PotionId != HotCustomPotionId.None
+                        ? pt.PotionId
+                        : HotPotionCatalog.FindByEntry(pt.Entry);
+                    if (resolvedId != HotCustomPotionId.FairyInABottle)
+                        anyNonDeathSave = true;
+                }
+            }
+        }
+
+        hasAnyHealOrUnknown = anyIncludingDeathSave;
+        hasNonPotionHealOrUnknown = nonPotIncludingDeathSave;
+        hasNonDeathSaveHealOrUnknown = anyNonDeathSave;
+        hasNonPotionNonDeathSaveHealOrUnknown = nonPotNonDeathSave;
+        hasNonPotionNonDeathSaveHeal = nonPotNonDeathSaveHealOnly;
     }
 
     private static bool PowerCanGenerateUnknownInCombat(HotPowerId powerId)

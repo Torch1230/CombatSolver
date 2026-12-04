@@ -136,6 +136,9 @@ internal sealed class HotExpansionWorkspace : IDisposable
     public readonly HotResolvedChoice[] ChoiceResolved = new HotResolvedChoice[TurnSetupChoiceResolvedCapacity];
     public readonly HotHash128[] LocalChoiceTt = new HotHash128[ChoiceTtSize];
     public readonly byte[] LocalChoiceTtUsed = new byte[ChoiceTtSize];
+    public readonly HotStateHandle[] LocalChoiceTtHandles = new HotStateHandle[ChoiceTtSize];
+    public readonly HotColdSidecar?[] LocalChoiceTtColds = new HotColdSidecar?[ChoiceTtSize];
+    public bool LocalChoiceTtHasCold;
     public readonly long[] MarginalScoreBuf = new long[128];
     public readonly int[] MarginalOrderBuf = new int[128];
     public readonly byte[] ResolvedSelectedMarks = new byte[TurnSetupChoiceResolvedCapacity];
@@ -185,6 +188,11 @@ internal sealed class HotExpansionWorkspace : IDisposable
         {
             for (int i = 0; i < StagedChildCount; i++)
                 StagedChildren[i].Cold = null;
+        }
+        if (LocalChoiceTtHasCold)
+        {
+            Array.Clear(LocalChoiceTtColds);
+            LocalChoiceTtHasCold = false;
         }
         StagedChildCount = 0;
         StagedChoiceCount = 0;
@@ -2355,6 +2363,7 @@ internal sealed class HotParallelExpander : IDisposable
         int nextExplicit = parent.ExplicitPotionCount + explicitPotionDelta;
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;
         int nextPotionCost = parent.PotionStrategicCost + potionCostDelta;
+        ushort nextPotionMask = (ushort)(parent.PotionMask | potionSlotBit);
 
         // Domain-agnostic 2-round coordinate-ascent marginal pre-screening when a multi-pick / optional-subset
         // prompt has combinatorial fanout exceeding the exact exhaustive resolved capacity (zero card-ID hardcoding).
@@ -2401,6 +2410,7 @@ internal sealed class HotParallelExpander : IDisposable
                 nextExplicit,
                 nextOptionalPaid,
                 nextPotionCost,
+                nextPotionMask,
                 ref optCount,
                 screenedUids,
                 screenedDefIds,
@@ -2499,6 +2509,7 @@ internal sealed class HotParallelExpander : IDisposable
                         nextExplicit,
                         nextOptionalPaid,
                         nextPotionCost,
+                        nextPotionMask,
                         ref resolvedCount);
                 }
                 else if (pfx.Count < HotLimits.MaxChoicesPerAction)
@@ -2642,6 +2653,7 @@ internal sealed class HotParallelExpander : IDisposable
         int nextExplicit,
         int nextOptionalPaid,
         int nextPotionCost,
+        ushort nextPotionMask,
         ref int optCount,
         Span<ushort> screenedUids,
         Span<ushort> screenedDefIds,
@@ -2746,6 +2758,7 @@ internal sealed class HotParallelExpander : IDisposable
                         nextExplicit,
                         nextOptionalPaid,
                         nextPotionCost,
+                        nextPotionMask,
                         ref resolvedCount);
                 }
             }
@@ -3240,6 +3253,7 @@ internal sealed class HotParallelExpander : IDisposable
         int nextExplicit,
         int nextOptionalPaid,
         int nextPotionCost,
+        ushort nextPotionMask,
         ref int resolvedCount)
     {
         if (resolvedCount >= resolvedCap)
@@ -3263,7 +3277,9 @@ internal sealed class HotParallelExpander : IDisposable
                 nextExplicit,
                 netPotionCostCenti,
                 in frozenIncumbent,
-                in policy))
+                in policy,
+                nextPotionMask,
+                config.AllowPaidOptionalPotions))
         {
             ws.WaveIncumbentPrunes++;
             return;
@@ -3276,17 +3292,19 @@ internal sealed class HotParallelExpander : IDisposable
         ReadOnlySpan<byte> packedSpan = buf[..written];
         HotHash128 hash = HotHash.ComputeHash(packedSpan, branchCold);
 
-        // Local per-action TT deduplicates equivalent completed post-choice states (e.g. {A,B} == {B,A}).
-        if (!TryInsertLocalChoiceTt(ws, hash))
+        // Local per-action TT deduplicates equivalent completed post-choice states (e.g. {A,B} == {B,A})
+        // with exact HotHash.PackedEquals verification so multi-choice actions remain 100% lossless!
+        if (!TryProbeLocalChoiceTt(ws, hash, packedSpan, branchCold, out int ttSlot))
         {
             ws.ChoiceArena.DiscardReserved();
-            ws.WaveUnverifiedChoicePrunes++;
             if (ws.MeasurePhasePerformance)
                 ws.WavePackHashTicks += Stopwatch.GetTimestamp() - tPh;
             return;
         }
         ulong structHash = config.EnableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, branchCold) : 0UL;
         HotStateHandle stagedHandle = ws.ChoiceArena.CommitReserved(written);
+        if (ttSlot >= 0)
+            RecordLocalChoiceTt(ws, ttSlot, hash, stagedHandle, branchCold);
         if (ws.MeasurePhasePerformance)
             ws.WavePackHashTicks += Stopwatch.GetTimestamp() - tPh;
 
@@ -4229,22 +4247,55 @@ internal sealed class HotParallelExpander : IDisposable
             preserveTheft && (eval.HasTheftEscaped || summary.ForfeitsGold || (summary.IsVictory && summary.OutstandingStolen > 0)));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TryInsertLocalChoiceTt(HotExpansionWorkspace ws, HotHash128 hash)
+    internal static bool TryProbeLocalChoiceTt(
+        HotExpansionWorkspace ws,
+        HotHash128 hash,
+        ReadOnlySpan<byte> candidatePacked,
+        HotColdSidecar? candidateCold,
+        out int insertSlot)
     {
         int slot = (int)(hash.Lo & HotExpansionWorkspace.ChoiceTtMask);
         for (int probe = 0; probe < HotExpansionWorkspace.ChoiceTtSize; probe++)
         {
             if (ws.LocalChoiceTtUsed[slot] == 0)
             {
-                ws.LocalChoiceTtUsed[slot] = 1;
-                ws.LocalChoiceTt[slot] = hash;
+                insertSlot = slot;
                 return true;
             }
             if (ws.LocalChoiceTt[slot] == hash)
-                return false;
+            {
+                HotStateHandle existingHandle = ws.LocalChoiceTtHandles[slot];
+                if (existingHandle.Length == candidatePacked.Length
+                    && HotHash.PackedEquals(
+                        candidatePacked,
+                        candidateCold,
+                        ws.ChoiceArena.GetSpan(existingHandle),
+                        ws.LocalChoiceTtColds[slot]))
+                {
+                    insertSlot = -1;
+                    return false;
+                }
+            }
             slot = (slot + 1) & HotExpansionWorkspace.ChoiceTtMask;
         }
+        insertSlot = -1;
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void RecordLocalChoiceTt(
+        HotExpansionWorkspace ws,
+        int slot,
+        HotHash128 hash,
+        HotStateHandle handle,
+        HotColdSidecar? cold)
+    {
+        ws.LocalChoiceTtUsed[slot] = 1;
+        ws.LocalChoiceTt[slot] = hash;
+        ws.LocalChoiceTtHandles[slot] = handle;
+        ws.LocalChoiceTtColds[slot] = cold;
+        if (cold != null)
+            ws.LocalChoiceTtHasCold = true;
     }
 
     private static void SortChoiceOptionsByUid(Span<HotChoiceSelection> opts)
@@ -4367,7 +4418,9 @@ internal sealed class HotParallelExpander : IDisposable
                 nextExplicit,
                 netPotionCostCenti,
                 in frozenIncumbent,
-                in policy))
+                in policy,
+                (ushort)(parent.PotionMask | potionSlotBit),
+                config.AllowPaidOptionalPotions))
         {
             ws.WaveIncumbentPrunes++;
             return;

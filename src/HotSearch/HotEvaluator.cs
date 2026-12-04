@@ -242,6 +242,13 @@ internal readonly struct HotIncumbentBound
     public readonly int BestZeroPotionBattleHpLost;
     public readonly int BestOverallBattleHpLost;
     public readonly int BestOverallPotionCount;
+    public readonly bool BestZeroPotionAllTargetsSatisfied;
+    public readonly bool BestOverallAllTargetsSatisfied;
+    public readonly int BestZeroPotionStrategyGoalHpCredit;
+    public readonly int BestZeroPotionStrategyGoalCount;
+    public readonly int BestOverallStrategyGoalHpCredit;
+    public readonly int BestOverallStrategyGoalCount;
+    public readonly bool HasCleanTheftIncumbent;
 
     public HotIncumbentBound(
         bool hasCertifiedZeroPotionBound,
@@ -253,7 +260,14 @@ internal readonly struct HotIncumbentBound
         int bestOverallEndTurn,
         int bestZeroPotionBattleHpLost = int.MaxValue,
         int bestOverallBattleHpLost = int.MaxValue,
-        int bestOverallPotionCount = int.MaxValue)
+        int bestOverallPotionCount = int.MaxValue,
+        bool bestZeroPotionAllTargetsSatisfied = true,
+        bool bestOverallAllTargetsSatisfied = true,
+        int bestZeroPotionStrategyGoalHpCredit = 0,
+        int bestZeroPotionStrategyGoalCount = 0,
+        int bestOverallStrategyGoalHpCredit = 0,
+        int bestOverallStrategyGoalCount = 0,
+        bool hasCleanTheftIncumbent = false)
     {
         HasCertifiedZeroPotionBound = hasCertifiedZeroPotionBound;
         BestZeroPotionHpDeltaCenti = bestZeroPotionHpDeltaCenti;
@@ -265,7 +279,34 @@ internal readonly struct HotIncumbentBound
         BestZeroPotionBattleHpLost = bestZeroPotionBattleHpLost;
         BestOverallBattleHpLost = bestOverallBattleHpLost;
         BestOverallPotionCount = bestOverallPotionCount;
+        BestZeroPotionAllTargetsSatisfied = bestZeroPotionAllTargetsSatisfied;
+        BestOverallAllTargetsSatisfied = bestOverallAllTargetsSatisfied;
+        BestZeroPotionStrategyGoalHpCredit = bestZeroPotionStrategyGoalHpCredit;
+        BestZeroPotionStrategyGoalCount = bestZeroPotionStrategyGoalCount;
+        BestOverallStrategyGoalHpCredit = bestOverallStrategyGoalHpCredit;
+        BestOverallStrategyGoalCount = bestOverallStrategyGoalCount;
+        HasCleanTheftIncumbent = hasCleanTheftIncumbent;
     }
+
+    public HotIncumbentBound WithCleanTheftIncumbent()
+        => new(
+            HasCertifiedZeroPotionBound,
+            BestZeroPotionHpDeltaCenti,
+            BestZeroPotionEndTurn,
+            HasCertifiedOverallBound,
+            BestOverallValueCenti,
+            BestOverallHpDeltaCenti,
+            BestOverallEndTurn,
+            BestZeroPotionBattleHpLost,
+            BestOverallBattleHpLost,
+            BestOverallPotionCount,
+            BestZeroPotionAllTargetsSatisfied,
+            BestOverallAllTargetsSatisfied,
+            BestZeroPotionStrategyGoalHpCredit,
+            BestZeroPotionStrategyGoalCount,
+            BestOverallStrategyGoalHpCredit,
+            BestOverallStrategyGoalCount,
+            hasCleanTheftIncumbent: true);
 
     public static HotIncumbentBound None => new(false, 0, 0, false, 0, 0, 0, int.MaxValue, int.MaxValue, int.MaxValue);
 }
@@ -1089,10 +1130,133 @@ internal static class HotEvaluator
     }
 
     /// <summary>
+    /// Updates <paramref name="incumbent"/> monotonically from a clean hard-constraint-satisfying victory
+    /// <paramref name="key"/>. Shared by pass-internal <c>ProcessVictories</c> and cross-pass global coordinator
+    /// persistence so all stages, portfolio members, and suffix LNS jobs inherit the tightest sound bound.
+    /// </summary>
+    public static bool TryUpdateCertifiedIncumbent(
+        ref HotIncumbentBound incumbent,
+        in HotRouteKey key,
+        in HotSearchPolicy policy)
+    {
+        if (!key.Won || !key.Survives || key.DeathSaveUseCount != 0 || !key.HasCentiPrecision)
+            return false;
+        if (!HotPotionPolicy.SatisfiesHardConstraints(in key, in policy))
+            return false;
+
+        bool cleanTheft = policy.TheftPolicy != SolverTheftPolicy.PreserveResources
+            || (key.OutstandingStolen == 0 && !key.ForfeitsGold);
+        if (!cleanTheft)
+            return false;
+
+        bool newCleanTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources
+            || incumbent.HasCleanTheftIncumbent;
+
+        bool canUpdateHpBounds = !policy.HasForcedDirectives
+            && HotEconomicUpperBounds.CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions: false);
+
+        if (!canUpdateHpBounds)
+        {
+            if (newCleanTheft && !incumbent.HasCleanTheftIncumbent)
+            {
+                incumbent = incumbent.WithCleanTheftIncumbent();
+                return true;
+            }
+            return false;
+        }
+
+        bool zHas = incumbent.HasCertifiedZeroPotionBound;
+        int zHpDelta = incumbent.BestZeroPotionHpDeltaCenti;
+        int zBattleHpLost = zHas ? incumbent.BestZeroPotionBattleHpLost : int.MaxValue;
+        int zTurn = incumbent.BestZeroPotionEndTurn;
+        bool zAllTargets = incumbent.BestZeroPotionAllTargetsSatisfied;
+        int zGoalHp = incumbent.BestZeroPotionStrategyGoalHpCredit;
+        int zGoalCount = incumbent.BestZeroPotionStrategyGoalCount;
+
+        bool oHas = incumbent.HasCertifiedOverallBound;
+        long oValue = incumbent.BestOverallValueCenti;
+        int oHpDelta = incumbent.BestOverallHpDeltaCenti;
+        int oBattleHpLost = oHas ? incumbent.BestOverallBattleHpLost : int.MaxValue;
+        int oPotionCount = oHas ? incumbent.BestOverallPotionCount : int.MaxValue;
+        int oTurn = incumbent.BestOverallEndTurn;
+        bool oAllTargets = incumbent.BestOverallAllTargetsSatisfied;
+        int oGoalHp = incumbent.BestOverallStrategyGoalHpCredit;
+        int oGoalCount = incumbent.BestOverallStrategyGoalCount;
+
+        bool changed = newCleanTheft && !incumbent.HasCleanTheftIncumbent;
+
+        if (key.OptionalPaidPotionCount == 0 && key.ExplicitPotionCount == 0)
+        {
+            if (!zHas
+                || key.NetPersistentHpDeltaCenti > zHpDelta
+                || (key.NetPersistentHpDeltaCenti == zHpDelta
+                    && (key.StrategyGoalHpCredit > zGoalHp
+                        || (key.StrategyGoalHpCredit == zGoalHp
+                            && (key.StrategyGoalCount > zGoalCount
+                                || (key.StrategyGoalCount == zGoalCount
+                                    && (key.ProjectedBattleHpLost < zBattleHpLost
+                                        || (key.ProjectedBattleHpLost == zBattleHpLost && key.CombatEndedTurn < zTurn))))))))
+            {
+                zHas = true;
+                zHpDelta = key.NetPersistentHpDeltaCenti;
+                zBattleHpLost = key.ProjectedBattleHpLost;
+                zTurn = key.CombatEndedTurn;
+                zAllTargets = key.AllStrategyTargetsSatisfied;
+                zGoalHp = key.StrategyGoalHpCredit;
+                zGoalCount = key.StrategyGoalCount;
+                changed = true;
+            }
+        }
+
+        long vCenti = (long)key.NetPersistentHpDeltaCenti - key.NetPotionOpportunityCostCenti;
+        if (!oHas
+            || vCenti > oValue
+            || (vCenti == oValue && key.NetPersistentHpDeltaCenti > oHpDelta)
+            || (vCenti == oValue
+                && key.NetPersistentHpDeltaCenti == oHpDelta
+                && (key.StrategyGoalHpCredit > oGoalHp
+                    || (key.StrategyGoalHpCredit == oGoalHp
+                        && (key.StrategyGoalCount > oGoalCount
+                            || (key.StrategyGoalCount == oGoalCount
+                                && (key.ProjectedBattleHpLost < oBattleHpLost
+                                    || (key.ProjectedBattleHpLost == oBattleHpLost
+                                        && (key.ProjectedBattlePotionCount < oPotionCount
+                                            || (key.ProjectedBattlePotionCount == oPotionCount && key.CombatEndedTurn < oTurn))))))))))
+        {
+            oHas = true;
+            oValue = vCenti;
+            oHpDelta = key.NetPersistentHpDeltaCenti;
+            oBattleHpLost = key.ProjectedBattleHpLost;
+            oPotionCount = key.ProjectedBattlePotionCount;
+            oTurn = key.CombatEndedTurn;
+            oAllTargets = key.AllStrategyTargetsSatisfied;
+            oGoalHp = key.StrategyGoalHpCredit;
+            oGoalCount = key.StrategyGoalCount;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            incumbent = new HotIncumbentBound(
+                zHas, zHpDelta, zTurn,
+                oHas, oValue, oHpDelta, oTurn,
+                zBattleHpLost, oBattleHpLost, oPotionCount,
+                zAllTargets, oAllTargets,
+                zGoalHp, zGoalCount,
+                oGoalHp, oGoalCount,
+                newCleanTheft);
+        }
+
+        return changed;
+    }
+
+    /// <summary>
     /// Certified centi-HP incumbent bound check right after Stage 1 (before Stage 2 scoring).
-    /// Sound only when <c>!policy.HasAnyHealOrUnknownGeneration</c> and no growth/forced/theft trade-offs override HP.
-    /// Respects exact tie-break order (<c>V</c> -> <c>NetPersistentHpDeltaCenti</c> -> <c>ProjectedBattleHpLost</c> -> <c>ProjectedBattlePotionCount</c> -> <c>Turn</c>)
-    /// so Stage 2 potion routes tying on <c>V</c> while winning on <c>NetPersistentHpDeltaCenti</c> or using fewer potions are NEVER pruned.
+    /// Uses <see cref="HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound"/> for track-aware, death-save-safe,
+    /// bounded-heal-potion, bounded-relic-target, and full-belt replacement-credit soundness, plus irreversible
+    /// theft gold-forfeit pruning when a clean theft victory is already established.
+    /// Respects exact tie-break order (<c>V</c> -> <c>NetPersistentHpDeltaCenti</c> -> <c>StrategyGoals</c> ->
+    /// <c>ProjectedBattleHpLost</c> -> <c>ProjectedBattlePotionCount</c> -> <c>Turn</c>).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsPrunedByCertifiedIncumbent(
@@ -1101,35 +1265,49 @@ internal static class HotEvaluator
         int explicitPotionCount,
         int netPotionCostCenti,
         in HotIncumbentBound bound,
-        in HotSearchPolicy policy)
+        in HotSearchPolicy policy,
+        ushort currentPotionMask = 0,
+        bool allowPaidOptionalPotions = true)
     {
-        if (policy.HasAnyHealOrUnknownGeneration || policy.HasGrowthTargets || policy.HasForcedDirectives
-            || policy.HasAlchemizeInDeck || policy.HasPaidEntropicBrew || policy.BaseReplacementCreditCenti > 0
-            || summary.PotionInventoryCreditHp != 0)
-            return false;
-        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources)
+        if (!bound.HasCertifiedOverallBound && !bound.HasCertifiedZeroPotionBound && !bound.HasCleanTheftIncumbent)
             return false;
         if (summary.IsDefeat || summary.IsEventDefeat)
             return false;
 
-        int maxPostCombatHeal = policy.PostCombatRelicHeal.MonotoneHealFor(summary.PlayerHp, summary.PlayerMaxHp);
-        int upperBoundHpDeltaCenti = HotRouteQuality.ComputeNetPersistentHpDeltaCenti(
-            endPlayerHp: summary.PlayerHp,
-            postCombatMonotoneHeal: maxPostCombatHeal,
-            initialPlayerHp: policy.InitialPlayerHp,
-            endPlayerMaxHp: summary.PlayerMaxHp,
-            initialPlayerMaxHp: policy.InitialPlayerMaxHp,
-            deathSaveHpRestored: summary.DeathSaveHpRestored,
-            deathSaveUseCount: summary.DeathSaveUseCount,
-            growthHpCredit: 0,
-            bossHpRelief: policy.StrategicBossHpRelief,
-            ignoreLongTermRewards: policy.IgnoreLongTermRewards,
-            feedMaxHpExcluded: summary.FeedCount * policy.FeedMaxHpPerKill);
+        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources)
+        {
+            if (!bound.HasCleanTheftIncumbent)
+                return false;
+            if (summary.ForfeitsGold)
+                return true;
+        }
+
+        if (policy.HasForcedDirectives)
+            return false;
+
+        if (!HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                playerHp: summary.PlayerHp,
+                playerMaxHp: summary.PlayerMaxHp,
+                deathSaveUseCount: summary.DeathSaveUseCount,
+                potionInventoryCreditHp: summary.PotionInventoryCreditHp,
+                emptyPotionSlots: summary.EmptyPotionSlots,
+                potionMask: currentPotionMask,
+                currentNetPotionCostCenti: netPotionCostCenti,
+                allowPaidOptionalPotions: allowPaidOptionalPotions,
+                in policy,
+                out long upperBoundValueCenti,
+                out int upperBoundHpDeltaCenti))
+        {
+            return false;
+        }
 
         long projectedBattleHpLost = (long)policy.BattleHpLostSoFar + summary.HpLost;
 
-        // Zero-potion certified bound (only applies to 0-potion branches when no paid potion has been spent yet)
-        if (optionalPaidCount == 0 && explicitPotionCount == 0 && bound.HasCertifiedZeroPotionBound)
+        // Zero-potion certified bound (only applies on non-paid passes to 0-potion branches)
+        if (!allowPaidOptionalPotions
+            && optionalPaidCount == 0
+            && explicitPotionCount == 0
+            && bound.HasCertifiedZeroPotionBound)
         {
             if (summary.DeathSaveUseCount > 0)
                 return true;
@@ -1137,8 +1315,9 @@ internal static class HotEvaluator
                 return true;
             if (upperBoundHpDeltaCenti == bound.BestZeroPotionHpDeltaCenti
                 && !summary.IsVictory
-                && projectedBattleHpLost >= bound.BestZeroPotionBattleHpLost
-                && summary.Turn > bound.BestZeroPotionEndTurn)
+                && (!policy.HasAnyStrategyTargets || bound.BestZeroPotionAllTargetsSatisfied)
+                && (projectedBattleHpLost > bound.BestZeroPotionBattleHpLost
+                    || (projectedBattleHpLost == bound.BestZeroPotionBattleHpLost && summary.Turn > bound.BestZeroPotionEndTurn)))
             {
                 return true;
             }
@@ -1150,18 +1329,18 @@ internal static class HotEvaluator
             if (summary.DeathSaveUseCount > 0)
                 return true;
 
-            long upperBoundValueCenti = (long)upperBoundHpDeltaCenti - netPotionCostCenti;
             if (upperBoundValueCenti < bound.BestOverallValueCenti)
                 return true;
 
             if (upperBoundValueCenti == bound.BestOverallValueCenti)
             {
-                // Tie on V is broken by NetPersistentHpDeltaCenti DESC -> BattleHpLost ASC -> PotionCount ASC -> Turn ASC!
+                // Tie on V is broken by NetPersistentHpDeltaCenti DESC -> StrategyGoals -> BattleHpLost ASC -> PotionCount ASC -> Turn ASC!
                 if (upperBoundHpDeltaCenti < bound.BestOverallHpDeltaCenti)
                     return true;
                 int projectedBattlePotions = policy.BattlePotionsUsedSoFar + explicitPotionCount;
                 if (upperBoundHpDeltaCenti == bound.BestOverallHpDeltaCenti
                     && !summary.IsVictory
+                    && (!policy.HasAnyStrategyTargets || bound.BestOverallAllTargetsSatisfied)
                     && projectedBattleHpLost >= bound.BestOverallBattleHpLost
                     && (projectedBattleHpLost > bound.BestOverallBattleHpLost
                         || projectedBattlePotions > bound.BestOverallPotionCount

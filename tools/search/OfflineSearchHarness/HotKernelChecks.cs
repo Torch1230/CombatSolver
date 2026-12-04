@@ -174,6 +174,9 @@ internal static class HotKernelChecks
         VerifyBlightStrikeTotalDamageAndNesting();
         Console.WriteLine("[PASS] 11. AllForOne full-hand discard tail ordering (0 B alloc) & BlightStrike nested/block/buffer/multi-hit TotalDamage");
 
+        VerifyLowerBoundAndEarlyStopArchitecture();
+        Console.WriteLine("[PASS] 12. L0-L3 lower-bound & early-stop architecture (screenshot-like, L2 prefix proof, soundness redlines, death-save, LocalChoiceTt, 0 B alloc)");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -2303,6 +2306,776 @@ internal static class HotKernelChecks
                 $"Multi-hit nested attack mismatch: total={HotCombatEngine.t_lastAttackTotalDamage}, unblocked={HotCombatEngine.t_lastAttackUnblockedDamage}.");
             Check(doom == 20 && s.Enemies[0].Vital.CurrentHp == 160,
                 $"Multi-hit nested attack state mismatch: doom={doom}, hp={s.Enemies[0].Vital.CurrentHp}.");
+        }
+    }
+
+    private static void VerifyLowerBoundAndEarlyStopArchitecture()
+    {
+        static HotRouteKey MakeCleanWinKey(
+            int netHpDeltaCenti,
+            int netPotionCostCenti,
+            byte optionalPaidCount = 0,
+            int projectedBattleHpLost = 0,
+            int projectedBattlePotions = 0,
+            int endTurn = 2,
+            bool allGrowthSatisfied = true,
+            bool allRelicSatisfied = true,
+            int outstandingStolen = 0,
+            bool forfeitsGold = false,
+            byte deathSaveCount = 0,
+            ushort potionMask = 0,
+            short relicHpCredit = 0,
+            ushort relicSatisfiedPriority = 0,
+            int growthHpCredit = 0,
+            int growthRewardCount = 0)
+        {
+            return new HotRouteKey(
+                Won: true,
+                Survives: true,
+                DeathSaveUseCount: deathSaveCount,
+                OutstandingStolen: outstandingStolen,
+                ForfeitsGold: forfeitsGold,
+                StrategicHpDeficit: -netHpDeltaCenti / HotSearchConstants.HpFixedScale,
+                OptionalPotionStrategicCost: netPotionCostCenti / HotSearchConstants.HpFixedScale,
+                RawPotionStrategicCost: netPotionCostCenti / HotSearchConstants.HpFixedScale,
+                GrowthHpCredit: growthHpCredit,
+                GrowthRewardCount: growthRewardCount,
+                CombatEndedTurn: endTurn,
+                ProjectedBattleHpLost: projectedBattleHpLost,
+                ProjectedBattlePotionCount: projectedBattlePotions,
+                ExplicitPotionCount: optionalPaidCount,
+                PlayerHp: 80,
+                EnemyHp: 0,
+                Score: 1000,
+                PotionMask: potionMask,
+                AmbergrisCount: 0)
+            {
+                HasCentiPrecision = true,
+                NetPersistentHpDeltaCenti = netHpDeltaCenti,
+                NetPotionOpportunityCostCenti = netPotionCostCenti,
+                OptionalPaidPotionCount = optionalPaidCount,
+                EndPlayerMaxHp = 90,
+                RouteTurn = (byte)Math.Clamp(endTurn, 0, byte.MaxValue),
+                RelicHpCredit = relicHpCredit,
+                RelicSatisfiedPriority = relicSatisfiedPriority,
+                AllGrowthTargetsSatisfied = allGrowthSatisfied,
+                AllRelicTargetsSatisfied = allRelicSatisfied,
+            };
+        }
+
+        static HotFastSummary MakeOngoingSummary(
+            int playerHp,
+            int playerMaxHp,
+            int hpLost,
+            int turn = 2,
+            byte deathSaveUseCount = 0,
+            byte emptyPotionSlots = 1,
+            bool forfeitsGold = false,
+            int potionInventoryCreditHp = 0)
+        {
+            return new HotFastSummary(
+                playerHp: playerHp,
+                playerMaxHp: playerMaxHp,
+                playerBlock: 0,
+                energy: 3,
+                stars: 0,
+                turn: turn,
+                hpLost: hpLost,
+                hpRecovered: 0,
+                enemyHpSum: 20,
+                enemyBlockSum: 0,
+                deathSaveHpRestored: 0,
+                outstandingStolen: 0,
+                growthHpCredit: 0,
+                growthRewardCount: 0,
+                aliveEnemyCount: 1,
+                revivingEnemyCount: 0,
+                deathSaveUseCount: deathSaveUseCount,
+                alchemizeCount: 0,
+                emptyPotionSlots: emptyPotionSlots,
+                forfeitsGold: forfeitsGold,
+                outcome: HotCombatOutcome.Ongoing,
+                potionInventoryCreditHp: potionInventoryCreditHp);
+        }
+
+        // =========================================================================
+        // Suite 1: Screenshot-like scenario (90/90 + BurningBlood(6) + StableSerum(9) + Turn 1 unavoidable 1 HP loss)
+        // =========================================================================
+        {
+            PostCombatRelicHealProfile burningBlood6 = new(UnconditionalHeal: 6, WoundedHeal: 0, WoundedHpPercent: 0);
+            HotSearchPolicy screenshotPolicy = new(
+                initialPlayerHp: 90,
+                initialPlayerMaxHp: 90,
+                postCombatRelicHeal: burningBlood6,
+                effectivePotionPolicy: SolverPotionPolicy.Smart,
+                emptyRootPotionSlots: 1,
+                beltFullAtRoot: false,
+                paidOptionalSlotMask: 0b0001,
+                paidSlotMinSpendCenti: [900],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                paidSlotHealParam: [0]);
+
+            HotTrackUpperBound uZero = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in screenshotPolicy);
+            HotTrackUpperBound uPaid = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in screenshotPolicy);
+            Check(uZero.IsBounded && uZero.MaxValueCenti == 0 && uZero.MaxNetHpDeltaCenti == 0,
+                $"Suite 1: expected U_zeroPaid=(0,0), got ({uZero.IsBounded},{uZero.MaxValueCenti},{uZero.MaxNetHpDeltaCenti}).");
+            Check(uPaid.IsBounded && uPaid.MaxValueCenti == -900 && uPaid.MaxNetHpDeltaCenti == 0,
+                $"Suite 1: expected U_paid=(-900,0), got ({uPaid.IsBounded},{uPaid.MaxValueCenti},{uPaid.MaxNetHpDeltaCenti}).");
+
+            // 1-paid win taking 1 HP dmg -> BurningBlood restores 89+6=90/90 (NetHp=0, Cost=900, V=-900)
+            HotRouteKey paidWin = MakeCleanWinKey(
+                netHpDeltaCenti: 0,
+                netPotionCostCenti: 900,
+                optionalPaidCount: 1,
+                projectedBattleHpLost: 1,
+                projectedBattlePotions: 1,
+                potionMask: 0b0001);
+            Check(HotEconomicUpperBounds.CannotBeat(in uPaid, in paidWin, in screenshotPolicy),
+                "Suite 1: paid track MUST retire immediately once 1-paid net-full-HP win achieves static U_paid.");
+            Check(!HotEconomicUpperBounds.CannotBeat(in uZero, in paidWin, in screenshotPolicy),
+                "Suite 1: zeroPaid track MUST remain open (0 > -900) so solver focuses compute on finding 0-potion line.");
+
+            // Global HotIncumbentBound updated from paidWin and injected into zeroPaid search
+            HotIncumbentBound globalInc = HotIncumbentBound.None;
+            Check(HotEvaluator.TryUpdateCertifiedIncumbent(ref globalInc, in paidWin, in screenshotPolicy),
+                "Suite 1: paidWin must initialize global HotIncumbentBound.");
+            Check(globalInc.HasCertifiedOverallBound && globalInc.BestOverallValueCenti == -900 && globalInc.BestOverallHpDeltaCenti == 0,
+                $"Suite 1: unexpected incumbent ({globalInc.BestOverallValueCenti},{globalInc.BestOverallHpDeltaCenti}).");
+
+            // In zeroPaid pass (allowPaid=false):
+            // - 15 HP lost (75/90 -> 75+6=81/90 -> V=-900, NetHp=-900 < 0): PRUNED!
+            // - 16 HP lost (74/90 -> 74+6=80/90 -> V=-1000 < -900): PRUNED!
+            // - 14 HP lost (76/90 -> 76+6=82/90 -> V=-800 > -900): KEPT!
+            HotFastSummary loss15 = MakeOngoingSummary(playerHp: 75, playerMaxHp: 90, hpLost: 15);
+            HotFastSummary loss16 = MakeOngoingSummary(playerHp: 74, playerMaxHp: 90, hpLost: 16);
+            HotFastSummary loss14 = MakeOngoingSummary(playerHp: 76, playerMaxHp: 90, hpLost: 14);
+            Check(HotEvaluator.IsPrunedByCertifiedIncumbent(in loss15, 0, 0, 0, in globalInc, in screenshotPolicy, 0, allowPaidOptionalPotions: false),
+                "Suite 1: zeroPaid branch losing 15 HP (V=-900, NetHp=-900 < 0) MUST be pruned by paid incumbent.");
+            Check(HotEvaluator.IsPrunedByCertifiedIncumbent(in loss16, 0, 0, 0, in globalInc, in screenshotPolicy, 0, allowPaidOptionalPotions: false),
+                "Suite 1: zeroPaid branch losing 16 HP (V=-1000 < -900) MUST be pruned by paid incumbent.");
+            Check(!HotEvaluator.IsPrunedByCertifiedIncumbent(in loss14, 0, 0, 0, in globalInc, in screenshotPolicy, 0, allowPaidOptionalPotions: false),
+                "Suite 1: zeroPaid branch losing 14 HP (V=-800 > -900) MUST be kept.");
+
+            // If zeroPaid proves dead OR L2-bounded <= (-900, -900), whole-solve paid-optimal early stop triggers!
+            HotTrackUpperBound deadZero = HotTrackUpperBound.Dead;
+            HotTrackUpperBound l2ZeroMinus900 = new(true, -900, -900);
+            Check(HotEconomicUpperBounds.CannotBeat(in deadZero, in paidWin, in screenshotPolicy)
+                && HotEconomicUpperBounds.CannotBeat(in l2ZeroMinus900, in paidWin, in screenshotPolicy)
+                && HotEconomicUpperBounds.CannotBeatBound(in l2ZeroMinus900, in globalInc, in screenshotPolicy),
+                "Suite 1: proven-dead or L2-bounded (-900,-900) zeroPaid track MUST certify paidWin optimality.");
+
+            // If zeroPaid finds a 1-dmg win (89+6=90/90 -> V=0, NetHp=0), MeetsVictoryStopTarget + both bounds certify instant stop!
+            HotRouteKey zeroWin1Dmg = MakeCleanWinKey(
+                netHpDeltaCenti: 0,
+                netPotionCostCenti: 0,
+                optionalPaidCount: 0,
+                projectedBattleHpLost: 1,
+                projectedBattlePotions: 0);
+            Check(HotRouteQuality.MeetsVictoryStopTarget(in zeroWin1Dmg, in screenshotPolicy)
+                && HotEconomicUpperBounds.CannotBeat(in uZero, in zeroWin1Dmg, in screenshotPolicy)
+                && HotEconomicUpperBounds.CannotBeat(in uPaid, in zeroWin1Dmg, in screenshotPolicy),
+                "Suite 1: 0-paid win with 1 raw HP loss fully healed by BurningBlood MUST trigger immediate economic stop.");
+        }
+
+        // =========================================================================
+        // Suite 2: End-to-end RunBeamPass L2 unavoidable-damage prefix proof (DOP=1 == DOP=4)
+        //          + Full-HP vs Wounded BurningBlood early-stop contrast
+        // =========================================================================
+        {
+            static (HotRootBundle Bundle, HotSearchPolicy Policy) BuildSynthetic2TurnFight(
+                int playerHp,
+                int playerMaxHp,
+                int enemyHp,
+                short enemyDamage,
+                PostCombatRelicHealProfile postHeal)
+            {
+                HotCardEffectOp[] ops = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef strikeDef = new()
+                {
+                    DefId = 1,
+                    CanonicalDefId = 1,
+                    Entry = "SYNTH_STRIKE",
+                    Type = CardType.Attack,
+                    Target = TargetType.AnyEnemy,
+                    BaseCost = 1,
+                    UpgradedCost = 1,
+                    BaseStarCost = -1,
+                    BaseKeywords = 0,
+                    BaseDamage = 6,
+                    UpgradedDamage = 9,
+                    BaseBlock = 0,
+                    UpgradedBlock = 0,
+                    BaseMagic = 0,
+                    UpgradedMagic = 0,
+                    BaseHits = 1,
+                    UpgradedHits = 1,
+                    HookMask = HotHookMask.None,
+                    CanHealPlayer = false,
+                    CanGenerateUnknown = false,
+                    SetupWeight = 0,
+                    OpStart = 0,
+                    OpCount = 1,
+                    CalcVarKind = 0,
+                    CustomHandlerId = 0,
+                    OrderedVarNames = [],
+                    BaseVarValues = [],
+                    UpgradedVarValues = [],
+                    IsAllowedInBlitz = true,
+                };
+                HotMonsterNode hitNode = new()
+                {
+                    NodeId = 0,
+                    MoveId = "SYNTH_HIT",
+                    NodeKind = HotMonsterNodeKind.Move,
+                    BaseDamage = enemyDamage,
+                    Repeats = 1,
+                    Attacks = [new HotMonsterAttack(enemyDamage, 1)],
+                    NextNode = 0,
+                    BranchTargets = [],
+                    BranchWeights = [],
+                    BranchRepeatTypes = [],
+                    BranchMaxTimes = [],
+                    BranchCooldowns = [],
+                    Cooldown = 0,
+                    MustPerformOnceBeforeRepeat = false,
+                    CannotRepeat = false,
+                    ConditionalKind = HotMonsterConditionalKind.None,
+                    MoveEffects = [],
+                };
+                HotMonsterMachine machine = new()
+                {
+                    MonsterDefId = 1,
+                    MonsterEntry = "SYNTH_BUG",
+                    InitialNode = 0,
+                    Nodes = [hitNode],
+                    NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["SYNTH_HIT"] = 0 },
+                };
+                HotMonsterDef monsterDef = new()
+                {
+                    DefId = 1,
+                    Entry = "SYNTH_BUG",
+                    TypeName = "SynthBug",
+                    StateKind = HotMonsterStateKind.None,
+                    MachineIndex = 0,
+                };
+
+                byte[][] relicHooksByBit = new byte[64][];
+                for (int b = 0; b < 64; b++)
+                    relicHooksByBit[b] = [];
+
+                HotRules rules = new()
+                {
+                    Cards = [null!, strikeDef],
+                    Powers = [null!],
+                    Relics = [null!],
+                    Potions = [null!],
+                    Orbs = [null!],
+                    Enchantments = [null!],
+                    Afflictions = [null!],
+                    Monsters = [null!, monsterDef],
+                    EffectOps = ops,
+                    MonsterMachines = [machine],
+                    ActiveRelicDefIds = [],
+                    ActiveRelics = [],
+                    StatefulRelicOrder = [],
+                    TrackedRelicOrder = [],
+                    RelicHooksByBit = relicHooksByBit,
+                    RelicDefIdToStateSlot = new Dictionary<ushort, byte>(),
+                    StaticRelicHookMask = 0,
+                    RulesSnapshot = new HotCombatRulesSnapshot(GameMode.Standard, 0, 0, null),
+                    MaxHandSize = 10,
+                    EncounterGoldForfeited = false,
+                    BaseMaxEnergy = 2,
+                    BaseHandDraw = 3,
+                    EnemySlotNames = ["E0"],
+                    EnemyMonsterEntries = ["SYNTH_BUG"],
+                    RootPets = [],
+                    RootAllyOwnerSlots = [],
+                    CoverageManifest = new HotCoverageManifest
+                    {
+                        SupportedCardDefs = [true, true],
+                        SupportedPowerDefs = [true],
+                        SupportedRelicDefs = [true],
+                        SupportedMonsterDefs = [true, true],
+                        IsRootFullySupported = true,
+                        UnsupportedReasons = [],
+                    },
+                    CardDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal) { ["SYNTH_STRIKE"] = 1 },
+                    PowerDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
+                    RelicDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
+                    MonsterDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal) { ["SYNTH_BUG"] = 1 },
+                    HasAnyHealOrUnknownGeneration = false,
+                    HasNonPotionHealOrUnknownGeneration = false,
+                    HasNonDeathSaveHealOrUnknown = false,
+                    HasNonPotionNonDeathSaveHealOrUnknown = false,
+                    PostCombatRelicUnconditionalHeal = postHeal.UnconditionalHeal,
+                    PostCombatRelicWoundedHeal = postHeal.WoundedHeal,
+                    PostCombatRelicWoundedHpPercent = postHeal.WoundedHpPercent,
+                };
+
+                CombatHotState st = default;
+                st.CombatFlags = HotCombatFlags.IsInProgress;
+                st.CurrentSide = HotCombatSide.Player;
+                st.PlayerPhase = (byte)PlayerTurnPhase.Play;
+                st.RoundNumber = 1;
+                st.PlayerTurnNumber = 1;
+                st.Energy = 2;
+                st.Counters[(int)HotCounterSlot.BaseMaxEnergy] = 2;
+                st.Counters[(int)HotCounterSlot.BaseHandDraw] = 3;
+                st.MaxHandSize = 10;
+                st.NextCardUid = 50;
+                st.Player = new HotCreature
+                {
+                    CombatId = 1,
+                    CurrentHp = playerHp,
+                    MaxHp = playerMaxHp,
+                    Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster | HotCreatureFlags.IsPlayer,
+                    SlotIdx = 0,
+                };
+                st.EnemyCount = 1;
+                st.RosterCount = 1;
+                st.ActiveEnemyRoster[0] = 0;
+                st.Enemies[0] = new HotEnemy
+                {
+                    Vital = new HotCreature
+                    {
+                        CombatId = 10,
+                        CurrentHp = enemyHp,
+                        MaxHp = enemyHp,
+                        Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                        SlotIdx = 3,
+                    },
+                    MonsterDefId = 1,
+                    CurrentMoveNode = 0,
+                    Flags = HotEnemyFlags.Awake,
+                };
+                for (ushort i = 0; i < 3; i++)
+                    HotPiles.AddCard(ref st, new HotCard { CardDefId = 1, CardUid = (ushort)(i + 1), BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, st.HandCount);
+                for (ushort i = 0; i < 3; i++)
+                    HotPiles.AddCard(ref st, new HotCard { CardDefId = 1, CardUid = (ushort)(i + 4), BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, st.DrawCount);
+
+                HotSearchPolicy pol = new(
+                    initialPlayerHp: playerHp,
+                    initialPlayerMaxHp: playerMaxHp,
+                    postCombatRelicHeal: postHeal,
+                    effectivePotionPolicy: SolverPotionPolicy.Disabled,
+                    canStopAtHpTarget: true);
+                return (new HotRootBundle(rules, st, null), pol);
+            }
+
+            static HotPassOutcome RunSyntheticPass(HotRootBundle bundle, in HotSearchPolicy pol, int dop)
+            {
+                HotEvalLookup lookup = new(bundle.Rules);
+                using HotNodeArena nodes = new();
+                using PackedStateArena arenaA = new();
+                using PackedStateArena arenaB = new();
+                PackedStateArena main = arenaA, compact = arenaB;
+                using HotTranspositionTable tt = new();
+                using HotBeamRetention retention = new();
+                using HotParallelExpander expander = new(dop);
+                HotIncumbentBound inc = HotIncumbentBound.None;
+                HotSearchBudget budget = new(Stopwatch.StartNew(), 10_000, CancellationToken.None);
+                SolverSearchProfile profile = SolverSearchProfile.Wide(64, 50_000);
+                return HotSearchCoordinator.RunBeamPass(
+                    bundle, in pol, in lookup, [], profile, budget,
+                    nodes, ref main, ref compact, tt, retention, expander, null,
+                    beamWidth: 64, maxNodesForPass: 50_000,
+                    allowPaidOptionalPotions: false, allowZeroCostOptionalPotions: false, allowForcedPotions: false,
+                    maxPotionUses: 0, disableTt: false, evalMode: HotEvalMode.Balanced, preferPotionBuckets: false,
+                    ref inc, progressCallback: null, phaseLabel: "SynthL2", reviewedOffset: 0,
+                    enableTurnBoundaryRollouts: false, rolloutHorizonTurns: 0);
+            }
+
+            // 2a: 80/90, no heal, Turn 1 unavoidable 4 HP damage, Turn 2 lethal -> L2 certifies (-400,-400) and stops!
+            var (bundle4, pol4) = BuildSynthetic2TurnFight(80, 90, enemyHp: 16, enemyDamage: 4, postHeal: default);
+            HotPassOutcome outDop1 = RunSyntheticPass(bundle4, in pol4, dop: 1);
+            HotPassOutcome outDop4 = RunSyntheticPass(bundle4, in pol4, dop: 4);
+            Check(outDop1.HasVictory && outDop1.BestKey.ProjectedBattleHpLost == 4
+                && outDop1.StopReason == SearchStopReason.CertifiedCompletion
+                && outDop1.ProvableZeroPaidUpperBound.IsBounded
+                && outDop1.ProvableZeroPaidUpperBound.MaxValueCenti == -400
+                && outDop1.ProvableZeroPaidUpperBound.MaxNetHpDeltaCenti == -400,
+                $"Suite 2a: expected CertifiedCompletion with L2 bound (-400,-400), got won={outDop1.HasVictory}, hpLost={outDop1.BestKey.ProjectedBattleHpLost}, stop={outDop1.StopReason}, bound=({outDop1.ProvableZeroPaidUpperBound.IsBounded},{outDop1.ProvableZeroPaidUpperBound.MaxValueCenti},{outDop1.ProvableZeroPaidUpperBound.MaxNetHpDeltaCenti}).");
+            Check(outDop1.BestKey == outDop4.BestKey
+                && outDop1.StopReason == outDop4.StopReason
+                && outDop1.Stats.ExpandedParents == outDop4.Stats.ExpandedParents
+                && outDop1.Stats.Transitions == outDop4.Stats.Transitions
+                && outDop1.ProvableZeroPaidUpperBound.MaxValueCenti == outDop4.ProvableZeroPaidUpperBound.MaxValueCenti,
+                "Suite 2a: L2 synthetic pass violated exact DOP=1 == DOP=4 parity.");
+
+            // 2b: Wounded 80/90 + BurningBlood(6) + Turn 1 unavoidable 1 HP dmg -> static MeetsVictoryStopTarget is FALSE (+500 < +600),
+            //     yet L2 certifies (+500, +500) at Turn 1 boundary and stops on Turn 2 win with CertifiedCompletion!
+            PostCombatRelicHealProfile bb6 = new(6, 0, 0);
+            var (bundleWounded, polWounded) = BuildSynthetic2TurnFight(80, 90, enemyHp: 16, enemyDamage: 1, postHeal: bb6);
+            HotPassOutcome outWounded = RunSyntheticPass(bundleWounded, in polWounded, dop: 1);
+            HotRouteKey woundedKey = outWounded.BestKey;
+            Check(outWounded.HasVictory && woundedKey.NetPersistentHpDeltaCenti == 500
+                && !HotRouteQuality.MeetsVictoryStopTarget(in woundedKey, in polWounded)
+                && outWounded.StopReason == SearchStopReason.CertifiedCompletion
+                && outWounded.ProvableZeroPaidUpperBound.MaxValueCenti == 500,
+                $"Suite 2b: wounded BurningBlood 1-dmg win must NOT pass static target yet MUST certify via L2 (+500), got netHp={woundedKey.NetPersistentHpDeltaCenti}, stop={outWounded.StopReason}, bound={outWounded.ProvableZeroPaidUpperBound.MaxValueCenti}.");
+        }
+
+        // =========================================================================
+        // Suite 3: Soundness counterexample redlines (0 false stop / 0 false prune)
+        // =========================================================================
+        {
+            // 3a: DetachedCards & HistoryCourseCard containing Feed / NotYet / Alchemize / Discovery
+            HotCardDef[] detachedCardDefs =
+            [
+                null!,
+                MakeSyntheticCardDef(1, "SYNTH_STRIKE", CardType.Attack, TargetType.AnyEnemy, 1, baseDamage: 6),
+                new HotCardDef
+                {
+                    DefId = 2, CanonicalDefId = 2, Entry = "FEED", CardId = HotCustomCardId.Feed,
+                    Type = CardType.Attack, Target = TargetType.AnyEnemy, BaseCost = 1, UpgradedCost = 1, BaseStarCost = -1,
+                    BaseKeywords = 0, BaseDamage = 10, UpgradedDamage = 12, BaseBlock = 0, UpgradedBlock = 0, BaseMagic = 3, UpgradedMagic = 4,
+                    BaseHits = 1, UpgradedHits = 1, HookMask = HotHookMask.None, CanHealPlayer = true, CanGenerateUnknown = false,
+                    SetupWeight = 0, OpStart = 0, OpCount = 0, CalcVarKind = 0, CustomHandlerId = 0,
+                    OrderedVarNames = [], BaseVarValues = [], UpgradedVarValues = [], IsAllowedInBlitz = true,
+                },
+                new HotCardDef
+                {
+                    DefId = 3, CanonicalDefId = 3, Entry = "ALCHEMIZE", CardId = HotCustomCardId.Alchemize,
+                    Type = CardType.Skill, Target = TargetType.Self, BaseCost = 1, UpgradedCost = 0, BaseStarCost = -1,
+                    BaseKeywords = 0, BaseDamage = 0, UpgradedDamage = 0, BaseBlock = 0, UpgradedBlock = 0, BaseMagic = 0, UpgradedMagic = 0,
+                    BaseHits = 1, UpgradedHits = 1, HookMask = HotHookMask.None, CanHealPlayer = false, CanGenerateUnknown = true,
+                    SetupWeight = 0, OpStart = 0, OpCount = 0, CalcVarKind = 0, CustomHandlerId = 0,
+                    OrderedVarNames = [], BaseVarValues = [], UpgradedVarValues = [], IsAllowedInBlitz = true,
+                },
+                new HotCardDef
+                {
+                    DefId = 4, CanonicalDefId = 4, Entry = "DISCOVERY", CardId = HotCustomCardId.Discovery,
+                    Type = CardType.Skill, Target = TargetType.Self, BaseCost = 1, UpgradedCost = 1, BaseStarCost = -1,
+                    BaseKeywords = 0, BaseDamage = 0, UpgradedDamage = 0, BaseBlock = 0, UpgradedBlock = 0, BaseMagic = 0, UpgradedMagic = 0,
+                    BaseHits = 1, UpgradedHits = 1, HookMask = HotHookMask.None, CanHealPlayer = false, CanGenerateUnknown = true,
+                    SetupWeight = 0, OpStart = 0, OpCount = 0, CalcVarKind = 0, CustomHandlerId = 0,
+                    OrderedVarNames = [], BaseVarValues = [], UpgradedVarValues = [], IsAllowedInBlitz = true,
+                },
+            ];
+            CombatHotState cleanHot = default;
+            HotPiles.AddCard(ref cleanHot, new HotCard { CardDefId = 1, CardUid = 1 }, HotPileKind.Hand, 0);
+
+            HotColdSidecar detachedFeed = new(DetachedCards: [new HotCard { CardDefId = 2, CardUid = 2 }]);
+            HotRootBuilder.ComputeHealAndUnknownFlags(in cleanHot, detachedFeed, detachedCardDefs, [null!], [null!], [], [null!],
+                out bool fAny, out bool fNonPot, out bool fNonDs, out bool fNonPotNonDs, out bool fNonPotNonDsHeal);
+            Check(fAny && fNonPot && fNonDs && fNonPotNonDs && fNonPotNonDsHeal,
+                "Suite 3a: DetachedCards containing Feed MUST set all five heal/unknown flags.");
+
+            CombatHotState historyCourseAlch = cleanHot;
+            historyCourseAlch.CombatFlags |= HotCombatFlags.HasHistoryCourseCard;
+            historyCourseAlch.HistoryCourseCard = new HotCard { CardDefId = 3, CardUid = 3 };
+            HotRootBuilder.ComputeHealAndUnknownFlags(in historyCourseAlch, null, detachedCardDefs, [null!], [null!], [], [null!],
+                out fAny, out fNonPot, out fNonDs, out fNonPotNonDs, out fNonPotNonDsHeal);
+            Check(fAny && fNonPot && fNonDs && fNonPotNonDs && fNonPotNonDsHeal,
+                "Suite 3a: HistoryCourseCard containing Alchemize MUST set all five heal/unknown flags.");
+
+            CombatHotState discoveryHot = cleanHot;
+            HotPiles.AddCard(ref discoveryHot, new HotCard { CardDefId = 4, CardUid = 4 }, HotPileKind.Hand, 1);
+            HotRootBuilder.ComputeHealAndUnknownFlags(in discoveryHot, null, detachedCardDefs, [null!], [null!], [], [null!],
+                out fAny, out fNonPot, out fNonDs, out fNonPotNonDs, out fNonPotNonDsHeal);
+            Check(fAny && fNonPot && fNonDs && fNonPotNonDs && !fNonPotNonDsHeal,
+                "Suite 3a: Discovery MUST set L2/L3 heal-or-unknown flags while leaving HasNonPotionNonDeathSaveHeal false.");
+
+            // 3b: In-deck heal/gen (Reaper / Feed / Alchemize) -> both tracks Unbounded, MeetsVictoryStopTarget == false
+            HotSearchPolicy deckHealPolicy = new(
+                initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                hasNonDeathSaveHealOrUnknown: true,
+                hasNonPotionNonDeathSaveHealOrUnknown: true,
+                paidOptionalSlotMask: 0b0001, paidSlotMinSpendCenti: [900],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone], paidSlotHealParam: [0]);
+            HotRouteKey zeroWin0 = MakeCleanWinKey(0, 0, optionalPaidCount: 0, projectedBattleHpLost: 0);
+            Check(!HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in deckHealPolicy).IsBounded
+                && !HotEconomicUpperBounds.ComputeStaticPaidCeiling(in deckHealPolicy).IsBounded
+                && !HotRouteQuality.MeetsVictoryStopTarget(in zeroWin0, in deckHealPolicy),
+                "Suite 3b: in-deck heal/unknown generation (Reaper/Feed/Discovery) MUST keep both tracks Unbounded and never early-stop.");
+
+            HotSearchPolicy alchemizePolicy = new(
+                initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                hasAlchemizeInDeck: true, hasSozu: false);
+            Check(!HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in alchemizePolicy).IsBounded
+                && !HotEconomicUpperBounds.ComputeStaticPaidCeiling(in alchemizePolicy).IsBounded
+                && !HotRouteQuality.MeetsVictoryStopTarget(in zeroWin0, in alchemizePolicy),
+                "Suite 3b: Alchemize without Sozu MUST keep both tracks Unbounded and never early-stop.");
+
+            // 3c: Paid EntropicBrew / AttackPotion keeps Paid Unbounded while keeping ZeroPaid bounded & L3-prunable!
+            HotSearchPolicy entropicPolicy = new(
+                initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                paidOptionalSlotMask: 0b0001,
+                paidEntropicBrewSlotMask: 0b0001,
+                paidUnknownGenSlotMask: 0b0001,
+                paidSlotMinSpendCenti: [1800],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                paidSlotHealParam: [0]);
+            HotTrackUpperBound entZero = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in entropicPolicy);
+            HotTrackUpperBound entPaid = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in entropicPolicy);
+            Check(entZero.IsBounded && entZero.MaxValueCenti == 0 && !entPaid.IsBounded,
+                "Suite 3c: paid EntropicBrew/AttackPotion MUST keep Paid Unbounded while ZeroPaid remains bounded.");
+            HotIncumbentBound entInc = HotIncumbentBound.None;
+            Check(HotEvaluator.TryUpdateCertifiedIncumbent(ref entInc, in zeroWin0, in entropicPolicy),
+                "Suite 3c: ZeroPaid incumbent update must remain active even with paid EntropicBrew on belt.");
+            HotFastSummary hurtNode = MakeOngoingSummary(70, 90, hpLost: 20);
+            Check(HotEvaluator.IsPrunedByCertifiedIncumbent(in hurtNode, 0, 0, 0, in entInc, in entropicPolicy, 0, allowPaidOptionalPotions: false)
+                && !HotEvaluator.IsPrunedByCertifiedIncumbent(in hurtNode, 0, 0, 0, in entInc, in entropicPolicy, 0, allowPaidOptionalPotions: true),
+                "Suite 3c: paid EntropicBrew MUST prune dominated zeroPaid branches while NEVER pruning paid-allowed branches with EntropicBrew unused.");
+
+            // 3d: Wounded BurningBlood(6) at 80/90: 1-dmg win (85/90, +500) MUST NOT stop early (0-dmg reaches 86/90, +600)
+            HotSearchPolicy woundedBb = new(80, 90, postCombatRelicHeal: new PostCombatRelicHealProfile(6, 0, 0));
+            HotRouteKey wounded1Dmg = MakeCleanWinKey(500, 0, projectedBattleHpLost: 1);
+            Check(!HotRouteQuality.MeetsVictoryStopTarget(in wounded1Dmg, in woundedBb)
+                && !HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in woundedBb), in wounded1Dmg, in woundedBb),
+                "Suite 3d: wounded 80/90 + BurningBlood(6) taking 1 HP dmg (+500 < +600) MUST NOT stop early.");
+
+            // 3e: Unsatisfied RelicTargets (allowance 6 & 0-allowance Priority-1), GrowthTargets, and Theft PreserveResources
+            HotSearchPolicy penNibAllowance6 = new(90, 90, relicTargets: [new HotRelicTargetEntry(RelicCounterId.PenNib, 0, 10, 9, 9, 1, 6)]);
+            HotRouteKey unsatPenNib = MakeCleanWinKey(0, 0, allRelicSatisfied: false);
+            Check(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in penNibAllowance6).MaxValueCenti == 600
+                && !HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in penNibAllowance6), in unsatPenNib, in penNibAllowance6),
+                "Suite 3e: unsatisfied PenNib (allowance 6) MUST NOT stop early.");
+
+            HotSearchPolicy penNibAllowance0 = new(90, 90, relicTargets: [new HotRelicTargetEntry(RelicCounterId.PenNib, 0, 10, 9, 9, 1, 0)]);
+            Check(!HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in penNibAllowance0), in unsatPenNib, in penNibAllowance0),
+                "Suite 3e: unsatisfied 0-allowance Priority-1 PenNib MUST NOT stop early.");
+
+            HotSearchPolicy boundedGrowthPol = new(90, 90, effectiveGrowthBudgets: new GrowthValues(HandOfGreed: 10), requiredGrowthCounts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            HotRouteKey unsatGrowth = MakeCleanWinKey(0, 0, allGrowthSatisfied: false);
+            Check(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in boundedGrowthPol).MaxValueCenti == 1000
+                && !HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in boundedGrowthPol), in unsatGrowth, in boundedGrowthPol),
+                "Suite 3e: unsatisfied bounded GrowthTarget MUST NOT stop early.");
+
+            HotSearchPolicy unboundedGrowthPol = new(90, 90, hasUnboundedPureGrowthTargets: true);
+            Check(!HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in unboundedGrowthPol).IsBounded,
+                "Suite 3e: unbounded GrowthTarget MUST stay Unbounded.");
+
+            HotSearchPolicy theftPolicy = new(90, 90, theftPolicy: SolverTheftPolicy.PreserveResources);
+            HotRouteKey dirtyTheft = MakeCleanWinKey(0, 0, outstandingStolen: 15);
+            HotRouteKey forfeitTheft = MakeCleanWinKey(0, 0, forfeitsGold: true);
+            HotRouteKey cleanTheft = MakeCleanWinKey(0, 0, outstandingStolen: 0, forfeitsGold: false);
+            Check(!HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in theftPolicy), in dirtyTheft, in theftPolicy)
+                && !HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in theftPolicy), in forfeitTheft, in theftPolicy),
+                "Suite 3e: stolen gold / forfeited gold MUST NOT early-stop under PreserveResources.");
+            HotIncumbentBound theftInc = HotIncumbentBound.None;
+            Check(!HotEvaluator.TryUpdateCertifiedIncumbent(ref theftInc, in dirtyTheft, in theftPolicy)
+                && HotEvaluator.TryUpdateCertifiedIncumbent(ref theftInc, in cleanTheft, in theftPolicy)
+                && theftInc.HasCleanTheftIncumbent,
+                "Suite 3e: only clean theft victory may establish HasCleanTheftIncumbent.");
+            HotFastSummary forfeitNode = MakeOngoingSummary(90, 90, hpLost: 0, forfeitsGold: true);
+            Check(HotEvaluator.IsPrunedByCertifiedIncumbent(in forfeitNode, 0, 0, 0, in theftInc, in theftPolicy),
+                "Suite 3e: irreversible ForfeitsGold node MUST be pruned once clean theft victory is established.");
+
+            // 3f: Cheaper paid potion upside (Duplicator 18 vs StableSerum 9), FruitJuice upside (+5/+5, cost 16), full-belt replacement credit, non-full belt L3
+            HotSearchPolicy twoPotionPol = new(
+                90, 90,
+                emptyRootPotionSlots: 1, beltFullAtRoot: false, replacementHpCredit: 9,
+                paidOptionalSlotMask: 0b0011,
+                paidSlotMinSpendCenti: [1800, 900],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone, HotEconomicUpperBounds.HealKindNone],
+                paidSlotHealParam: [0, 0]);
+            HotRouteKey dupWin = MakeCleanWinKey(0, 1800, optionalPaidCount: 1, potionMask: 0b0001);
+            Check(HotEconomicUpperBounds.ComputeStaticPaidCeiling(in twoPotionPol).MaxValueCenti == -900
+                && !HotEconomicUpperBounds.CannotBeat(HotEconomicUpperBounds.ComputeStaticPaidCeiling(in twoPotionPol), in dupWin, in twoPotionPol),
+                "Suite 3f: 1-paid win using Duplicator(18) MUST NOT retire Paid track when StableSerum(9) is still available.");
+            // Non-full belt with BaseReplacementCreditCenti=900 MUST NOT disable L3!
+            HotIncumbentBound nonFullInc = HotIncumbentBound.None;
+            Check(HotEvaluator.TryUpdateCertifiedIncumbent(ref nonFullInc, in zeroWin0, in twoPotionPol)
+                && HotEvaluator.IsPrunedByCertifiedIncumbent(in hurtNode, 0, 0, 0, in nonFullInc, in twoPotionPol, 0, allowPaidOptionalPotions: true),
+                "Suite 3f: non-full belt (emptyRootSlots=1) with ReplacementCredit=900 MUST NOT disable L3 pruning.");
+
+            HotSearchPolicy fruitJuicePol = new(
+                90, 90,
+                paidOptionalSlotMask: 0b0001,
+                paidHealPotionSlotMask: 0b0001,
+                paidFruitJuiceSlotMask: 0b0001,
+                paidSlotMinSpendCenti: [1600],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindFruitJuice],
+                paidSlotHealParam: [5]);
+            // FruitJuice (+5 HP +5 MaxHP = 5*(100+200)=+1500 gross, -1600 cost = -100 net > -900 StableSerum win!)
+            HotRouteKey serumWin = MakeCleanWinKey(0, 900, optionalPaidCount: 1, potionMask: 0b0010);
+            HotTrackUpperBound fjPaid = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in fruitJuicePol);
+            Check(fjPaid.IsBounded && fjPaid.MaxValueCenti == -100
+                && !HotEconomicUpperBounds.CannotBeat(in fjPaid, in serumWin, in fruitJuicePol),
+                $"Suite 3f: FruitJuice(16) has -100 net upside over -900 paid win (got {fjPaid.MaxValueCenti}), MUST NOT retire Paid track.");
+
+            HotSearchPolicy fruitJuiceCheapPol = new(
+                90, 90,
+                paidOptionalSlotMask: 0b0001,
+                paidHealPotionSlotMask: 0b0001,
+                paidFruitJuiceSlotMask: 0b0001,
+                paidSlotMinSpendCenti: [1400],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindFruitJuice],
+                paidSlotHealParam: [5]);
+            HotTrackUpperBound fjCheapPaid = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in fruitJuiceCheapPol);
+            Check(fjCheapPaid.IsBounded && fjCheapPaid.MaxValueCenti == 100
+                && !HotEconomicUpperBounds.CannotBeat(in fjCheapPaid, in zeroWin0, in fruitJuiceCheapPol),
+                $"Suite 3f: FruitJuice(14) has +100 net upside over 0-paid win (got {fjCheapPaid.MaxValueCenti}), MUST NOT stop early.");
+
+            HotSearchPolicy fullBeltDropPol = new(
+                90, 90,
+                emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                paidOptionalSlotMask: 0b0001,
+                paidSlotMinSpendCenti: [900],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                paidSlotHealParam: [0]);
+            // Full belt + 9 HP drop credit: 0-paid gets V=0, NetHp=0; 1-paid frees a slot -> NetHp=+900, Cost=900 -> V=0, NetHp=+900 > 0!
+            HotTrackUpperBound fbPaid = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in fullBeltDropPol);
+            Check(fbPaid.IsBounded && fbPaid.MaxValueCenti == 0 && fbPaid.MaxNetHpDeltaCenti == 900
+                && !HotEconomicUpperBounds.CannotBeat(in fbPaid, in zeroWin0, in fullBeltDropPol),
+                "Suite 3f: full-belt guaranteed drop (replacement=900) lets 1-paid win tie V=0 with higher NetHp=+900; MUST NOT stop early.");
+        }
+
+        // =========================================================================
+        // Suite 4: FairyInABottle / LizardTail MUST NOT disable HotIncumbentBound
+        // =========================================================================
+        {
+            HotRelicDef[] relics =
+            [
+                null!,
+                new HotRelicDef
+                {
+                    DefId = 1, RelicId = HotRelicId.LizardTail, Entry = "LIZARD_TAIL",
+                    HookMask = HotHookMask.None, IsStateful = true, IsTracked = true,
+                    CanHealPlayer = true, CanGenerateUnknown = false,
+                },
+            ];
+            HotPotionDef[] potions =
+            [
+                null!,
+                new HotPotionDef
+                {
+                    DefId = 1, PotionId = HotCustomPotionId.FairyInABottle, CustomPotionId = HotCustomPotionId.FairyInABottle,
+                    Entry = "FAIRY_IN_A_BOTTLE", Target = TargetType.Self,
+                    CanHealPlayer = true, CanGenerateUnknown = false, IsCombatUsable = false,
+                },
+            ];
+            CombatHotState dsHot = default;
+            dsHot.PotionSlotCount = 2;
+            dsHot.Potions[0] = 1; // FairyInABottle
+            HotActiveRelic[] activeRelics = [new HotActiveRelic(1, 0)]; // LizardTail
+
+            HotRootBuilder.ComputeHealAndUnknownFlags(
+                in dsHot, null, [null!], [null!], relics, activeRelics, potions,
+                out bool anyHeal, out bool nonPotHeal, out bool nonDsHeal, out bool nonPotNonDsHeal, out bool nonPotNonDsHealOnly);
+            Check(anyHeal && nonPotHeal && !nonDsHeal && !nonPotNonDsHeal && !nonPotNonDsHealOnly,
+                $"Suite 4: Fairy/LizardTail must set HasAny=true, HasNonPot=true, HasNonDeathSave=false, HasNonPotNonDeathSave=false; got ({anyHeal},{nonPotHeal},{nonDsHeal},{nonPotNonDsHeal},{nonPotNonDsHealOnly}).");
+
+            HotSearchPolicy dsPolicy = new(
+                90, 90,
+                hasNonDeathSaveHealOrUnknown: nonDsHeal,
+                hasNonPotionNonDeathSaveHealOrUnknown: nonPotNonDsHeal);
+            HotIncumbentBound dsInc = HotIncumbentBound.None;
+            HotRouteKey cleanWin = MakeCleanWinKey(-200, 0, projectedBattleHpLost: 2);
+            Check(HotEvaluator.TryUpdateCertifiedIncumbent(ref dsInc, in cleanWin, in dsPolicy),
+                "Suite 4: Fairy/LizardTail MUST NOT prevent HotIncumbentBound updates.");
+            HotFastSummary worseNode = MakeOngoingSummary(85, 90, hpLost: 5);
+            HotFastSummary deathSaveNode = MakeOngoingSummary(88, 90, hpLost: 2, deathSaveUseCount: 1);
+            Check(HotEvaluator.IsPrunedByCertifiedIncumbent(in worseNode, 0, 0, 0, in dsInc, in dsPolicy)
+                && HotEvaluator.IsPrunedByCertifiedIncumbent(in deathSaveNode, 0, 0, 0, in dsInc, in dsPolicy),
+                "Suite 4: Fairy/LizardTail MUST actively prune worse HP branches AND DeathSaveUseCount>0 branches.");
+        }
+
+        // =========================================================================
+        // Suite 5: LocalChoiceTt exact PackedEquals verification & wasLosslesslyExhausted certification
+        // =========================================================================
+        {
+            using HotExpansionWorkspace ws = new();
+            ws.PrepareParents(1);
+            ws.ResetWave();
+
+            byte[] bytesA = [1, 2, 3, 4, 5, 6, 7, 8];
+            byte[] bytesB = [1, 2, 3, 4, 5, 6, 7, 9]; // different bytes!
+            HotColdSidecar coldA = new(DecimalVars: [new HotDecimalVarEntry(1, 1.0m)]);
+            HotColdSidecar coldB = new(DecimalVars: [new HotDecimalVarEntry(1, 2.0m)]);
+            HotHash128 forcedSameHash = new(0x1111_2222_3333_4444UL, 0x5555_6666_7777_8888UL);
+
+            // Insert (bytesA, coldA)
+            Check(HotParallelExpander.TryProbeLocalChoiceTt(ws, forcedSameHash, bytesA, coldA, out int slot0) && slot0 >= 0,
+                "Suite 5: first LocalChoiceTt probe must succeed.");
+            Span<byte> buf0 = ws.ChoiceArena.Reserve(bytesA.Length);
+            bytesA.CopyTo(buf0);
+            HotStateHandle h0 = ws.ChoiceArena.CommitReserved(bytesA.Length);
+            HotParallelExpander.RecordLocalChoiceTt(ws, slot0, forcedSameHash, h0, coldA);
+
+            // Exact duplicate (bytesA, coldA) -> deduplicated with 0 WaveUnverifiedChoicePrunes!
+            Check(!HotParallelExpander.TryProbeLocalChoiceTt(ws, forcedSameHash, bytesA, coldA, out _)
+                && ws.WaveUnverifiedChoicePrunes == 0,
+                "Suite 5: identical packed bytes + cold MUST dedup with WaveUnverifiedChoicePrunes == 0.");
+
+            // Simulated 128-bit hash collision (bytesB, coldA) -> MUST NOT be falsely pruned!
+            Check(HotParallelExpander.TryProbeLocalChoiceTt(ws, forcedSameHash, bytesB, coldA, out int slot1) && slot1 >= 0 && slot1 != slot0,
+                "Suite 5: simulated hash collision with different bytes MUST NOT be pruned by LocalChoiceTt.");
+
+            // Same packed bytes, different cold sidecar (bytesA, coldB) -> MUST NOT be falsely pruned!
+            Check(HotParallelExpander.TryProbeLocalChoiceTt(ws, forcedSameHash, bytesA, coldB, out int slot2) && slot2 >= 0,
+                "Suite 5: different cold sidecar MUST NOT be pruned by LocalChoiceTt.");
+
+            // CanCertifyLosslessExhaustion & CanCertifyNoVictoryExhaustion rules
+            HotWaveStats exactTtAndInc = new() { TranspositionPrunes = 12, FingerprintOnlyTranspositionPrunes = 0, IncumbentPrunes = 7 };
+            HotWaveStats fpTt = new() { TranspositionPrunes = 12, FingerprintOnlyTranspositionPrunes = 1 };
+            HotWaveStats unverifiedChoice = new() { UnverifiedChoicePrunes = 1 };
+
+            Check(HotSearchCoordinator.CanCertifyLosslessExhaustion(
+                    false, false, false, false, false, SearchStopReason.None, false, false, SearchBoundaryReason.None,
+                    hasVictory: true, hasBestFallback: true, hadExternalIncumbent: false, in exactTtAndInc),
+                "Suite 5: exact TT + sound IncumbentPrunes with victory MUST allow wasLosslesslyExhausted.");
+            Check(HotSearchCoordinator.CanCertifyLosslessExhaustion(
+                    false, false, false, false, false, SearchStopReason.None, false, false, SearchBoundaryReason.None,
+                    hasVictory: false, hasBestFallback: true, hadExternalIncumbent: true, in exactTtAndInc),
+                "Suite 5: exact TT + sound IncumbentPrunes with external incumbent MUST allow wasLosslesslyExhausted.");
+            Check(!HotSearchCoordinator.CanCertifyLosslessExhaustion(
+                    false, false, false, false, false, SearchStopReason.None, false, false, SearchBoundaryReason.None,
+                    hasVictory: false, hasBestFallback: true, hadExternalIncumbent: false, in exactTtAndInc),
+                "Suite 5: IncumbentPrunes > 0 without victory or external incumbent MUST reject wasLosslesslyExhausted.");
+            Check(!HotSearchCoordinator.CanCertifyLosslessExhaustion(
+                    false, false, false, false, false, SearchStopReason.None, false, false, SearchBoundaryReason.None,
+                    hasVictory: true, hasBestFallback: true, hadExternalIncumbent: false, in fpTt),
+                "Suite 5: FingerprintOnlyTranspositionPrunes > 0 MUST reject wasLosslesslyExhausted.");
+            Check(!HotSearchCoordinator.CanCertifyLosslessExhaustion(
+                    false, false, false, false, false, SearchStopReason.None, false, false, SearchBoundaryReason.None,
+                    hasVictory: true, hasBestFallback: true, hadExternalIncumbent: false, in unverifiedChoice),
+                "Suite 5: UnverifiedChoicePrunes > 0 MUST reject wasLosslesslyExhausted.");
+            Check(!HotSearchCoordinator.CanCertifyNoVictoryExhaustion(
+                    false, false, false, false, false, false, SearchStopReason.None, false, false, SearchBoundaryReason.None,
+                    hasBestFallback: true, in exactTtAndInc),
+                "Suite 5: CanCertifyNoVictoryExhaustion MUST still reject IncumbentPrunes > 0 (never mislabel as unwinnable defeat).");
+        }
+
+        // =========================================================================
+        // Suite 6: Zero hot-path heap allocation verification (0 B)
+        // =========================================================================
+        {
+            HotSearchPolicy allocPolicy = new(
+                initialPlayerHp: 85, initialPlayerMaxHp: 90,
+                postCombatRelicHeal: new PostCombatRelicHealProfile(6, 0, 0),
+                paidOptionalSlotMask: 0b0011,
+                paidHealPotionSlotMask: 0b0010,
+                paidSlotMinSpendCenti: [900, 1200],
+                paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone, HotEconomicUpperBounds.HealKindBloodPotion],
+                paidSlotHealParam: [0, 20]);
+            HotRouteKey allocWin = MakeCleanWinKey(-200, 0, projectedBattleHpLost: 2);
+            HotFastSummary allocNode = MakeOngoingSummary(75, 90, hpLost: 15);
+            HotIncumbentBound allocInc = HotIncumbentBound.None;
+
+            // Warm up JIT
+            _ = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in allocPolicy);
+            _ = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in allocPolicy);
+            _ = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(75, 90, 0, 0, 1, 0, 0, true, in allocPolicy, out _, out _);
+            _ = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(75, 90, 0, 0, 1, 0, 0, 0, in allocPolicy, out _, out _);
+            HotEvaluator.TryUpdateCertifiedIncumbent(ref allocInc, in allocWin, in allocPolicy);
+            _ = HotEvaluator.IsPrunedByCertifiedIncumbent(in allocNode, 0, 0, 0, in allocInc, in allocPolicy, 0, allowPaidOptionalPotions: true);
+
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                HotTrackUpperBound z = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in allocPolicy);
+                HotTrackUpperBound p = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in allocPolicy);
+                _ = HotEconomicUpperBounds.CannotBeat(in z, in allocWin, in allocPolicy);
+                _ = HotEconomicUpperBounds.CannotBeat(in p, in allocWin, in allocPolicy);
+                _ = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(75, 90, 0, 0, 1, 0, 0, true, in allocPolicy, out _, out _);
+                _ = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(75, 90, 0, 0, 1, 0, 0, 0, in allocPolicy, out _, out _);
+                _ = HotEvaluator.IsPrunedByCertifiedIncumbent(in allocNode, 0, 0, 0, in allocInc, in allocPolicy, 0, allowPaidOptionalPotions: true);
+            }
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            Check(allocAfter == 0, $"Suite 6: lower-bound hot path allocated {allocAfter} managed bytes (expected 0).");
         }
     }
 
