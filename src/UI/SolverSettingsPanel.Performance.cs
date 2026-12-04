@@ -35,9 +35,10 @@ internal sealed partial class SolverSettingsPanel
             SolverSettingsData legacyLoaded = SolverSettings.DeserializeForTesting(legacyJson);
             SolverSettingsData migrated = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(legacyLoaded);
             SolverSettings.ApplyForTesting(migrated);
-            bool migrationApplied = migrated.PerformanceMigrationVersion
+            bool migrationApplied = SolverSettings.DefaultMaxCombatSolveSeconds == 300
+                && migrated.PerformanceMigrationVersion
                     == SolverSettings.CurrentPerformanceMigrationVersion
-                && migrated.MaxCombatSolveSeconds == SolverSettings.DefaultMaxCombatSolveSeconds
+                && migrated.MaxCombatSolveSeconds == 300
                 && migrated.PerformancePreset == null
                 && migrated.SearchBeamWidth == null
                 && migrated.SearchMaxExpandedNodes == null
@@ -46,6 +47,33 @@ internal sealed partial class SolverSettingsPanel
                 && migrated.AcceptableBattleHpLoss == 11
                 && migrated.OverlayTheme == SolverOverlayTheme.Light
                 && migrated.ShowSpeedXWarning;
+
+            SolverSettingsData v249Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
+                migrated with
+                {
+                    PerformanceMigrationVersion = 249,
+                    MaxCombatSolveSeconds = 30,
+                    UseRustCombatKernel = true,
+                });
+            SolverSettingsData v249Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
+                migrated with
+                {
+                    PerformanceMigrationVersion = 249,
+                    MaxCombatSolveSeconds = 45,
+                    UseRustCombatKernel = true,
+                });
+            SolverSettingsData v250Explicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
+                migrated with
+                {
+                    PerformanceMigrationVersion = SolverSettings.CurrentPerformanceMigrationVersion,
+                    MaxCombatSolveSeconds = 30,
+                });
+            bool solveDefaultMigrationOk = v249Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
+                && v249Default.MaxCombatSolveSeconds == 300
+                && v249Default.UseRustCombatKernel
+                && v249Custom.MaxCombatSolveSeconds == 45
+                && v249Custom.UseRustCombatKernel
+                && v250Explicit30.MaxCombatSolveSeconds == 30;
 
             SolverSettingsData customSolve = migrated with
             {
@@ -72,7 +100,7 @@ internal sealed partial class SolverSettingsPanel
                 original,
                 SolverPerformancePreset.High);
             bool harnessOk = SolverSettings.ResolvePerformanceValues(harnessCompat).Profile.BeamWidth > 0;
-            return migrationApplied && controlsSynced && harnessOk;
+            return migrationApplied && solveDefaultMigrationOk && controlsSynced && harnessOk;
         }
         finally
         {
@@ -90,7 +118,7 @@ internal sealed partial class SolverSettingsPanel
             performanceGrid,
             SolverText.Get("战斗最大求解时长（秒）"),
             _maxCombatSolveSeconds,
-            SolverText.Get("单次求解的时间预算，默认 30 秒（范围 1–600 秒）。下次搜索生效。"));
+            SolverText.Get("单次求解的时间预算，默认 300 秒（范围 1–600 秒）。下次搜索生效。"));
         _searchParallelism = CreateSearchParallelismInput();
         AddBasicRow(
             performanceGrid,

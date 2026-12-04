@@ -13,6 +13,7 @@ CHECKS = (
     "PreCombatRequestChecks",
     "RunStatisticsTests",
     "RuntimeReplanAndChoiceChecks",
+    "SolverSettingsDefaultsChecks",
     "StateFingerprintChecks",
     "UiLiveProgressChecks",
     "WorldlineComparisonTests",
