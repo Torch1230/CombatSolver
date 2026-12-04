@@ -36,6 +36,9 @@ internal static unsafe class HotStatePacker
     }
 
     public static void ZeroExplicitPadding(ref CombatHotState s)
+        => ZeroExplicitPaddingCore(ref s, zeroCards: true);
+
+    private static void ZeroExplicitPaddingCore(ref CombatHotState s, bool zeroCards)
     {
         s.PadCore1 = 0;
         s.PadCore2 = 0;
@@ -73,14 +76,27 @@ internal static unsafe class HotStatePacker
         for (int i = activePotionSlots; i < HotLimits.MaxPotions; i++)
             s.Potions[i] = 0;
 
-        for (int i = Math.Min((int)s.OrbCount, HotLimits.MaxOrbs); i < HotLimits.MaxOrbs; i++)
-            s.Orbs[i] = default;
+        int orbCount = Math.Min((int)s.OrbCount, HotLimits.MaxOrbs);
+        if (orbCount == 0)
+            s.Orbs = default;
+        else
+        {
+            for (int i = orbCount; i < HotLimits.MaxOrbs; i++)
+                s.Orbs[i] = default;
+        }
 
         int activeArrows = Math.Min((int)s.ArrowCount, HotLimits.MaxArrows);
-        for (int i = 0; i < activeArrows; i++)
-            s.Fool.Arrows[i] &= HotFoolState.ArrowValidMask;
-        for (int i = activeArrows; i < HotLimits.MaxArrows; i++)
-            s.Fool.Arrows[i] = 0;
+        if (activeArrows == 0)
+        {
+            s.Fool.Arrows = default;
+        }
+        else
+        {
+            for (int i = 0; i < activeArrows; i++)
+                s.Fool.Arrows[i] &= HotFoolState.ArrowValidMask;
+            for (int i = activeArrows; i < HotLimits.MaxArrows; i++)
+                s.Fool.Arrows[i] = 0;
+        }
 
         if ((s.CombatFlags & HotCombatFlags.HasHistoryCourseCard) == 0)
             s.HistoryCourseCard = default;
@@ -97,9 +113,12 @@ internal static unsafe class HotStatePacker
                 enemy.RecentMoves[r] = 0;
         }
 
-        int totalCards = Math.Min(s.TotalCardCount, HotLimits.MaxCards);
-        for (int i = 0; i < totalCards; i++)
-            ZeroCardPadding(ref s.Cards[i]);
+        if (zeroCards)
+        {
+            int totalCards = Math.Min(s.TotalCardCount, HotLimits.MaxCards);
+            for (int i = 0; i < totalCards; i++)
+                ZeroCardPadding(ref s.Cards[i]);
+        }
     }
 
     /// <summary>
@@ -109,7 +128,7 @@ internal static unsafe class HotStatePacker
     /// </summary>
     public static void CanonicalizeForPack(ref CombatHotState s, ref HotColdSidecar? cold)
     {
-        ZeroExplicitPadding(ref s);
+        ZeroExplicitPaddingCore(ref s, zeroCards: false);
 
         if (cold != null && cold.IsEmpty)
             cold = null;
@@ -144,14 +163,26 @@ internal static unsafe class HotStatePacker
 
         if (!anyRef)
         {
+            // Fused single pass over active cards: zero cost-mod padding and CardUid together,
+            // avoiding the 1 KiB stackalloc prologue of CanonicalizeWithRefs on >99% of transitions.
             for (int i = 0; i < totalCards; i++)
-                s.Cards[i].CardUid = 0;
+            {
+                ref HotCard c = ref s.Cards[i];
+                ZeroCardPadding(ref c);
+                c.CardUid = 0;
+            }
             if ((s.CombatFlags & HotCombatFlags.HasHistoryCourseCard) != 0)
                 s.HistoryCourseCard.CardUid = 0;
             s.NextCardUid = 1;
             return;
         }
 
+        CanonicalizeWithRefs(ref s, ref cold, totalCards, powerCount);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CanonicalizeWithRefs(ref CombatHotState s, ref HotColdSidecar? cold, int totalCards, int powerCount)
+    {
         // Collect referenced CardUids once (O(PowerCount + ColdRefs)) instead of rescanning on every card.
         Span<ushort> refUids = stackalloc ushort[256];
         int refCount = CollectReferencedCardUids(in s, cold, powerCount, refUids);
@@ -162,7 +193,9 @@ internal static unsafe class HotStatePacker
 
         for (int i = 0; i < totalCards; i++)
         {
-            ushort oldUid = s.Cards[i].CardUid;
+            ref HotCard c = ref s.Cards[i];
+            ZeroCardPadding(ref c);
+            ushort oldUid = c.CardUid;
             bool isRef = oldUid != 0 && (refOverflow
                 ? HasCardUidReference(in s, cold, powerCount, oldUid)
                 : ContainsRefUid(refUids[..refCount], oldUid));
@@ -176,11 +209,11 @@ internal static unsafe class HotStatePacker
                     remap[mapCount++] = oldUid;
                     mapped = (ushort)mapCount;
                 }
-                s.Cards[i].CardUid = mapped;
+                c.CardUid = mapped;
             }
             else
             {
-                s.Cards[i].CardUid = 0;
+                c.CardUid = 0;
             }
         }
 

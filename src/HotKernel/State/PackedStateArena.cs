@@ -11,7 +11,8 @@ internal readonly record struct HotStateHandle(int BlockIndex, int Offset, int L
 internal sealed class PackedStateArena : IDisposable
 {
     private readonly int _blockPayloadBytes;
-    private readonly List<byte[]> _blocks = [];
+    private byte[][] _blocks = new byte[16][];
+    private int _blockCount;
     private int _currentBlock;
     private int _tailOffset;
     private int _reservedLength;
@@ -19,7 +20,8 @@ internal sealed class PackedStateArena : IDisposable
     public PackedStateArena(int blockPayloadBytes = HotLimits.ArenaSlabBytes)
     {
         _blockPayloadBytes = blockPayloadBytes;
-        _blocks.Add(RentBlock());
+        _blocks[0] = RentBlock();
+        _blockCount = 1;
     }
 
     public long TotalCommittedBytes { get; private set; }
@@ -31,8 +33,8 @@ internal sealed class PackedStateArena : IDisposable
         if (_tailOffset + stride > block.Length)
         {
             _currentBlock++;
-            if (_currentBlock == _blocks.Count)
-                _blocks.Add(RentBlock());
+            if (_currentBlock == _blockCount)
+                AppendRentedBlock();
             _tailOffset = 0;
             block = _blocks[_currentBlock];
         }
@@ -54,6 +56,7 @@ internal sealed class PackedStateArena : IDisposable
 
     public void DiscardReserved() => _reservedLength = 0;
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public ReadOnlySpan<byte> GetSpan(HotStateHandle handle)
         => _blocks[handle.BlockIndex].AsSpan(handle.Offset, handle.Length);
 
@@ -61,10 +64,11 @@ internal sealed class PackedStateArena : IDisposable
 
     public void Reset(bool retainBlocks)
     {
-        while (!retainBlocks && _blocks.Count > 1)
+        while (!retainBlocks && _blockCount > 1)
         {
-            byte[] tail = _blocks[^1];
-            _blocks.RemoveAt(_blocks.Count - 1);
+            int last = --_blockCount;
+            byte[] tail = _blocks[last];
+            _blocks[last] = null!;
             ArrayPool<byte>.Shared.Return(tail);
         }
         _currentBlock = 0;
@@ -75,9 +79,12 @@ internal sealed class PackedStateArena : IDisposable
 
     public void Dispose()
     {
-        for (int i = 0; i < _blocks.Count; i++)
+        for (int i = 0; i < _blockCount; i++)
+        {
             ArrayPool<byte>.Shared.Return(_blocks[i]);
-        _blocks.Clear();
+            _blocks[i] = null!;
+        }
+        _blockCount = 0;
     }
 
     // Each new slab accepts at least its payload even when the final reservation spills to the next slab.
@@ -87,8 +94,26 @@ internal sealed class PackedStateArena : IDisposable
             return;
         long usableTail = Math.Max(0, _blockPayloadBytes - _tailOffset);
         int required = _currentBlock + 1 + (int)((bytes - usableTail + _blockPayloadBytes - 1) / _blockPayloadBytes);
-        while (_blocks.Count < required)
-            _blocks.Add(RentBlock());
+        while (_blockCount < required)
+            AppendRentedBlock();
+    }
+
+    private void AppendRentedBlock()
+    {
+        byte[][] blocks = _blocks;
+        int idx = _blockCount;
+        if (idx >= blocks.Length)
+        {
+            byte[][] grown = new byte[blocks.Length * 2][];
+            Array.Copy(blocks, 0, grown, 0, idx);
+            grown[idx] = RentBlock();
+            _blocks = grown;
+        }
+        else
+        {
+            blocks[idx] = RentBlock();
+        }
+        _blockCount = idx + 1;
     }
 
     private byte[] RentBlock() => ArrayPool<byte>.Shared.Rent(_blockPayloadBytes + HotLimits.MaxPackedStateBytes);

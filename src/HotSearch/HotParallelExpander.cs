@@ -116,7 +116,7 @@ internal sealed class HotExpansionWorkspace : IDisposable
     internal const int TurnSetupChoiceResolvedCapacity = 384;
     internal const int ChoiceTtSize = 1024;
     internal const int ChoiceTtMask = ChoiceTtSize - 1;
-    internal const int LocalProbeCacheSize = 256;
+    internal const int LocalProbeCacheSize = 512;
     internal const int LocalProbeCacheMask = LocalProbeCacheSize - 1;
 
     public CombatHotState ParentState;
@@ -162,6 +162,8 @@ internal sealed class HotExpansionWorkspace : IDisposable
     public int WaveDuplicateCardsPruned;
     public int WaveChoiceBranches;
     public int WaveIncumbentPrunes;
+    public int WavePreEvalTtPrunes;
+    public int WavePreEvalFpTtPrunes;
     public int WaveEndTurnPrefixCaptures;
     public int WaveEndTurnPrefixReuses;
     public int WaveCapacityExceededDrops;
@@ -193,6 +195,8 @@ internal sealed class HotExpansionWorkspace : IDisposable
         WaveDuplicateCardsPruned = 0;
         WaveChoiceBranches = 0;
         WaveIncumbentPrunes = 0;
+        WavePreEvalTtPrunes = 0;
+        WavePreEvalFpTtPrunes = 0;
         WaveEndTurnPrefixCaptures = 0;
         WaveEndTurnPrefixReuses = 0;
         WaveCapacityExceededDrops = 0;
@@ -213,7 +217,8 @@ internal sealed class HotExpansionWorkspace : IDisposable
 
     public void PrepareParents(int parentCount)
     {
-        int children = parentCount * MaxStagedChildrenPerParent;
+        int preParents = Math.Min(parentCount, 4);
+        int children = preParents * MaxStagedChildrenPerParent;
         int choices = children * HotLimits.MaxChoicesPerAction;
         if (StagedChildren.Length < children)
         {
@@ -227,7 +232,7 @@ internal sealed class HotExpansionWorkspace : IDisposable
                 ArrayPool<HotChoiceSelection>.Shared.Return(StagedChoices);
             StagedChoices = ArrayPool<HotChoiceSelection>.Shared.Rent(choices);
         }
-        StagingArena.PrepareAdditionalBytes((long)parentCount * MaxStagedBytesPerParent);
+        StagingArena.PrepareAdditionalBytes((long)preParents * MaxStagedBytesPerParent);
         ChoiceArena.Reset(retainBlocks: true);
         ChoiceArena.PrepareAdditionalBytes((long)ChoiceResolvedCapacity * 4096);
     }
@@ -490,6 +495,8 @@ internal sealed class HotParallelExpander : IDisposable
     private readonly Action<int> _standPatWorker;
     private HotNodeArena _jobNodes = null!;
     private PackedStateArena _jobStates = null!;
+    private HotTranspositionTable? _jobReadOnlyTt;
+    private SearchInteractionState? _jobInteraction;
     private HotRules _jobRules = null!;
     private HotSearchPolicy _jobPolicy;
     private HotEvalLookup _jobLookup;
@@ -503,7 +510,7 @@ internal sealed class HotParallelExpander : IDisposable
     private CancellationToken _jobCancellation;
     private int _jobCount;
     private int _jobWorkers;
-    private int _nextJobIndex;
+    private PaddedCounter _nextJobIndex;
     public bool OmitMonsterLogOverflow { get; set; }
     public bool MeasurePhasePerformance { get; set; }
     private int[] _jobParents;
@@ -515,7 +522,7 @@ internal sealed class HotParallelExpander : IDisposable
     private int _parentMapCapacity;
     private const int SharedProbeCacheSets = 65_536;
     private const int SharedProbeCacheSetMask = SharedProbeCacheSets - 1;
-    private const int SharedProbeCacheEntries = SharedProbeCacheSets * 2;
+    private const int SharedProbeCacheEntries = SharedProbeCacheSets * 4;
     private HotChoiceProbeCacheEntry[]? _sharedProbeCache;
     private HotRules? _sharedProbeCacheRules;
     private HotStagedChild[] _standPatResults = new HotStagedChild[32];
@@ -524,6 +531,11 @@ internal sealed class HotParallelExpander : IDisposable
     private int[] _standPatMissNodeIds = new int[32];
     private int[] _standPatCandToMiss = new int[32];
     private readonly Dictionary<HotHash128, HotStandPatResult> _standPatCache = [];
+    private int[] _deferredNodeId = new int[8192];
+    private byte[] _deferredWsIdx = new byte[8192];
+    private HotStateHandle[] _deferredStagedHandle = new HotStateHandle[8192];
+    private int[] _deferredTtLabelIdx = new int[8192];
+    private int _deferredCount;
     private bool _disposed;
 
     public HotParallelExpander(int maxDegreeOfParallelism)
@@ -564,7 +576,10 @@ internal sealed class HotParallelExpander : IDisposable
         in HotWaveExpansionConfig config,
         in HotIncumbentBound frozenIncumbent,
         ref HotWaveStats stats,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        HotTranspositionTable? readOnlyTt = null,
+        bool disableTranspositionPruning = false,
+        SearchInteractionState? interaction = null)
     {
         int parentCount = parentIds.Length;
         if (parentCount == 0)
@@ -583,6 +598,8 @@ internal sealed class HotParallelExpander : IDisposable
         parentIds.CopyTo(_jobParents);
         SetJob(nodeArena, mainStateArena, rules, in policy, in evalLookup, parentCount, workerCount, cancellationToken,
             relaxRunEndingOngoingHp: config.RelaxRunEndingOngoingHp);
+        _jobReadOnlyTt = !disableTranspositionPruning ? readOnlyTt : null;
+        _jobInteraction = interaction;
         _jobPotionCosts = rootPotionCosts;
         _jobConfig = config;
         _jobIncumbent = frozenIncumbent;
@@ -593,7 +610,15 @@ internal sealed class HotParallelExpander : IDisposable
             stats.ParallelWorkItems += parentCount;
             stats.MaxConcurrency = Math.Max(stats.MaxConcurrency, workerCount);
         }
-        Workers.Run(workerCount, _expandWorker);
+        try
+        {
+            Workers.Run(workerCount, _expandWorker);
+        }
+        finally
+        {
+            _jobReadOnlyTt = null;
+            _jobInteraction = null;
+        }
 
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -601,7 +626,7 @@ internal sealed class HotParallelExpander : IDisposable
         stats.ExpandedParents += parentCount;
         if (config.EndTurnOnly)
             stats.StandPatProbes += parentCount;
-        int stagedNodes = 0, stagedChoices = 0, pendingProbes = 0;
+        int stagedNodes = 0, stagedChoices = 0, pendingProbes = 0, preEvalTtPrunes = 0, preEvalFpTtPrunes = 0;
         long actualStagedBytes = 0;
         for (int w = 0; w < workerCount; w++)
         {
@@ -609,6 +634,8 @@ internal sealed class HotParallelExpander : IDisposable
             stagedNodes += ws.StagedChildCount;
             stagedChoices += ws.StagedChoiceCount;
             pendingProbes += ws.PendingProbeCount;
+            preEvalTtPrunes += ws.WavePreEvalTtPrunes;
+            preEvalFpTtPrunes += ws.WavePreEvalFpTtPrunes;
             actualStagedBytes += ws.StagingArena.TotalCommittedBytes;
             stats.Transitions += ws.WaveTransitions;
             stats.DuplicateCardsPruned += ws.WaveDuplicateCardsPruned;
@@ -630,6 +657,12 @@ internal sealed class HotParallelExpander : IDisposable
             stats.EvalCpuTicks += ws.WaveEvalTicks;
             stats.NonChoiceStepCpuTicks += ws.WaveNonChoiceStepTicks;
         }
+        if (preEvalTtPrunes > 0)
+        {
+            stats.TranspositionPrunes += preEvalTtPrunes;
+            stats.FingerprintOnlyTranspositionPrunes += preEvalFpTtPrunes;
+            readOnlyTt?.RecordPreEvalDominatedPrunes(preEvalTtPrunes, preEvalFpTtPrunes);
+        }
 
         if (pendingProbes > 0)
         {
@@ -644,7 +677,7 @@ internal sealed class HotParallelExpander : IDisposable
                 _sharedProbeCacheRules = rules;
             }
             HotChoiceProbeCacheEntry[] sharedCache = _sharedProbeCache;
-            // Strict deterministic parent-index commit order (2-way MRU; DOP=1 == DOP=8 exact).
+            // Strict deterministic parent-index commit order (4-way MRU; DOP=1 == DOP=8 exact).
             for (int p = 0; p < parentCount; p++)
             {
                 int pCount = _parentProbeCount[p];
@@ -655,7 +688,7 @@ internal sealed class HotParallelExpander : IDisposable
                 for (int k = 0; k < pCount; k++)
                 {
                     ref readonly HotChoiceProbeCacheEntry e = ref ws.PendingProbeEntries[pStart + k];
-                    int baseIdx = ComputeChoiceProbeCacheSlot(e.KeyLo, e.KeyHi, e.Meta, SharedProbeCacheSetMask) << 1;
+                    int baseIdx = ComputeChoiceProbeCacheSlot(e.KeyLo, e.KeyHi, e.Meta, SharedProbeCacheSetMask) << 2;
                     ref HotChoiceProbeCacheEntry w0 = ref sharedCache[baseIdx];
                     if (w0.Meta == e.Meta && w0.KeyLo == e.KeyLo && w0.KeyHi == e.KeyHi)
                     {
@@ -663,8 +696,29 @@ internal sealed class HotParallelExpander : IDisposable
                     }
                     else
                     {
-                        sharedCache[baseIdx + 1] = w0;
-                        w0 = e;
+                        ref HotChoiceProbeCacheEntry w1 = ref sharedCache[baseIdx + 1];
+                        if (w1.Meta == e.Meta && w1.KeyLo == e.KeyLo && w1.KeyHi == e.KeyHi)
+                        {
+                            w1 = w0;
+                            w0 = e;
+                        }
+                        else
+                        {
+                            ref HotChoiceProbeCacheEntry w2 = ref sharedCache[baseIdx + 2];
+                            if (w2.Meta == e.Meta && w2.KeyLo == e.KeyLo && w2.KeyHi == e.KeyHi)
+                            {
+                                w2 = w1;
+                                w1 = w0;
+                                w0 = e;
+                            }
+                            else
+                            {
+                                sharedCache[baseIdx + 3] = w2;
+                                w2 = w1;
+                                w1 = w0;
+                                w0 = e;
+                            }
+                        }
                     }
                 }
             }
@@ -678,8 +732,10 @@ internal sealed class HotParallelExpander : IDisposable
         (int Nodes, int Choices, long Bytes) batch, PackedStateArena mainStateArena,
         HotTranspositionTable tt, bool disableTranspositionPruning, List<int> nextStepOut,
         List<int> nextTurnOut, List<int> victoriesOut, ref int bestFallbackNodeId,
-        ref HotRouteKey bestFallbackKey, ref bool hasBestFallback, ref HotWaveStats stats)
+        ref HotRouteKey bestFallbackKey, ref bool hasBestFallback, ref HotWaveStats stats,
+        bool deferMidTurnMainPack = false)
     {
+        _deferredCount = 0;
         if (batch.Nodes == 0)
             return;
         HotNodeArena nodeArena = _jobNodes;
@@ -690,7 +746,10 @@ internal sealed class HotParallelExpander : IDisposable
             stats.NodeArenaLimitReached = true;
             return;
         }
-        mainStateArena.PrepareAdditionalBytes(Math.Min(batch.Bytes, PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
+        if (!deferMidTurnMainPack)
+            mainStateArena.PrepareAdditionalBytes(Math.Min(batch.Bytes, PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
+        else
+            EnsureDeferredCapacity(batch.Nodes);
         if (!disableTranspositionPruning)
             tt.PrepareBatch(batch.Nodes);
         nextStepOut.EnsureCapacity(nextStepOut.Count + batch.Nodes);
@@ -713,12 +772,21 @@ internal sealed class HotParallelExpander : IDisposable
             byte parentAmbergris = parentNode.AmbergrisCount;
             int parentPotionCost = parentNode.PotionStrategicCost;
 
-            HotExpansionWorkspace ws = _workspaces[_parentOwner[p]];
+            int wsIdx = _parentOwner[p];
+            HotExpansionWorkspace ws = _workspaces[wsIdx];
             int sliceStart = _parentSliceStart[p];
             int sliceEnd = sliceStart + _parentSliceCount[p];
 
             for (int c = sliceStart; c < sliceEnd; c++)
             {
+                if (!disableTranspositionPruning)
+                {
+                    if (c + 8 < sliceEnd)
+                        tt.PrefetchSlot(ws.StagedChildren[c + 8].Hash.Lo);
+                    if (c + 4 < sliceEnd)
+                        tt.PrefetchLabelIfPresent(in ws.StagedChildren[c + 4].Hash);
+                }
+
                 ref readonly HotStagedChild staged = ref ws.StagedChildren[c];
                 ReadOnlySpan<byte> stagedBytes = ws.StagingArena.GetSpan(staged.StagedHandle);
 
@@ -747,12 +815,9 @@ internal sealed class HotParallelExpander : IDisposable
                 int resolvedTtSlot = -1;
                 if (isOngoing && !disableTranspositionPruning)
                 {
-                    HotTtResult ttResult = tt.CheckDominance(
-                        in probe,
-                        stagedBytes,
-                        staged.Cold,
-                        mainStateArena,
-                        out resolvedTtSlot);
+                    HotTtResult ttResult = deferMidTurnMainPack
+                        ? tt.CheckDominanceOrStaged(in probe, stagedBytes, staged.Cold, mainStateArena, _workspaces, out resolvedTtSlot)
+                        : tt.CheckDominance(in probe, stagedBytes, staged.Cold, mainStateArena, out resolvedTtSlot);
                     if (ttResult is HotTtResult.Dominated or HotTtResult.DominatedFingerprintOnly)
                     {
                         stats.TranspositionPrunes++;
@@ -762,8 +827,14 @@ internal sealed class HotParallelExpander : IDisposable
                     }
                 }
 
-                if (isOngoing && !TryAdmitPackedState(mainStateArena, stagedBytes.Length, ref stats))
+                bool deferThisChild = deferMidTurnMainPack && isOngoing && !endedTurn;
+
+                if (isOngoing && !deferThisChild && !TryAdmitPackedState(mainStateArena, stagedBytes.Length, ref stats))
+                {
+                    if (_deferredCount > 0)
+                        FinalizeDeferredMidTurn(ReadOnlySpan<int>.Empty, nodeArena, mainStateArena, tt, ref stats);
                     return;
+                }
 
                 int choiceOffset = -1;
                 if (staged.ChoiceCount > 0 && staged.ChoiceOffset >= 0)
@@ -777,13 +848,22 @@ internal sealed class HotParallelExpander : IDisposable
                             ws.StagedChoices.AsSpan(staged.ChoiceOffset, staged.ChoiceCount),
                             out choiceOffset))
                     {
+                        if (_deferredCount > 0)
+                            FinalizeDeferredMidTurn(ReadOnlySpan<int>.Empty, nodeArena, mainStateArena, tt, ref stats);
                         stats.NodeArenaLimitReached = true;
                         return;
                     }
                 }
 
                 HotStateHandle committedHandle = default;
-                if (isOngoing)
+                int defIdx = -1;
+                if (deferThisChild)
+                {
+                    defIdx = _deferredCount;
+                    // BlockIndex == -1, Length == 0 marks deferred mid-turn handle without registering in nodeArena._packedNodeIds yet.
+                    committedHandle = new HotStateHandle(-1, defIdx, 0);
+                }
+                else if (isOngoing)
                 {
                     Span<byte> mainDst = mainStateArena.Reserve(stagedBytes.Length);
                     stagedBytes.CopyTo(mainDst);
@@ -805,66 +885,89 @@ internal sealed class HotParallelExpander : IDisposable
                 if (staged.Summary.AllRelicTargetsSatisfied) flags |= HotNodeFlags.AllRelicTargetsSatisfied;
                 else flags &= ~HotNodeFlags.AllRelicTargetsSatisfied;
 
-                HotSearchNode childNode = new()
+                ref HotSearchNode childNode = ref nodeArena.AllocNodeRef(out int childNodeId, hasPackedState: committedHandle.Length > 0);
+                childNode.Hash = staged.Hash;
+                childNode.StructuralHash = staged.StructuralHash;
+                childNode.Score = staged.Eval.Score;
+                childNode.RolloutRank = 0;
+                childNode.EnemyDistSig = staged.Eval.EnemyDistSig;
+                childNode.RolloutScore = (flags & HotNodeFlags.HasChoiceLookahead) != 0 ? staged.RolloutScore : 0;
+                childNode.Cold = staged.Cold;
+                childNode.StateHandle = committedHandle;
+                childNode.ParentId = parentNodeId;
+                childNode.ChoiceOffset = choiceOffset;
+                childNode.HpLost = staged.Summary.HpLost;
+                childNode.HpRecovered = staged.Summary.HpRecovered;
+                childNode.PlayerHp = staged.Summary.PlayerHp;
+                childNode.EnemyHp = staged.Summary.EnemyHpSum;
+                childNode.SetupScore = staged.Eval.SetupScore;
+                childNode.BoardInvestment = staged.Eval.BoardInvestment;
+                childNode.MaxDarkEvoke = staged.Eval.MaxDarkEvoke;
+                childNode.TotalPoisonAndDoom = staged.Eval.TotalPoisonAndDoom;
+                childNode.DeckStructSig = staged.Eval.DeckStructSig;
+                childNode.PlayerMaxHpDelta = (short)Math.Clamp(policy.InitialPlayerMaxHp - staged.Summary.PlayerMaxHp, short.MinValue, short.MaxValue);
+                childNode.PlayerBlock = (short)Math.Clamp(staged.Summary.PlayerBlock, 0, short.MaxValue);
+                childNode.EffectiveDefense = staged.Eval.EffectiveDefense;
+                childNode.OptionalityScore = staged.Eval.OptionalityScore;
+                childNode.OutstandingStolen = (short)Math.Clamp(staged.Summary.OutstandingStolen, 0, short.MaxValue);
+                childNode.GrowthHpCredit = staged.Summary.GrowthHpCredit;
+                childNode.PotionStrategicCost = nextPotionCost;
+                childNode.PotionInventoryCreditHp = staged.Summary.PotionInventoryCreditHp;
+                childNode.DeathSaveHpRestored = (short)Math.Clamp(staged.Summary.DeathSaveHpRestored, 0, short.MaxValue);
+                childNode.RelicHpCredit = staged.Summary.RelicHpCredit;
+                childNode.RelicHealingHpCredit = staged.Summary.RelicHealingHpCredit;
+                childNode.PotionMask = nextPotionMask;
+                childNode.ActionCount = nextActionCount;
+                childNode.GrowthRewardCount = (ushort)Math.Clamp(staged.Summary.GrowthRewardCount, 0, ushort.MaxValue);
+                childNode.RelicSatisfiedMask = staged.Summary.RelicSatisfiedMask;
+                childNode.RelicDistance = staged.Summary.RelicDistance;
+                childNode.RelicSatisfiedPriority = staged.Summary.RelicSatisfiedPriority;
+                childNode.Flags = flags;
+                childNode.Action = staged.Action;
+                childNode.ChoiceCount = staged.ChoiceCount;
+                childNode.PotionCount = nextPotionCount;
+                childNode.ExplicitPotionCount = nextExplicitPotions;
+                childNode.OptionalPaidPotionCount = nextOptionalPaid;
+                childNode.AmbergrisCount = nextAmbergris;
+                childNode.AlchemizeCount = staged.Summary.AlchemizeCount;
+                childNode.EmptyPotionSlots = staged.Summary.EmptyPotionSlots;
+                childNode.Energy = (byte)Math.Clamp(staged.Summary.Energy, 0, byte.MaxValue);
+                childNode.Turn = (byte)Math.Clamp(staged.Summary.Turn, 0, byte.MaxValue);
+                childNode.ActionsThisTurn = nextActionsThisTurn;
+                childNode.AliveEnemyCount = staged.Summary.AliveEnemyCount;
+                childNode.RevivingEnemyCount = staged.Summary.RevivingEnemyCount;
+                childNode.PlayableHandCount = staged.Eval.PlayableHandCount;
+                childNode.DeathSaveUseCount = staged.Summary.DeathSaveUseCount;
+                childNode.FeedCount = staged.Summary.FeedCount;
+                childNode.Outcome = staged.Summary.Outcome;
+                if (deferThisChild)
                 {
-                    Hash = staged.Hash,
-                    StructuralHash = staged.StructuralHash,
-                    Score = staged.Eval.Score,
-                    RolloutScore = (flags & HotNodeFlags.HasChoiceLookahead) != 0 ? staged.RolloutScore : 0,
-                    Cold = staged.Cold,
-                    StateHandle = committedHandle,
-                    ParentId = parentNodeId,
-                    ChoiceOffset = choiceOffset,
-                    HpLost = staged.Summary.HpLost,
-                    HpRecovered = staged.Summary.HpRecovered,
-                    PlayerHp = staged.Summary.PlayerHp,
-                    EnemyHp = staged.Summary.EnemyHpSum,
-                    EnemyDistSig = staged.Eval.EnemyDistSig,
-                    DeckStructSig = staged.Eval.DeckStructSig,
-                    SetupScore = staged.Eval.SetupScore,
-                    BoardInvestment = staged.Eval.BoardInvestment,
-                    MaxDarkEvoke = staged.Eval.MaxDarkEvoke,
-                    TotalPoisonAndDoom = staged.Eval.TotalPoisonAndDoom,
-                    PlayerMaxHpDelta = (short)Math.Clamp(policy.InitialPlayerMaxHp - staged.Summary.PlayerMaxHp, short.MinValue, short.MaxValue),
-                    PlayerBlock = (short)Math.Clamp(staged.Summary.PlayerBlock, 0, short.MaxValue),
-                    EffectiveDefense = staged.Eval.EffectiveDefense,
-                    OptionalityScore = staged.Eval.OptionalityScore,
-                    OutstandingStolen = (short)Math.Clamp(staged.Summary.OutstandingStolen, 0, short.MaxValue),
-                    GrowthHpCredit = staged.Summary.GrowthHpCredit,
-                    PotionInventoryCreditHp = staged.Summary.PotionInventoryCreditHp,
-                    RelicHpCredit = staged.Summary.RelicHpCredit,
-                    RelicHealingHpCredit = staged.Summary.RelicHealingHpCredit,
-                    RelicSatisfiedMask = staged.Summary.RelicSatisfiedMask,
-                    RelicDistance = staged.Summary.RelicDistance,
-                    RelicSatisfiedPriority = staged.Summary.RelicSatisfiedPriority,
-                    FeedCount = staged.Summary.FeedCount,
-                    PotionStrategicCost = nextPotionCost,
-                    DeathSaveHpRestored = (short)Math.Clamp(staged.Summary.DeathSaveHpRestored, 0, short.MaxValue),
-                    PotionMask = nextPotionMask,
-                    ActionCount = nextActionCount,
-                    GrowthRewardCount = (ushort)Math.Clamp(staged.Summary.GrowthRewardCount, 0, ushort.MaxValue),
-                    Flags = flags,
-                    Action = staged.Action,
-                    ChoiceCount = staged.ChoiceCount,
-                    PotionCount = nextPotionCount,
-                    ExplicitPotionCount = nextExplicitPotions,
-                    OptionalPaidPotionCount = nextOptionalPaid,
-                    AmbergrisCount = nextAmbergris,
-                    AlchemizeCount = staged.Summary.AlchemizeCount,
-                    EmptyPotionSlots = staged.Summary.EmptyPotionSlots,
-                    Energy = (byte)Math.Clamp(staged.Summary.Energy, 0, byte.MaxValue),
-                    Turn = (byte)Math.Clamp(staged.Summary.Turn, 0, byte.MaxValue),
-                    ActionsThisTurn = nextActionsThisTurn,
-                    AliveEnemyCount = staged.Summary.AliveEnemyCount,
-                    RevivingEnemyCount = staged.Summary.RevivingEnemyCount,
-                    PlayableHandCount = staged.Eval.PlayableHandCount,
-                    DeathSaveUseCount = staged.Summary.DeathSaveUseCount,
-                    Outcome = staged.Summary.Outcome,
-                };
-
-                int childNodeId = nodeArena.AddNode(in childNode);
-                if (isOngoing && !disableTranspositionPruning)
-                    tt.InsertAdmitted(in probe, committedHandle, staged.Cold, mainStateArena, resolvedTtSlot, childNodeId);
+                    int labelIdx = -1;
+                    if (!disableTranspositionPruning)
+                    {
+                        labelIdx = tt.InsertAdmittedWithDeferredSupport(
+                            in probe, staged.StagedHandle, staged.Cold, mainStateArena, _workspaces,
+                            resolvedTtSlot, -(wsIdx + 2), skipDominanceRecheck: true);
+                    }
+                    _deferredNodeId[defIdx] = childNodeId;
+                    _deferredWsIdx[defIdx] = (byte)wsIdx;
+                    _deferredStagedHandle[defIdx] = staged.StagedHandle;
+                    _deferredTtLabelIdx[defIdx] = labelIdx;
+                    _deferredCount = defIdx + 1;
+                }
+                else if (isOngoing && !disableTranspositionPruning)
+                {
+                    if (deferMidTurnMainPack)
+                    {
+                        tt.InsertAdmittedWithDeferredSupport(
+                            in probe, committedHandle, staged.Cold, mainStateArena, _workspaces,
+                            resolvedTtSlot, childNodeId, skipDominanceRecheck: true);
+                    }
+                    else
+                    {
+                        tt.InsertAdmitted(in probe, committedHandle, staged.Cold, mainStateArena, resolvedTtSlot, childNodeId, skipDominanceRecheck: true);
+                    }
+                }
 
                 if (childNode.IsVictory)
                 {
@@ -891,6 +994,106 @@ internal sealed class HotParallelExpander : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Copies packed bytes from worker staging arenas into <paramref name="mainStateArena"/> ONLY for
+    /// surviving mid-turn beam nodes, binding their <see cref="HotSearchNode.StateHandle"/> and TT labels,
+    /// while cleanly demoting pruned mid-turn nodes' TT labels to exact 128-bit fingerprints (zero memcpy).
+    /// </summary>
+    public void FinalizeDeferredMidTurn(
+        ReadOnlySpan<int> survivors,
+        HotNodeArena nodeArena,
+        PackedStateArena mainStateArena,
+        HotTranspositionTable tt,
+        ref HotWaveStats stats)
+    {
+        int defCount = _deferredCount;
+        if (defCount == 0)
+            return;
+
+        if (survivors.Length > 0)
+        {
+            long survivorBytes = 0;
+            for (int i = 0; i < survivors.Length; i++)
+            {
+                HotStateHandle sh = nodeArena.GetRef(survivors[i]).StateHandle;
+                if (sh.BlockIndex == -1)
+                {
+                    int len = _deferredStagedHandle[sh.Offset].Length;
+                    survivorBytes += (len + 7) & ~7;
+                }
+            }
+            if (survivorBytes > 0)
+                mainStateArena.PrepareAdditionalBytes(Math.Min(survivorBytes, PackedStateByteLimit - mainStateArena.TotalCommittedBytes));
+
+            for (int i = 0; i < survivors.Length; i++)
+            {
+                int nodeId = survivors[i];
+                ref HotSearchNode node = ref nodeArena.GetRef(nodeId);
+                if (node.StateHandle.BlockIndex != -1)
+                    continue;
+
+                int defIdx = node.StateHandle.Offset;
+                int wsIdx = _deferredWsIdx[defIdx];
+                HotStateHandle stagedHandle = _deferredStagedHandle[defIdx];
+                ReadOnlySpan<byte> stagedBytes = _workspaces[wsIdx].StagingArena.GetSpan(stagedHandle);
+
+                if (!TryAdmitPackedState(mainStateArena, stagedBytes.Length, ref stats))
+                    break;
+
+                Span<byte> mainDst = mainStateArena.Reserve(stagedBytes.Length);
+                stagedBytes.CopyTo(mainDst);
+                HotStateHandle committedHandle = mainStateArena.CommitReserved(stagedBytes.Length);
+
+                node.StateHandle = committedHandle;
+                nodeArena.RegisterPackedNode(nodeId);
+
+                int labelIdx = _deferredTtLabelIdx[defIdx];
+                if (labelIdx >= 0)
+                    tt.BindDeferredLabel(labelIdx, wsIdx, stagedHandle, committedHandle, nodeId);
+
+                _deferredWsIdx[defIdx] = 0xFF;
+            }
+        }
+
+        for (int d = 0; d < defCount; d++)
+        {
+            byte wsIdx = _deferredWsIdx[d];
+            if (wsIdx == 0xFF)
+                continue;
+            nodeArena.GetRef(_deferredNodeId[d]).StateHandle = default;
+            int labelIdx = _deferredTtLabelIdx[d];
+            if (labelIdx >= 0)
+                tt.DemoteDeferredLabelToFingerprint(labelIdx, wsIdx, _deferredStagedHandle[d]);
+        }
+
+        _deferredCount = 0;
+    }
+
+    private void EnsureDeferredCapacity(int required)
+    {
+        if (required <= _deferredNodeId.Length)
+            return;
+        int next = _deferredNodeId.Length;
+        while (next < required)
+            next <<= 1;
+        int copyCount = _deferredCount;
+        int[] nextNodeId = new int[next];
+        byte[] nextWsIdx = new byte[next];
+        HotStateHandle[] nextStagedHandle = new HotStateHandle[next];
+        int[] nextTtLabelIdx = new int[next];
+        if (copyCount > 0)
+        {
+            Array.Copy(_deferredNodeId, 0, nextNodeId, 0, copyCount);
+            Array.Copy(_deferredWsIdx, 0, nextWsIdx, 0, copyCount);
+            Array.Copy(_deferredStagedHandle, 0, nextStagedHandle, 0, copyCount);
+            Array.Copy(_deferredTtLabelIdx, 0, nextTtLabelIdx, 0, copyCount);
+        }
+        _deferredNodeId = nextNodeId;
+        _deferredWsIdx = nextWsIdx;
+        _deferredStagedHandle = nextStagedHandle;
+        _deferredTtLabelIdx = nextTtLabelIdx;
     }
 
     /// <summary>
@@ -1190,7 +1393,7 @@ internal sealed class HotParallelExpander : IDisposable
 
             int childId = nodeArena.AddNode(in childNode);
             if (isOngoing && tt != null && !disableTranspositionPruning)
-                tt.InsertAdmitted(in standPatProbe, committed, cached.Cold, mainStateArena, resolvedStandPatTtSlot, childId);
+                tt.InsertAdmitted(in standPatProbe, committed, cached.Cold, mainStateArena, resolvedStandPatTtSlot, childId, skipDominanceRecheck: true);
             if (childNode.IsVictory)
             {
                 victoriesOut.Add(childId);
@@ -1334,6 +1537,7 @@ internal sealed class HotParallelExpander : IDisposable
         int parentNodeId,
         HotNodeArena nodeArena,
         PackedStateArena mainStateArena,
+        HotTranspositionTable? readOnlyTt,
         HotRules rules,
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
@@ -1439,6 +1643,8 @@ internal sealed class HotParallelExpander : IDisposable
                         ws,
                         in parent,
                         parentCold,
+                        mainStateArena,
+                        readOnlyTt,
                         rules,
                         in policy,
                         in evalLookup,
@@ -1468,6 +1674,8 @@ internal sealed class HotParallelExpander : IDisposable
                         ws,
                         in parent,
                         parentCold,
+                        mainStateArena,
+                        readOnlyTt,
                         rules,
                         in policy,
                         in evalLookup,
@@ -1523,6 +1731,8 @@ internal sealed class HotParallelExpander : IDisposable
                         ws,
                         in parent,
                         parentCold,
+                        mainStateArena,
+                        readOnlyTt,
                         rules,
                         in policy,
                         in evalLookup,
@@ -1594,6 +1804,8 @@ internal sealed class HotParallelExpander : IDisposable
                         ws,
                         in parent,
                         parentCold,
+                        mainStateArena,
+                        readOnlyTt,
                         rules,
                         in policy,
                         in evalLookup,
@@ -2040,6 +2252,8 @@ internal sealed class HotParallelExpander : IDisposable
         HotExpansionWorkspace ws,
         in HotSearchNode parent,
         HotColdSidecar? parentCold,
+        PackedStateArena mainStateArena,
+        HotTranspositionTable? readOnlyTt,
         HotRules rules,
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
@@ -2065,6 +2279,8 @@ internal sealed class HotParallelExpander : IDisposable
                 ws,
                 in parent,
                 parentCold,
+                mainStateArena,
+                readOnlyTt,
                 rules,
                 in policy,
                 in evalLookup,
@@ -2082,11 +2298,13 @@ internal sealed class HotParallelExpander : IDisposable
         if (preRes.Outcome != HotCombatOutcome.Ongoing || !HotCombatEngine.IsInProgress(in ws.EndTurnPrefixState))
         {
             ws.WaveTransitions++;
-            CombatHotState.CopyLiveFrom(in ws.EndTurnPrefixState, ref ws.WorkingState);
             StageCompletedTransition(
                 ws,
+                ref ws.EndTurnPrefixState,
                 in parent,
                 prefixCold,
+                mainStateArena,
+                readOnlyTt,
                 rules,
                 in policy,
                 in evalLookup,
@@ -2119,8 +2337,11 @@ internal sealed class HotParallelExpander : IDisposable
             ws.WaveTransitions++;
             StageCompletedTransition(
                 ws,
+                ref ws.WorkingState,
                 in parent,
                 turnCold,
+                mainStateArena,
+                readOnlyTt,
                 rules,
                 in policy,
                 in evalLookup,
@@ -2161,6 +2382,8 @@ internal sealed class HotParallelExpander : IDisposable
         HotExpansionWorkspace ws,
         in HotSearchNode parent,
         HotColdSidecar? parentCold,
+        PackedStateArena mainStateArena,
+        HotTranspositionTable? readOnlyTt,
         HotRules rules,
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
@@ -2207,8 +2430,11 @@ internal sealed class HotParallelExpander : IDisposable
             ws.WaveTransitions++;
             StageCompletedTransition(
                 ws,
+                ref ws.WorkingState,
                 in parent,
                 childCold,
+                mainStateArena,
+                readOnlyTt,
                 rules,
                 in policy,
                 in evalLookup,
@@ -3757,7 +3983,7 @@ internal sealed class HotParallelExpander : IDisposable
         HotChoiceProbeCacheEntry[]? shared = ws.SharedProbeCacheView;
         if (shared != null)
         {
-            int baseIdx = ComputeChoiceProbeCacheSlot(keyLo, keyHi, meta, SharedProbeCacheSetMask) << 1;
+            int baseIdx = ComputeChoiceProbeCacheSlot(keyLo, keyHi, meta, SharedProbeCacheSetMask) << 2;
             ref readonly HotChoiceProbeCacheEntry se0 = ref shared[baseIdx];
             if (se0.Meta == meta && se0.KeyLo == keyLo && se0.KeyHi == keyHi)
             {
@@ -3768,6 +3994,18 @@ internal sealed class HotParallelExpander : IDisposable
             if (se1.Meta == meta && se1.KeyLo == keyLo && se1.KeyHi == keyHi)
             {
                 result = ReconstructChoiceProbeResult(in se1, evalMode, netPotionCostCenti, actionCount);
+                return true;
+            }
+            ref readonly HotChoiceProbeCacheEntry se2 = ref shared[baseIdx + 2];
+            if (se2.Meta == meta && se2.KeyLo == keyLo && se2.KeyHi == keyHi)
+            {
+                result = ReconstructChoiceProbeResult(in se2, evalMode, netPotionCostCenti, actionCount);
+                return true;
+            }
+            ref readonly HotChoiceProbeCacheEntry se3 = ref shared[baseIdx + 3];
+            if (se3.Meta == meta && se3.KeyLo == keyLo && se3.KeyHi == keyHi)
+            {
+                result = ReconstructChoiceProbeResult(in se3, evalMode, netPotionCostCenti, actionCount);
                 return true;
             }
         }
@@ -4326,8 +4564,11 @@ internal sealed class HotParallelExpander : IDisposable
 
     private static void StageCompletedTransition(
         HotExpansionWorkspace ws,
+        ref CombatHotState state,
         in HotSearchNode parent,
         HotColdSidecar? childCold,
+        PackedStateArena mainStateArena,
+        HotTranspositionTable? readOnlyTt,
         HotRules rules,
         in HotSearchPolicy policy,
         in HotEvalLookup evalLookup,
@@ -4342,15 +4583,15 @@ internal sealed class HotParallelExpander : IDisposable
         byte ambergrisDelta)
     {
         if (policy.BrightestFlameEffectiveMaxHpLimit.HasValue
-            && !policy.AllowsBrightestFlame(ws.WorkingState.BrightestFlameMaxHpSpent))
+            && !policy.AllowsBrightestFlame(state.BrightestFlameMaxHpSpent))
         {
             return;
         }
 
-        byte autoPotionDelta = DetectAutoPotionDelta(in ws.ParentState, in ws.WorkingState, explicitPotionDelta);
+        byte autoPotionDelta = DetectAutoPotionDelta(in ws.ParentState, in state, explicitPotionDelta);
         byte totalPotionDelta = (byte)(explicitPotionDelta + autoPotionDelta);
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy);
+        HotFastSummary summary = HotEvaluator.ExtractStage1(in state, in policy);
 
         int nextExplicit = parent.ExplicitPotionCount + explicitPotionDelta;
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;
@@ -4377,21 +4618,63 @@ internal sealed class HotParallelExpander : IDisposable
             return;
 
         long tPh = ws.MeasurePhasePerformance ? Stopwatch.GetTimestamp() : 0;
-        int packedSize = HotStatePacker.ComputePackedSize(in ws.WorkingState);
+        int packedSize = HotStatePacker.ComputePackedSize(in state);
         if (!ws.CanStagePackedState(packedSize))
             return;
         Span<byte> buf = ws.StagingArena.Reserve(packedSize);
-        int written = HotStatePacker.Pack(ref ws.WorkingState, ref childCold, buf, canonicalize: true);
-        HotStateHandle stagedHandle = ws.StagingArena.CommitReserved(written);
-        ReadOnlySpan<byte> packedSpan = ws.StagingArena.GetSpan(stagedHandle);
+        int written = HotStatePacker.Pack(ref state, ref childCold, buf, canonicalize: true);
+        ReadOnlySpan<byte> packedSpan = buf[..written];
         HotHash128 hash = HotHash.ComputeHash(packedSpan, childCold);
+
+        bool isOngoing = summary.Outcome == HotCombatOutcome.Ongoing
+            && !summary.IsDefeat
+            && !summary.IsEventDefeat;
+        if (isOngoing && readOnlyTt != null)
+        {
+            ushort nextActionCount = (ushort)Math.Min(ushort.MaxValue, parent.ActionCount + 1);
+            ushort nextPotionMask = (ushort)(parent.PotionMask | potionSlotBit);
+            byte nextPotionCount = (byte)Math.Min(byte.MaxValue, parent.PotionCount + totalPotionDelta);
+            bool isTurnSetup = action.Kind == HotActionKind.TurnSetup;
+            bool endedTurn = action.Kind == HotActionKind.EndTurn || summary.Turn > parent.Turn;
+            byte nextActionsThisTurn = endedTurn || isTurnSetup
+                ? (byte)0
+                : (byte)Math.Min(byte.MaxValue, parent.ActionsThisTurn + 1);
+
+            HotTtQuality preQuality = BuildTtQuality(
+                in summary,
+                in policy,
+                0L,
+                nextPotionCost,
+                nextActionCount,
+                nextPotionMask,
+                nextPotionCount,
+                (byte)Math.Min(byte.MaxValue, nextOptionalPaid),
+                (byte)Math.Min(byte.MaxValue, nextExplicit),
+                nextActionsThisTurn,
+                config.MaxPotionUses,
+                config.MaxOptionalPaidPotions);
+
+            HotTtPreProbeResult preTt = readOnlyTt.ProbePreEvalReadOnly(in hash, in preQuality, packedSpan, childCold, mainStateArena);
+            if (preTt is HotTtPreProbeResult.Dominated or HotTtPreProbeResult.DominatedFingerprintOnly)
+            {
+                ws.StagingArena.DiscardReserved();
+                ws.WavePreEvalTtPrunes++;
+                if (preTt == HotTtPreProbeResult.DominatedFingerprintOnly)
+                    ws.WavePreEvalFpTtPrunes++;
+                if (ws.MeasurePhasePerformance)
+                    ws.WavePackHashTicks += Stopwatch.GetTimestamp() - tPh;
+                return;
+            }
+        }
+
+        HotStateHandle stagedHandle = ws.StagingArena.CommitReserved(written);
         ulong structHash = config.EnableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, childCold) : 0UL;
         if (ws.MeasurePhasePerformance)
             ws.WavePackHashTicks += Stopwatch.GetTimestamp() - tPh;
 
         long tEv = ws.MeasurePhasePerformance ? Stopwatch.GetTimestamp() : 0;
         HotEvaluator.EvaluateState(
-            in ws.WorkingState,
+            in state,
             childCold,
             rules,
             in policy,
@@ -4415,8 +4698,8 @@ internal sealed class HotParallelExpander : IDisposable
             && action.Kind != HotActionKind.TurnSetup
             && parent.HasChoiceLookahead;
 
-        bool tookExtraTurn = ws.WorkingState.PlayerTurnNumber > ws.ParentState.PlayerTurnNumber
-            && ws.WorkingState.RoundNumber == ws.ParentState.RoundNumber;
+        bool tookExtraTurn = state.PlayerTurnNumber > ws.ParentState.PlayerTurnNumber
+            && state.RoundNumber == ws.ParentState.RoundNumber;
         ws.AddStagedChild(new HotStagedChild
         {
             StagedHandle = stagedHandle,
@@ -4548,7 +4831,7 @@ internal sealed class HotParallelExpander : IDisposable
         _jobLookup = lookup;
         _jobCount = count;
         _jobWorkers = workers;
-        _nextJobIndex = 0;
+        _nextJobIndex.Value = 0;
         _jobCancellation = cancellation;
         bool omitForSearch = OmitMonsterLogOverflow && rules.CanOmitMonsterLogOverflow;
         bool omitForProbe = rules.CanOmitMonsterLogOverflow;
@@ -4572,16 +4855,18 @@ internal sealed class HotParallelExpander : IDisposable
     {
         HotExpansionWorkspace ws = _workspaces[index];
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        while (!_jobCancellation.IsCancellationRequested)
+        SearchInteractionState? interaction = _jobInteraction;
+        while (!_jobCancellation.IsCancellationRequested
+            && (interaction == null || interaction.CurrentTakeoverRequest == null))
         {
-            int p = Interlocked.Increment(ref _nextJobIndex) - 1;
+            int p = Interlocked.Increment(ref _nextJobIndex.Value) - 1;
             if (p >= _jobCount)
                 break;
             _parentOwner[p] = index;
             _parentSliceStart[p] = ws.StagedChildCount;
             _parentProbeStart[p] = ws.PendingProbeCount;
             ws.BeginParent();
-            ExpandSingleParent(ws, _jobParents[p], _jobNodes, _jobStates, _jobRules,
+            ExpandSingleParent(ws, _jobParents[p], _jobNodes, _jobStates, _jobReadOnlyTt, _jobRules,
                 in _jobPolicy, in _jobLookup, _jobPotionCosts, in _jobConfig, in _jobIncumbent);
             _parentSliceCount[p] = ws.StagedChildCount - _parentSliceStart[p];
             _parentProbeCount[p] = ws.PendingProbeCount - _parentProbeStart[p];
@@ -4595,7 +4880,7 @@ internal sealed class HotParallelExpander : IDisposable
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
         while (!_jobCancellation.IsCancellationRequested)
         {
-            int p = Interlocked.Increment(ref _nextJobIndex) - 1;
+            int p = Interlocked.Increment(ref _nextJobIndex.Value) - 1;
             if (p >= _jobCount)
                 break;
             _standPatOwnerWs[p] = index;
@@ -4621,6 +4906,16 @@ internal sealed class HotParallelExpander : IDisposable
         _parentMapCapacity = next;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PaddedCounter
+    {
+#pragma warning disable CS0169
+        private long _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7;
+        public int Value;
+        private long _p8, _p9, _p10, _p11, _p12, _p13, _p14, _p15;
+#pragma warning restore CS0169
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -4632,21 +4927,41 @@ internal sealed class HotParallelExpander : IDisposable
     }
 }
 
-/// <summary>Synchronous, reusable dispatch for bounded search batches.</summary>
+/// <summary>Synchronous, reusable hybrid spin-then-park dispatch for bounded search batches.</summary>
 internal sealed class HotSearchWorkers : IDisposable
 {
-    private readonly object _gate = new();
+    private const int WorkerSpinItersBeforePark = 8_192;
+    private const int CallerSpinItersBeforePark = 16_384;
+
+    // Unmanaged sequential struct guarantees exact 64-byte cache-line isolation between hot atomics
+    // (CLR ignores LayoutKind.Sequential on reference classes containing managed object references).
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PaddedAtomics
+    {
+#pragma warning disable CS0169
+        private long _pad00, _pad01, _pad02, _pad03, _pad04, _pad05, _pad06, _pad07;
+        public long EpochAndActive; // (epoch << 16) | (uint)activeWorkers
+        private long _pad10, _pad11, _pad12, _pad13, _pad14, _pad15, _pad16, _pad17;
+        public int Remaining;
+        private long _pad20, _pad21, _pad22, _pad23, _pad24, _pad25, _pad26, _pad27;
+        public int Sleeping;
+        private long _pad30, _pad31, _pad32, _pad33, _pad34, _pad35, _pad36, _pad37;
+        public int CallerSleeping;
+        private long _pad40, _pad41, _pad42, _pad43, _pad44, _pad45, _pad46, _pad47;
+#pragma warning restore CS0169
+    }
+
+    private readonly object _sleepGate = new();
+    private readonly object _doneGate = new();
     private readonly Task[] _workers;
     private Action<int>? _work;
-    private int _generation;
-    private int _workerCount;
-    private int _remaining;
     private int _failedWorkers;
-    private bool _disposed;
+    private int _disposed;
+    private PaddedAtomics _atomics;
 
     public HotSearchWorkers(int dop)
     {
-        _workers = new Task[dop - 1];
+        _workers = new Task[Math.Max(0, dop - 1)];
         for (int i = 0; i < _workers.Length; i++)
         {
             int worker = i + 1;
@@ -4657,19 +4972,21 @@ internal sealed class HotSearchWorkers : IDisposable
 
     public void Run(int workerCount, Action<int> work)
     {
-        if (workerCount == 1)
+        if (workerCount <= 1)
         {
             work(0);
             return;
         }
 
-        lock (_gate)
+        _work = work;
+        Volatile.Write(ref _atomics.Remaining, workerCount - 1);
+        long nextState = (((Volatile.Read(ref _atomics.EpochAndActive) >> 16) + 1L) << 16) | (uint)workerCount;
+        // Full fence publishes _work and Remaining before workers see nextState, and orders Sleeping read after.
+        Interlocked.Exchange(ref _atomics.EpochAndActive, nextState);
+        if (Volatile.Read(ref _atomics.Sleeping) > 0)
         {
-            _work = work;
-            _workerCount = workerCount;
-            _remaining = workerCount - 1;
-            _generation++;
-            Monitor.PulseAll(_gate);
+            lock (_sleepGate)
+                Monitor.PulseAll(_sleepGate);
         }
 
         try
@@ -4678,33 +4995,90 @@ internal sealed class HotSearchWorkers : IDisposable
         }
         finally
         {
-            lock (_gate)
+            int callerSpins = 0;
+            while (Volatile.Read(ref _atomics.Remaining) != 0)
             {
-                while (_remaining != 0)
-                    Monitor.Wait(_gate);
-                _work = null;
+                if (callerSpins < CallerSpinItersBeforePark)
+                {
+                    callerSpins++;
+                    Thread.SpinWait(4);
+                    continue;
+                }
+
+                lock (_doneGate)
+                {
+                    // Full fence before re-checking Remaining prevents lost wakeups.
+                    Interlocked.Exchange(ref _atomics.CallerSleeping, 1);
+                    while (Volatile.Read(ref _atomics.Remaining) != 0)
+                        Monitor.Wait(_doneGate);
+                    Volatile.Write(ref _atomics.CallerSleeping, 0);
+                }
             }
+            _work = null;
         }
-        if (_failedWorkers != 0)
-            _workers[System.Numerics.BitOperations.TrailingZeroCount(_failedWorkers)].GetAwaiter().GetResult();
+
+        int failed = Volatile.Read(ref _failedWorkers);
+        if (failed != 0)
+            _workers[System.Numerics.BitOperations.TrailingZeroCount(failed)].GetAwaiter().GetResult();
     }
 
     private void Work(int index)
     {
-        int generation = 0;
+        long lastEpoch = 0;
         while (true)
         {
-            Action<int> work;
-            lock (_gate)
+            int spins = 0;
+            while (true)
             {
-                while (!_disposed && (generation == _generation || index >= _workerCount))
-                    Monitor.Wait(_gate);
-                if (_disposed)
+                long state = Volatile.Read(ref _atomics.EpochAndActive);
+                long epoch = state >> 16;
+                if (epoch != lastEpoch)
+                {
+                    lastEpoch = epoch;
+                    if (index < (int)(state & 0xFFFF))
+                        break;
+                }
+
+                if (Volatile.Read(ref _disposed) != 0)
                     return;
-                generation = _generation;
-                work = _work!;
+
+                if (spins < WorkerSpinItersBeforePark)
+                {
+                    spins++;
+                    Thread.SpinWait(4);
+                    continue;
+                }
+
+                bool hasWork = false;
+                lock (_sleepGate)
+                {
+                    // Full fence before re-checking _disposed/EpochAndActive prevents lost wakeups.
+                    Interlocked.Increment(ref _atomics.Sleeping);
+                    while (Volatile.Read(ref _disposed) == 0)
+                    {
+                        long s2 = Volatile.Read(ref _atomics.EpochAndActive);
+                        long e2 = s2 >> 16;
+                        if (e2 != lastEpoch)
+                        {
+                            lastEpoch = e2;
+                            if (index < (int)(s2 & 0xFFFF))
+                            {
+                                hasWork = true;
+                                break;
+                            }
+                        }
+                        Monitor.Wait(_sleepGate);
+                    }
+                    Interlocked.Decrement(ref _atomics.Sleeping);
+                }
+
+                if (hasWork)
+                    break;
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
             }
 
+            Action<int> work = _work!;
             bool completed = false;
             try
             {
@@ -4713,12 +5087,12 @@ internal sealed class HotSearchWorkers : IDisposable
             }
             finally
             {
-                lock (_gate)
+                if (!completed)
+                    Interlocked.Or(ref _failedWorkers, 1 << (index - 1));
+                if (Interlocked.Decrement(ref _atomics.Remaining) == 0 && Volatile.Read(ref _atomics.CallerSleeping) != 0)
                 {
-                    if (!completed)
-                        _failedWorkers |= 1 << (index - 1);
-                    if (--_remaining == 0)
-                        Monitor.PulseAll(_gate);
+                    lock (_doneGate)
+                        Monitor.Pulse(_doneGate);
                 }
             }
         }
@@ -4726,14 +5100,13 @@ internal sealed class HotSearchWorkers : IDisposable
 
     public void Dispose()
     {
-        lock (_gate)
-        {
-            _disposed = true;
-            Monitor.PulseAll(_gate);
-        }
+        Interlocked.Exchange(ref _disposed, 1);
+        lock (_sleepGate)
+            Monitor.PulseAll(_sleepGate);
+        int failed = Volatile.Read(ref _failedWorkers);
         for (int i = 0; i < _workers.Length; i++)
         {
-            if ((_failedWorkers & (1 << i)) == 0)
+            if ((failed & (1 << i)) == 0)
                 _workers[i].GetAwaiter().GetResult();
         }
     }
