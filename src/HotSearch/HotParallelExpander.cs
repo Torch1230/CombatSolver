@@ -355,6 +355,7 @@ internal readonly struct HotWaveExpansionConfig
     public readonly byte ChoiceScreeningTier;
     public readonly bool DisableDuplicateHandPruning;
     public readonly bool DisableCertifiedIncumbentPruning;
+    public readonly bool DisableNoOpPotionPruning;
 
     public bool AllowAnyPotions => AllowPaidOptionalPotions || AllowZeroCostOptionalPotions || AllowForcedPotions;
 
@@ -380,7 +381,8 @@ internal readonly struct HotWaveExpansionConfig
         int minPaidPotionTurn = 0,
         bool? allowPaidOptionalPotionsInContinuation = null,
         bool disableDuplicateHandPruning = false,
-        bool disableCertifiedIncumbentPruning = false)
+        bool disableCertifiedIncumbentPruning = false,
+        bool disableNoOpPotionPruning = false)
     {
         AllowPaidOptionalPotions = allowPaidOptionalPotions;
         AllowPaidOptionalPotionsInContinuation = allowPaidOptionalPotionsInContinuation ?? allowPaidOptionalPotions;
@@ -404,6 +406,7 @@ internal readonly struct HotWaveExpansionConfig
         ChoiceScreeningTier = choiceScreeningTier;
         DisableDuplicateHandPruning = disableDuplicateHandPruning;
         DisableCertifiedIncumbentPruning = disableCertifiedIncumbentPruning;
+        DisableNoOpPotionPruning = disableNoOpPotionPruning;
     }
 }
 
@@ -1597,7 +1600,8 @@ internal sealed class HotParallelExpander : IDisposable
                 }
 
                 HotPotionDef pDef = rules.Potions[pDefId];
-                if (HotPotionPolicy.IsProvableNoOpPotionUse(
+                if (!config.DisableNoOpPotionPruning
+                    && HotPotionPolicy.IsProvableNoOpPotionUse(
                         in ws.ParentState, pDef, isForced, in policy, rules, parent.ExplicitPotionCount))
                 {
                     ws.WaveNoOpPotionsPruned++;

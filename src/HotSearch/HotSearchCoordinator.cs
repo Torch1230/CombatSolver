@@ -547,6 +547,7 @@ internal static class HotSearchCoordinator
             || bestKey.OptionalPaidPotionCount != 0
             || !satisfiesHardConstraints
             || !bestKey.AllStrategyTargetsSatisfied
+            || bestKey.EnemyHp > 0
             || hasGrowthOrAlchemize
             || bestKey.GrowthRewardCount > 0)
         {
@@ -965,6 +966,7 @@ internal static class HotSearchCoordinator
             bool practical = false, certified = false, defeatProven = false;
             bool zeroPotProvenDead = false, zeroPotLosslesslyExhausted = false, zeroPaidProvenDead = false;
             bool hasZeroCostOptionalPotions = HasZeroCostOptionalPotions(in hotPolicy);
+            bool searchedFreePotionPass = !sharedZeroPrefix;
             SearchStopReason lastStop = SearchStopReason.None;
             int retiredPortfolioModes = 0;
 
@@ -983,6 +985,14 @@ internal static class HotSearchCoordinator
             bool SmartNeedsPaid(in HotRouteKey key) => smart && HotPotionPolicy.ShouldRunSmartPotionPass(
                 in key, in hotPolicy, rootPotionCosts, in rootState, rootBundle.Rules);
 
+            bool IsZeroPaidTrackRetired() => CleanWin()
+                && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
+                && HotEconomicUpperBounds.CannotBeat(in globalZeroPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: true);
+
+            bool IsZeroPaidTrackStrictlyRetired() => CleanWin()
+                && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
+                && HotEconomicUpperBounds.CannotBeat(in globalZeroPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: false);
+
             bool IsPaidTrackRetired() => CleanWin()
                 && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
                 && HotEconomicUpperBounds.CannotBeat(in globalPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: true);
@@ -991,19 +1001,14 @@ internal static class HotSearchCoordinator
                 && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
                 && HotEconomicUpperBounds.CannotBeat(in globalPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: false);
 
-            bool IsEconomicallyOptimal() => CleanWin()
-                && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
-                && HotEconomicUpperBounds.CannotBeat(in globalZeroPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: true)
-                && HotEconomicUpperBounds.CannotBeat(in globalPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: true);
+            bool IsEconomicallyOptimal() => IsZeroPaidTrackRetired() && IsPaidTrackRetired();
 
-            bool IsStrictlyOptimalWithScore() => CleanWin()
-                && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
-                && HotEconomicUpperBounds.CannotBeat(in globalZeroPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: false)
-                && HotEconomicUpperBounds.CannotBeat(in globalPaidUpperBound, in bestKey, in hotPolicy, allowScoreTie: false);
+            bool IsStrictlyOptimalWithScore() => IsZeroPaidTrackStrictlyRetired() && IsPaidTrackStrictlyRetired();
 
             bool PracticalZeroLoss() => IsEconomicallyOptimal()
                 || (CleanWin()
                     && bestKey.ProjectedBattleHpLost <= 0
+                    && bestKey.EnemyHp <= 0
                     && bestKey.OptionalPaidPotionCount == 0
                     && bestKey.AllStrategyTargetsSatisfied
                     && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy)
@@ -1188,6 +1193,8 @@ internal static class HotSearchCoordinator
                     in hotPolicy, allowFree, allowForced, maxPotionUses, memberIsRestricted, hasCheckpointSeed: false);
                 bool memberCoversPaid = DoesPassCoverGlobalPaidTrack(
                     in hotPolicy, allowPaid, allowFree, allowForced, maxPotionUses, memberIsRestricted, hasCheckpointSeed: false);
+                if (allowFree && maxPotionUses < 0 && !memberIsRestricted)
+                    searchedFreePotionPass = true;
 
                 bool useTurnBoundaryRollouts = policy.EnableTurnBoundaryRollouts && !disableTurnBoundaryRollouts;
                 HotPassOutcome pass = RunBeamPass(rootBundle, in memberPolicy, in evalLookup, memberCosts,
@@ -1388,10 +1395,12 @@ internal static class HotSearchCoordinator
                 HotIncumbentBound bound = (!strictZero || hasBaselineKey) && bestKey.OptionalPaidPotionCount > 0
                     ? globalIncumbent
                     : baseCleanTheftBound;
+                bool paidTrackHasUpside = !staticPaidCeiling.IsDead && !IsPaidTrackRetired();
+                bool freeTrackHasUpside = strictZero && hasZeroCostOptionalPotions && !IsZeroPaidTrackRetired();
                 bool skipDeadZeroPhaseA = strictZero && !singleMember
                     && (zeroPotProvenDead || (number == 3 && !CleanWin() && !hasBaselineKey && paidPotions))
                     && SmartNeedsPaid(in baselineKey)
-                    && !IsPaidTrackRetired();
+                    && (paidTrackHasUpside || freeTrackHasUpside);
 
                 byte stageChoiceTier = canScaleAdaptiveStages ? (byte)Math.Clamp(number, 1, 3) : (byte)0;
                 SolverSearchProfile ApplyStageChoiceCaps(SolverSearchProfile baseProfile)
@@ -1440,12 +1449,17 @@ internal static class HotSearchCoordinator
                     if (certified || practical)
                         return phaseA.StopReason;
 
+                    paidTrackHasUpside = !staticPaidCeiling.IsDead && !IsPaidTrackRetired();
+                    freeTrackHasUpside = strictZero && hasZeroCostOptionalPotions && !IsZeroPaidTrackRetired();
                     bool smartNeedsPhaseB = SmartNeedsPaid(in baselineKey)
-                        && !IsPaidTrackRetired();
+                        && (paidTrackHasUpside || freeTrackHasUpside);
                     if (singleMember || !smartNeedsPhaseB)
                     {
                         SetCertification(
-                            phaseAExhausted && (!paidPotions || (!hasZeroCostOptionalPotions && IsPaidTrackStrictlyRetired())),
+                            phaseAExhausted
+                                && (!paidPotions
+                                    || ((!strictZero || !hasZeroCostOptionalPotions || IsZeroPaidTrackStrictlyRetired())
+                                        && (staticPaidCeiling.IsDead || IsPaidTrackStrictlyRetired()))),
                             in phaseA);
                         return phaseA.StopReason;
                     }
@@ -1460,17 +1474,21 @@ internal static class HotSearchCoordinator
                     return SearchStopReason.TimeLimit;
 
                 bool cleanWin = CleanWin();
+                bool phaseBAllowPaid = paidTrackHasUpside;
                 HotEvalMode paidMode = mode == HotEvalMode.Offense && cleanWin ? HotEvalMode.Balanced : mode;
                 SolverSearchProfile phaseBProfile = ApplyStageChoiceCaps(policy.Profile);
                 HotPassOutcome phaseB = RunMember(
                     phaseBProfile with { BeamWidth = ResolveStagePotionBeamWidth(width), MaxExpandedNodes = available },
-                    paidMode, true, true, forced, rescue && !cleanWin, horizon, ref bound, "正在评估药水路线",
+                    paidMode, phaseBAllowPaid, true, forced, rescue && !cleanWin, horizon, ref bound, "正在评估药水路线",
                     SearchPhaseKind.EvaluatingPotions,
-                    paidPhase: true, enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier,
+                    paidPhase: phaseBAllowPaid, enableStructuralDedup: enableStructuralDedup, choiceScreeningTier: stageChoiceTier,
                     disableTurnBoundaryRollouts: disableTurnBoundaryRollouts);
                 if (fullBudget.IsTakeoverRequested)
                     return SearchStopReason.None;
-                SetCertification(phaseAExhausted && phaseB.WasLosslesslyExhausted, in phaseB);
+                SetCertification(
+                    phaseB.WasLosslesslyExhausted
+                        && (phaseBAllowPaid || staticPaidCeiling.IsDead || IsPaidTrackStrictlyRetired()),
+                    in phaseB);
                 CheckEconomicOptimalityCompletion(in phaseB);
                 return phaseB.StopReason;
             }
@@ -1489,10 +1507,12 @@ internal static class HotSearchCoordinator
                 bool SmallTreeWin()
                 {
                     int loss = Math.Max(bestKey.ProjectedBattleHpLost, bestKey.StrategicHpDeficit);
-                    return CleanWin() && bestKey.AllStrategyTargetsSatisfied && bestKey.OptionalPaidPotionCount == 0
+                    return CleanWin() && bestKey.AllStrategyTargetsSatisfied && !hotPolicy.HasPotentialGrowthUpside
+                        && bestKey.EnemyHp <= 0 && bestKey.OptionalPaidPotionCount == 0
                         && loss * 4L < hotPolicy.InitialPlayerHp && loss < (eliteOrBoss ? 8 : 18);
                 }
-                bool cheapWin = !prefixTruncated && totalExpanded <= 32_768 && totalTransitions <= 262_144 && SmallTreeWin();
+                bool cheapWin = !prefixTruncated && totalExpanded <= 32_768 && totalTransitions <= 262_144 && SmallTreeWin()
+                    && (!sharedZeroPrefix || !hasZeroCostOptionalPotions || searchedFreePotionPass || IsZeroPaidTrackRetired());
                 bool widenCheapWin = cheapWin && prefixPruned && !PracticalZeroLoss()
                     && Math.Max(bestKey.ProjectedBattleHpLost, bestKey.StrategicHpDeficit) > 0;
                 if (!certified)
@@ -1546,7 +1566,7 @@ internal static class HotSearchCoordinator
 
             bool BasePortfolioAllowsPaid() => optional && (!smart || SmartNeedsPaid(in baselineKey));
 
-            bool PortfolioAllowsPaid() => BasePortfolioAllowsPaid() && !IsPaidTrackRetired();
+            bool PortfolioAllowsPaid() => BasePortfolioAllowsPaid() && !IsPaidTrackRetired() && !staticPaidCeiling.IsDead;
 
             HotPassOutcome RunPortfolioMember(
                 SolverSearchProfile profile,
@@ -1566,10 +1586,10 @@ internal static class HotSearchCoordinator
             {
                 if (fullBudget.IsTakeoverRequested)
                     return default;
-                bool paidTrackRetiredNow = IsPaidTrackRetired();
+                bool paidTrackRetiredNow = IsPaidTrackRetired() || staticPaidCeiling.IsDead;
                 bool portfolioAllowsPaid = PortfolioAllowsPaid();
                 bool allowPaid = !zeroPaid && maxOptionalPaidPotions != 0 && portfolioAllowsPaid;
-                bool allowFree = zeroPaid || (optional && (!smart || allowPaid || paidTrackRetiredNow));
+                bool allowFree = zeroPaid || (optional && (!smart || allowPaid || paidTrackRetiredNow || (hasZeroCostOptionalPotions && !IsZeroPaidTrackRetired())));
                 bool inheritGlobalIncumbent = !turn1Tabu.IsActive
                     && minPaidPotionTurn <= 0
                     && !allowPaid
@@ -1617,7 +1637,8 @@ internal static class HotSearchCoordinator
                     MarkZeroPaidProvenDead();
                 bool certifiesFullPolicy = !isRestricted
                     && (CanCertifyPortfolioPass(pass.WasLosslesslyExhausted, paidPotions, portfolioAllowsPaid, allowPaid)
-                        || (pass.WasLosslesslyExhausted && !allowPaid && (allowFree || !hasZeroCostOptionalPotions) && IsPaidTrackStrictlyRetired()));
+                        || (pass.WasLosslesslyExhausted && !allowPaid && (allowFree || !hasZeroCostOptionalPotions)
+                            && (staticPaidCeiling.IsDead || IsPaidTrackStrictlyRetired())));
                 SetCertification(certifiesFullPolicy, in pass);
                 CheckEconomicOptimalityCompletion(in pass);
                 return pass;
@@ -1635,6 +1656,7 @@ internal static class HotSearchCoordinator
                 return avoidableHpLost > 0
                     || bestKey.StrategicHpDeficit > 0
                     || bestKey.OptionalPaidPotionCount > 0
+                    || hotPolicy.HasPotentialGrowthUpside
                     || (hotPolicy.HasAnyStrategyTargets && !bestKey.AllStrategyTargetsSatisfied);
             }
 
@@ -1702,7 +1724,7 @@ internal static class HotSearchCoordinator
                     bool hasRemainingPaidPotion = (hotPolicy.PaidOptionalSlotMask & ~seed.PotionMask) != 0
                         || seed.State.CombatGeneratedPotionMask != 0
                         || ((hotPolicy.HasAlchemizeInDeck || hotPolicy.HasForcedEntropicBrew) && !hotPolicy.HasSozu);
-                    bool paidTrackRetiredNow = IsPaidTrackRetired();
+                    bool paidTrackRetiredNow = IsPaidTrackRetired() || staticPaidCeiling.IsDead;
                     bool suffixAllowPaid = allowAdditionalPaidPotions
                         && BasePortfolioAllowsPaid()
                         && !paidTrackRetiredNow
@@ -3943,7 +3965,9 @@ internal static class HotSearchCoordinator
         bool allowExportPaidUpperBound = true,
         bool disableDuplicateHandPruning = false,
         bool disableCertifiedIncumbentPruning = false,
-        bool disableUpperBoundEarlyStop = false)
+        bool disableUpperBoundEarlyStop = false,
+        bool disableNoOpPotionPruning = false,
+        bool disablePostVictoryTurnCap = false)
     {
         expander.PrepareBatch(ParentBatchSize);
         if (enableTurnBoundaryRollouts && rolloutHorizonTurns > 0)
@@ -4089,7 +4113,8 @@ internal static class HotSearchCoordinator
             minPaidPotionTurn: minPaidPotionTurn,
             allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions,
             disableDuplicateHandPruning: disableDuplicateHandPruning,
-            disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning);
+            disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
+            disableNoOpPotionPruning: disableNoOpPotionPruning);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -4111,7 +4136,8 @@ internal static class HotSearchCoordinator
             minPaidPotionTurn: minPaidPotionTurn,
             allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions,
             disableDuplicateHandPruning: disableDuplicateHandPruning,
-            disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning);
+            disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
+            disableNoOpPotionPruning: disableNoOpPotionPruning);
 
         (int earlyTurnBoundaryWidth, int earlyMidTurnWidth) = EarlyWidths(beamWidth);
         int maxFrontierWidth = Math.Max(beamWidth, earlyTurnBoundaryWidth);
@@ -4291,7 +4317,8 @@ internal static class HotSearchCoordinator
                     relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
                     allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions,
                     disableDuplicateHandPruning: disableDuplicateHandPruning,
-                    disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning);
+                    disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
+                    disableNoOpPotionPruning: disableNoOpPotionPruning);
 
                 HotIncumbentBound frozenIncumbent = incumbent;
                 int setupPrunesBefore = stats.IncumbentPrunes;
@@ -4444,7 +4471,7 @@ internal static class HotSearchCoordinator
             {
                 if ((currentTurnFrontier.Count == 0 && (turnLayer > 0 || turnSetupEndedTurnNodes.Count == 0)) || stopTargetReached)
                     break;
-                if (lockedEndTurn == 0 && HasExceededPostVictoryTurnCap(
+                if (lockedEndTurn == 0 && !disablePostVictoryTurnCap && HasExceededPostVictoryTurnCap(
                     hasVictory,
                     in bestVictoryKey,
                     passStartTurn + turnLayer,
@@ -4498,6 +4525,7 @@ internal static class HotSearchCoordinator
                         || bestVictoryKey.OptionalPaidPotionCount > 0
                         || bestVictoryKey.DeathSaveUseCount > 0
                         || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
+                        || hotPolicy.HasPotentialGrowthUpside
                         || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied));
                 int perTurnNodeCap = (hasVictory && !keepPostVictoryTurnCap)
                     ? remainingPassNodes
@@ -5170,6 +5198,7 @@ internal static class HotSearchCoordinator
                                     minProjectedBattleHpLost: hotPolicy.BattleHpLostSoFar + n.HpLost,
                                     minProjectedBattlePotions: minZeroPotions,
                                     minCombatEndedTurn: n.Turn,
+                                    minEnemyHp: 0,
                                     maxVictoryScore: long.MaxValue);
                                 remZero = HotTrackUpperBound.UnionOf(in remZero, in nodeBound);
                             }
@@ -5243,6 +5272,7 @@ internal static class HotSearchCoordinator
                                     minProjectedBattleHpLost: hotPolicy.BattleHpLostSoFar + n.HpLost,
                                     minProjectedBattlePotions: hotPolicy.BattlePotionsUsedSoFar + minNodePaidPots,
                                     minCombatEndedTurn: n.Turn,
+                                    minEnemyHp: 0,
                                     maxVictoryScore: long.MaxValue);
                                 remPaid = HotTrackUpperBound.UnionOf(in remPaid, in nodeBound);
                             }
@@ -5298,7 +5328,7 @@ internal static class HotSearchCoordinator
                     break;
                 }
 
-                if (lockedEndTurn == 0 && HasExceededPostVictoryTurnCap(
+                if (lockedEndTurn == 0 && !disablePostVictoryTurnCap && HasExceededPostVictoryTurnCap(
                     hasVictory,
                     in bestVictoryKey,
                     passStartTurn + turnLayer + 1,
@@ -5441,7 +5471,7 @@ internal static class HotSearchCoordinator
                     if (stopTargetReached || !allRolloutsCompleted || budget.IsTakeoverRequested)
                         break;
 
-                    if (lockedEndTurn == 0 && HasExceededPostVictoryTurnCap(
+                    if (lockedEndTurn == 0 && !disablePostVictoryTurnCap && HasExceededPostVictoryTurnCap(
                         hasVictory,
                         in bestVictoryKey,
                         passStartTurn + turnLayer + 1,
@@ -5952,7 +5982,7 @@ internal static class HotSearchCoordinator
         ref HotTrackUpperBound prunedPaidBound)
     {
         // Every L3-pruned node is strictly dominated by usedBound on Steps 1–9 (never pruned on a Step 9 tie),
-        // so MaxVictoryScore = long.MinValue certifies it cannot beat any incumbent >=_{1..9} usedBound.
+        // so MinEnemyHp = int.MaxValue and MaxVictoryScore = long.MinValue certifies it cannot beat any incumbent >=_{1..9} usedBound.
         if (!waveAllowPaid && usedBound.HasCertifiedZeroPotionBound)
         {
             HotTrackUpperBound zPruned = new(
@@ -5964,6 +5994,7 @@ internal static class HotSearchCoordinator
                 minProjectedBattleHpLost: usedBound.BestZeroPotionBattleHpLost,
                 minProjectedBattlePotions: policy.BattlePotionsUsedSoFar,
                 minCombatEndedTurn: usedBound.BestZeroPotionEndTurn,
+                minEnemyHp: int.MaxValue,
                 maxVictoryScore: long.MinValue);
             prunedZeroBound = HotTrackUpperBound.UnionOf(in prunedZeroBound, in zPruned);
         }
@@ -5979,6 +6010,7 @@ internal static class HotSearchCoordinator
                 minProjectedBattleHpLost: usedBound.BestOverallBattleHpLost,
                 minProjectedBattlePotions: usedBound.BestOverallPotionCount,
                 minCombatEndedTurn: usedBound.BestOverallEndTurn,
+                minEnemyHp: int.MaxValue,
                 maxVictoryScore: long.MinValue);
             prunedZeroBound = HotTrackUpperBound.UnionOf(in prunedZeroBound, in oPruned);
             if (waveAllowPaid)
@@ -6034,6 +6066,7 @@ internal static class HotSearchCoordinator
                     minProjectedBattleHpLost: key.ProjectedBattleHpLost,
                     minProjectedBattlePotions: key.ProjectedBattlePotionCount,
                     minCombatEndedTurn: key.CombatEndedTurn,
+                    minEnemyHp: key.EnemyHp,
                     maxVictoryScore: key.Score);
                 if (key.OptionalPaidPotionCount == 0)
                 {
@@ -6537,6 +6570,7 @@ internal static class HotSearchCoordinator
             || bestVictoryKey.OptionalPaidPotionCount > 0
             || bestVictoryKey.DeathSaveUseCount > 0
             || !IsCleanTheftRecovery(in bestVictoryKey, in hotPolicy)
+            || hotPolicy.HasPotentialGrowthUpside
             || (hotPolicy.HasAnyStrategyTargets && !bestVictoryKey.AllStrategyTargetsSatisfied);
 
     private static int ResolveEffectiveMaxCardBranches(int configuredMaxCardBranches)
@@ -6558,6 +6592,7 @@ internal static class HotSearchCoordinator
             && !bestVictoryKey.AllStrategyTargetsSatisfied;
 
         bool canHealOrGrow = hotPolicy.HasAnyHealOrUnknownGeneration
+            || hotPolicy.HasPotentialGrowthUpside
             || unsatisfiedStrategyTargets
             || (allowPaidOptionalPotions
                 && (hotPolicy.HasPaidHealPotion || hotPolicy.HasPaidFruitJuice || hotPolicy.HasPaidEntropicBrew || hotPolicy.HasForcedEntropicBrew))

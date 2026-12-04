@@ -27,8 +27,8 @@ internal static class HotPotionPolicy
     {
         if (baseline.HasCentiPrecision && candidate.HasCentiPrecision)
         {
-            int deltaCenti = candidate.NetPersistentHpDeltaCenti - baseline.NetPersistentHpDeltaCenti;
-            return deltaCenti > 0 ? HotRouteQuality.RoundCentiToHp(deltaCenti) : 0;
+            long deltaCenti = (long)candidate.NetPersistentHpDeltaCenti - baseline.NetPersistentHpDeltaCenti;
+            return deltaCenti > 0L ? (int)Math.Min((deltaCenti + 50L) / HotSearchConstants.HpFixedScale, int.MaxValue) : 0;
         }
         return Math.Max(0, baseline.StrategicHpDeficit - candidate.StrategicHpDeficit);
     }
@@ -355,7 +355,8 @@ internal static class HotPotionPolicy
         if (!policy.HasSozu
             && (policy.HasPaidEntropicBrew
                 || policy.HasForcedEntropicBrew
-                || (policy.HasAlchemizeInDeck && beltFullNow)))
+                || policy.HasAlchemizeInDeck
+                || (s.CombatGeneratedPotionMask != 0 && HasLiveGeneratedPotionGenerator(in s, rules))))
         {
             return false;
         }
@@ -408,6 +409,29 @@ internal static class HotPotionPolicy
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasLiveGeneratedPotionGenerator(in CombatHotState s, HotRules? rules)
+    {
+        if (rules == null)
+            return true;
+        uint mask = s.CombatGeneratedPotionMask;
+        int slotCount = Math.Min((int)s.PotionSlotCount, HotLimits.MaxPotions);
+        while (mask != 0)
+        {
+            int slot = System.Numerics.BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            if (slot >= slotCount)
+                continue;
+            ushort defId = s.Potions[slot];
+            if (defId == 0 || defId >= rules.Potions.Length)
+                continue;
+            HotPotionDef pDef = rules.Potions[defId];
+            if (pDef.CanGenerateUnknown || ResolvePotionId(pDef) == HotCustomPotionId.EntropicBrew)
+                return true;
+        }
+        return false;
+    }
+
     public static int ComputeNetPotionOpportunityCostCenti(
         int optionalPaidRawHpCost, int optionalPaidCount, int alchemizeCount, int endEmptyPotionSlots,
         in HotSearchPolicy policy)
@@ -415,9 +439,12 @@ internal static class HotPotionPolicy
 
     public static int ComputeNetPotionOpportunityCostCenti(
         int optionalPaidRawHpCost, int optionalPaidCount, in HotSearchPolicy policy)
-        => policy.EncounterBossHpRelief == BossHpRelief.RunEnding
-            ? optionalPaidCount * HotSearchConstants.RunEndingPotionTieBreakCenti
-            : optionalPaidRawHpCost * HotSearchConstants.HpFixedScale;
+    {
+        long cost = policy.EncounterBossHpRelief == BossHpRelief.RunEnding
+            ? (long)Math.Max(0, optionalPaidCount) * HotSearchConstants.RunEndingPotionTieBreakCenti
+            : (long)Math.Max(0, optionalPaidRawHpCost) * HotSearchConstants.HpFixedScale;
+        return (int)Math.Min(cost, int.MaxValue);
+    }
 
     /// <summary>
     /// Enforces ONLY hard constraints (forced root potion slots, Disabled, RequireAtLeastOne).
@@ -494,7 +521,10 @@ internal static class HotPotionPolicy
         }
 
         if (canUseFreePotion && (baseline.ProjectedBattleHpLost > policy.BattleHpLostSoFar
+            || baseline.StrategicHpDeficit > 0
+            || baseline.EnemyHp > 0
             || !baseline.AllStrategyTargetsSatisfied || policy.HasNonPotionHealOrUnknownGeneration
+            || policy.HasPotentialGrowthUpside
             || (baseline.EmptyPotionSlots == 0 && policy.BaseReplacementCreditCenti > 0)))
             return true;
 

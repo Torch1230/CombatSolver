@@ -240,4 +240,70 @@ internal sealed class CombatRootSnapshot
             postCombatRelicHeal,
             potionRewardOutlook);
     }
+
+    internal static CombatRootSnapshot CreateSyntheticForTest(
+        HotRootBundle hotRoot,
+        PostCombatRelicHealProfile? postCombatRelicHeal = null,
+        PotionRewardOutlook? potionRewardOutlook = null,
+        BossHpRelief bossHpRelief = BossHpRelief.None,
+        bool hasRenewablePotionShapedRock = false)
+    {
+        CombatHotState rootState = hotRoot.RootState;
+        HotRules rules = hotRoot.Rules;
+        ContinuationStamp stamp = new(string.Empty);
+        LiveCombatStamp liveStamp = LiveCombatStamp.FromContinuation(stamp);
+        IntentForecast forecast = new()
+        {
+            Rounds = [],
+            HasUnsupportedIntent = false,
+            IsExactForModeledDamage = true,
+            UnsupportedDetails = [],
+            ApproximationDetails = [],
+            MonsterAiCountersByRound = [],
+        };
+        HashSet<string> cardIds = new(StringComparer.Ordinal);
+        int totalCards = rootState.TotalCardCount;
+        for (int i = 0; i < totalCards; i++)
+        {
+            ushort defId = rootState.Cards[i].CardDefId;
+            if (defId != 0 && defId < rules.Cards.Length && !string.IsNullOrEmpty(rules.Cards[defId].Entry))
+                cardIds.Add(rules.Cards[defId].Entry);
+        }
+        ulong aliveEnemyMask = 0UL;
+        for (int i = 0; i < rootState.EnemyCount && i < 64; i++)
+        {
+            if ((rootState.Enemies[i].Vital.Flags & HotCreatureFlags.Alive) != 0)
+                aliveEnemyMask |= 1UL << i;
+        }
+        PostCombatRelicHealProfile heal = postCombatRelicHeal ?? new PostCombatRelicHealProfile(
+            rules.PostCombatRelicUnconditionalHeal,
+            rules.PostCombatRelicWoundedHeal,
+            rules.PostCombatRelicWoundedHpPercent);
+        return new CombatRootSnapshot(
+            hotRoot,
+            playerIdentity: null!,
+            enemies: Array.Empty<Creature>(),
+            forecast,
+            liveStamp,
+            stamp,
+            playerCount: 1,
+            startTurnNumber: Math.Max(1, (int)rootState.PlayerTurnNumber),
+            totalFloor: 1,
+            initialPlayerHp: rootState.Player.CurrentHp,
+            initialPlayerMaxHp: rootState.Player.MaxHp,
+            potionSlotCount: rootState.PotionSlotCount,
+            searchablePotions: Array.Empty<SearchablePotionSlotSnapshot>(),
+            initialAliveEnemyMask: aliveEnemyMask,
+            currentSide: CombatSide.Player,
+            playerPhase: PlayerTurnPhase.Play,
+            encounterRoomType: null,
+            bossHpRelief: bossHpRelief,
+            captureElapsedMilliseconds: 0d,
+            capturedCardCount: totalCards,
+            capturedPowerCount: rootState.PowerCount,
+            playerCardIds: cardIds,
+            hasRenewablePotionShapedRock: hasRenewablePotionShapedRock || rules.HasRenewablePotionShapedRock,
+            postCombatRelicHeal: heal,
+            potionRewardOutlook: potionRewardOutlook ?? PotionRewardOutlook.None);
+    }
 }

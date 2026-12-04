@@ -255,6 +255,8 @@ internal readonly struct HotIncumbentBound
     public readonly int BestOverallStrategyGoalHpCredit;
     public readonly int BestOverallStrategyGoalCount;
     public readonly bool HasCleanTheftIncumbent;
+    public readonly int BestZeroPotionEnemyHp;
+    public readonly int BestOverallEnemyHp;
 
     public HotIncumbentBound(
         bool hasCertifiedZeroPotionBound,
@@ -273,7 +275,9 @@ internal readonly struct HotIncumbentBound
         int bestZeroPotionStrategyGoalCount = 0,
         int bestOverallStrategyGoalHpCredit = 0,
         int bestOverallStrategyGoalCount = 0,
-        bool hasCleanTheftIncumbent = false)
+        bool hasCleanTheftIncumbent = false,
+        int bestZeroPotionEnemyHp = int.MaxValue,
+        int bestOverallEnemyHp = int.MaxValue)
     {
         HasCertifiedZeroPotionBound = hasCertifiedZeroPotionBound;
         BestZeroPotionHpDeltaCenti = bestZeroPotionHpDeltaCenti;
@@ -292,6 +296,8 @@ internal readonly struct HotIncumbentBound
         BestOverallStrategyGoalHpCredit = bestOverallStrategyGoalHpCredit;
         BestOverallStrategyGoalCount = bestOverallStrategyGoalCount;
         HasCleanTheftIncumbent = hasCleanTheftIncumbent;
+        BestZeroPotionEnemyHp = bestZeroPotionEnemyHp;
+        BestOverallEnemyHp = bestOverallEnemyHp;
     }
 
     public HotIncumbentBound WithCleanTheftIncumbent()
@@ -312,7 +318,9 @@ internal readonly struct HotIncumbentBound
             BestZeroPotionStrategyGoalCount,
             BestOverallStrategyGoalHpCredit,
             BestOverallStrategyGoalCount,
-            hasCleanTheftIncumbent: true);
+            hasCleanTheftIncumbent: true,
+            bestZeroPotionEnemyHp: BestZeroPotionEnemyHp,
+            bestOverallEnemyHp: BestOverallEnemyHp);
 
     public static HotIncumbentBound None => new(false, 0, 0, false, 0, 0, 0, int.MaxValue, int.MaxValue, int.MaxValue);
 }
@@ -1190,6 +1198,7 @@ internal static class HotEvaluator
         int zHpDelta = incumbent.BestZeroPotionHpDeltaCenti;
         int zBattleHpLost = zHas ? incumbent.BestZeroPotionBattleHpLost : int.MaxValue;
         int zTurn = incumbent.BestZeroPotionEndTurn;
+        int zEnemyHp = zHas ? incumbent.BestZeroPotionEnemyHp : int.MaxValue;
         bool zAllTargets = incumbent.BestZeroPotionAllTargetsSatisfied;
         int zGoalHp = incumbent.BestZeroPotionStrategyGoalHpCredit;
         int zGoalCount = incumbent.BestZeroPotionStrategyGoalCount;
@@ -1200,6 +1209,7 @@ internal static class HotEvaluator
         int oBattleHpLost = oHas ? incumbent.BestOverallBattleHpLost : int.MaxValue;
         int oPotionCount = oHas ? incumbent.BestOverallPotionCount : int.MaxValue;
         int oTurn = incumbent.BestOverallEndTurn;
+        int oEnemyHp = oHas ? incumbent.BestOverallEnemyHp : int.MaxValue;
         bool oAllTargets = incumbent.BestOverallAllTargetsSatisfied;
         int oGoalHp = incumbent.BestOverallStrategyGoalHpCredit;
         int oGoalCount = incumbent.BestOverallStrategyGoalCount;
@@ -1216,12 +1226,15 @@ internal static class HotEvaluator
                             && (key.StrategyGoalCount > zGoalCount
                                 || (key.StrategyGoalCount == zGoalCount
                                     && (key.ProjectedBattleHpLost < zBattleHpLost
-                                        || (key.ProjectedBattleHpLost == zBattleHpLost && key.CombatEndedTurn < zTurn))))))))
+                                        || (key.ProjectedBattleHpLost == zBattleHpLost
+                                            && (key.CombatEndedTurn < zTurn
+                                                || (key.CombatEndedTurn == zTurn && key.EnemyHp < zEnemyHp))))))))))
             {
                 zHas = true;
                 zHpDelta = key.NetPersistentHpDeltaCenti;
                 zBattleHpLost = key.ProjectedBattleHpLost;
                 zTurn = key.CombatEndedTurn;
+                zEnemyHp = key.EnemyHp;
                 zAllTargets = key.AllStrategyTargetsSatisfied;
                 zGoalHp = key.StrategyGoalHpCredit;
                 zGoalCount = key.StrategyGoalCount;
@@ -1242,7 +1255,9 @@ internal static class HotEvaluator
                                 && (key.ProjectedBattleHpLost < oBattleHpLost
                                     || (key.ProjectedBattleHpLost == oBattleHpLost
                                         && (key.ProjectedBattlePotionCount < oPotionCount
-                                            || (key.ProjectedBattlePotionCount == oPotionCount && key.CombatEndedTurn < oTurn))))))))))
+                                            || (key.ProjectedBattlePotionCount == oPotionCount
+                                                && (key.CombatEndedTurn < oTurn
+                                                    || (key.CombatEndedTurn == oTurn && key.EnemyHp < oEnemyHp))))))))))))
         {
             oHas = true;
             oValue = vCenti;
@@ -1250,6 +1265,7 @@ internal static class HotEvaluator
             oBattleHpLost = key.ProjectedBattleHpLost;
             oPotionCount = key.ProjectedBattlePotionCount;
             oTurn = key.CombatEndedTurn;
+            oEnemyHp = key.EnemyHp;
             oAllTargets = key.AllStrategyTargetsSatisfied;
             oGoalHp = key.StrategyGoalHpCredit;
             oGoalCount = key.StrategyGoalCount;
@@ -1265,7 +1281,8 @@ internal static class HotEvaluator
                 zAllTargets, oAllTargets,
                 zGoalHp, zGoalCount,
                 oGoalHp, oGoalCount,
-                newCleanTheft);
+                newCleanTheft,
+                zEnemyHp, oEnemyHp);
         }
 
         return changed;

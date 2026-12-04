@@ -499,7 +499,7 @@ internal readonly struct HotSearchPolicy
                     }
                     paidSlotMinSpendCenti[slot] = EncounterBossHpRelief == BossHpRelief.RunEnding
                         ? HotSearchConstants.RunEndingPotionTieBreakCenti
-                        : Math.Max(0, minRawSpend) * HotSearchConstants.HpFixedScale;
+                        : (int)Math.Min((long)Math.Max(0, minRawSpend) * HotSearchConstants.HpFixedScale, int.MaxValue);
 
                     if (pDef.CanGenerateUnknown)
                         paidUnknownGenMask |= slotBit;
@@ -1254,17 +1254,19 @@ internal static class HotRouteQuality
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int RoundCentiToHp(int centi)
         => centi >= 0
-            ? (centi + 50) / HotSearchConstants.HpFixedScale
-            : -((-centi + 50) / HotSearchConstants.HpFixedScale);
+            ? (int)(((long)centi + 50L) / HotSearchConstants.HpFixedScale)
+            : -(int)((-(long)centi + 50L) / HotSearchConstants.HpFixedScale);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int DeathSavePremium(int useCount, int rootMaxHp)
-        => useCount * Math.Max(50, rootMaxHp);
+        => (int)Math.Min((long)Math.Max(0, useCount) * Math.Max(50L, (long)rootMaxHp), int.MaxValue);
 
     /// <summary>
     /// Single canonical persistent post-combat HP delta in centi-HP (<c>100 = 1.00 Persistent HP</c>).
     /// Normalizes ALL HP terms (damage blocked, healing, post-combat relic heal, MaxHP gain/loss, growth credit)
     /// into the exact same unit BEFORE combining. Higher is strictly better.
+    /// Uses 64-bit intermediate arithmetic and saturates cleanly into <c>[int.MinValue + 1, int.MaxValue]</c>
+    /// so extreme HP values never wrap across the signed <c>int</c> boundary.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ComputeNetPersistentHpDeltaCenti(
@@ -1283,31 +1285,34 @@ internal static class HotRouteQuality
         int deathSaveUseCount = -1,
         int potionInventoryCreditHp = 0)
     {
-        int hpScale = PersistentHpScale(bossHpRelief);
-        int deathSaveHp = Math.Max(0, deathSaveHpRestored);
-        int rawHpDelta = (endPlayerHp + postCombatMonotoneHeal - deathSaveHp) - initialPlayerHp;
+        long hpScale = PersistentHpScale(bossHpRelief);
+        long deathSaveHp = Math.Max(0L, (long)deathSaveHpRestored);
+        long rawHpDelta = (long)endPlayerHp + postCombatMonotoneHeal - deathSaveHp - initialPlayerHp;
 
-        int maxHpGain = Math.Max(0, endPlayerMaxHp - initialPlayerMaxHp);
-        int nonFeedMaxHpGain = Math.Max(0, maxHpGain - Math.Max(0, feedMaxHpExcluded));
-        int maxHpLoss = Math.Max(0, initialPlayerMaxHp - endPlayerMaxHp);
+        long maxHpGain = Math.Max(0L, (long)endPlayerMaxHp - initialPlayerMaxHp);
+        long nonFeedMaxHpGain = Math.Max(0L, maxHpGain - Math.Max(0L, (long)feedMaxHpExcluded));
+        long maxHpLoss = Math.Max(0L, (long)initialPlayerMaxHp - endPlayerMaxHp);
 
-        int maxHpGainCreditCenti = (bossHpRelief != BossHpRelief.RunEnding && !ignoreLongTermRewards)
+        long maxHpGainCreditCenti = (bossHpRelief != BossHpRelief.RunEnding && !ignoreLongTermRewards)
             ? nonFeedMaxHpGain * HotSearchConstants.MaxHpGainWeightCenti
-            : 0;
-        int maxHpLossPenaltyCenti = bossHpRelief != BossHpRelief.RunEnding
+            : 0L;
+        long maxHpLossPenaltyCenti = bossHpRelief != BossHpRelief.RunEnding
             ? maxHpLoss * HotSearchConstants.MaxHpLossWeightCenti
-            : 0;
-        int deathSavePenaltyCenti = DeathSavePremium(
-            deathSaveUseCount >= 0 ? deathSaveUseCount : (deathSaveHp > 0 ? 1 : 0), initialPlayerMaxHp)
+            : 0L;
+        int effectiveDeathSaves = deathSaveUseCount >= 0 ? deathSaveUseCount : (deathSaveHp > 0L ? 1 : 0);
+        long deathSavePenaltyCenti = (long)Math.Max(0, effectiveDeathSaves)
+            * Math.Max(50L, (long)initialPlayerMaxHp)
             * HotSearchConstants.HpFixedScale;
 
-        int totalStrategicCredit = growthHpCredit + relicHpCredit + relicHealingHpCredit + potionInventoryCreditHp;
+        long totalStrategicCredit = (long)growthHpCredit + relicHpCredit + relicHealingHpCredit + potionInventoryCreditHp;
 
-        return rawHpDelta * hpScale
+        long totalCenti = rawHpDelta * hpScale
             + maxHpGainCreditCenti
             - maxHpLossPenaltyCenti
             + totalStrategicCredit * HotSearchConstants.HpFixedScale
             - deathSavePenaltyCenti;
+
+        return (int)Math.Clamp(totalCenti, int.MinValue + 1L, int.MaxValue);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1325,7 +1330,7 @@ internal static class HotRouteQuality
         bool won = node.ActionCount > 0 && node.IsVictory;
         bool survives = !node.IsDefeat && node.PlayerHp > 0;
 
-        int endPlayerMaxHp = Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta);
+        int endPlayerMaxHp = (int)Math.Clamp((long)policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta, 1L, int.MaxValue);
         int postCombatHeal = RankedPostCombatRelicHeal(
             policy.PostCombatRelicHeal,
             won,
@@ -1426,8 +1431,8 @@ internal static class HotRouteQuality
             if (pureGrowthRewardCount == 0 && relicSatisfiedPriority == 0 && q.GrowthRewardCount != 0)
                 pureGrowthRewardCount = q.GrowthRewardCount;
 
-            int netHpDeltaCentiFromQ = -q.StrategicHpDeficit * HotSearchConstants.HpFixedScale;
-            int potionCostCentiFromQ = Math.Max(0, q.PotionStrategicCost) * HotSearchConstants.HpFixedScale;
+            int netHpDeltaCentiFromQ = (int)Math.Clamp(-(long)q.StrategicHpDeficit * HotSearchConstants.HpFixedScale, int.MinValue + 1L, int.MaxValue);
+            int potionCostCentiFromQ = (int)Math.Min((long)Math.Max(0, q.PotionStrategicCost) * HotSearchConstants.HpFixedScale, int.MaxValue);
 
             return new HotRouteKey(
                 Won: q.Won && !isEventDefeat,
@@ -1497,7 +1502,7 @@ internal static class HotRouteQuality
             relicHealingHpCredit: relicHealingHpCredit,
             feedMaxHpExcluded: snapFeedMaxHpExcluded);
 
-        int potionCostCenti = Math.Max(0, result.PotionHpRequired) * HotSearchConstants.HpFixedScale;
+        int potionCostCenti = (int)Math.Min((long)Math.Max(0, result.PotionHpRequired) * HotSearchConstants.HpFixedScale, int.MaxValue);
 
         return new HotRouteKey(
             Won: won,
@@ -1750,7 +1755,7 @@ internal static class HotRouteQuality
 /// Zero-allocation provable lexicographic upper bound for a single potion track (<c>ZeroPaid</c> or <c>Paid</c>)
 /// expressed in <see cref="HotRouteQuality"/>'s exact centi-HP units and certified tie-break lower bounds
 /// (<see cref="MinProjectedBattleHpLost"/>, <see cref="MinProjectedBattlePotions"/>,
-/// <see cref="MinCombatEndedTurn"/>, <see cref="MaxVictoryScore"/>).
+/// <see cref="MinCombatEndedTurn"/>, <see cref="MinEnemyHp"/>, <see cref="MaxVictoryScore"/>).
 /// <c>IsBounded == false</c> represents <c>+infinity</c> (safe fallback when unbounded heal/growth/generation exists);
 /// <c>IsBounded == true &amp;&amp; MaxValueCenti == long.MinValue</c> represents a provably dead/infeasible track.
 /// </summary>
@@ -1764,6 +1769,7 @@ internal readonly struct HotTrackUpperBound
     public readonly int MinProjectedBattleHpLost;
     public readonly int MinProjectedBattlePotions;
     public readonly int MinCombatEndedTurn;
+    public readonly int MinEnemyHp;
     public readonly long MaxVictoryScore;
 
     public bool IsDead => IsBounded && MaxValueCenti == long.MinValue;
@@ -1777,6 +1783,7 @@ internal readonly struct HotTrackUpperBound
         minProjectedBattleHpLost: 0,
         minProjectedBattlePotions: 0,
         minCombatEndedTurn: 0,
+        minEnemyHp: 0,
         maxVictoryScore: long.MaxValue);
 
     public static HotTrackUpperBound Dead => new(
@@ -1788,6 +1795,7 @@ internal readonly struct HotTrackUpperBound
         minProjectedBattleHpLost: int.MaxValue,
         minProjectedBattlePotions: int.MaxValue,
         minCombatEndedTurn: int.MaxValue,
+        minEnemyHp: int.MaxValue,
         maxVictoryScore: long.MinValue);
 
     public HotTrackUpperBound(
@@ -1799,6 +1807,7 @@ internal readonly struct HotTrackUpperBound
         int minProjectedBattleHpLost = 0,
         int minProjectedBattlePotions = 0,
         int minCombatEndedTurn = 0,
+        int minEnemyHp = 0,
         long maxVictoryScore = long.MaxValue)
     {
         IsBounded = isBounded;
@@ -1809,6 +1818,7 @@ internal readonly struct HotTrackUpperBound
         MinProjectedBattleHpLost = minProjectedBattleHpLost;
         MinProjectedBattlePotions = minProjectedBattlePotions;
         MinCombatEndedTurn = minCombatEndedTurn;
+        MinEnemyHp = minEnemyHp;
         MaxVictoryScore = maxVictoryScore;
     }
 
@@ -1847,6 +1857,9 @@ internal readonly struct HotTrackUpperBound
         cmp = b.MinCombatEndedTurn.CompareTo(a.MinCombatEndedTurn);
         if (cmp != 0)
             return cmp;
+        cmp = b.MinEnemyHp.CompareTo(a.MinEnemyHp);
+        if (cmp != 0)
+            return cmp;
         return a.MaxVictoryScore.CompareTo(b.MaxVictoryScore);
     }
 
@@ -1872,6 +1885,7 @@ internal readonly struct HotTrackUpperBound
             minProjectedBattleHpLost: MinProjectedBattleHpLost,
             minProjectedBattlePotions: MinProjectedBattlePotions,
             minCombatEndedTurn: MinCombatEndedTurn,
+            minEnemyHp: MinEnemyHp,
             maxVictoryScore: MaxVictoryScore);
     }
 
@@ -1897,6 +1911,7 @@ internal readonly struct HotTrackUpperBound
             minProjectedBattleHpLost: a.MinProjectedBattleHpLost,
             minProjectedBattlePotions: a.MinProjectedBattlePotions,
             minCombatEndedTurn: a.MinCombatEndedTurn,
+            minEnemyHp: a.MinEnemyHp,
             maxVictoryScore: a.MaxVictoryScore);
     }
 }
@@ -1918,9 +1933,14 @@ internal static class HotEconomicUpperBounds
     private static bool FitsIntCenti(long value)
         => value > int.MinValue && value <= int.MaxValue;
 
+    /// <summary>
+    /// Requires <paramref name="value"/> to stay at or above the saturated terminal floor
+    /// (<c>int.MinValue + 1</c>) and strictly below <c>long.MaxValue</c>, preserving <c>B_V &gt;= V_term</c>
+    /// even if a terminal victory saturates <see cref="HotRouteQuality.ComputeNetPersistentHpDeltaCenti"/>.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool FitsLongValue(long value)
-        => value > long.MinValue && value < long.MaxValue;
+        => value > int.MinValue && value < long.MaxValue;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long TriangularLong(long n)
@@ -2075,6 +2095,7 @@ internal static class HotEconomicUpperBounds
             minProjectedBattleHpLost: policy.BattleHpLostSoFar,
             minProjectedBattlePotions: policy.BattlePotionsUsedSoFar + policy.MinimumRequiredPotionUses,
             minCombatEndedTurn: policy.StartTurnNumber,
+            minEnemyHp: 0,
             maxVictoryScore: long.MaxValue);
     }
 
@@ -2138,6 +2159,7 @@ internal static class HotEconomicUpperBounds
             minProjectedBattleHpLost: policy.BattleHpLostSoFar,
             minProjectedBattlePotions: minPaidPotions,
             minCombatEndedTurn: policy.StartTurnNumber,
+            minEnemyHp: 0,
             maxVictoryScore: long.MaxValue);
     }
 
@@ -2191,6 +2213,8 @@ internal static class HotEconomicUpperBounds
         upperBoundHpDeltaCenti = int.MaxValue;
 
         if (!CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions))
+            return false;
+        if (currentNetPotionCostCenti < 0 || currentNetPotionCostCenti >= int.MaxValue)
             return false;
 
         // P0-2: Active RegenPower stacks (or a consumed root RegenPotion whose live ticks are not inspected)
@@ -2314,6 +2338,8 @@ internal static class HotEconomicUpperBounds
 
         if (!CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions: true))
             return false;
+        if (currentNetPotionCostCenti < 0 || currentNetPotionCostCenti >= int.MaxValue)
+            return false;
 
         if (activeRegenStacks > 0
             || ((activeRegenStacks < 0 || policy.RegenPowerDefId == 0)
@@ -2417,6 +2443,7 @@ internal static class HotEconomicUpperBounds
         bool hasAnyPositiveNet = false;
         long sumPositiveNet = 0L;
         long maxSingleSlotNet = long.MinValue;
+        long totalMinSpend = currentNetPotionCostCenti;
 
         uint paidScan = remainingPaidMask;
         while (paidScan != 0)
@@ -2424,6 +2451,11 @@ internal static class HotEconomicUpperBounds
             int slot = System.Numerics.BitOperations.TrailingZeroCount(paidScan);
             paidScan &= paidScan - 1;
             if ((uint)slot >= (uint)minSpend.Length)
+                return false;
+            if (minSpend[slot] < 0)
+                return false;
+            totalMinSpend += minSpend[slot];
+            if (totalMinSpend > int.MaxValue)
                 return false;
 
             long slotCapGrossCenti = 0L;
@@ -2533,6 +2565,7 @@ internal static class HotEconomicUpperBounds
 
         long totalNonFjHealHp = TriangularLong(remRegenStacks);
         long extraNetValueCenti = 0L;
+        long totalMinSpend = currentNetPotionCostCenti;
 
         scan = remainingHealMask;
         while (scan != 0)
@@ -2540,6 +2573,11 @@ internal static class HotEconomicUpperBounds
             int slot = System.Numerics.BitOperations.TrailingZeroCount(scan);
             scan &= scan - 1;
             if ((uint)slot >= (uint)minSpend.Length)
+                return false;
+            if (minSpend[slot] < 0)
+                return false;
+            totalMinSpend += minSpend[slot];
+            if (totalMinSpend > int.MaxValue)
                 return false;
 
             byte kind = healKinds[slot];
@@ -2661,6 +2699,12 @@ internal static class HotEconomicUpperBounds
         if (bound.MinCombatEndedTurn < incumbent.CombatEndedTurn)
             return false;
 
+        // Step 10: remaining enemy HP (ASC) — e.g. primary enemy escapes while a minion remains alive
+        if (bound.MinEnemyHp > incumbent.EnemyHp)
+            return true;
+        if (bound.MinEnemyHp < incumbent.EnemyHp)
+            return false;
+
         // Step 11: terminal score (DESC) — only certified when allowScoreTie (cross-member) or Score bound <= incumbent.Score
         return allowScoreTie || bound.MaxVictoryScore <= incumbent.Score;
     }
@@ -2714,13 +2758,18 @@ internal static class HotEconomicUpperBounds
         if (bound.MinCombatEndedTurn < incumbent.BestOverallEndTurn)
             return false;
 
+        if (bound.MinEnemyHp > incumbent.BestOverallEnemyHp)
+            return true;
+        if (bound.MinEnemyHp < incumbent.BestOverallEnemyHp)
+            return false;
+
         return allowScoreTie || bound.MaxVictoryScore == long.MinValue;
     }
 
     /// <summary>
     /// Checks whether a clean 0-paid victory <paramref name="key"/> achieves the exact static
     /// <c>ZeroPaid</c> ceiling across all economic and tie-break coordinates (Steps 1–10: <c>V</c>, <c>H</c>,
-    /// strategy/growth goals, zero raw HP loss, minimum required potions, and start-turn victory).
+    /// strategy/growth goals, zero raw HP loss, minimum required potions, start-turn victory, and zero remaining enemy HP).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool MeetsStaticZeroPaidCeiling(in HotRouteKey key, in HotSearchPolicy policy)
@@ -2730,6 +2779,7 @@ internal static class HotEconomicUpperBounds
             return key.ProjectedBattleHpLost <= policy.BattleHpLostSoFar
                 && key.ProjectedBattlePotionCount <= policy.BattlePotionsUsedSoFar + policy.MinimumRequiredPotionUses
                 && key.CombatEndedTurn <= policy.StartTurnNumber
+                && key.EnemyHp <= 0
                 && !policy.HasPotentialGrowthUpside
                 && !policy.HasNonPotionNonDeathSaveHealOrUnknown
                 && !policy.HasForcedOrZeroCostHealOrUnknownPotion

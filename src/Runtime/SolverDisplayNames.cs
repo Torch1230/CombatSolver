@@ -314,4 +314,16 @@ internal sealed class SolverDisplayNames
         => creature.Monster?.Id.Entry is { } monsterId
             ? monsterNames.GetValueOrDefault(monsterId, monsterId)
             : creature.Name;
+
+    internal static SolverDisplayNames CreateEmptyForTest() => new(
+        canonicalCards: new Dictionary<(string Id, int Upgrade), string>(),
+        combatCards: new Dictionary<(string Id, int Upgrade), string>(),
+        daggerNames: new DingyDaggerDisplayNames("Dingy Dagger", "Fine Dagger", "Pristine Dagger"),
+        potions: new Dictionary<string, string>(StringComparer.Ordinal),
+        relics: new Dictionary<string, string>(StringComparer.Ordinal),
+        monsters: new Dictionary<string, string>(StringComparer.Ordinal),
+        creatures: new Dictionary<uint, string>(),
+        slotOrder: new Dictionary<string, int>(StringComparer.Ordinal),
+        positioned: false,
+        english: true);
 }

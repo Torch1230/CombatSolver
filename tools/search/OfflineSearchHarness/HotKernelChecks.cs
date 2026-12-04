@@ -3156,6 +3156,8 @@ internal static class HotKernelChecks
                 bool disableDuplicateHandPruning = false,
                 bool disableCertifiedIncumbentPruning = false,
                 bool disableUpperBoundEarlyStop = false,
+                bool disableNoOpPotionPruning = false,
+                bool disablePostVictoryTurnCap = false,
                 bool allowExportZeroPaidUpperBound = true,
                 bool allowExportPaidUpperBound = true,
                 HotIncumbentBound? seedIncumbent = null)
@@ -3192,7 +3194,9 @@ internal static class HotKernelChecks
                     allowExportPaidUpperBound: allowExportPaidUpperBound,
                     disableDuplicateHandPruning: disableDuplicateHandPruning,
                     disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
-                    disableUpperBoundEarlyStop: disableUpperBoundEarlyStop);
+                    disableUpperBoundEarlyStop: disableUpperBoundEarlyStop,
+                    disableNoOpPotionPruning: disableNoOpPotionPruning,
+                    disablePostVictoryTurnCap: disablePostVictoryTurnCap);
             }
 
             static HotRules BuildRichSyntheticRules(
@@ -3203,7 +3207,13 @@ internal static class HotKernelChecks
                 short enemyDamage,
                 PostCombatRelicHealProfile postHeal = default,
                 int baseMaxEnergy = 3,
-                int baseHandDraw = 3)
+                int baseHandDraw = 3,
+                HotMonsterDef[]? customMonsters = null,
+                HotMonsterMachine[]? customMachines = null,
+                ushort[]? unlockedPotionPool = null,
+                bool hasAnyHealOrUnknown = false,
+                bool hasAlchemizeSource = false,
+                bool hasGrowthSource = false)
             {
                 HotMonsterNode hitNode = new()
                 {
@@ -3224,6 +3234,21 @@ internal static class HotKernelChecks
                     DefId = 1, Entry = "SYNTH_BUG", TypeName = "SynthBug",
                     StateKind = HotMonsterStateKind.None, MachineIndex = 0,
                 };
+                HotMonsterDef[] monsters = customMonsters ?? [null!, monsterDef];
+                HotMonsterMachine[] machines = customMachines ?? [machine];
+                string[] enemySlotNames = new string[monsters.Length - 1];
+                string[] enemyEntries = new string[monsters.Length - 1];
+                Dictionary<string, ushort> monsterByEntry = new(StringComparer.Ordinal);
+                bool[] supMonsters = new bool[monsters.Length];
+                supMonsters[0] = true;
+                for (int i = 1; i < monsters.Length; i++)
+                {
+                    supMonsters[i] = true;
+                    enemySlotNames[i - 1] = $"E{i - 1}";
+                    enemyEntries[i - 1] = monsters[i].Entry;
+                    if (!string.IsNullOrEmpty(monsters[i].Entry))
+                        monsterByEntry[monsters[i].Entry] = monsters[i].DefId;
+                }
                 byte[][] relicHooksByBit = new byte[64][];
                 for (int b = 0; b < 64; b++)
                     relicHooksByBit[b] = [];
@@ -3261,10 +3286,11 @@ internal static class HotKernelChecks
                     Orbs = [null!],
                     Enchantments = [null!],
                     Afflictions = [null!],
-                    Monsters = [null!, monsterDef],
+                    Monsters = monsters,
                     EffectOps = ops,
-                    MonsterMachines = [machine],
+                    MonsterMachines = machines,
                     PowerDefIdByPowerId = powerDefByPowerId,
+                    UnlockedPotionPool = unlockedPotionPool ?? [],
                     ActiveRelicDefIds = [],
                     ActiveRelics = [],
                     StatefulRelicOrder = [],
@@ -3277,8 +3303,8 @@ internal static class HotKernelChecks
                     EncounterGoldForfeited = false,
                     BaseMaxEnergy = baseMaxEnergy,
                     BaseHandDraw = baseHandDraw,
-                    EnemySlotNames = ["E0"],
-                    EnemyMonsterEntries = ["SYNTH_BUG"],
+                    EnemySlotNames = enemySlotNames,
+                    EnemyMonsterEntries = enemyEntries,
                     RootPets = [],
                     RootAllyOwnerSlots = [],
                     CoverageManifest = new HotCoverageManifest
@@ -3286,18 +3312,21 @@ internal static class HotKernelChecks
                         SupportedCardDefs = supCards,
                         SupportedPowerDefs = supPowers,
                         SupportedRelicDefs = [true],
-                        SupportedMonsterDefs = [true, true],
+                        SupportedMonsterDefs = supMonsters,
                         IsRootFullySupported = true,
                         UnsupportedReasons = [],
                     },
                     CardDefIdByEntry = cardByEntry,
                     PowerDefIdByEntry = powerByEntry,
                     RelicDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
-                    MonsterDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal) { ["SYNTH_BUG"] = 1 },
-                    HasAnyHealOrUnknownGeneration = false,
-                    HasNonPotionHealOrUnknownGeneration = false,
-                    HasNonDeathSaveHealOrUnknown = false,
-                    HasNonPotionNonDeathSaveHealOrUnknown = false,
+                    MonsterDefIdByEntry = monsterByEntry,
+                    HasAnyHealOrUnknownGeneration = hasAnyHealOrUnknown,
+                    HasNonPotionHealOrUnknownGeneration = hasAnyHealOrUnknown,
+                    HasNonDeathSaveHealOrUnknown = hasAnyHealOrUnknown,
+                    HasNonPotionNonDeathSaveHealOrUnknown = hasAnyHealOrUnknown,
+                    HasNonPotionNonDeathSaveHeal = hasAlchemizeSource,
+                    HasAlchemizeSource = hasAlchemizeSource,
+                    HasGrowthSource = hasGrowthSource,
                     PostCombatRelicUnconditionalHeal = postHeal.UnconditionalHeal,
                     PostCombatRelicWoundedHeal = postHeal.WoundedHeal,
                     PostCombatRelicWoundedHpPercent = postHeal.WoundedHpPercent,
@@ -3356,7 +3385,8 @@ internal static class HotKernelChecks
                 byte opCount = 0,
                 HotCustomCardId cardId = HotCustomCardId.None,
                 bool canHeal = false,
-                bool canGenerateUnknown = false) => new()
+                bool canGenerateUnknown = false,
+                HotCardKeywordMask baseKeywords = HotCardKeywordMask.None) => new()
             {
                 DefId = defId,
                 CanonicalDefId = defId,
@@ -3367,7 +3397,7 @@ internal static class HotKernelChecks
                 BaseCost = cost,
                 UpgradedCost = cost,
                 BaseStarCost = -1,
-                BaseKeywords = 0,
+                BaseKeywords = (byte)baseKeywords,
                 BaseDamage = damage,
                 UpgradedDamage = damage,
                 BaseBlock = block,
@@ -3803,8 +3833,335 @@ internal static class HotKernelChecks
                     "Suite 7 (L0 Guard): Paid track with 0 paid slots and non-Sozu unknown generation MUST return Unbounded (never Dead).");
             }
 
+            static SearchPolicySnapshot MakeCoordinatorTestPolicy(
+                SolverPotionPolicy potionPolicy = SolverPotionPolicy.Smart,
+                bool ignoreLongTermRewards = false,
+                int dop = 1) => new(
+                    Profile: SolverSearchProfile.Default,
+                    PotionPolicy: potionPolicy,
+                    PotionStrategy: new PotionStrategySnapshot(potionPolicy, []),
+                    DetailedDiagnostics: false,
+                    VerifyIncrementalSearch: false,
+                    FixedBudget: false,
+                    MeasurePhasePerformance: false,
+                    MaxDegreeOfParallelism: dop,
+                    BudgetOverrideMilliseconds: 10_000,
+                    IncludeTurnSetup: false,
+                    TheftPolicy: null,
+                    ActTransitionBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
+                    FinalBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
+                    AcceptableBattleHpLoss: 0,
+                    Diagnostics: new SearchDiagnosticsSink(static _ => { }, static _ => { }))
+                {
+                    AdaptiveEscalationEnabled = true,
+                    EnableAnytimePortfolio = false,
+                    EnableTurnBoundaryRollouts = false,
+                    IgnoreLongTermRewards = ignoreLongTermRewards,
+                };
+
+            // ---- R2-1 (P0): CannotBeat MUST compare EnemyHp (Step 10) before Score (fleeing primary + surviving minion) ----
+            HotRootBundle fleeingMinionBundle;
+            HotSearchPolicy fleeingMinionPol;
+            {
+                HotSearchPolicy enemyHpPol = new(90, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled, canStopAtHpTarget: true);
+                HotTrackUpperBound zeroCeil = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in enemyHpPol);
+                HotRouteKey winEnemyHp10 = MakeCleanWinKey(0, 0, projectedBattleHpLost: 0, endTurn: 1) with { EnemyHp = 10 };
+                HotRouteKey winEnemyHp0 = MakeCleanWinKey(0, 0, projectedBattleHpLost: 0, endTurn: 1) with { EnemyHp = 0 };
+                Check(!HotEconomicUpperBounds.CannotBeat(in zeroCeil, in winEnemyHp10, in enemyHpPol, allowScoreTie: true)
+                    && !HotEconomicUpperBounds.CannotBeat(in zeroCeil, in winEnemyHp10, in enemyHpPol, allowScoreTie: false)
+                    && !HotEconomicUpperBounds.MeetsStaticZeroPaidCeiling(in winEnemyHp10, in enemyHpPol),
+                    "Suite 7 (R2-1): CannotBeat / MeetsStaticZeroPaidCeiling MUST NOT certify victory with EnemyHp=10 while MinEnemyHp=0.");
+                Check(HotEconomicUpperBounds.CannotBeat(in zeroCeil, in winEnemyHp0, in enemyHpPol, allowScoreTie: true)
+                    && HotEconomicUpperBounds.MeetsStaticZeroPaidCeiling(in winEnemyHp0, in enemyHpPol),
+                    "Suite 7 (R2-1): CannotBeat / MeetsStaticZeroPaidCeiling certifies Turn-1 0-loss win once EnemyHp==0.");
+
+                HotIncumbentBound incHp10 = HotIncumbentBound.None;
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref incHp10, in winEnemyHp10, in enemyHpPol);
+                Check(incHp10.BestOverallEnemyHp == 10
+                    && !HotEconomicUpperBounds.CannotBeatBound(in zeroCeil, in incHp10, in enemyHpPol, allowScoreTie: true),
+                    "Suite 7 (R2-1): CannotBeatBound MUST respect BestOverallEnemyHp=10 > MinEnemyHp=0.");
+
+                // End-to-end: primary ThievingHopper executes ESCAPE_MOVE on Turn 1; surviving minion has 10 HP;
+                // depth-0 EndTurn wins with EnemyHp=10 (higher actionCount score), depth-1 PING6(minion)+EndTurn wins with EnemyHp=4!
+                HotCardEffectOp[] fleeOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef ping6 = MakeTestCard(1, "PING6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                HotPowerDef minionPow = MakeSyntheticPowerDef(1, HotPowerId.MinionPower, HotPowerDomain.Core, "MINION_POWER", PowerType.Buff, HotHookMask.None);
+                HotMonsterNode escapeNode = new()
+                {
+                    NodeId = 0, MoveId = "ESCAPE_MOVE", NodeKind = HotMonsterNodeKind.Move,
+                    BaseDamage = 0, Repeats = 0, Attacks = [], NextNode = 0,
+                    BranchTargets = [], BranchWeights = [], BranchRepeatTypes = [],
+                    BranchMaxTimes = [], BranchCooldowns = [], Cooldown = 0,
+                    MustPerformOnceBeforeRepeat = false, CannotRepeat = false,
+                    ConditionalKind = HotMonsterConditionalKind.None, MoveEffects = [],
+                };
+                HotMonsterNode idleNode = new()
+                {
+                    NodeId = 0, MoveId = "IDLE_MOVE", NodeKind = HotMonsterNodeKind.Move,
+                    BaseDamage = 0, Repeats = 0, Attacks = [], NextNode = 0,
+                    BranchTargets = [], BranchWeights = [], BranchRepeatTypes = [],
+                    BranchMaxTimes = [], BranchCooldowns = [], Cooldown = 0,
+                    MustPerformOnceBeforeRepeat = false, CannotRepeat = false,
+                    ConditionalKind = HotMonsterConditionalKind.None, MoveEffects = [],
+                };
+                HotMonsterMachine hopperMachine = new()
+                {
+                    MonsterDefId = 1, MonsterEntry = "THIEVING_HOPPER", InitialNode = 0, Nodes = [escapeNode],
+                    NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["ESCAPE_MOVE"] = 0 },
+                };
+                HotMonsterMachine minionMachine = new()
+                {
+                    MonsterDefId = 2, MonsterEntry = "SYNTH_MINION", InitialNode = 0, Nodes = [idleNode],
+                    NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["IDLE_MOVE"] = 0 },
+                };
+                HotMonsterDef hopperDef = new()
+                {
+                    DefId = 1, MonsterId = HotMonsterId.ThievingHopper, Entry = "THIEVING_HOPPER", TypeName = "ThievingHopper",
+                    StateKind = HotMonsterStateKind.None, MachineIndex = 0,
+                };
+                HotMonsterDef minionDef = new()
+                {
+                    DefId = 2, Entry = "SYNTH_MINION", TypeName = "SynthMinion",
+                    StateKind = HotMonsterStateKind.None, MachineIndex = 1,
+                };
+                HotRules fleeRules = BuildRichSyntheticRules(
+                    [null!, ping6], fleeOps, [null!, minionPow], [null!],
+                    enemyDamage: 0, baseMaxEnergy: 1, baseHandDraw: 1,
+                    customMonsters: [null!, hopperDef, minionDef],
+                    customMachines: [hopperMachine, minionMachine]);
+                CombatHotState fleeState = MakeBaseState(90, 90, enemyHp: 50, energy: 1);
+                fleeState.EnemyCount = 2;
+                fleeState.RosterCount = 2;
+                fleeState.ActiveEnemyRoster[1] = 1;
+                fleeState.Enemies[1] = new HotEnemy
+                {
+                    Vital = new HotCreature
+                    {
+                        CombatId = 11, CurrentHp = 10, MaxHp = 10,
+                        Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                        SlotIdx = 4,
+                    },
+                    MonsterDefId = 2,
+                    CurrentMoveNode = 0,
+                    Flags = HotEnemyFlags.Awake,
+                };
+                fleeState.PowerCount = 1;
+                fleeState.Powers[0] = new HotPower { OwnerSlot = 4, PowerDefId = 1, Amount = 1 };
+                HotPiles.AddCard(ref fleeState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+                fleeingMinionBundle = new HotRootBundle(fleeRules, fleeState, null);
+                fleeingMinionPol = enemyHpPol;
+                HotPassOutcome fleePruned = RunPassCustom(
+                    fleeingMinionBundle, in fleeingMinionPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1);
+                Check(fleePruned.HasVictory && fleePruned.BestKey.CombatEndedTurn == 1 && fleePruned.BestKey.EnemyHp == 4,
+                    $"Suite 7 (R2-1): fleeing primary + 10-HP minion MUST NOT stop at depth-0 EnemyHp=10; expected EnemyHp=4, got won={fleePruned.HasVictory}, turn={fleePruned.BestKey.CombatEndedTurn}, enemyHp={fleePruned.BestKey.EnemyHp}.");
+            }
+
+            // ---- R2-2 (P1): Coordinator Phase-B MUST still run free-potion track when IsPaidTrackRetired() is true ----
+            HotRootBundle rockCoordBundle;
+            HotSearchPolicy rockCoordPol;
+            {
+                HotCardEffectOp[] rockOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef hit6 = MakeTestCard(1, "HIT6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                HotPotionDef rockDef = MakeTestPotion(1, HotCustomPotionId.PotionShapedRock, "POTION_SHAPED_ROCK", PotionRarity.Token, TargetType.AnyEnemy, primaryValue: 12);
+                HotPotionDef fireDef = MakeTestPotion(2, HotCustomPotionId.FirePotion, "FIRE_POTION", PotionRarity.Common, TargetType.AnyEnemy, primaryValue: 20);
+                HotRules rockCoordRules = BuildRichSyntheticRules([null!, hit6], rockOps, [null!], [null!, rockDef, fireDef], enemyDamage: 4, baseMaxEnergy: 1, baseHandDraw: 1);
+
+                // Case A: ONLY POTION_SHAPED_ROCK (staticPaidCeiling == Dead -> IsPaidTrackRetired() == true after 4-dmg 0-potion baseline)
+                CombatHotState rockOnlyState = MakeBaseState(80, 90, enemyHp: 12, energy: 1, potionSlots: 1);
+                rockOnlyState.Potions[0] = 1;
+                HotPiles.AddCard(ref rockOnlyState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref rockOnlyState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref rockOnlyState, new HotCard { CardDefId = 1, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+
+                rockCoordBundle = new HotRootBundle(rockCoordRules, rockOnlyState, null);
+                CombatRootSnapshot rockRoot = CombatRootSnapshot.CreateSyntheticForTest(rockCoordBundle);
+                SolverDisplayNames emptyNames = SolverDisplayNames.CreateEmptyForTest();
+                BattleDamageSnapshot zeroDmg = new(0, 0, 0, []);
+                SearchPolicySnapshot smartPol = MakeCoordinatorTestPolicy(SolverPotionPolicy.Smart, dop: 1);
+                rockCoordPol = new HotSearchPolicy(
+                    rockRoot, zeroDmg, smartPol, rockCoordRules, in rockOnlyState,
+                    HotPotionPolicy.BuildRootSlotCosts(rockRoot, in rockOnlyState, rockCoordRules));
+
+                SolverResult rockCoordRes = HotSearchCoordinator.Solve(rockRoot, emptyNames, zeroDmg, smartPol, CancellationToken.None);
+                Check(rockCoordRes.Snapshot.AllEnemiesDead
+                    && rockCoordRes.ProjectedBattleHpLost == 0
+                    && rockCoordRes.PotionCount == 1
+                    && rockCoordRes.StopReason == SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (R2-2a): Coordinator with ONLY POTION_SHAPED_ROCK MUST run free Phase-B and certify 0-dmg win (not PracticalCompletion at 4 dmg), got hpLost={rockCoordRes.ProjectedBattleHpLost}, pot={rockCoordRes.PotionCount}, stop={rockCoordRes.StopReason}.");
+
+                // Case B: [FIRE_POTION (cost 9, retired vs -400), POTION_SHAPED_ROCK (cost 0, NOT retired)] -> MUST still run free-only Phase-B!
+                CombatHotState mixedState = MakeBaseState(80, 90, enemyHp: 12, energy: 1, potionSlots: 2);
+                mixedState.Potions[0] = 2; // FirePotion (cost 9)
+                mixedState.Potions[1] = 1; // PotionShapedRock (cost 0)
+                HotPiles.AddCard(ref mixedState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref mixedState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref mixedState, new HotCard { CardDefId = 1, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+
+                CombatRootSnapshot mixedRoot = CombatRootSnapshot.CreateSyntheticForTest(new HotRootBundle(rockCoordRules, mixedState, null));
+                SolverResult mixedRes = HotSearchCoordinator.Solve(mixedRoot, emptyNames, zeroDmg, smartPol, CancellationToken.None);
+                Check(mixedRes.Snapshot.AllEnemiesDead
+                    && mixedRes.ProjectedBattleHpLost == 0
+                    && mixedRes.PotionHpRequired == 0
+                    && mixedRes.PotionCount == 1
+                    && mixedRes.StopReason == SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (R2-2b): Coordinator with retired FirePotion + unretired POTION_SHAPED_ROCK MUST run free Phase-B and win 0-dmg/0-paid, got hpLost={mixedRes.ProjectedBattleHpLost}, paidCost={mixedRes.PotionHpRequired}, pot={mixedRes.PotionCount}, stop={mixedRes.StopReason}.");
+            }
+
+            // ---- R2-3 (P1): Half-empty belt [Fortifier, empty] + double-triggered Alchemize (BurstPower) ----
+            HotRootBundle burstAlchBundle;
+            HotSearchPolicy burstAlchPol;
+            {
+                HotPotionDef fortDef = MakeTestPotion(1, HotCustomPotionId.Fortifier, "FORTIFIER", PotionRarity.Uncommon, TargetType.Self);
+                HotPotionDef fairyDef = MakeTestPotion(2, HotCustomPotionId.FairyInABottle, "FAIRY_IN_A_BOTTLE", PotionRarity.Rare, TargetType.Self);
+                CombatHotState halfEmptyState = MakeBaseState(90, 90, enemyHp: 10, energy: 2, potionSlots: 2);
+                halfEmptyState.Potions[0] = 1; // [Fortifier, empty], 0 Block!
+
+                HotSearchPolicy alchHalfPol = new(
+                    90, 90, effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    hasAlchemizeInDeck: true, hasSozu: false,
+                    emptyRootPotionSlots: 1, beltFullAtRoot: false, replacementHpCredit: 0,
+                    paidOptionalSlotMask: 0b0001, paidSlotMinSpendCenti: [900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone], paidSlotHealParam: [0],
+                    potionCarryHp: [0, 9, 18]);
+                HotSearchPolicy alchSozuPol = new(
+                    90, 90, effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    hasAlchemizeInDeck: true, hasSozu: true,
+                    emptyRootPotionSlots: 1, beltFullAtRoot: false, replacementHpCredit: 0,
+                    paidOptionalSlotMask: 0b0001, paidSlotMinSpendCenti: [900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone], paidSlotHealParam: [0],
+                    potionCarryHp: [0, 9, 18]);
+                Check(!HotPotionPolicy.IsProvableNoOpPotionUse(in halfEmptyState, fortDef, isForced: false, in alchHalfPol, rules: null, currentExplicitPotionCount: 0),
+                    "Suite 7 (R2-3): [Fortifier, empty] at 0 Block with !HasSozu && HasAlchemizeInDeck MUST NOT be filtered.");
+                Check(HotPotionPolicy.IsProvableNoOpPotionUse(in halfEmptyState, fortDef, isForced: false, in alchSozuPol, rules: null, currentExplicitPotionCount: 0),
+                    "Suite 7 (R2-3): [Fortifier, empty] at 0 Block with HasSozu=true remains filtered.");
+
+                // End-to-end: BurstPower(1) doubles Alchemize (1 play -> 2 procured 18-HP potions!).
+                // Without drinking Fortifier(9): only 1 empty slot -> 1 potion (+1800).
+                // Drinking Fortifier(9) first: 2 empty slots -> 2 potions (+3600 - 900 = +2700, net +900!).
+                HotCardEffectOp[] alchOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef alchCard = MakeTestCard(1, "ALCHEMIZE", CardType.Skill, TargetType.Self, cost: 1, cardId: HotCustomCardId.Alchemize, canGenerateUnknown: true);
+                HotCardDef kill10 = MakeTestCard(2, "KILL10", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, opStart: 0, opCount: 1);
+                HotPowerDef burstPow = MakeSyntheticPowerDef(1, HotPowerId.BurstPower, HotPowerDomain.Core, "BURST_POWER", PowerType.Buff, HotHookMask.ModifyCardPlayCount | HotHookMask.AfterTurnEnd);
+                HotRules alchRules = BuildRichSyntheticRules(
+                    [null!, alchCard, kill10], alchOps, [null!, burstPow], [null!, fortDef, fairyDef],
+                    enemyDamage: 0, baseMaxEnergy: 2, baseHandDraw: 2,
+                    unlockedPotionPool: [2],
+                    hasAnyHealOrUnknown: true,
+                    hasAlchemizeSource: true,
+                    hasGrowthSource: true);
+                halfEmptyState.PowerCount = 1;
+                halfEmptyState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 1 };
+                halfEmptyState.ActiveHookMask = (ulong)(HotHookMask.ModifyCardPlayCount | HotHookMask.AfterTurnEnd);
+                halfEmptyState.Rng[(int)HotRngStream.CombatPotionGeneration] = new HotRngState { S0 = 12345UL, S1 = 67890UL, S2 = 13579UL, S3 = 24680UL };
+                HotPiles.AddCard(ref halfEmptyState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref halfEmptyState, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+
+                burstAlchBundle = new HotRootBundle(alchRules, halfEmptyState, null);
+                burstAlchPol = alchHalfPol;
+                HotPassOutcome alchPruned = RunPassCustom(
+                    burstAlchBundle, in burstAlchPol, [9, -1],
+                    allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1);
+                long alchV = (long)alchPruned.BestKey.NetPersistentHpDeltaCenti - alchPruned.BestKey.NetPotionOpportunityCostCenti;
+                Check(alchPruned.HasVictory && alchV == 2700 && alchPruned.BestKey.NetPersistentHpDeltaCenti == 3600 && alchPruned.BestKey.OptionalPaidPotionCount == 1,
+                    $"Suite 7 (R2-3): [Fortifier, empty] + Burst Alchemize MUST drink Fortifier first to fit 2 generated potions (V=+2700, H=+3600), got won={alchPruned.HasVictory}, V={alchV}, H={alchPruned.BestKey.NetPersistentHpDeltaCenti}, paid={alchPruned.BestKey.OptionalPaidPotionCount}.");
+            }
+
+            // ---- R2-4 (P1): Post-victory horizon MUST include HasPotentialGrowthUpside (Turn-1 lethal + Turn-3 zero-weight GeneticAlgorithm) ----
+            HotRootBundle gaHorizonBundle;
+            HotSearchPolicy gaHorizonPol;
+            {
+                HotCardEffectOp[] gaOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef retainKill = MakeTestCard(1, "RETAIN_KILL", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, opStart: 0, opCount: 1, baseKeywords: HotCardKeywordMask.Retain);
+                HotCardDef dummyCard = MakeTestCard(2, "WAIT_SKILL", CardType.Skill, TargetType.Self, cost: 1);
+                HotCardDef gaCard = MakeTestCard(3, "GENETIC_ALGORITHM", CardType.Skill, TargetType.Self, cost: 1, block: 1, magic: 2, cardId: HotCustomCardId.GeneticAlgorithm, baseKeywords: HotCardKeywordMask.Exhaust);
+                HotRules gaRules = BuildRichSyntheticRules(
+                    [null!, retainKill, dummyCard, gaCard], gaOps, [null!], [null!],
+                    enemyDamage: 0, baseMaxEnergy: 2, baseHandDraw: 1,
+                    hasGrowthSource: true);
+                CombatHotState gaState = MakeBaseState(90, 90, enemyHp: 10, energy: 2);
+                gaState.Counters[(int)HotCounterSlot.BaseHandDraw] = 1;
+                HotPiles.AddCard(ref gaState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Retain }, HotPileKind.Hand, 0);
+                // Draw pile top=0 (drawn Turn 2): WAIT_SKILL; index 1 (drawn Turn 3): deck-version Exhaust GENETIC_ALGORITHM
+                HotPiles.AddCard(ref gaState, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref gaState, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1, Flags = HotCardFlags.HasDeckVersion, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Draw, 1);
+
+                gaHorizonBundle = new HotRootBundle(gaRules, gaState, null);
+                gaHorizonPol = new HotSearchPolicy(
+                    90, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled,
+                    ignoreLongTermRewards: false, hasPotentialGrowthUpside: true, canStopAtHpTarget: true);
+                HotPassOutcome gaPass = RunPassCustom(
+                    gaHorizonBundle, in gaHorizonPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1);
+                Check(gaPass.HasVictory && gaPass.BestKey.GrowthRewardCount == 1 && gaPass.BestKey.CombatEndedTurn == 3,
+                    $"Suite 7 (R2-4a): Turn-1 lethal + Turn-3 zero-weight GeneticAlgorithm MUST NOT truncate at Turn 2; expected Turn-3 win with GrowthRewardCount=1, got won={gaPass.HasVictory}, turn={gaPass.BestKey.CombatEndedTurn}, growth={gaPass.BestKey.GrowthRewardCount}, stop={gaPass.StopReason}.");
+
+                // Also verify full Coordinator Solve (checks SmallTreeWin & post-victory horizon together)
+                CombatRootSnapshot gaRoot = CombatRootSnapshot.CreateSyntheticForTest(gaHorizonBundle);
+                SolverResult gaCoordRes = HotSearchCoordinator.Solve(
+                    gaRoot, SolverDisplayNames.CreateEmptyForTest(), new BattleDamageSnapshot(0, 0, 0, []),
+                    MakeCoordinatorTestPolicy(SolverPotionPolicy.Disabled, ignoreLongTermRewards: false, dop: 1),
+                    CancellationToken.None);
+                Check(gaCoordRes.Snapshot.AllEnemiesDead && gaCoordRes.Snapshot.GrowthRewards.GeneticAlgorithm == 1 && gaCoordRes.CombatEndedTurn == 3,
+                    $"Suite 7 (R2-4b): Coordinator Solve MUST reach Turn-3 zero-weight GeneticAlgorithm (not stop early), got won={gaCoordRes.Snapshot.AllEnemiesDead}, ga={gaCoordRes.Snapshot.GrowthRewards.GeneticAlgorithm}, turn={gaCoordRes.CombatEndedTurn}, stop={gaCoordRes.StopReason}.");
+            }
+
+            // ---- R2-5 (P2): 30M HP losing 22M HP MUST NOT wrap int positive; bound >= terminal across all extreme int HPs ----
+            {
+                int loss22mCenti = HotRouteQuality.ComputeNetPersistentHpDeltaCenti(
+                    endPlayerHp: 8_000_000, postCombatMonotoneHeal: 0,
+                    initialPlayerHp: 30_000_000, endPlayerMaxHp: 30_000_000, initialPlayerMaxHp: 30_000_000,
+                    deathSaveHpRestored: 0, growthHpCredit: 0,
+                    bossHpRelief: BossHpRelief.None, ignoreLongTermRewards: true);
+                Check(loss22mCenti == int.MinValue + 1 && loss22mCenti < 0,
+                    $"Suite 7 (R2-5): 30M HP losing 22M HP MUST saturate to int.MinValue+1 ({int.MinValue + 1}), never wrap positive; got {loss22mCenti}.");
+
+                HotSearchPolicy pol30m = new(30_000_000, 30_000_000, effectivePotionPolicy: SolverPotionPolicy.Disabled);
+                HotTrackUpperBound rootZero30m = HotEconomicUpperBounds.ComputeStaticZeroPaidCeiling(in pol30m);
+                Check(rootZero30m.IsBounded && rootZero30m.MaxValueCenti == 0L && rootZero30m.MaxNetHpDeltaCenti == 0
+                    && rootZero30m.MaxValueCenti >= loss22mCenti && rootZero30m.MaxNetHpDeltaCenti >= loss22mCenti,
+                    $"Suite 7 (R2-5): root bound (0,0) MUST dominate 22M-HP-loss terminal ({loss22mCenti}).");
+
+                // Node at 8M/30M (exact -2.2B < int.MinValue+1) MUST return Unbounded so it never under-bounds saturated terminal!
+                Check(!HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                        8_000_000, 30_000_000, 0, 0, 0, 0, 0, allowPaidOptionalPotions: false, in pol30m, out _, out _),
+                    "Suite 7 (R2-5): node at 8M/30M (exact -2.2B centi-HP) MUST return Unbounded.");
+
+                // Extreme int.MaxValue HP loss & huge potion spend never wrap sign and preserve bound >= terminal!
+                int extremeLoss = HotRouteQuality.ComputeNetPersistentHpDeltaCenti(
+                    1, 0, int.MaxValue, int.MaxValue, int.MaxValue, 0, 0, BossHpRelief.None, true);
+                int extremeGain = HotRouteQuality.ComputeNetPersistentHpDeltaCenti(
+                    int.MaxValue, 0, 1, int.MaxValue, int.MaxValue, 0, 0, BossHpRelief.None, true);
+                HotSearchPolicy extremePol = new(int.MaxValue, int.MaxValue, effectivePotionPolicy: SolverPotionPolicy.Smart);
+                int extremePotCost = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(50_000_000, 1, in extremePol);
+                int roundMax = HotRouteQuality.RoundCentiToHp(int.MaxValue);
+                int roundMin = HotRouteQuality.RoundCentiToHp(int.MinValue + 1);
+                Check(extremeLoss == int.MinValue + 1 && extremeGain == int.MaxValue
+                    && extremePotCost == int.MaxValue && extremePotCost > 0
+                    && roundMax > 0 && roundMin < 0,
+                    $"Suite 7 (R2-5): extreme int boundaries must saturate safely without wrap (loss={extremeLoss}, gain={extremeGain}, pot={extremePotCost}, rMax={roundMax}, rMin={roundMin}).");
+
+                // Paid track with extreme negative base (-2.15B) + huge BloodPotion spend: must return Unbounded (never B_V < L - C)!
+                HotSearchPolicy extremePaidPol = new(
+                    initialPlayerHp: 30_000_000, initialPlayerMaxHp: 30_000_000,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    paidOptionalSlotMask: 0b0011,
+                    paidHealPotionSlotMask: 0b0001,
+                    paidSlotMinSpendCenti: [650_000_000, 900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindBloodPotion, HotEconomicUpperBounds.HealKindNone],
+                    paidSlotHealParam: [20, 0]);
+                bool boundedExtremeNode = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                    8_500_000, 30_000_000, 0, 0, 0, 0, 0, 0, in extremePaidPol, out long extV, out int extH);
+                int termSatH = HotRouteQuality.ComputeNetPersistentHpDeltaCenti(
+                    8_500_000, 0, 30_000_000, 30_000_000, 30_000_000, 0, 0, BossHpRelief.None, true);
+                long termSatV = (long)termSatH - 900L;
+                Check(!boundedExtremeNode || (extV >= termSatV && extH >= termSatH),
+                    $"Suite 7 (R2-5): extreme paid node bound MUST be Unbounded or >= saturated terminal ({termSatV},{termSatH}), got bounded={boundedExtremeNode} ({extV},{extH}).");
+            }
+
             // =========================================================================
-            // Suite 8: Small-tree exhaustive unpruned oracle vs L0–L3 pruned exact full-comparator parity
+            // Suite 8: Small-tree truly unpruned exhaustive oracle vs L0–L3 + policy-pruned exact full-comparator parity
             // =========================================================================
             static void AssertExactOracleParity(
                 string label,
@@ -3814,18 +4171,23 @@ internal static class HotKernelChecks
                 bool allowPaid,
                 bool allowFree)
             {
+                // True exhaustive unpruned oracle: disables TT, duplicate-hand pruning, no-op potion filter,
+                // post-victory turn cap, certified incumbent pruning, and upper-bound early stop!
                 HotPassOutcome oracle = RunPassCustom(
                     bundle, in pol, rootPotionCosts, allowPaid, allowFree, allowForced: false, maxPotionUses: -1, dop: 1,
                     disableTt: true, disableDuplicateHandPruning: true,
-                    disableCertifiedIncumbentPruning: true, disableUpperBoundEarlyStop: true);
+                    disableCertifiedIncumbentPruning: true, disableUpperBoundEarlyStop: true,
+                    disableNoOpPotionPruning: true, disablePostVictoryTurnCap: true);
                 HotPassOutcome prunedDop1 = RunPassCustom(
                     bundle, in pol, rootPotionCosts, allowPaid, allowFree, allowForced: false, maxPotionUses: -1, dop: 1,
                     disableTt: false, disableDuplicateHandPruning: true,
-                    disableCertifiedIncumbentPruning: false, disableUpperBoundEarlyStop: false);
+                    disableCertifiedIncumbentPruning: false, disableUpperBoundEarlyStop: false,
+                    disableNoOpPotionPruning: false, disablePostVictoryTurnCap: false);
                 HotPassOutcome prunedDop4 = RunPassCustom(
                     bundle, in pol, rootPotionCosts, allowPaid, allowFree, allowForced: false, maxPotionUses: -1, dop: 4,
                     disableTt: false, disableDuplicateHandPruning: true,
-                    disableCertifiedIncumbentPruning: false, disableUpperBoundEarlyStop: false);
+                    disableCertifiedIncumbentPruning: false, disableUpperBoundEarlyStop: false,
+                    disableNoOpPotionPruning: false, disablePostVictoryTurnCap: false);
 
                 HotRouteKey oKey = oracle.BestKey;
                 HotRouteKey c1Key = prunedDop1.BestKey;
@@ -3835,7 +4197,7 @@ internal static class HotKernelChecks
                 int cmp1 = HotRouteQuality.Compare(in c1Key, in oKey, in pol, includeOptionalPotionCost: true);
                 int cmp4 = HotRouteQuality.Compare(in c4Key, in oKey, in pol, includeOptionalPotionCost: true);
                 Check(cmp1 == 0 && cmp4 == 0 && c1Key == c4Key,
-                    $"Suite 8 [{label}]: L0-L3 pruned route diverged from exhaustive unpruned oracle! cmp1={cmp1}, cmp4={cmp4}, oracle=(V={(long)oKey.NetPersistentHpDeltaCenti - oKey.NetPotionOpportunityCostCenti},H={oKey.NetPersistentHpDeltaCenti},hpLost={oKey.ProjectedBattleHpLost},pot={oKey.ProjectedBattlePotionCount},t={oKey.CombatEndedTurn},score={oKey.Score}), pruned=(V={(long)c1Key.NetPersistentHpDeltaCenti - c1Key.NetPotionOpportunityCostCenti},H={c1Key.NetPersistentHpDeltaCenti},hpLost={c1Key.ProjectedBattleHpLost},pot={c1Key.ProjectedBattlePotionCount},t={c1Key.CombatEndedTurn},score={c1Key.Score}).");
+                    $"Suite 8 [{label}]: pruned route diverged from true unpruned exhaustive oracle! cmp1={cmp1}, cmp4={cmp4}, oracle=(V={(long)oKey.NetPersistentHpDeltaCenti - oKey.NetPotionOpportunityCostCenti},H={oKey.NetPersistentHpDeltaCenti},g={oKey.StrategyGoalCount},hpLost={oKey.ProjectedBattleHpLost},pot={oKey.ProjectedBattlePotionCount},t={oKey.CombatEndedTurn},eHp={oKey.EnemyHp},score={oKey.Score}), pruned=(V={(long)c1Key.NetPersistentHpDeltaCenti - c1Key.NetPotionOpportunityCostCenti},H={c1Key.NetPersistentHpDeltaCenti},g={c1Key.StrategyGoalCount},hpLost={c1Key.ProjectedBattleHpLost},pot={c1Key.ProjectedBattlePotionCount},t={c1Key.CombatEndedTurn},eHp={c1Key.EnemyHp},score={c1Key.Score}).");
             }
 
             // 8a: 60/90 + 5-stack RegenPotion(cost 22) vs 3-turn fight (Regen ticks 5+4+3=12 or 5+4=9; must never be falsely pruned!)
@@ -3926,6 +4288,41 @@ internal static class HotKernelChecks
                 HotPiles.AddCard(ref s8d, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 2);
                 HotSearchPolicy p8d = new(90, 90, postCombatRelicHeal: bb6, effectivePotionPolicy: SolverPotionPolicy.Disabled, canStopAtHpTarget: true);
                 AssertExactOracleParity("BurningBlood-0vs1", new HotRootBundle(r8d, s8d, null), in p8d, [], allowPaid: false, allowFree: false);
+            }
+
+            // 8e..8g: Exact true-unpruned-oracle parity for R2-1 (EnemyHp), R2-3 (Half-empty belt Burst Alchemize), R2-4 (Turn-3 GeneticAlgorithm)!
+            AssertExactOracleParity("EscapingPrimary-MinionEnemyHp", fleeingMinionBundle, in fleeingMinionPol, [], allowPaid: false, allowFree: false);
+            AssertExactOracleParity("HalfEmptyBelt-BurstAlchemize", burstAlchBundle, in burstAlchPol, [9, -1], allowPaid: true, allowFree: true);
+            AssertExactOracleParity("Turn3-ZeroWeight-GeneticAlgorithm", gaHorizonBundle, in gaHorizonPol, [], allowPaid: false, allowFree: false);
+
+            // 8h: Coordinator-level Solve vs true-unpruned-oracle parity for R2-2 (POTION_SHAPED_ROCK only)
+            {
+                HotPassOutcome rockOracle = RunPassCustom(
+                    rockCoordBundle, in rockCoordPol, [0],
+                    allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                    disableTt: true, disableDuplicateHandPruning: true,
+                    disableCertifiedIncumbentPruning: true, disableUpperBoundEarlyStop: true,
+                    disableNoOpPotionPruning: true, disablePostVictoryTurnCap: true);
+                CombatRootSnapshot rockRoot8h = CombatRootSnapshot.CreateSyntheticForTest(rockCoordBundle);
+                SolverResult coordDop1 = HotSearchCoordinator.Solve(
+                    rockRoot8h, SolverDisplayNames.CreateEmptyForTest(), new BattleDamageSnapshot(0, 0, 0, []),
+                    MakeCoordinatorTestPolicy(SolverPotionPolicy.Smart, dop: 1), CancellationToken.None);
+                SolverResult coordDop4 = HotSearchCoordinator.Solve(
+                    rockRoot8h, SolverDisplayNames.CreateEmptyForTest(), new BattleDamageSnapshot(0, 0, 0, []),
+                    MakeCoordinatorTestPolicy(SolverPotionPolicy.Smart, dop: 4), CancellationToken.None);
+                HotRouteKey oKey = rockOracle.BestKey;
+                HotRouteKey s1Key = HotRouteQuality.FromSolverResult(coordDop1, in rockCoordPol);
+                HotRouteKey s4Key = HotRouteQuality.FromSolverResult(coordDop4, in rockCoordPol);
+                Check(oKey.Won && s1Key.Won && s4Key.Won
+                    && s1Key.ProjectedBattleHpLost == oKey.ProjectedBattleHpLost
+                    && s4Key.ProjectedBattleHpLost == oKey.ProjectedBattleHpLost
+                    && s1Key.ProjectedBattlePotionCount == oKey.ProjectedBattlePotionCount
+                    && s4Key.ProjectedBattlePotionCount == oKey.ProjectedBattlePotionCount
+                    && s1Key.CombatEndedTurn == oKey.CombatEndedTurn
+                    && s4Key.CombatEndedTurn == oKey.CombatEndedTurn
+                    && s1Key.EnemyHp == oKey.EnemyHp
+                    && s4Key.EnemyHp == oKey.EnemyHp,
+                    $"Suite 8 [Coordinator-RockOnly]: Solve diverged from true unpruned oracle! oracle=(hp={oKey.ProjectedBattleHpLost},pot={oKey.ProjectedBattlePotionCount},t={oKey.CombatEndedTurn}), dop1=(hp={s1Key.ProjectedBattleHpLost},pot={s1Key.ProjectedBattlePotionCount},t={s1Key.CombatEndedTurn},stop={coordDop1.StopReason}), dop4=(hp={s4Key.ProjectedBattleHpLost},pot={s4Key.ProjectedBattlePotionCount},t={s4Key.CombatEndedTurn},stop={coordDop4.StopReason}).");
             }
         }
     }

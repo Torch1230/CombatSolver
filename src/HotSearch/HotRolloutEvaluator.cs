@@ -1647,6 +1647,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             && summary.PlayerHp >= policy.InitialPlayerMaxHp
             && !policy.HasAnyHealOrUnknownGeneration
             && !policy.HasAlchemizeInDeck
+            && !policy.HasPotentialGrowthUpside
             && (!policy.HasAnyStrategyTargets || summary.AllStrategyTargetsSatisfied)
             && (!recordTrace || traceStepCount > 0);
 
