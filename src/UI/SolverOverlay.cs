@@ -53,8 +53,7 @@ internal static class SolverOverlay
     private static Label? _usedPotionOutcomeLabel;
     private static PanelContainer? _summaryStatusBadge;
     private static Label? _summaryStateLabel;
-    private static PanelContainer? _engineBackendBadge;
-    private static Label? _engineBackendLabel;
+    private static HBoxContainer? _statisticsRow;
     private static Label? _summaryContextLabel;
     private static PanelContainer? _summaryPanel;
     private static RichTextLabel? _summaryText;
@@ -92,6 +91,8 @@ internal static class SolverOverlay
     private static Button? _relicStrategyButton;
     private static SolverRelicStrategyPanel? _relicStrategyPanel;
     private static bool _relicStrategyVisible;
+    private static Button? _worldlineToggleButton;
+    private static WorldlineVisualizerWing? _worldlineWing;
     private static Button? _bossHpStrategyHintButton;
     private static Button? _speedXWarningButton;
     private static SolverPotionStrategyPanel? _potionStrategyPanel;
@@ -147,9 +148,6 @@ internal static class SolverOverlay
     private static double _shownWorldlinesPerSecond;
     private static long _lastProgressReviewedWorldlines;
     private static long _lastProgressElapsedMilliseconds;
-    // Summary text in front of the rolling count; null when the summary is not the search readout.
-    private static string? _reviewedWorldlinesSummaryPrefix;
-    private static string? _renderedReviewedWorldlinesSummary;
     private static SolverOverlayPresentation _presentation = SolverOverlayPresentation.Searching;
     private static int _lastDeploymentTurn;
     private static int _lastDeploymentActionCount;
@@ -269,8 +267,7 @@ internal static class SolverOverlay
     internal static string? BossHpStrategyHintTextForTesting => _bossHpStrategyHintButton?.Text;
     internal static string? ReviewSummaryTextForTesting => _reviewText?.Text;
     internal static string? SearchSummaryTextForTesting => _summaryText?.Text;
-    internal static string InCombatBackendBadgeTextForTesting => _engineBackendLabel?.Text ?? string.Empty;
-    internal static string InCombatBackendBadgeTooltipForTesting => _engineBackendBadge?.TooltipText ?? string.Empty;
+    internal static string? SearchStatsTextForTesting => _progressText?.Text;
     internal static double SearchProgressRatioForTesting => _lastSearchProgressRatio;
     internal static double ShownSearchProgressRatioForTesting => _shownSearchProgressRatio;
     internal static double ShownWorldlinesPerSecondForTesting => _shownWorldlinesPerSecond;
@@ -661,6 +658,7 @@ internal static class SolverOverlay
         SetMessageContent(text.StartsWith(legacyTitle, StringComparison.Ordinal) ? text[legacyTitle.Length..]
             : text.StartsWith(englishTitle, StringComparison.Ordinal) ? text[englishTitle.Length..] : text);
         ShowLayer();
+        _worldlineWing?.FreezeSearch();
         RefreshControls();
     }
 
@@ -681,6 +679,7 @@ internal static class SolverOverlay
         SetReviewText(null);
         SetMessageContent(SolverText.Format($"[color={SolverUiTokens.Palette.TextSecondaryHex}]自动搜索和路线执行已暂停。[/color]"));
         ShowLayer();
+        _worldlineWing?.FreezeSearch();
         RefreshControls();
     }
 
@@ -702,6 +701,7 @@ internal static class SolverOverlay
             _progressText.Visible = false;
         if (_searchProgressBar != null)
             _searchProgressBar.Visible = false;
+        RefreshStatisticsRowVisibility();
         if (_searchBestSnapshot == null && _lastSnapshot == null)
         {
             SetMessageContent(
@@ -714,6 +714,7 @@ internal static class SolverOverlay
                 SolverText.Format($"[color={SolverUiTokens.Palette.WarningHex}]计算已停止；下方保留停止时已经得到的当前候选路线。[/color]");
         }
         ShowLayer();
+        _worldlineWing?.FreezeSearch();
         RefreshControls();
     }
 
@@ -736,6 +737,7 @@ internal static class SolverOverlay
         SetMessageContent(
             SolverText.Format($"[color={SolverUiTokens.Palette.TextSecondaryHex}]自动计算已关闭。点击“{(hasPreviousCalculation ? SolverText.Get("重新计算") : SolverText.Get("开始计算"))}”生成当前回合路线。[/color]"));
         ShowLayer();
+        _worldlineWing?.FreezeSearch();
         RefreshControls();
     }
 
@@ -802,11 +804,6 @@ internal static class SolverOverlay
             : Math.Max(_shownSearchElapsedSeconds, reportedElapsedSeconds);
         _reportedSearchElapsedSeconds = reportedElapsedSeconds;
         _searchRequestBudgetSeconds = progress.RequestBudgetMilliseconds / 1000d;
-        if (_progressText != null)
-        {
-            _progressText.Visible = true;
-            RenderSearchElapsed();
-        }
         long reviewedWorldlines = reviewedWorldlinesBeforeSearch + progress.ReviewedWorldlines;
         _reviewedWorldlinesTarget = reviewedWorldlines;
         // The rolling count starts at this search's baseline and never runs backwards; a lower total
@@ -834,14 +831,19 @@ internal static class SolverOverlay
             _lastProgressElapsedMilliseconds = progress.ElapsedMilliseconds;
         }
         SetReviewText(null);
+        if (_progressText != null)
+        {
+            _progressText.Visible = true;
+            RenderSearchStats();
+        }
+        RefreshStatisticsRowVisibility();
         if (_summaryText != null)
         {
             _summaryText.Visible = true;
-            _reviewedWorldlinesSummaryPrefix = _searchBestSnapshot is { } snapshot
+            _summaryText.Text = _searchBestSnapshot is { } snapshot
                 && !string.IsNullOrWhiteSpace(snapshot.SummaryText)
-                    ? SolverUiTokens.AdaptRichTextToActiveTheme(snapshot.SummaryText) + "  │  "
-                    : string.Empty;
-            RenderReviewedWorldlinesSummary();
+                    ? SolverUiTokens.AdaptRichTextToActiveTheme(snapshot.SummaryText)
+                    : SolverText.Format($"[color={SolverUiTokens.Palette.TextSecondaryHex}]正在计算当前回合，等待可存活候选…[/color]");
         }
         if (_searchProgressBar != null)
         {
@@ -858,6 +860,10 @@ internal static class SolverOverlay
             _lastSearchProgressRatio = Math.Max(_lastSearchProgressRatio, currentRatio);
             _searchProgressBar.MaxValue = 1d;
             _searchProgressBar.Value = _shownSearchProgressRatio;
+        }
+        if (SolverSettings.Current.ShowWorldlineVisualizer && EnsureWorldlineWing() is { } wing)
+        {
+            wing.ObserveTelemetry(progress.VisualizerTelemetry ?? BuildFallbackVisualizerTelemetry(progress, bestSnapshot));
         }
         RefreshControls();
     }
@@ -877,20 +883,25 @@ internal static class SolverOverlay
                 Math.Min(
                     _shownSearchElapsedSeconds + Math.Max(0d, delta),
                     _reportedSearchElapsedSeconds + MaxElapsedClockLeadSeconds));
-            RenderSearchElapsed();
         }
         EaseSearchReadouts(SolverUiMotion.Blend(delta, SolverUiMotion.ReadoutTimeConstantSeconds));
+        if (_progressText != null && GodotObject.IsInstanceValid(_progressText) && _progressText.Visible)
+            RenderSearchStats();
     }
 
     private static bool SearchReadoutsActive()
         => _presentation == SolverOverlayPresentation.Searching
             && _layer != null && GodotObject.IsInstanceValid(_layer) && _layer.Visible;
 
-    private static void RenderSearchElapsed()
+    private static void RenderSearchStats()
     {
         if (_progressText == null)
             return;
-        string text = SolverText.Format($"已用 {_shownSearchElapsedSeconds:F1} s");
+        long shown = (long)Math.Round(_shownReviewedWorldlines);
+        long speed = (long)Math.Round(_shownWorldlinesPerSecond);
+        string text = speed > 0
+            ? SolverText.Format($"已查阅 {shown:N0} 条 ({speed:N0}/s) · 已用 {_shownSearchElapsedSeconds:F1} s")
+            : SolverText.Format($"已查阅 {shown:N0} 条 · 已用 {_shownSearchElapsedSeconds:F1} s");
         if (!string.Equals(_progressText.Text, text, StringComparison.Ordinal))
             _progressText.Text = text;
     }
@@ -914,17 +925,9 @@ internal static class SolverOverlay
                 0.0005d);
             _searchProgressBar.Value = _shownSearchProgressRatio;
         }
-        if (_reviewedWorldlinesSummaryPrefix == null
-            || (_shownReviewedWorldlines == _reviewedWorldlinesTarget && _shownWorldlinesPerSecond == _targetWorldlinesPerSecond)
-            || _summaryText == null || !GodotObject.IsInstanceValid(_summaryText))
+        if (_shownReviewedWorldlines == _reviewedWorldlinesTarget
+            && _shownWorldlinesPerSecond == _targetWorldlinesPerSecond)
         {
-            return;
-        }
-        // Another presentation path may have rewritten the summary since the last frame; the count
-        // only animates text it rendered itself.
-        if (!string.Equals(_summaryText.Text, _renderedReviewedWorldlinesSummary, StringComparison.Ordinal))
-        {
-            _reviewedWorldlinesSummaryPrefix = null;
             return;
         }
         long beforeWorldlines = (long)Math.Round(_shownReviewedWorldlines);
@@ -939,25 +942,12 @@ internal static class SolverOverlay
             _targetWorldlinesPerSecond,
             blend,
             0.5d);
-        if ((long)Math.Round(_shownReviewedWorldlines) != beforeWorldlines
-            || (long)Math.Round(_shownWorldlinesPerSecond) != beforeSpeed)
+        if (_progressText != null && GodotObject.IsInstanceValid(_progressText) && _progressText.Visible
+            && ((long)Math.Round(_shownReviewedWorldlines) != beforeWorldlines
+                || (long)Math.Round(_shownWorldlinesPerSecond) != beforeSpeed))
         {
-            RenderReviewedWorldlinesSummary();
+            RenderSearchStats();
         }
-    }
-
-    private static void RenderReviewedWorldlinesSummary()
-    {
-        if (_summaryText == null || _reviewedWorldlinesSummaryPrefix == null)
-            return;
-        long shown = (long)Math.Round(_shownReviewedWorldlines);
-        long speed = (long)Math.Round(_shownWorldlinesPerSecond);
-        string text = _reviewedWorldlinesSummaryPrefix
-            + (speed > 0
-                ? SolverText.Format($"已查阅 {shown:N0} 条世界线（{speed:N0} 条/s）")
-                : SolverText.Format($"已查阅 {shown:N0} 条世界线"));
-        _renderedReviewedWorldlinesSummary = text;
-        _summaryText.Text = text;
     }
 
     public static void ShowSearching(
@@ -996,7 +986,6 @@ internal static class SolverOverlay
         _shownWorldlinesPerSecond = 0d;
         _lastProgressReviewedWorldlines = 0L;
         _lastProgressElapsedMilliseconds = 0L;
-        _reviewedWorldlinesSummaryPrefix = null;
         EnsureCreated(host);
         SetCurrentBossHpStrategyHint();
         _deployQueued = deployWhenReady;
@@ -1065,6 +1054,10 @@ internal static class SolverOverlay
         if (_detailsButton != null)
             _detailsButton.Visible = false;
         SetDetailsVisible(false);
+        if (SolverSettings.Current.ShowWorldlineVisualizer)
+            EnsureWorldlineWing()?.BeginSearch(turn);
+        else
+            _worldlineWing?.FreezeSearch();
         ShowLayer();
         RefreshControls();
         Entry.Logger.Info($"[CombatSolver/Test] UI_STATE state=searching turn={turn} deploy_queued={deployWhenReady}");
@@ -1092,7 +1085,6 @@ internal static class SolverOverlay
         _lastSnapshot = null;
         _searchBestSnapshot = snapshot;
         _lastMessageText = null;
-        _reviewedWorldlinesSummaryPrefix = null;
         EnsureCreated(host);
         _deployQueued = false;
         Color statusColor = snapshot.StatusTone == SolverOverlayTone.Danger ? Danger : Accent;
@@ -1135,7 +1127,6 @@ internal static class SolverOverlay
             return;
         _preliminarySnapshot = null;
         _presentation = SolverOverlayPresentation.Ready;
-        _reviewedWorldlinesSummaryPrefix = null;
         SetStatus(
             SolverText.Get("初步路线"),
             TextMuted,
@@ -1146,7 +1137,9 @@ internal static class SolverOverlay
             _progressText.Visible = false;
         if (_searchProgressBar != null)
             _searchProgressBar.Visible = false;
+        RefreshStatisticsRowVisibility();
         SetReviewText(SolverText.Get("检测到手动操作，已停止后台深化"));
+        _worldlineWing?.FreezeSearch();
     }
 
     public static void ShowResult(Node host, SolverOverlaySnapshot snapshot)
@@ -1199,6 +1192,10 @@ internal static class SolverOverlay
         if (_detailsText != null)
             _detailsText.Text = SolverUiTokens.AdaptRichTextToActiveTheme(snapshot.DetailsText);
         SetDetailsVisible(false);
+        if (SolverSettings.Current.ShowWorldlineVisualizer)
+            EnsureWorldlineWing()?.CompleteFromSnapshot(snapshot);
+        else
+            _worldlineWing?.FreezeSearch();
         ShowLayer();
         RefreshControls();
         Entry.Logger.Info(
@@ -1355,6 +1352,7 @@ internal static class SolverOverlay
             _progressText.Visible = false;
         if (_searchProgressBar != null)
             _searchProgressBar.Visible = false;
+        RefreshStatisticsRowVisibility();
         ShowDeploymentStep(turn, 0, actionCount, null);
         if (_routeScroll != null)
             _routeScroll.ScrollVertical = 0;
@@ -1549,7 +1547,6 @@ internal static class SolverOverlay
 
         RefreshFeedbackBanner();
         RefreshGuidanceHints();
-        RefreshInCombatBackendBadge();
 
         bool solverDisabled = SolverController.SolverDisabled;
         if (_solverEnabledButton != null)
@@ -1649,6 +1646,7 @@ internal static class SolverOverlay
             _relicStrategyButton.AddThemeColorOverride("font_color", _relicStrategyVisible ? Accent : SolverUiTokens.Palette.TextSecondary);
         }
         if (_relicStrategyVisible) _relicStrategyPanel?.Refresh(SolverController.IsDeploying);
+        RefreshWorldlineToggleButtonStyle();
         if (_potionStrategyButton != null)
         {
             _potionStrategyButton.Disabled = !combatActive;
@@ -1701,6 +1699,7 @@ internal static class SolverOverlay
         _ = CommitPendingGrowthStrategy();
         if (_layer != null && GodotObject.IsInstanceValid(_layer))
             _layer.Visible = false;
+        SyncWorldlineWingVisibility();
     }
 
     public static void ApplyOverlayOpacity()
@@ -1717,6 +1716,8 @@ internal static class SolverOverlay
             _bottomResizeHandle.Modulate = modulate;
         if (_cornerResizeHandle != null)
             _cornerResizeHandle.Modulate = modulate;
+        if (_worldlineWing != null && GodotObject.IsInstanceValid(_worldlineWing))
+            _worldlineWing.Modulate = modulate;
         if (_potionStrategyPanel != null)
             _potionStrategyPanel.Modulate = Colors.White;
         if (_growthStrategyPanel != null)
@@ -1764,10 +1765,11 @@ internal static class SolverOverlay
         _potionStrategyPanel = null;
         _growthStrategyPanel = null;
         _relicStrategyPanel = null;
+        _worldlineWing = null;
+        _worldlineToggleButton = null;
         Array.Clear(RouteRows);
         _viewport = null;
-        _engineBackendBadge = null;
-        _engineBackendLabel = null;
+        _statisticsRow = null;
         _rightResizeHandle = null;
         _bottomResizeHandle = null;
         _cornerResizeHandle = null;
@@ -1948,6 +1950,7 @@ internal static class SolverOverlay
         _potionStrategyPanel = null;
         _growthStrategyPanel = null;
         _relicStrategyPanel = null;
+        _worldlineWing = null;
 
         _body = new VBoxContainer
         {
@@ -2184,6 +2187,126 @@ internal static class SolverOverlay
         return _relicStrategyPanel;
     }
 
+    private static WorldlineVisualizerWing? EnsureWorldlineWing()
+    {
+        if (_worldlineWing != null && GodotObject.IsInstanceValid(_worldlineWing))
+            return _worldlineWing;
+        if (_layer == null || !GodotObject.IsInstanceValid(_layer))
+            return null;
+        _worldlineWing = new WorldlineVisualizerWing { Visible = false };
+        _worldlineWing.CloseRequested += OnWorldlineWingCloseRequested;
+        _layer.AddChild(_worldlineWing);
+        float opacity = Math.Clamp(SolverSettings.Current.OverlayOpacity, 0.25f, 1f);
+        _worldlineWing.Modulate = new Color(1f, 1f, 1f, opacity);
+        if (_panel != null && _viewport != null
+            && GodotObject.IsInstanceValid(_panel)
+            && GodotObject.IsInstanceValid(_viewport))
+        {
+            ApplyWorldlineWingBounds(_viewport.GetVisibleRect().Size, _panel.Size.X, _panel.Size.Y);
+        }
+        return _worldlineWing;
+    }
+
+    private static void OnWorldlineTogglePressed()
+        => SolverController.ToggleWorldlineVisualizer();
+
+    private static void OnWorldlineWingCloseRequested()
+        => SolverController.SetShowWorldlineVisualizer(false);
+
+    public static void SyncWorldlineVisualizerPreference(bool visible)
+    {
+        if (Entry.IsLiveAutoPilotMode)
+            return;
+        if (visible && EnsureWorldlineWing() is { } wing)
+        {
+            if (_lastSnapshot is { } snapshot && !SolverController.IsSearching)
+                wing.CompleteFromSnapshot(snapshot);
+            else if (_searchBestSnapshot is { } best && SolverController.IsSearching)
+                wing.BeginSearch(best.StartTurnNumber);
+        }
+        SyncWorldlineWingVisibility();
+        if (visible)
+            ApplyResponsiveLayout();
+    }
+
+    private static bool ShouldShowWorldlineWing()
+        => SolverSettings.Current.ShowWorldlineVisualizer
+            && !_collapsed
+            && !_settingsVisible
+            && !_potionStrategyVisible
+            && !_growthStrategyVisible
+            && !_relicStrategyVisible
+            && _layer != null
+            && GodotObject.IsInstanceValid(_layer)
+            && _layer.Visible;
+
+    private static void SyncWorldlineWingVisibility()
+    {
+        bool show = ShouldShowWorldlineWing();
+        if (show)
+            EnsureWorldlineWing()?.SetWingVisible(true);
+        else if (_worldlineWing != null && GodotObject.IsInstanceValid(_worldlineWing))
+            _worldlineWing.SetWingVisible(false);
+        RefreshWorldlineToggleButtonStyle();
+    }
+
+    private static void RefreshWorldlineToggleButtonStyle()
+    {
+        if (_worldlineToggleButton == null || !GodotObject.IsInstanceValid(_worldlineToggleButton))
+            return;
+        bool active = SolverSettings.Current.ShowWorldlineVisualizer;
+        Color activeColor = SolverUiTokens.IsLightTheme
+            ? Color.FromHtml("9a6a16ff")
+            : Color.FromHtml("e2be74ff");
+        _worldlineToggleButton.AddThemeColorOverride(
+            "font_color",
+            active ? activeColor : SolverUiTokens.Palette.TextSecondary);
+    }
+
+    private static SearchVisualizerTelemetry BuildFallbackVisualizerTelemetry(
+        SolverProgress progress,
+        SolverOverlaySnapshot? bestSnapshot)
+    {
+        int activeDepth = Math.Max(1, progress.CurrentTurnNumber - progress.StartTurnNumber + 1);
+        double elapsedSec = Math.Max(0d, progress.ElapsedMilliseconds / 1000d);
+        double nps = _targetWorldlinesPerSecond > 0d
+            ? _targetWorldlinesPerSecond
+            : (elapsedSec > 0.001d ? progress.ReviewedWorldlines / elapsedSec : 0d);
+        int routeTurns = bestSnapshot?.Turns.Count ?? 0;
+        bool hasCand = bestSnapshot != null || progress.CurrentBestResult != null;
+        bool won = bestSnapshot?.CandidateWon == true || progress.CurrentBestResult?.Won == true;
+        bool survives = bestSnapshot != null
+            ? !bestSnapshot.OnlyDeathRoutesFound
+            : progress.CurrentBestResult?.Survives == true;
+        int hpLost = bestSnapshot?.ProjectedBattleHpLost
+            ?? progress.CurrentBestResult?.ProjectedBattleHpLost
+            ?? 0;
+        int potions = bestSnapshot?.ProjectedBattlePotionCount
+            ?? progress.CurrentBestResult?.ProjectedBattlePotionCount
+            ?? 0;
+        int generation = progress.SpeculativeRoutePreview?.CandidateVersion
+            ?? progress.CurrentTurnPreview?.CandidateVersion
+            ?? (hasCand ? 1 : 0);
+        return new SearchVisualizerTelemetry(
+            NodesPerSecond: nps,
+            TotalExpandedNodes: progress.ReviewedWorldlines,
+            ElapsedSeconds: elapsedSec,
+            PhaseKind: progress.PhaseKind,
+            PhaseFocusTurn: progress.PhaseFocusTurn,
+            ActiveFrontierTurn: activeDepth,
+            BestRouteTurns: routeTurns,
+            BestRouteGeneration: generation,
+            HasCandidate: hasCand,
+            BestWon: won,
+            BestSurvives: survives,
+            BestProjectedHpLost: hpLost,
+            BestPlannedPotions: potions,
+            BestRouteActionCount: 0,
+            BestRouteTurnActionCounts: null,
+            StartTurnNumber: progress.StartTurnNumber,
+            IsFinal: false);
+    }
+
     private static Control CreateHeader()
     {
         HBoxContainer header = new()
@@ -2220,6 +2343,12 @@ internal static class SolverOverlay
         _relicStrategyButton = CreateHeaderButton(SolverText.Get("遗物"), 48);
         _relicStrategyButton.Pressed += ToggleRelicStrategy;
         header.AddChild(_relicStrategyButton);
+
+        _worldlineToggleButton = CreateHeaderButton(SolverText.Get("星图"), 48);
+        _worldlineToggleButton.Name = "WorldlineVisualizerToggle";
+        _worldlineToggleButton.TooltipText = SolverText.Get("显示或收起右侧世界线星图（偏好会自动保存）");
+        _worldlineToggleButton.Pressed += OnWorldlineTogglePressed;
+        header.AddChild(_worldlineToggleButton);
 
         _settingsButton = CreateHeaderButton(SolverText.Get("设置"), 54);
         _settingsButton.Pressed += ToggleSettings;
@@ -2358,23 +2487,27 @@ internal static class SolverOverlay
     private static Control CreateSummarySection()
     {
         _summaryPanel = CreateSectionPanel("SummaryPanel");
+        _summaryPanel.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
+            Surface,
+            SolverUiTokens.Palette.BorderSubtle,
+            SolverUiTokens.Radius.Medium,
+            horizontalPadding: 10,
+            verticalPadding: SolverUiTokens.Spacing.Sm));
         _summaryPanel.MouseFilter = Control.MouseFilterEnum.Pass;
         _summaryPanel.CustomMinimumSize = Vector2.Zero;
+
         VBoxContainer layout = new() { MouseFilter = Control.MouseFilterEnum.Pass };
-        layout.AddThemeConstantOverride("separation", SolverUiTokens.Spacing.Sm);
+        layout.AddThemeConstantOverride("separation", 7);
+
+        // Tier 1: Status pill + single clean primary summary + optional Details button (vertically centered).
         HBoxContainer statusRow = new()
         {
+            Name = "StatusRow",
             MouseFilter = Control.MouseFilterEnum.Pass,
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
         };
-        statusRow.AddThemeConstantOverride("separation", SolverUiTokens.Spacing.Md);
-        HFlowContainer statisticsRow = new()
-        {
-            MouseFilter = Control.MouseFilterEnum.Pass,
-            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-        };
-        statisticsRow.AddThemeConstantOverride("h_separation", SolverUiTokens.Spacing.Md);
-        statisticsRow.AddThemeConstantOverride("v_separation", SolverUiTokens.Spacing.Xs);
+        statusRow.AddThemeConstantOverride("separation", 10);
+
         _summaryStatusBadge = new PanelContainer
         {
             MouseFilter = Control.MouseFilterEnum.Ignore,
@@ -2389,30 +2522,7 @@ internal static class SolverOverlay
             FontType.Bold);
         _summaryStatusBadge.AddChild(_summaryStateLabel);
         statusRow.AddChild(_summaryStatusBadge);
-        _engineBackendBadge = new PanelContainer
-        {
-            MouseFilter = Control.MouseFilterEnum.Pass,
-            SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
-            CustomMinimumSize = new Vector2(0, 24),
-            SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
-        };
-        _engineBackendLabel = CreateTextLabel(
-            SolverText.Get("引擎：HotKernel"),
-            SolverUiTokens.Type.Caption,
-            TextMuted,
-            FontType.Bold);
-        _engineBackendBadge.AddChild(_engineBackendLabel);
-        statusRow.AddChild(_engineBackendBadge);
-        _summaryContextLabel = CreateTextLabel(
-            string.Empty,
-            SolverUiTokens.Type.Body,
-            SolverUiTokens.Palette.TextSecondary,
-            FontType.Bold);
-        _summaryContextLabel.SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin;
-        _summaryContextLabel.CustomMinimumSize = new Vector2(0, 22);
-        _summaryContextLabel.AutowrapMode = TextServer.AutowrapMode.Off;
-        _summaryContextLabel.Visible = false;
-        statisticsRow.AddChild(_summaryContextLabel);
+
         _summaryText = CreateRichText(SolverUiTokens.Type.Metric);
         _summaryText.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         _summaryText.FitContent = true;
@@ -2420,21 +2530,8 @@ internal static class SolverOverlay
         _summaryText.CustomMinimumSize = new Vector2(0, 22);
         _summaryText.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
         _summaryText.ApplyLocaleFontSubstitution(FontType.Bold, "normal_font");
-        _progressText = CreateTextLabel(string.Empty, SolverUiTokens.Type.Body, TextPrimary, FontType.Bold);
-        _progressText.SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin;
-        _progressText.CustomMinimumSize = new Vector2(0, 22);
-        _progressText.AutowrapMode = TextServer.AutowrapMode.Off;
-        _progressText.Visible = false;
-        statisticsRow.AddChild(_progressText);
-        _reviewText = CreateTextLabel(
-            string.Empty,
-            SolverUiTokens.Type.Body,
-            SolverUiTokens.Palette.TextSecondary,
-            FontType.Bold);
-        _reviewText.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _reviewText.CustomMinimumSize = new Vector2(0, 22);
-        _reviewText.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-        _reviewText.Visible = false;
+        statusRow.AddChild(_summaryText);
+
         _detailsButton = new SolverDetailsButton
         {
             Visible = false,
@@ -2445,14 +2542,65 @@ internal static class SolverOverlay
             CustomMinimumSize = new Vector2(0, 24),
             MouseFilter = Control.MouseFilterEnum.Pass,
             SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
         };
         detailsSlot.AddChild(_detailsButton);
-        detailsSlot.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
-        statusRow.AddChild(_summaryText);
         statusRow.AddChild(detailsSlot);
         layout.AddChild(statusRow);
-        statisticsRow.AddChild(_reviewText);
-        layout.AddChild(statisticsRow);
+
+        // Tier 2: Phase/context on the left (ExpandFill) + muted non-wrapping stats right-aligned.
+        _statisticsRow = new HBoxContainer
+        {
+            Name = "StatisticsRow",
+            MouseFilter = Control.MouseFilterEnum.Pass,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            CustomMinimumSize = new Vector2(0, 20),
+            Visible = false,
+        };
+        _statisticsRow.AddThemeConstantOverride("separation", SolverUiTokens.Spacing.Md);
+
+        _summaryContextLabel = CreateTextLabel(
+            string.Empty,
+            SolverUiTokens.Type.Caption,
+            SolverUiTokens.Palette.TextSecondary,
+            FontType.Bold);
+        _summaryContextLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _summaryContextLabel.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        _summaryContextLabel.CustomMinimumSize = new Vector2(0, 20);
+        _summaryContextLabel.AutowrapMode = TextServer.AutowrapMode.Off;
+        _summaryContextLabel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+        _summaryContextLabel.Visible = true;
+        _statisticsRow.AddChild(_summaryContextLabel);
+
+        _progressText = CreateTextLabel(
+            string.Empty,
+            SolverUiTokens.Type.Caption,
+            SolverUiTokens.Palette.TextSecondary,
+            FontType.Bold);
+        _progressText.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        _progressText.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        _progressText.HorizontalAlignment = HorizontalAlignment.Right;
+        _progressText.CustomMinimumSize = new Vector2(0, 20);
+        _progressText.AutowrapMode = TextServer.AutowrapMode.Off;
+        _progressText.Visible = false;
+        _statisticsRow.AddChild(_progressText);
+
+        _reviewText = CreateTextLabel(
+            string.Empty,
+            SolverUiTokens.Type.Caption,
+            SolverUiTokens.Palette.TextSecondary,
+            FontType.Bold);
+        _reviewText.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        _reviewText.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        _reviewText.HorizontalAlignment = HorizontalAlignment.Right;
+        _reviewText.CustomMinimumSize = new Vector2(0, 20);
+        _reviewText.AutowrapMode = TextServer.AutowrapMode.Off;
+        _reviewText.Visible = false;
+        _statisticsRow.AddChild(_reviewText);
+
+        layout.AddChild(_statisticsRow);
+
+        // Tier 3: Search progress bar with uniform vertical separation.
         _searchProgressBar = new ProgressBar
         {
             Name = "SearchProgress",
@@ -2617,150 +2765,20 @@ internal static class SolverOverlay
                 verticalPadding: 2));
         }
         if (_summaryContextLabel != null)
-        {
             _summaryContextLabel.Text = context;
-            _summaryContextLabel.Visible = !string.IsNullOrEmpty(context);
-        }
+        RefreshStatisticsRowVisibility();
     }
 
-    private static void RefreshInCombatBackendBadge()
+    private static void RefreshStatisticsRowVisibility()
     {
-        if (_engineBackendBadge == null || _engineBackendLabel == null)
+        if (_statisticsRow == null)
             return;
-
-        InCombatBackendDisplaySnapshot snap = !SolverController.IsSearching
-            && _presentation == SolverOverlayPresentation.Ready
-            && _lastSnapshot?.BackendDisplay is { } snapshotDisplay
-            ? snapshotDisplay
-            : InCombatSolverBackendState.CaptureCachedDisplaySnapshot(SolverSettings.Current.UseRustCombatKernel);
-
-        string text;
-        string summaryTooltip;
-        Color tone;
-        bool rustSucceededOrActive = false;
-
-        if (snap.ActiveBackend == InCombatBackendKind.RustKernel)
-        {
-            int? dop = snap.EffectiveParallelism;
-            text = dop is > 0
-                ? SolverText.Format($"引擎：Rust 内核（计算中 {dop.Value} 线程）")
-                : SolverText.Get("引擎：Rust 内核（计算中）");
-            summaryTooltip = dop is > 0
-                ? SolverText.Format($"当前正在使用原生 Rust 内核计算本场战斗（请求并行：{dop.Value} 线程）。")
-                : SolverText.Get("当前正在使用原生 Rust 内核计算本场战斗。");
-            tone = Accent;
-            rustSucceededOrActive = true;
-        }
-        else if (snap.LastUsedBackend == InCombatBackendKind.RustKernel
-                 && snap.UseRustKernel
-                 && snap.RustKernelHostEligible
-                 && string.IsNullOrEmpty(snap.LastFallbackCode))
-        {
-            int? dop = snap.EffectiveParallelism;
-            text = dop is > 0
-                ? SolverText.Format($"引擎：Rust 内核（{dop.Value} 线程）")
-                : SolverText.Get("引擎：Rust 内核");
-            summaryTooltip = dop is > 0
-                ? SolverText.Format($"本场战斗已使用原生 Rust 内核（有效并行：{dop.Value} 线程）。")
-                : SolverText.Get("原生 Rust 内核已在本场战斗启用。");
-            tone = Success;
-            rustSucceededOrActive = true;
-        }
-        else if (snap.ActiveBackend == InCombatBackendKind.None
-                 && snap.LastUsedBackend == InCombatBackendKind.None
-                 && snap.HasInstalledRustKernel
-                 && !snap.IsRustKernelCorrupt
-                 && snap.UseRustKernel
-                 && snap.RustKernelHostEligible
-                 && string.IsNullOrEmpty(snap.LastFallbackCode))
-        {
-            text = SolverText.Get("引擎：Rust 内核（就绪）");
-            summaryTooltip = SolverText.Get("原生 Rust 内核已就绪，将在本场战斗计算时优先使用。");
-            tone = Accent;
-            rustSucceededOrActive = true;
-        }
-        else if (snap.IsRustKernelCorrupt && snap.UseRustKernel)
-        {
-            text = SolverText.Get("引擎：Rust 内核异常（回退）");
-            summaryTooltip = SolverText.Get("原生 Rust 内核加载或校验失败，当前战斗已自动回退至 HotKernel。");
-            tone = Danger;
-        }
-        else
-        {
-            int? dop = snap.EffectiveParallelism;
-            text = (snap.ActiveBackend == InCombatBackendKind.HotKernel || snap.LastUsedBackend == InCombatBackendKind.HotKernel)
-                   && dop is > 0
-                ? SolverText.Format($"引擎：HotKernel（{dop.Value} 线程）")
-                : SolverText.Get("引擎：HotKernel");
-            if (snap.ActiveBackend == InCombatBackendKind.HotKernel)
-            {
-                summaryTooltip = SolverText.Get("当前正在使用 HotKernel 计算本场战斗。");
-                tone = !string.IsNullOrEmpty(snap.LastFallbackCode) ? Warning : Accent;
-            }
-            else if (!snap.UseRustKernel)
-            {
-                summaryTooltip = SolverText.Get("已按设置关闭战斗内 Rust 内核，当前使用 HotKernel。");
-                tone = TextMuted;
-            }
-            else if (!snap.HasInstalledRustKernel)
-            {
-                summaryTooltip = SolverText.Get("未安装 rust-kernel 组件，当前战斗使用 HotKernel。");
-                tone = TextMuted;
-            }
-            else if (!string.IsNullOrEmpty(snap.LastFallbackCode))
-            {
-                summaryTooltip = SolverText.Get("本次战斗已回退至 HotKernel。");
-                tone = Warning;
-            }
-            else if (!snap.RustKernelHostEligible)
-            {
-                summaryTooltip = SolverText.Get("当前战斗条件超出 Rust 内核支持范围，已自动使用 HotKernel。");
-                tone = TextMuted;
-            }
-            else
-            {
-                summaryTooltip = SolverText.Get("当前战斗使用 HotKernel。");
-                tone = TextMuted;
-            }
-        }
-
-        string installStatus = snap.IsRustKernelCorrupt
-            ? SolverText.Get("组件状态：rust-kernel 校验异常")
-            : SolverText.Get(snap.HasInstalledRustKernel
-                ? "组件状态：rust-kernel 已安装"
-                : "组件状态：rust-kernel 未安装");
-
-        string tooltip = $"{summaryTooltip}\n{installStatus}";
-        if (!rustSucceededOrActive)
-        {
-            string? reasonCode = !string.IsNullOrEmpty(snap.LastFallbackCode)
-                ? snap.LastFallbackCode
-                : !string.IsNullOrEmpty(snap.RustKernelHostExclusionCode)
-                    ? snap.RustKernelHostExclusionCode
-                    : snap.LastExclusionCode;
-            string? rawDetail = !string.IsNullOrEmpty(snap.LastFallbackCode)
-                ? snap.LastFallbackDetail
-                : !string.IsNullOrEmpty(snap.RustKernelHostExclusionCode)
-                    ? snap.RustKernelHostExclusionDetail
-                    : snap.LastExclusionDetail;
-            if (!string.IsNullOrEmpty(reasonCode))
-            {
-                string detailSuffix = string.IsNullOrWhiteSpace(rawDetail)
-                    ? reasonCode
-                    : $"{reasonCode}: {(rawDetail.Length <= 160 ? rawDetail : rawDetail[..157] + "...")}";
-                tooltip += "\n" + SolverText.Format($"回退原因：{detailSuffix}");
-            }
-        }
-
-        _engineBackendLabel.Text = text;
-        _engineBackendLabel.AddThemeColorOverride("font_color", tone);
-        _engineBackendBadge.TooltipText = tooltip;
-        _engineBackendBadge.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
-            SolverUiTokens.Palette.SurfaceRaised,
-            SolverUiTokens.Palette.BorderSubtle,
-            SolverUiTokens.Radius.Small,
-            horizontalPadding: SolverUiTokens.Spacing.Sm,
-            verticalPadding: 2));
+        bool hasContext = _summaryContextLabel != null && !string.IsNullOrEmpty(_summaryContextLabel.Text);
+        bool hasProgress = _progressText != null && _progressText.Visible;
+        bool hasReview = _reviewText != null && _reviewText.Visible;
+        _statisticsRow.Visible = hasContext || hasProgress || hasReview;
+        if (_summaryContextLabel != null)
+            _summaryContextLabel.Visible = _statisticsRow.Visible;
     }
 
     private static void SetMessageContent(string text)
@@ -2776,6 +2794,7 @@ internal static class SolverOverlay
             _progressText.Visible = false;
         if (_searchProgressBar != null)
             _searchProgressBar.Visible = false;
+        RefreshStatisticsRowVisibility();
         SetRouteVisibility(false);
         if (_detailsPanel != null)
             _detailsPanel.Visible = false;
@@ -3014,6 +3033,7 @@ internal static class SolverOverlay
             return;
         if (_layer != null)
             _layer.Visible = !_userHiddenFromShortcut;
+        SyncWorldlineWingVisibility();
     }
 
     internal static bool ToggleVisibilityFromShortcut()
@@ -3034,6 +3054,7 @@ internal static class SolverOverlay
             _ = CommitPendingGrowthStrategy();
         _userHiddenFromShortcut = !_userHiddenFromShortcut;
         _layer.Visible = !_userHiddenFromShortcut;
+        SyncWorldlineWingVisibility();
         Entry.Logger.Info($"[CombatSolver/Test] UI_ACTION action=toggle_visibility visible={_layer.Visible}");
         return true;
     }
@@ -3175,6 +3196,7 @@ internal static class SolverOverlay
             return;
         _reviewText.Visible = !string.IsNullOrEmpty(text);
         _reviewText.Text = text ?? string.Empty;
+        RefreshStatisticsRowVisibility();
     }
 
     private static void ToggleDetails()
@@ -3245,6 +3267,8 @@ internal static class SolverOverlay
         if (_growthStrategyButton != null)
             _growthStrategyButton.Visible = !_collapsed;
         if (_relicStrategyButton != null) _relicStrategyButton.Visible = !_collapsed;
+        if (_worldlineToggleButton != null)
+            _worldlineToggleButton.Visible = !_collapsed;
         if (_settingsButton != null)
             _settingsButton.Visible = !_collapsed;
         // Keep the same outcome controls and presentation state in both layouts.
@@ -3285,6 +3309,7 @@ internal static class SolverOverlay
             _growthStrategyPanel.Visible = !_collapsed && !_settingsVisible && _growthStrategyVisible;
         if (_relicStrategyPanel != null)
             _relicStrategyPanel.Visible = !_collapsed && !_settingsVisible && _relicStrategyVisible;
+        SyncWorldlineWingVisibility();
         RefreshBossHpStrategyHint();
         if (_settingsButton != null)
         {
@@ -3380,6 +3405,33 @@ internal static class SolverOverlay
         ApplyPotionStrategyBounds(viewportSize, width, height);
         ApplyStrategyBounds(_growthStrategyPanel, SolverGrowthStrategyPanel.PreferredWidth, viewportSize, width, height);
         ApplyStrategyBounds(_relicStrategyPanel, SolverRelicStrategyPanel.PreferredWidth, viewportSize, width, height);
+        ApplyWorldlineWingBounds(viewportSize, width, height);
+    }
+
+    private static void ApplyWorldlineWingBounds(Vector2 viewportSize, float panelWidth, float panelHeight)
+    {
+        if (_worldlineWing == null || !GodotObject.IsInstanceValid(_worldlineWing))
+            return;
+        const float edge = 8f;
+        float width = Math.Min(
+            WorldlineVisualizerWing.PreferredWidth,
+            Math.Max(0f, viewportSize.X - edge * 2f));
+        float height = Math.Min(panelHeight, Math.Max(0f, viewportSize.Y - edge * 2f));
+        float x = StrategySidebarX(
+            _panelPosition.X,
+            panelWidth,
+            width,
+            viewportSize.X,
+            edge,
+            WorldlineVisualizerWing.PanelGap);
+        float y = Math.Clamp(
+            _panelPosition.Y,
+            edge,
+            Math.Max(edge, viewportSize.Y - height - edge));
+        _worldlineWing.OffsetLeft = x;
+        _worldlineWing.OffsetTop = y;
+        _worldlineWing.OffsetRight = x + width;
+        _worldlineWing.OffsetBottom = y + height;
     }
 
     private static void ApplyResizeHandleBounds(float panelWidth, float panelHeight)

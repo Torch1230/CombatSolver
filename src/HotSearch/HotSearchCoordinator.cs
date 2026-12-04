@@ -114,6 +114,16 @@ internal static class HotSearchCoordinator
         private SolverCurrentTurnPreview? _cachedCurrentTurnPreview;
         private SolverSpeculativeRoutePreview? _cachedSpeculativePreview;
         private SolverRouteAdoptionSeed? _cachedAdoptionSeed;
+        private int _bestRouteTurns;
+        private bool _bestSurvives;
+        private int _bestProjectedHpLost;
+        private int _bestPlannedPotions;
+        private int _bestRouteActionCount;
+        private int[]? _bestRouteTurnActionCounts;
+        private long _lastSpeedSampleNodes;
+        private long _lastSpeedSampleMs;
+        private double _smoothedNodesPerSecond;
+        private int _lastActiveFrontierTurn = 1;
 
         public SolverResult? TryMaterializeCurrentTurnAdoption()
             => _cachedResult?.CloneForAdoption(SolverResultScope.CurrentTurnAdoption);
@@ -175,8 +185,79 @@ internal static class HotSearchCoordinator
             _cachedCurrentTurnPreview = currentTurn;
             _cachedSpeculativePreview = speculative;
             _cachedAdoptionSeed = seed;
+            CacheBestRouteTelemetry(speculative);
             _lastMaterializeMs = requestClock.ElapsedMilliseconds;
             return true;
+        }
+
+        private void CacheBestRouteTelemetry(SolverSpeculativeRoutePreview speculative)
+        {
+            int turnCount = speculative.Turns.Count;
+            int cappedCount = Math.Min(16, turnCount);
+            int[] counts = cappedCount > 0 ? new int[cappedCount] : [];
+            int totalActions = 0;
+            for (int i = 0; i < turnCount; i++)
+            {
+                int actionCount = speculative.Turns[i].Actions.Count;
+                totalActions += actionCount;
+                if (i < cappedCount)
+                    counts[i] = actionCount;
+            }
+            _bestRouteTurns = turnCount;
+            _bestSurvives = speculative.Survives;
+            _bestProjectedHpLost = speculative.ProjectedBattleHpLost;
+            _bestPlannedPotions = speculative.ProjectedBattlePotionCount;
+            _bestRouteActionCount = totalActions;
+            _bestRouteTurnActionCounts = counts;
+        }
+
+        private double UpdateNodesPerSecond(long totalExpandedNow, long nowMs)
+        {
+            long deltaMs = nowMs - _lastSpeedSampleMs;
+            if (_lastSpeedSampleMs == 0L || deltaMs >= 60L)
+            {
+                long deltaNodes = Math.Max(0L, totalExpandedNow - _lastSpeedSampleNodes);
+                double instant = deltaMs > 0L
+                    ? deltaNodes / (Math.Max(40L, deltaMs) / 1000d)
+                    : (nowMs > 0L ? totalExpandedNow / (nowMs / 1000d) : 0d);
+                _smoothedNodesPerSecond = _smoothedNodesPerSecond > 0d && _lastSpeedSampleMs > 0L
+                    ? Math.Max(0d, 0.40d * instant + 0.60d * _smoothedNodesPerSecond)
+                    : instant;
+                _lastSpeedSampleNodes = totalExpandedNow;
+                _lastSpeedSampleMs = nowMs;
+            }
+            if (_smoothedNodesPerSecond <= 0d && nowMs > 0L && totalExpandedNow > 0L)
+                return totalExpandedNow / (nowMs / 1000d);
+            return _smoothedNodesPerSecond;
+        }
+
+        private SearchVisualizerTelemetry BuildTelemetry(
+            long reviewedWorldlines,
+            long nowMs,
+            SearchPhaseKind phaseKind,
+            int phaseFocusTurn,
+            int activeFrontierTurn,
+            bool isFinal)
+        {
+            double nodesPerSec = UpdateNodesPerSecond(reviewedWorldlines, nowMs);
+            return new SearchVisualizerTelemetry(
+                NodesPerSecond: nodesPerSec,
+                TotalExpandedNodes: reviewedWorldlines,
+                ElapsedSeconds: Math.Max(0d, nowMs / 1000d),
+                PhaseKind: phaseKind,
+                PhaseFocusTurn: phaseFocusTurn,
+                ActiveFrontierTurn: activeFrontierTurn,
+                BestRouteTurns: _bestRouteTurns,
+                BestRouteGeneration: _candidateVersion,
+                HasCandidate: _hasBest,
+                BestWon: _bestWon,
+                BestSurvives: _bestSurvives,
+                BestProjectedHpLost: _bestProjectedHpLost,
+                BestPlannedPotions: _bestPlannedPotions,
+                BestRouteActionCount: _bestRouteActionCount,
+                BestRouteTurnActionCounts: _bestRouteTurnActionCounts,
+                StartTurnNumber: _hotPolicy.StartTurnNumber,
+                IsFinal: isFinal);
         }
 
         public bool TryPromoteFromResult(
@@ -305,6 +386,15 @@ internal static class HotSearchCoordinator
             _lastPublishMs = nowMs;
             _lastPublishedPhaseKind = phaseKind;
             _lastPublishedFocusTurn = phaseFocusTurn;
+            int activeFrontierTurn = Math.Max(1, currentTurn - _hotPolicy.StartTurnNumber + 1);
+            _lastActiveFrontierTurn = activeFrontierTurn;
+            SearchVisualizerTelemetry telemetry = BuildTelemetry(
+                reviewedWorldlines,
+                nowMs,
+                phaseKind,
+                phaseFocusTurn,
+                activeFrontierTurn,
+                isFinal: false);
             progressCallback(new SolverProgress(
                 StartTurnNumber: _hotPolicy.StartTurnNumber,
                 CurrentTurnNumber: currentTurn,
@@ -323,7 +413,87 @@ internal static class HotSearchCoordinator
                 RouteAdoptionSeed: _cachedAdoptionSeed,
                 RequestBudgetMilliseconds: requestBudgetMs,
                 PhaseKind: phaseKind,
-                PhaseFocusTurn: phaseFocusTurn));
+                PhaseFocusTurn: phaseFocusTurn,
+                VisualizerTelemetry: telemetry));
+        }
+
+        public void PublishFinal(
+            SolverResult finalResult,
+            long totalExpanded,
+            int requestBudgetMs)
+        {
+            long nowMs = requestClock.ElapsedMilliseconds;
+            bool finalWon = finalResult.CombatEndedTurn.HasValue
+                && finalResult.Snapshot.AllEnemiesDead
+                && !finalResult.Snapshot.PlayerDead;
+            bool finalSurvives = !finalResult.Snapshot.PlayerDead;
+            int finalHpLost = finalResult.ProjectedBattleHpLost;
+            int finalPotions = finalResult.ProjectedBattlePotionCount;
+            int finalActions = finalResult.BestNode.Actions.Count;
+            int startTurn = _hotPolicy.StartTurnNumber;
+
+            int finalTurns = Math.Max(1, finalResult.SearchedTurns);
+            if (finalResult.CombatEndedTurn is { } endedTurn && endedTurn >= startTurn)
+                finalTurns = Math.Min(finalTurns, endedTurn - startTurn + 1);
+
+            bool changed = !_hasBest
+                || finalWon != _bestWon
+                || finalSurvives != _bestSurvives
+                || finalHpLost != _bestProjectedHpLost
+                || finalPotions != _bestPlannedPotions
+                || finalTurns != _bestRouteTurns
+                || finalActions != _bestRouteActionCount;
+
+            if (changed)
+            {
+                _candidateVersion++;
+                _hasBest = true;
+                _bestWon = finalWon;
+                _bestSurvives = finalSurvives;
+                _bestProjectedHpLost = finalHpLost;
+                _bestPlannedPotions = finalPotions;
+                _bestRouteTurns = finalTurns;
+                _bestRouteActionCount = finalActions;
+                int capped = Math.Min(16, finalTurns);
+                int[] counts = capped > 0 ? new int[capped] : [];
+                IReadOnlyList<PlanAction> actions = finalResult.BestNode.Actions;
+                for (int i = 0; i < actions.Count; i++)
+                {
+                    int idx = actions[i].Turn - startTurn;
+                    if ((uint)idx < (uint)capped)
+                        counts[idx]++;
+                }
+                _bestRouteTurnActionCounts = counts;
+            }
+
+            int activeTurnDepth = Math.Max(1, Math.Max(_bestRouteTurns, _lastActiveFrontierTurn));
+            SearchVisualizerTelemetry telemetry = BuildTelemetry(
+                totalExpanded,
+                nowMs,
+                _lastPublishedPhaseKind,
+                _lastPublishedFocusTurn < 0 ? 0 : _lastPublishedFocusTurn,
+                activeTurnDepth,
+                isFinal: true);
+            progressCallback(new SolverProgress(
+                StartTurnNumber: startTurn,
+                CurrentTurnNumber: startTurn + activeTurnDepth - 1,
+                CompletedTurnLayers: Math.Max(0, _bestRouteTurns),
+                PlayDepth: 0,
+                ExpandedNodes: (int)Math.Min(int.MaxValue, totalExpanded),
+                ReviewedWorldlines: totalExpanded,
+                MaxNodes: (int)Math.Max(1L, totalExpanded),
+                FrontierNodes: 0,
+                EndedNodes: 0,
+                ElapsedMilliseconds: nowMs,
+                Phase: "搜索完成",
+                CurrentBestResult: _cachedInterim,
+                CurrentTurnPreview: _cachedCurrentTurnPreview,
+                SpeculativeRoutePreview: _cachedSpeculativePreview,
+                RouteAdoptionSeed: _cachedAdoptionSeed,
+                RequestBudgetMilliseconds: requestBudgetMs,
+                PhaseKind: _lastPublishedPhaseKind,
+                PhaseFocusTurn: _lastPublishedFocusTurn < 0 ? 0 : _lastPublishedFocusTurn,
+                VisualizerTelemetry: telemetry));
         }
     }
 
@@ -3562,6 +3732,10 @@ internal static class HotSearchCoordinator
                     adoptedResult.ActionLimitTruncations = actionLimitTruncations;
                     StampAggregateTelemetry(adoptedResult, totalExpanded, totalTransitions, totalChoices, totalAllocated,
                         totalGen0, totalGen1, totalGen2, totalGcPause, requestClock.Elapsed, passCount, stage, isPreliminary: false);
+                    livePreview?.PublishFinal(
+                        adoptedResult,
+                        totalExpanded,
+                        (int)Math.Min(int.MaxValue, fullBudget.SoftTimeBudgetMilliseconds));
                     return adoptedResult;
                 }
             }
@@ -3581,6 +3755,10 @@ internal static class HotSearchCoordinator
             finalResult.ActionLimitTruncations = actionLimitTruncations;
             StampAggregateTelemetry(finalResult, totalExpanded, totalTransitions, totalChoices, totalAllocated,
                 totalGen0, totalGen1, totalGen2, totalGcPause, requestClock.Elapsed, passCount, stage, isPreliminary: false);
+            livePreview?.PublishFinal(
+                finalResult,
+                totalExpanded,
+                (int)Math.Min(int.MaxValue, fullBudget.SoftTimeBudgetMilliseconds));
 
             EmitRolloutDiagnostics(in totalRolloutStats, policy);
             if (policy.MeasurePhasePerformance)
@@ -4516,22 +4694,47 @@ internal static class HotSearchCoordinator
                         }
                         else
                         {
+                            long expandedTotal = reviewedOffset + stats.ExpandedParents;
+                            long elapsedMs = budget.ElapsedMilliseconds;
+                            double elapsedSec = Math.Max(0d, elapsedMs / 1000d);
+                            double nps = elapsedSec > 0.001d ? expandedTotal / elapsedSec : 0d;
+                            int activeTurnDepth = Math.Max(1, passStartTurn + turnLayer - hotPolicy.StartTurnNumber + 1);
                             progressCallback(new SolverProgress(
                                 StartTurnNumber: hotPolicy.StartTurnNumber,
                                 CurrentTurnNumber: passStartTurn + turnLayer,
                                 CompletedTurnLayers: turnLayer + turnOffset,
                                 PlayDepth: actionDepth + 1,
                                 ExpandedNodes: stats.ExpandedParents,
-                                ReviewedWorldlines: reviewedOffset + stats.ExpandedParents,
+                                ReviewedWorldlines: expandedTotal,
                                 MaxNodes: maxNodesForPass,
                                 FrontierNodes: activeFrontier.Count,
                                 EndedNodes: nextTurnCandidates.Count,
-                                ElapsedMilliseconds: budget.ElapsedMilliseconds,
+                                ElapsedMilliseconds: elapsedMs,
                                 Phase: phaseLabel,
                                 CurrentBestResult: interim,
                                 RequestBudgetMilliseconds: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
                                 PhaseKind: phaseKind,
-                                PhaseFocusTurn: phaseFocusTurn));
+                                PhaseFocusTurn: phaseFocusTurn,
+                                VisualizerTelemetry: new SearchVisualizerTelemetry(
+                                    NodesPerSecond: nps,
+                                    TotalExpandedNodes: expandedTotal,
+                                    ElapsedSeconds: elapsedSec,
+                                    PhaseKind: phaseKind,
+                                    PhaseFocusTurn: phaseFocusTurn,
+                                    ActiveFrontierTurn: activeTurnDepth,
+                                    BestRouteTurns: interim?.CombatEndedTurn is { } endTurn
+                                        ? Math.Max(1, endTurn - hotPolicy.StartTurnNumber + 1)
+                                        : activeTurnDepth,
+                                    BestRouteGeneration: interim != null ? 1 : 0,
+                                    HasCandidate: interim != null,
+                                    BestWon: interim?.Won == true,
+                                    BestSurvives: interim?.Survives == true,
+                                    BestProjectedHpLost: interim?.ProjectedBattleHpLost ?? 0,
+                                    BestPlannedPotions: interim?.ProjectedBattlePotionCount ?? 0,
+                                    BestRouteActionCount: 0,
+                                    BestRouteTurnActionCounts: null,
+                                    StartTurnNumber: hotPolicy.StartTurnNumber,
+                                    IsFinal: false)));
                         }
                     }
                 }

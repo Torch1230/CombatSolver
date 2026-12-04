@@ -166,6 +166,27 @@ CheckThrows<InvalidDataException>(
     () => SolverSettings.ApplyForTesting(liveDefaults with { MaxCombatSolveSeconds = 601 }),
     "MaxCombatSolveSeconds = 601 must be rejected.");
 
+// 4b. ShowWorldlineVisualizer defaults true, legacy JSON without the key defaults true, and false persists across round-trip.
+Check(fresh.ShowWorldlineVisualizer, "new SolverSettingsData().ShowWorldlineVisualizer must default to true.");
+Check(liveDefaults.ShowWorldlineVisualizer, "CreateLiveDefaults().ShowWorldlineVisualizer must default to true.");
+Check(migratedV246.ShowWorldlineVisualizer,
+    "Legacy settings JSON missing 'showWorldlineVisualizer' must safely default to true.");
+SolverSettingsData emptyObjectLoaded = SolverSettings.DeserializeForTesting("{}");
+Check(emptyObjectLoaded.ShowWorldlineVisualizer,
+    "Empty settings JSON missing 'showWorldlineVisualizer' must default to true.");
+SolverSettingsData disabledWing = liveDefaults with { ShowWorldlineVisualizer = false };
+SolverSettings.ApplyForTesting(disabledWing);
+string serializedDisabledWing = System.Text.Encoding.UTF8.GetString(SolverSettings.CaptureSerializedSettings());
+Check(serializedDisabledWing.Contains("\"showWorldlineVisualizer\": false", StringComparison.Ordinal),
+    "Serialized settings must persist camelCase key 'showWorldlineVisualizer': false.");
+SolverSettingsData roundTrippedDisabledWing = SolverSettings.RoundTripForTesting(disabledWing);
+Check(!roundTrippedDisabledWing.ShowWorldlineVisualizer,
+    "ShowWorldlineVisualizer = false must persist across JSON round-trip.");
+SolverSettingsData roundTrippedEnabledWing = SolverSettings.RoundTripForTesting(disabledWing with { ShowWorldlineVisualizer = true });
+Check(roundTrippedEnabledWing.ShowWorldlineVisualizer,
+    "ShowWorldlineVisualizer = true must persist across JSON round-trip.");
+SolverSettings.ApplyForTesting(liveDefaults);
+
 // 5. UI bilingual copy & SpinBox range wiring stay aligned with 300s default / 1..600s bounds.
 string repoRoot = ResolveRepoRoot();
 string perfPanelText = File.ReadAllText(Path.Combine(repoRoot, "src", "UI", "SolverSettingsPanel.Performance.cs"));

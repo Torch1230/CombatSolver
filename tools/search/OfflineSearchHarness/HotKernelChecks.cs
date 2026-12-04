@@ -2583,6 +2583,8 @@ internal static class HotKernelChecks
         bool sawFocusTurn = observedProgress.Any(p => p.PhaseKind == SearchPhaseKind.RefiningEndgame && p.PhaseFocusTurn > 0);
         bool sawWonPreview = !c1.Snapshot.AllEnemiesDead || c1.Snapshot.PlayerDead
             || observedProgress.Any(p => p.SpeculativeRoutePreview is { Won: true, CombatEndedTurn: not null });
+        bool sawFinalTelemetry = observedProgress.Any(p =>
+            p.VisualizerTelemetry is { IsFinal: true, HasCandidate: true, BestRouteGeneration: >= 1, BestRouteTurnActionCounts.Length: > 0 });
         bool progressExactParity = RouteSignature(c1) == RouteSignature(cWithProgress)
             && c1.Continuations.SequenceEqual(cWithProgress.Continuations)
             && c1.ExactTerminalRouteKey == cWithProgress.ExactTerminalRouteKey
@@ -2595,21 +2597,21 @@ internal static class HotKernelChecks
             && c1.BestNode.Score == cWithProgress.BestNode.Score
             && cWithProgress.ResultScope == SolverResultScope.SearchCompletion
             && sawPreview && sawSeed && sawCurrentTurn && sawWonPreview
-            && seenPhases.Count >= 2 && sawFocusTurn;
+            && seenPhases.Count >= 2 && sawFocusTurn && sawFinalTelemetry;
         if (!progressExactParity)
         {
             Console.WriteLine(
                 $"[FAIL] Gate B2 {label} (LiveProgressParity): exact={RouteSignature(c1) == RouteSignature(cWithProgress)} " +
                 $"nodes=({c1.TotalExpandedNodes},{cWithProgress.TotalExpandedNodes}) stop=({c1.StopReason},{cWithProgress.StopReason}) " +
                 $"preview={sawPreview} seed={sawSeed} curTurn={sawCurrentTurn} wonPreview={sawWonPreview} " +
-                $"phases=[{string.Join(",", seenPhases)}] focusTurn={sawFocusTurn} count={observedProgress.Count}");
+                $"phases=[{string.Join(",", seenPhases)}] focusTurn={sawFocusTurn} finalTelemetry={sawFinalTelemetry} count={observedProgress.Count}");
             failures++;
         }
         else
         {
             Console.WriteLine(
                 $"[PASS] Gate B2 {label} (LiveProgressParity): progressCallback exact field-for-field parity " +
-                $"(events={observedProgress.Count}, phases=[{string.Join(",", seenPhases)}], focusTurn={sawFocusTurn})");
+                $"(events={observedProgress.Count}, phases=[{string.Join(",", seenPhases)}], focusTurn={sawFocusTurn}, finalTelemetry={sawFinalTelemetry})");
         }
 
         SearchInteractionState adoptInteraction = new();
