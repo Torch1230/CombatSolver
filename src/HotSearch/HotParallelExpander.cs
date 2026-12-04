@@ -396,6 +396,7 @@ internal struct HotWaveStats
     public int ChoiceBranches;
     public int IncumbentPrunes;
     public int TranspositionPrunes;
+    public int FingerprintOnlyTranspositionPrunes;
     public int EndTurnPrefixCaptures;
     public int EndTurnPrefixReuses;
     public int StandPatProbes;
@@ -752,9 +753,11 @@ internal sealed class HotParallelExpander : IDisposable
                         staged.Cold,
                         mainStateArena,
                         out resolvedTtSlot);
-                    if (ttResult == HotTtResult.Dominated)
+                    if (ttResult is HotTtResult.Dominated or HotTtResult.DominatedFingerprintOnly)
                     {
                         stats.TranspositionPrunes++;
+                        if (ttResult == HotTtResult.DominatedFingerprintOnly)
+                            stats.FingerprintOnlyTranspositionPrunes++;
                         continue;
                     }
                 }
@@ -1094,9 +1097,11 @@ internal sealed class HotParallelExpander : IDisposable
                         cached.Cold,
                         mainStateArena,
                         out resolvedStandPatTtSlot);
-                    if (ttResult == HotTtResult.Dominated)
+                    if (ttResult is HotTtResult.Dominated or HotTtResult.DominatedFingerprintOnly)
                     {
                         stats.TranspositionPrunes++;
+                        if (ttResult == HotTtResult.DominatedFingerprintOnly)
+                            stats.FingerprintOnlyTranspositionPrunes++;
                         continue;
                     }
                 }
@@ -2180,8 +2185,15 @@ internal sealed class HotParallelExpander : IDisposable
             return;
 
         if (action.Kind == HotActionKind.UsePotion)
+        {
             potionCostDelta = HotPotionPolicy.ComputePotionSpendHp(
                 in ws.ParentState, in ws.WorkingState, action.SlotOrHandIdx, rules, rootPotionCosts, in policy);
+            if (HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(
+                    parent.PotionStrategicCost, potionCostDelta, optionalPaidCountDelta, config.MaxOptionalPotionStrategicCost))
+            {
+                return;
+            }
+        }
 
         if (!firstRes.NeedsChoice)
         {

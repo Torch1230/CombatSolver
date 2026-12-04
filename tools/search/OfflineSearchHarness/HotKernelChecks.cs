@@ -6,6 +6,8 @@ using CombatSolver.HotSearch;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Runs;
@@ -353,6 +355,166 @@ internal static class HotKernelChecks
             && !HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in withGrowth, true, true, false, 0, 76, BossHpRelief.None, noHeal)
             && !HotSearchCoordinator.HasCleanZeroLossPortfolioWin(true, in cleanZero, true, true, true, 0, 76, BossHpRelief.None, noHeal),
             "Paid-potion, centi-loss, growth, or Alchemize win must not stop widening early.");
+
+        // W6 Codex P1-1: realized post-step optional potion cost cap (dynamic RegenPotion & generated potions) without harming forced/uncapped.
+        ushort[] powerIdMap = new ushort[(int)HotPowerId.RegenPower + 1];
+        powerIdMap[(int)HotPowerId.RegenPower] = 1;
+        Dictionary<string, ushort> emptyStrMap = new(StringComparer.Ordinal);
+        Dictionary<ushort, byte> emptyRelicMap = new();
+        HotRules minRules = new()
+        {
+            Cards = [],
+            Powers =
+            [
+                null!,
+                new HotPowerDef
+                {
+                    DefId = 1,
+                    PowerId = HotPowerId.RegenPower,
+                    Entry = "REGEN_POWER",
+                    Type = PowerType.Buff,
+                    HookMask = HotHookMask.None,
+                    CanHealPlayer = true,
+                    HasRelevantTurnStartAmount = false,
+                    HasRelevantSkipDurationTick = false,
+                    SetupWeight = 0,
+                    OrderedVarNames = [],
+                    DefaultVarValues = [],
+                },
+            ],
+            Relics = [],
+            Potions =
+            [
+                null!,
+                new HotPotionDef
+                {
+                    DefId = 1,
+                    PotionId = HotCustomPotionId.RegenPotion,
+                    Entry = "REGEN_POTION",
+                    Rarity = PotionRarity.Uncommon,
+                    Target = TargetType.Self,
+                    CanHealPlayer = true,
+                    CanGenerateUnknown = false,
+                    IsCombatUsable = true,
+                },
+                new HotPotionDef
+                {
+                    DefId = 2,
+                    PotionId = HotCustomPotionId.BlockPotion,
+                    Entry = "BLOCK_POTION",
+                    Rarity = PotionRarity.Common,
+                    Target = TargetType.Self,
+                    CanHealPlayer = false,
+                    CanGenerateUnknown = false,
+                    IsCombatUsable = true,
+                },
+            ],
+            Orbs = [],
+            Enchantments = [],
+            Afflictions = [],
+            Monsters = [],
+            EffectOps = [],
+            MonsterMachines = [],
+            PowerDefIdByPowerId = powerIdMap,
+            ActiveRelicDefIds = [],
+            ActiveRelics = [],
+            StatefulRelicOrder = [],
+            TrackedRelicOrder = [],
+            RelicHooksByBit = [],
+            RelicDefIdToStateSlot = emptyRelicMap,
+            StaticRelicHookMask = 0UL,
+            RulesSnapshot = new HotCombatRulesSnapshot(GameMode.Standard, 0, 0UL, null),
+            MaxHandSize = 10,
+            EncounterGoldForfeited = false,
+            BaseMaxEnergy = 3,
+            BaseHandDraw = 5,
+            EnemySlotNames = [],
+            EnemyMonsterEntries = [],
+            RootPets = [],
+            RootAllyOwnerSlots = [],
+            CoverageManifest = new HotCoverageManifest
+            {
+                SupportedCardDefs = [],
+                SupportedPowerDefs = [],
+                SupportedRelicDefs = [],
+                SupportedMonsterDefs = [],
+                IsRootFullySupported = true,
+                UnsupportedReasons = [],
+            },
+            CardDefIdByEntry = emptyStrMap,
+            PowerDefIdByEntry = emptyStrMap,
+            RelicDefIdByEntry = emptyStrMap,
+            MonsterDefIdByEntry = emptyStrMap,
+        };
+        HotSearchPolicy regenPolicy = new(
+            relicTargets: null,
+            effectiveGrowthBudgets: default,
+            requiredGrowthCounts: null,
+            postCombatRelicHeal: default,
+            potionCarryHp: [0, 22, 12],
+            forcedPotionSlotMask: 0b0010,
+            forcedRootPotionDefs: [0, 2]);
+        CombatHotState beforeRegen = default;
+        beforeRegen.PotionSlotCount = 2;
+        beforeRegen.Potions[0] = 1; // RegenPotion
+        beforeRegen.Potions[1] = 2; // BlockPotion (forced)
+        beforeRegen.PowerCount = 1;
+        beforeRegen.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 3 };
+        CombatHotState afterRegen = beforeRegen;
+        afterRegen.Potions[0] = 0;
+        short[] rootCosts = [22, 12];
+        int rootRegenSpend = HotPotionPolicy.ComputePotionSpendHp(in beforeRegen, in afterRegen, 0, minRules, rootCosts, in regenPolicy);
+        Check(rootRegenSpend == 31, $"Expected RegenPotion with 3 Regen stacks to cost 31 HP, got {rootRegenSpend}.");
+        Check(HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(0, rootRegenSpend, optionalPaidCountDelta: 1, maxOptionalPotionStrategicCost: 22),
+            "Root RegenPotion exceeding cap after post-step recompute must be rejected.");
+        beforeRegen.CombatGeneratedPotionMask = 0b0001;
+        int genRegenSpend = HotPotionPolicy.ComputePotionSpendHp(in beforeRegen, in afterRegen, 0, minRules, rootCosts, in regenPolicy);
+        Check(genRegenSpend == 9, $"Expected generated RegenPotion with 3 Regen stacks to have net spend 9 HP, got {genRegenSpend}.");
+        Check(HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(0, genRegenSpend, optionalPaidCountDelta: 1, maxOptionalPotionStrategicCost: 8),
+            "Generated RegenPotion exceeding cap must be rejected.");
+        Check(!HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(22, 0, optionalPaidCountDelta: 0, maxOptionalPotionStrategicCost: 0)
+            && !HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(22, rootRegenSpend, optionalPaidCountDelta: 1, maxOptionalPotionStrategicCost: -1)
+            && !HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(0, 0, optionalPaidCountDelta: 1, maxOptionalPotionStrategicCost: 0),
+            "Forced slots, uncapped policies, and zero-net-cost generated potions must never be rejected.");
+
+        // W6 Codex P1-2: choice/branch truncation (e.g. Stage 2 Turn-1 25->24) must mark prefixPruned for widen gating.
+        Check(!HotSearchCoordinator.IsPrefixPruned(default)
+            && HotSearchCoordinator.IsPrefixPruned(new HotWaveStats { BranchTruncations = 1 }),
+            "BranchTruncations > 0 must be included in prefixPruned widening check.");
+
+        // W6 Codex P2-1: eval cache fingerprint includes exact relic/growth targets with 0 heap alloc, and clean rollout key includes forced Pilot B eligibility.
+        HotSearchPolicy relicRangeA = new([new(RelicCounterId.PenNib, 0, 10, 8, 9, 1, 15)], default, null, default);
+        HotSearchPolicy relicRangeB = new([new(RelicCounterId.PenNib, 0, 10, 9, 9, 1, 15)], default, null, default);
+        HotSearchPolicy relicAllowC = new([new(RelicCounterId.PenNib, 0, 10, 8, 9, 1, 20)], default, null, default);
+        HotSearchPolicy growthReqA = new(null, new GrowthValues(Feed: 15), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], default);
+        HotSearchPolicy growthReqB = new(null, new GrowthValues(Feed: 15), [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0], default);
+        HotSearchPolicy growthBudC = new(null, new GrowthValues(Feed: 25), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], default);
+        long fpAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        ulong fpRA = relicRangeA.ComputeEvalCacheFingerprint();
+        ulong fpRB = relicRangeB.ComputeEvalCacheFingerprint();
+        ulong fpRC = relicAllowC.ComputeEvalCacheFingerprint();
+        ulong fpGA = growthReqA.ComputeEvalCacheFingerprint();
+        ulong fpGB = growthReqB.ComputeEvalCacheFingerprint();
+        ulong fpGC = growthBudC.ComputeEvalCacheFingerprint();
+        long fpAllocAfter = GC.GetAllocatedBytesForCurrentThread() - fpAllocBefore;
+        Check(fpAllocAfter == 0, $"ComputeEvalCacheFingerprint allocated {fpAllocAfter} bytes.");
+        Check(fpRA != fpRB && fpRA != fpRC && fpRB != fpRC, "Relic target range/allowance changes must alter eval cache fingerprint.");
+        Check(fpGA != fpGB && fpGA != fpGC && fpGB != fpGC, "Growth required count/budget changes must alter eval cache fingerprint.");
+        Check(HotRolloutEvaluator.RequiresForcedPilotB(parentPotionMask: 0b0000, minRules, in regenPolicy)
+            && !HotRolloutEvaluator.RequiresForcedPilotB(parentPotionMask: 0b0010, minRules, in regenPolicy),
+            "Forced potion path mask must determine clean rollout Pilot B eligibility.");
+        HotHash128 sampleHash = new(0x1234_5678_9ABC_DEF0UL, 0x0FED_CBA9_8765_4321UL);
+        HotRolloutEvaluator.ComputeRolloutCacheKeys(in sampleHash, fpRA, forcePilotB: false, out ulong kLo0, out ulong kHi0);
+        HotRolloutEvaluator.ComputeRolloutCacheKeys(in sampleHash, fpRA, forcePilotB: true, out ulong kLo1, out ulong kHi1);
+        Check(kLo0 != kLo1 || kHi0 != kHi1, "Clean rollout cache key must distinguish forced Pilot B eligibility.");
+
+        // W6 Codex P2-3: suffix LNS dedup key must include effective nodeQuota and turnHorizon.
+        var tabuT1Key = HotSearchCoordinator.BuildSuffixJobKey(in sampleHash, 0, 0, true, HotEvalMode.Balanced, 480, true, false, false, 0, nodeQuota: 48_000, turnHorizon: 0);
+        var primaryT1Key = HotSearchCoordinator.BuildSuffixJobKey(in sampleHash, 0, 0, true, HotEvalMode.Balanced, 480, true, false, false, 0, nodeQuota: 200_000, turnHorizon: 0);
+        var lockedHorizonKey = HotSearchCoordinator.BuildSuffixJobKey(in sampleHash, 0, 0, true, HotEvalMode.Balanced, 480, true, false, false, 0, nodeQuota: 200_000, turnHorizon: 18);
+        var primaryT1Dup = HotSearchCoordinator.BuildSuffixJobKey(in sampleHash, 0, 0, true, HotEvalMode.Balanced, 480, true, false, false, 0, nodeQuota: 200_000, turnHorizon: 0);
+        Check(!tabuT1Key.Equals(primaryT1Key) && !primaryT1Key.Equals(lockedHorizonKey) && primaryT1Key.Equals(primaryT1Dup),
+            "Suffix LNS dedup key must distinguish nodeQuota and turnHorizon while preserving exact duplicates.");
     }
 
     private static void VerifyStructuralHash()
@@ -623,8 +785,19 @@ internal static class HotKernelChecks
         Check(allocAfter == 0, $"Cross-compaction TT relocation allocated {allocAfter} managed bytes.");
         Check(ttMid.ActiveEntryCount == 2, $"Expected 2 surviving TT entries across mid-turn compaction, got {ttMid.ActiveEntryCount}.");
         Check(liveAfter == HotTtResult.Dominated, "TT failed to prune still-live remapped entry after compaction.");
-        Check(deadAfter == HotTtResult.Dominated, "TT failed to prune reclaimed same-turn entry after compaction.");
+        Check(deadAfter == HotTtResult.DominatedFingerprintOnly, $"Expected DominatedFingerprintOnly for reclaimed TT entry, got {deadAfter}.");
+        Check(ttMid.FingerprintOnlyDominatedPrunes == 1 && ttMid.DominatedPrunes == 2,
+            $"Unexpected TT prune counters after compaction: exact+fp={ttMid.DominatedPrunes}, fpOnly={ttMid.FingerprintOnlyDominatedPrunes}.");
         Check(deadColdMismatch == HotTtResult.Admitted, "TT falsely matched a reclaimed entry with mismatched cold sidecar.");
+
+        // W6 Codex P2-2: fingerprint-only post-compaction TT prunes MUST exclude IsNoVictoryExhausted certification.
+        HotWaveStats exactTtOnly = new() { TranspositionPrunes = 3, FingerprintOnlyTranspositionPrunes = 0 };
+        HotWaveStats fpTtPruned = new() { TranspositionPrunes = 3, FingerprintOnlyTranspositionPrunes = 1 };
+        Check(HotSearchCoordinator.CanCertifyNoVictoryExhaustion(false, false, false, false, false, false,
+                SearchStopReason.None, false, false, SearchBoundaryReason.None, true, in exactTtOnly)
+            && !HotSearchCoordinator.CanCertifyNoVictoryExhaustion(false, false, false, false, false, false,
+                SearchStopReason.None, false, false, SearchBoundaryReason.None, true, in fpTtPruned),
+            "IsNoVictoryExhausted must reject passes with any fingerprint-only TT prunes.");
     }
 
     private static void VerifyWidenAfterPrefixMonotonicity()

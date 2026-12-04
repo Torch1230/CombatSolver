@@ -271,6 +271,21 @@ internal static class HotPotionPolicy
     }
 
     /// <summary>
+    /// Post-step optional potion strategic cost cap check using actual realized spend from
+    /// <see cref="ComputePotionSpendHp"/>. Forced slots and zero-carry potions pass
+    /// <paramref name="optionalPaidCountDelta"/> == 0 and are never rejected.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ExceedsOptionalPotionStrategicCostCap(
+        int currentPotionStrategicCost,
+        int potionCostDelta,
+        byte optionalPaidCountDelta,
+        int maxOptionalPotionStrategicCost)
+        => maxOptionalPotionStrategicCost >= 0
+            && optionalPaidCountDelta > 0
+            && currentPotionStrategicCost + potionCostDelta > maxOptionalPotionStrategicCost;
+
+    /// <summary>
     /// Sound pre-expansion hygiene: returns <c>true</c> only when using <paramref name="def"/> in
     /// <paramref name="s"/> is provably a zero-effect no-op (exempting forced directives and
     /// <c>OnPotionUsed</c> relics such as <c>ReptileTrinket</c> / <c>BeltBuckle</c>).

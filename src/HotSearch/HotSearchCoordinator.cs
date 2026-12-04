@@ -111,6 +111,72 @@ internal static class HotSearchCoordinator
         bool smallTreeWin)
         => smallTreeWin && stage3MemberStop != SearchStopReason.TimeLimit;
 
+    internal static bool IsPrefixPruned(in HotWaveStats stats)
+        => stats.HitBeamLimit || stats.HitPileChoiceLimit || stats.HitHandChoiceLimit || stats.BranchTruncations > 0;
+
+    internal static bool CanCertifyNoVictoryExhaustion(
+        bool isRestrictedPass,
+        bool hasVictory,
+        bool anyLossyTruncation,
+        bool anyTurnHitPerTurnNodeCap,
+        bool enableStructuralDedup,
+        bool enableEnhancedRetention,
+        SearchStopReason horizonStopReason,
+        bool stopTargetReached,
+        bool capacityBounded,
+        SearchBoundaryReason boundaryReason,
+        bool hasBestFallback,
+        in HotWaveStats stats)
+        => !isRestrictedPass
+            && !hasVictory
+            && !anyLossyTruncation
+            && !anyTurnHitPerTurnNodeCap
+            && !stats.HitBeamLimit
+            && !stats.HitParentLimit
+            && !enableStructuralDedup
+            && !enableEnhancedRetention
+            && horizonStopReason == SearchStopReason.None
+            && !stopTargetReached
+            && !capacityBounded
+            && boundaryReason == SearchBoundaryReason.None
+            && stats.ActionLimitTruncations == 0
+            && stats.BranchTruncations == 0
+            && stats.FingerprintOnlyTranspositionPrunes == 0
+            && stats.UnverifiedChoicePrunes == 0
+            && stats.IncumbentPrunes == 0
+            && hasBestFallback;
+
+    internal readonly record struct HotSuffixJobKey(
+        HotHash128 Hash,
+        ushort PotionMask,
+        int PotionCost,
+        bool AllowPaid,
+        HotEvalMode Mode,
+        int BeamWidth,
+        bool EnhancedRetention,
+        bool NoRoll,
+        bool RelaxZero,
+        int MinPotTurn,
+        int NodeQuota,
+        int TurnHorizon);
+
+    internal static HotSuffixJobKey BuildSuffixJobKey(
+        in HotHash128 stateHash,
+        ushort potionMask,
+        int potionStrategicCost,
+        bool allowPaid,
+        HotEvalMode mode,
+        int beamWidth,
+        bool enhancedRetention,
+        bool disableTurnBoundaryRollouts,
+        bool relaxZeroPotion,
+        int minPaidPotionTurn,
+        int nodeQuota,
+        int turnHorizon)
+        => new(stateHash, potionMask, potionStrategicCost, allowPaid, mode, beamWidth,
+            enhancedRetention, disableTurnBoundaryRollouts, relaxZeroPotion, minPaidPotionTurn,
+            nodeQuota, turnHorizon);
+
     internal static bool HasCleanZeroLossPortfolioWin(
         bool hasVictory,
         in HotRouteKey bestKey,
@@ -715,7 +781,7 @@ internal static class HotSearchCoordinator
                 actionLimitTruncations += pass.Stats.ActionLimitTruncations;
                 if (stage <= 3)
                 {
-                    prefixPruned |= pass.Stats.HitBeamLimit || pass.Stats.HitPileChoiceLimit || pass.Stats.HitHandChoiceLimit;
+                    prefixPruned |= IsPrefixPruned(pass.Stats);
                     prefixTruncated |= pass.CapacityBounded || pass.RolloutStats.RolloutCapacityDrops > 0
                         || pass.BoundaryReason is SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit
                         || pass.StopReason is SearchStopReason.TimeLimit or SearchStopReason.NodeLimit or SearchStopReason.PerTurnNodeLimit
@@ -1031,7 +1097,7 @@ internal static class HotSearchCoordinator
                 && !(hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu)
                 && bestKey.GrowthRewardCount == 0;
 
-            List<(HotHash128 Hash, ushort PotionMask, int PotionCost, bool AllowPaid, HotEvalMode Mode, int BeamWidth, bool EnhancedRetention, bool NoRoll, bool RelaxZero, int MinPotTurn)> suffixExecutedJobs = new(24);
+            List<HotSuffixJobKey> suffixExecutedJobs = new(24);
 
             const int SuffixPhaseUnwonWinPolish = -2;
             const int SuffixPhaseEarlyPotionTrim = -1;
@@ -1104,7 +1170,19 @@ internal static class HotSearchCoordinator
 
                     bool effRelaxZero = forceRelaxZeroPotion && suffixAllowPaid;
                     int effMinPotTurn = suffixAllowPaid ? minPaidPotionTurn : 0;
-                    var jobKey = (seed.StateHash, seed.PotionMask, seed.PotionStrategicCost, suffixAllowPaid, mode, profile.BeamWidth, suffixEnhancedRetention, disableTurnBoundaryRollouts, effRelaxZero, effMinPotTurn);
+                    int suffixLockedEndTurn = 0;
+                    if (mode == HotEvalMode.Offense && !respectPostVictoryTurnCap)
+                    {
+                        int horizon = hotPolicy.StartTurnNumber + BossExtendedMaxSearchTurns - 1;
+                        if (bestPass.HasVictory)
+                            horizon = Math.Min(horizon, bestKey.CombatEndedTurn + 6);
+                        suffixLockedEndTurn = horizon;
+                    }
+
+                    HotSuffixJobKey jobKey = BuildSuffixJobKey(
+                        in seed.StateHash, seed.PotionMask, seed.PotionStrategicCost, suffixAllowPaid, mode,
+                        profile.BeamWidth, suffixEnhancedRetention, disableTurnBoundaryRollouts, effRelaxZero,
+                        effMinPotTurn, profile.MaxExpandedNodes, suffixLockedEndTurn);
                     for (int i = 0; i < suffixExecutedJobs.Count; i++)
                     {
                         if (suffixExecutedJobs[i].Equals(jobKey))
@@ -1120,15 +1198,6 @@ internal static class HotSearchCoordinator
                     retention.RelaxZeroPotionReserve = (suffixAllowPaid && !CleanWin()) || effRelaxZero;
                     retention.MinZeroPotionReservePercent = retention.RelaxZeroPotionReserve ? 25 : 0;
                     retention.EnableEnhancedSigAndBuckets = suffixEnhancedRetention;
-
-                    int suffixLockedEndTurn = 0;
-                    if (mode == HotEvalMode.Offense && !respectPostVictoryTurnCap)
-                    {
-                        int horizon = hotPolicy.StartTurnNumber + BossExtendedMaxSearchTurns - 1;
-                        if (bestPass.HasVictory)
-                            horizon = Math.Min(horizon, bestKey.CombatEndedTurn + 6);
-                        suffixLockedEndTurn = horizon;
-                    }
 
                     HotIncumbentBound suffixBound = HotIncumbentBound.None;
                     HotPassOutcome suffixPass = RunBeamPass(
@@ -4404,24 +4473,21 @@ internal static class HotSearchCoordinator
             && stats.IncumbentPrunes == 0
             && (hasVictory || hasBestFallback);
         // Zero-truncation no-victory exhaustion: allows exact PackedEquals+Dominates TT deduplication
-        // (never drops a reachable win when zero beam/node/choice/action truncations occurred).
-        bool isNoVictoryExhausted = !isRestrictedPass
-            && !hasVictory
-            && !anyLossyTruncation
-            && !anyTurnHitPerTurnNodeCap
-            && !stats.HitBeamLimit
-            && !stats.HitParentLimit
-            && !enableStructuralDedup
-            && !enableEnhancedRetention
-            && horizonStopReason == SearchStopReason.None
-            && !stopTargetReached
-            && !capacityBounded
-            && boundaryReason == SearchBoundaryReason.None
-            && stats.ActionLimitTruncations == 0
-            && stats.BranchTruncations == 0
-            && stats.UnverifiedChoicePrunes == 0
-            && stats.IncumbentPrunes == 0
-            && hasBestFallback;
+        // (never drops a reachable win when zero beam/node/choice/action truncations and zero fingerprint-only
+        // post-compaction TT prunes occurred).
+        bool isNoVictoryExhausted = CanCertifyNoVictoryExhaustion(
+            isRestrictedPass,
+            hasVictory,
+            anyLossyTruncation,
+            anyTurnHitPerTurnNodeCap,
+            enableStructuralDedup,
+            enableEnhancedRetention,
+            horizonStopReason,
+            stopTargetReached,
+            capacityBounded,
+            boundaryReason,
+            hasBestFallback,
+            in stats);
         SearchStopReason stopReason = stats.HardCapacityLimitReached ? SearchStopReason.CapacityLimit
             : stopTargetReached ? SearchStopReason.PlayerTarget
             : wasLosslesslyExhausted ? SearchStopReason.CertifiedCompletion

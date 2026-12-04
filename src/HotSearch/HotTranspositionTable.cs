@@ -11,6 +11,7 @@ internal enum HotTtResult : byte
     Admitted = 0,
     Dominated = 1,
     BypassedLimit = 2,
+    DominatedFingerprintOnly = 3,
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -117,6 +118,7 @@ internal sealed class HotTranspositionTable : IDisposable
     public int ActiveEntryCount => _activeEntries;
     public int LabelCount => _labelCount;
     public int DominatedPrunes { get; private set; }
+    public int FingerprintOnlyDominatedPrunes { get; private set; }
     public int LimitBypasses { get; private set; }
     public int HashCollisionGuards { get; private set; }
 
@@ -190,10 +192,12 @@ internal sealed class HotTranspositionTable : IDisposable
         in HotTtLabel existing,
         ReadOnlySpan<byte> candidatePacked,
         HotColdSidecar? candidateCold,
-        PackedStateArena mainArena)
+        PackedStateArena mainArena,
+        out bool fingerprintOnly)
     {
         if (existing.StateHandle.Length > 0)
         {
+            fingerprintOnly = false;
             return HotHash.PackedEquals(
                 candidatePacked,
                 candidateCold,
@@ -203,6 +207,7 @@ internal sealed class HotTranspositionTable : IDisposable
 
         // Evicted across mid-turn compaction: HotTtEntry.Hash == probe.Hash already matched all 128 bits
         // of HotHash.ComputeHash(packed, cold) (covering 100% of canonical packed bytes + cold sidecar).
+        fingerprintOnly = true;
         return existing.PackedLength != 0
             && existing.PackedLength == candidatePacked.Length
             && HotColdSidecar.StructuralEquals(candidateCold, existing.Cold);
@@ -248,11 +253,13 @@ internal sealed class HotTranspositionTable : IDisposable
                     ref readonly HotTtLabel existing = ref _labels[labelIdx];
                     if (existing.Active && existing.Quality.Dominates(in quality))
                     {
-                        if (LabelMatchesState(in existing, candidatePacked, candidateCold, mainArena))
+                        if (LabelMatchesState(in existing, candidatePacked, candidateCold, mainArena, out bool fingerprintOnly))
                         {
                             DominatedPrunes++;
+                            if (fingerprintOnly)
+                                FingerprintOnlyDominatedPrunes++;
                             resolvedSlot = slot;
-                            return HotTtResult.Dominated;
+                            return fingerprintOnly ? HotTtResult.DominatedFingerprintOnly : HotTtResult.Dominated;
                         }
                         HashCollisionGuards++;
                     }
@@ -397,9 +404,11 @@ internal sealed class HotTranspositionTable : IDisposable
             ref readonly HotTtLabel existing = ref _labels[checkIdx];
             if (existing.Active && existing.Quality.Dominates(in quality))
             {
-                if (LabelMatchesState(in existing, committedSpan, cold, mainArena))
+                if (LabelMatchesState(in existing, committedSpan, cold, mainArena, out bool fingerprintOnly))
                 {
                     DominatedPrunes++;
+                    if (fingerprintOnly)
+                        FingerprintOnlyDominatedPrunes++;
                     return;
                 }
                 HashCollisionGuards++;
@@ -424,7 +433,7 @@ internal sealed class HotTranspositionTable : IDisposable
             }
 
             if (quality.Dominates(in existing.Quality) && quality != existing.Quality
-                && LabelMatchesState(in existing, committedSpan, cold, mainArena))
+                && LabelMatchesState(in existing, committedSpan, cold, mainArena, out _))
             {
                 // New state strictly dominates existing label -> deactivate and mark slot reusable.
                 existing.Active = false;

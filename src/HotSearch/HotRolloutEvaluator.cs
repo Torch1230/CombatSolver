@@ -122,6 +122,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public bool Completed;
         public bool HasPromotableVictory;
         public bool FromCache;
+        public bool ForcePilotB;
         public byte CacheKind; // 0 = not cacheable, 1 = ongoing-clean offsetable, 2 = exact full key
         public HotRouteKey PromotedVictoryUpperBoundKey;
     }
@@ -503,8 +504,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
             if (canCacheBatch && res.CacheKind != 0 && !res.FromCache)
             {
-                ulong keyLo = node.Hash.Lo ^ evalPolicyFp;
-                ulong keyHi = node.Hash.Hi ^ unchecked(evalPolicyFp * 0x9E3779B97F4A7C15UL);
+                ComputeRolloutCacheKeys(in node.Hash, evalPolicyFp, res.ForcePilotB, out ulong keyLo, out ulong keyHi);
                 int baseIdx = ComputeRolloutCacheSet(keyLo, keyHi, horizonAndMode) << 1;
                 int netCostCenti = res.CacheKind == 2
                     ? HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(node.PotionStrategicCost, node.OptionalPaidPotionCount, in policy)
@@ -573,6 +573,19 @@ internal sealed class HotRolloutEvaluator : IDisposable
         }
 
         stats.RolloutElapsedTicks += Stopwatch.GetTimestamp() - startTicks;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ComputeRolloutCacheKeys(
+        in HotHash128 stateHash,
+        ulong evalPolicyFingerprint,
+        bool forcePilotB,
+        out ulong keyLo,
+        out ulong keyHi)
+    {
+        ulong mix = forcePilotB ? (evalPolicyFingerprint ^ 0xD6E8FEB86659FD93UL) : evalPolicyFingerprint;
+        keyLo = stateHash.Lo ^ mix;
+        keyHi = stateHash.Hi ^ unchecked(mix * 0x9E3779B97F4A7C15UL);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -770,11 +783,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
         if (parent.IsTerminal || parent.StateHandle.Length <= 0)
             return;
 
+        ushort missingForced = (ushort)(policy.ForcedPotionSlotMask & ~parent.PotionMask);
+        bool canInject = RequiresForcedPilotB(parent.PotionMask, rules, in policy);
+
         bool canLookupCache = rolloutCache != null && horizonTurns <= 15 && (uint)evalMode <= 7u;
         if (canLookupCache)
         {
-            ulong keyLo = parent.Hash.Lo ^ evalPolicyFingerprint;
-            ulong keyHi = parent.Hash.Hi ^ unchecked(evalPolicyFingerprint * 0x9E3779B97F4A7C15UL);
+            ComputeRolloutCacheKeys(in parent.Hash, evalPolicyFingerprint, canInject, out ulong keyLo, out ulong keyHi);
             byte horizonAndMode = (byte)(0x80 | ((horizonTurns & 0xF) << 3) | ((int)evalMode & 0x7));
             int baseIdx = ComputeRolloutCacheSet(keyLo, keyHi, horizonAndMode) << 1;
             int netCostCenti = -1;
@@ -840,8 +855,6 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
         bool parentSatisfiesHardPotions = CanPromotePotionFreeSuffix(in parent, in policy);
         bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
-        ushort missingForced = (ushort)(policy.ForcedPotionSlotMask & ~parent.PotionMask);
-        bool canInject = missingForced != 0 && CanInjectAllForcedPotions(missingForced, rules, in policy);
         bool recordTrace = parentSatisfiesHardPotions || canInject;
 
         int effectiveHorizon = horizonTurns;
@@ -1105,6 +1118,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             Completed = true,
             HasPromotableVictory = hasPromotable,
             FromCache = false,
+            ForcePilotB = canInject,
             CacheKind = cacheKind,
             PromotedVictoryUpperBoundKey = promotedUpperBoundKey,
         };
@@ -4343,6 +4357,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
             prio -= 180;
 
         return prio;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool RequiresForcedPilotB(ushort parentPotionMask, HotRules rules, in HotSearchPolicy policy)
+    {
+        ushort missingForced = (ushort)(policy.ForcedPotionSlotMask & ~parentPotionMask);
+        return missingForced != 0 && CanInjectAllForcedPotions(missingForced, rules, in policy);
     }
 
     private static bool CanInjectAllForcedPotions(ushort missing, HotRules rules, in HotSearchPolicy policy)

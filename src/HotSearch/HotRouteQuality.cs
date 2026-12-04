@@ -503,6 +503,32 @@ internal readonly struct HotSearchPolicy
         EarlyStopPotionUses = policy.MinimumRequiredPotionUses(battleDamage.PotionsUsedSoFar);
     }
 
+    internal HotSearchPolicy(
+        HotRelicTargetEntry[]? relicTargets,
+        GrowthValues effectiveGrowthBudgets,
+        int[]? requiredGrowthCounts,
+        PostCombatRelicHealProfile postCombatRelicHeal,
+        int[]? potionCarryHp = null,
+        ushort forcedPotionSlotMask = 0,
+        ushort[]? forcedRootPotionDefs = null)
+    {
+        this = default;
+        PotionThresholds = PotionHpThresholds.Default;
+        PostCombatRelicHeal = postCombatRelicHeal;
+        EffectiveGrowthBudgets = effectiveGrowthBudgets;
+        HasPureGrowthTargets = effectiveGrowthBudgets.IsEnabled || (requiredGrowthCounts is { Length: > 0 });
+        HasBoundedGrowthTargets = requiredGrowthCounts is { Length: > 0 };
+        RequiredGrowthCounts = requiredGrowthCounts ?? [];
+        RelicTargets = relicTargets ?? [];
+        HasRelicTargets = RelicTargets.Length > 0;
+        HasAnyStrategyTargets = HasPureGrowthTargets || HasRelicTargets;
+        HasGrowthTargets = HasAnyStrategyTargets;
+        PotionCarryHp = potionCarryHp ?? [];
+        ForcedPotionSlotMask = forcedPotionSlotMask;
+        ForcedRootPotionDefs = forcedRootPotionDefs ?? [];
+        ForcedDirectiveCount = (byte)System.Numerics.BitOperations.PopCount(forcedPotionSlotMask);
+    }
+
     public int EconomicGrowthHp(int growthHp, int alchemizeCount)
         => IgnoreLongTermRewards ? 0 : growthHp - alchemizeCount * EffectiveGrowthBudgets.Alchemize;
 
@@ -716,14 +742,20 @@ internal readonly struct HotSearchPolicy
             bool effectiveRelax = relaxRunEndingOngoingHp && StrategicBossHpRelief == BossHpRelief.RunEnding;
             ulong h = 0x9E3779B97F4A7C15UL;
             h = (h ^ ((ulong)(uint)StrategicBossHpRelief
+                | ((ulong)(uint)EncounterBossHpRelief << 4)
                 | ((ulong)(uint)(TheftPolicy ?? 0) << 8)
                 | ((ulong)(IgnoreLongTermRewards ? 1 : 0) << 16)
                 | ((ulong)(HasPureGrowthTargets ? 1 : 0) << 17)
                 | ((ulong)(HasRelicTargets ? 1 : 0) << 18)
                 | ((ulong)(HasRootUpgradeSource ? 1 : 0) << 19)
                 | ((ulong)(effectiveRelax ? 1 : 0) << 20)
+                | ((ulong)(HasBoundedGrowthTargets ? 1 : 0) << 21)
+                | ((ulong)(HasSozu ? 1 : 0) << 22)
+                | ((ulong)(HasAlchemizeInDeck ? 1 : 0) << 23)
                 | ((ulong)ForcedDirectiveCount << 24)
-                | ((ulong)ForcedPotionSlotMask << 32))) * 0xBF58476D1CE4E5B9UL;
+                | ((ulong)ForcedPotionSlotMask << 32)
+                | ((ulong)(HasAnyHealOrUnknownGeneration ? 1 : 0) << 48)
+                | ((ulong)FeedMaxHpPerKill << 56))) * 0xBF58476D1CE4E5B9UL;
             h = (h ^ ((ulong)(uint)ForcedStrategicHpCost
                 | ((ulong)(uint)InitialPlayerHp << 16)
                 | ((ulong)(uint)InitialPlayerMaxHp << 32)
@@ -732,7 +764,70 @@ internal readonly struct HotSearchPolicy
                 | ((ulong)(ushort)InitialUpgradedCardCount << 32)
                 | ((ulong)(ushort)InitialLiveDeckCount << 48))) * 0xBF58476D1CE4E5B9UL;
             h = (h ^ ((ulong)(uint)InitialEnemyCount
-                | ((ulong)WaterfallGiantDefId << 16))) * 0x94D049BB133111EBUL;
+                | ((ulong)WaterfallGiantDefId << 16)
+                | ((ulong)(ushort)ReplacementHpCredit << 32)
+                | ((ulong)EmptyRootPotionSlots << 48))) * 0x94D049BB133111EBUL;
+            h = (h ^ ((ulong)(uint)PostCombatRelicHeal.UnconditionalHeal
+                | ((ulong)(uint)PostCombatRelicHeal.WoundedHeal << 16)
+                | ((ulong)(uint)PostCombatRelicHeal.WoundedHpPercent << 32))) * 0xBF58476D1CE4E5B9UL;
+
+            if (ForcedPotionSlotMask != 0 && ForcedRootPotionDefs != null)
+            {
+                uint fMask = ForcedPotionSlotMask;
+                while (fMask != 0)
+                {
+                    int slot = System.Numerics.BitOperations.TrailingZeroCount(fMask);
+                    fMask &= fMask - 1;
+                    ushort defId = (uint)slot < (uint)ForcedRootPotionDefs.Length ? ForcedRootPotionDefs[slot] : (ushort)0;
+                    h = (h ^ ((ulong)defId | ((ulong)(uint)slot << 16))) * 0x94D049BB133111EBUL;
+                }
+            }
+
+            if (!IgnoreLongTermRewards)
+            {
+                GrowthValues b = EffectiveGrowthBudgets;
+                h = (h ^ ((ulong)(uint)b.HandOfGreed | ((ulong)(uint)b.TheHunt << 32))) * 0x94D049BB133111EBUL;
+                h = (h ^ ((ulong)(uint)b.Feed | ((ulong)(uint)b.Royalties << 32))) * 0xBF58476D1CE4E5B9UL;
+                h = (h ^ ((ulong)(uint)b.Alchemize | ((ulong)(uint)b.GeneticAlgorithm << 32))) * 0x94D049BB133111EBUL;
+                h = (h ^ ((ulong)(uint)b.TheScythe | ((ulong)(uint)b.Goopy << 32))) * 0xBF58476D1CE4E5B9UL;
+                h = (h ^ ((ulong)(uint)b.ForbiddenGrimoire | ((ulong)(uint)b.MadScience << 32))) * 0x94D049BB133111EBUL;
+                h = (h ^ (ulong)(uint)b.ShowOff) * 0xBF58476D1CE4E5B9UL;
+                ReadOnlySpan<KeyValuePair<string, int>> extras = b.Extras.Entries;
+                for (int i = 0; i < extras.Length; i++)
+                {
+                    string key = extras[i].Key;
+                    ulong keyHash = 0xCBF29CE484222325UL;
+                    for (int c = 0; c < key.Length; c++)
+                        keyHash = (keyHash ^ key[c]) * 0x100000001B3UL;
+                    h = (h ^ keyHash) * 0x94D049BB133111EBUL;
+                    h = (h ^ (ulong)(uint)extras[i].Value) * 0xBF58476D1CE4E5B9UL;
+                }
+            }
+
+            if (HasBoundedGrowthTargets && RequiredGrowthCounts != null)
+            {
+                int[] req = RequiredGrowthCounts;
+                for (int i = 0; i < req.Length; i++)
+                    h = (h ^ ((ulong)(uint)req[i] | ((ulong)(uint)i << 32))) * 0x94D049BB133111EBUL;
+            }
+
+            if (HasRelicTargets && RelicTargets != null)
+            {
+                HotRelicTargetEntry[] targets = RelicTargets;
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    HotRelicTargetEntry t = targets[i];
+                    ulong packed = (ulong)(uint)t.Id
+                        | ((ulong)t.StateSlot << 8)
+                        | ((ulong)t.Period << 16)
+                        | ((ulong)t.Min << 24)
+                        | ((ulong)t.Max << 32)
+                        | ((ulong)t.Priority << 40)
+                        | ((ulong)(ushort)t.HpAllowance << 48);
+                    h = (h ^ packed) * 0xBF58476D1CE4E5B9UL;
+                }
+            }
+
             h ^= h >> 31;
             return h;
         }
