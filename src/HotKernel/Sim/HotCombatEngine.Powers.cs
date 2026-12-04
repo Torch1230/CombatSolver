@@ -3491,7 +3491,10 @@ internal static partial class HotCombatEngine
                     else
                     {
                         int picks = Math.Min(amount, Math.Min(handCount, HotLimits.MaxChoicesPerAction));
-                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
+                        HotChoiceGroupFlags groupFlags = HasOrderSensitiveMultiDiscardInHand(in s, picks)
+                            ? HotChoiceGroupFlags.MultiPick
+                            : HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick;
+                        scratch.BeginChoiceGroup(groupFlags);
                         for (int k = 0; k < picks && pickedCount < s.HandCount; k++)
                         {
                             if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.HandCard, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, intent: HotChoiceIntent.Discard))

@@ -1153,6 +1153,33 @@ internal static partial class HotCombatEngine
     }
 
     /// <summary>
+    /// Returns <c>true</c> when a multi-card discard choice from Hand can trigger multiple Sly
+    /// auto-plays whose resolution order depends on discard selection order (at least 2 Sly cards
+    /// in hand and <paramref name="maxPicks"/> &gt;= 2). Non-Sly and single-Sly hands remain
+    /// unordered with zero extra branching.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool HasOrderSensitiveMultiDiscardInHand(in CombatHotState s, int maxPicks)
+    {
+        if (maxPicks < 2 || s.HandCount < 2)
+            return false;
+
+        int slyCount = 0;
+        int handCount = s.HandCount;
+        for (int i = 0; i < handCount; i++)
+        {
+            ref readonly HotCard c = ref s.Cards[i];
+            if ((c.LocalKeywordsMask & HotCardKeywordMask.Sly) != 0
+                || (c.Flags & HotCardFlags.IsSlyThisTurn) != 0)
+            {
+                if (++slyCount >= 2)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Exact STS2 0.113.1 <c>CardCmd.DiscardAndDraw(cardsToDiscard, cardsToDraw)</c>:
     /// discards all cards in <paramref name="cardUids"/> first (firing <c>AfterCardDiscarded</c>
     /// without firing Sly yet), then draws <paramref name="drawCount"/> cards, and finally

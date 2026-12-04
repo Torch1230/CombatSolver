@@ -4410,8 +4410,26 @@ internal static class HotSearchCoordinator
                     canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
                     ref boundLedger, ref firstRoute, in stats);
 
+                bool turnSetupExhaustedWithoutTruncation =
+                    !stats.HardCapacityLimitReached
+                    && stats.BranchTruncations == 0
+                    && !stats.HitHandChoiceLimit
+                    && !stats.HitPileChoiceLimit
+                    && !stats.HitBeamLimit
+                    && stats.CapacityExceededDrops == 0
+                    && stats.EmittedByteDrops == 0
+                    && stats.ActionLimitTruncations == 0
+                    && stats.DuplicateCardsPruned == 0
+                    && stats.UnverifiedChoicePrunes == 0
+                    && stats.NoOpPotionsPruned == 0
+                    && stats.IncumbentPrunes == 0
+                    && stats.FingerprintOnlyTranspositionPrunes == 0
+                    && !budget.IsTimeExpired
+                    && !budget.IsTakeoverRequested;
+
                 if (!hasVictory
                     && hotPolicy.HasHardPotionConstraint
+                    && turnSetupExhaustedWithoutTruncation
                     && victories.Count > 0
                     && nextStepCandidates.Count == 0
                     && turnSetupEndedTurnNodes.Count == 0
@@ -5332,7 +5350,8 @@ internal static class HotSearchCoordinator
                                         paidTrackRequiresSpend: false,
                                         maxPotionUses: maxPotionUses,
                                         nodeNetPotionCostCenti: 0,
-                                        ref stats);
+                                        ref stats,
+                                        maxOptionalPaidPotions: maxOptionalPaidPotions);
                                     if (!nodeBound.IsDead)
                                         remZero = HotTrackUpperBound.UnionOf(in remZero, in nodeBound);
                                 }
@@ -5377,20 +5396,20 @@ internal static class HotSearchCoordinator
                                 {
                                     int nodeNetPotionCost = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
                                         n.PotionStrategicCost, n.OptionalPaidPotionCount, in hotPolicy);
-                                    bool allowMorePaid = maxOptionalPaidPotions < 0 || n.OptionalPaidPotionCount < maxOptionalPaidPotions;
                                     nodeBound = expander.RefineL2FrontierNodeBound(
                                         in n,
                                         mainStateArena,
                                         rootBundle.Rules,
                                         in hotPolicy,
                                         in nodeBound,
-                                        allowPaidInContinuation: allowMorePaid,
+                                        allowPaidInContinuation: allowPaidOptionalPotions,
                                         allowFreeInContinuation: allowZeroCostOptionalPotions,
                                         allowForcedInContinuation: allowForcedPotions,
                                         paidTrackRequiresSpend: n.OptionalPaidPotionCount == 0,
                                         maxPotionUses: maxPotionUses,
                                         nodeNetPotionCostCenti: nodeNetPotionCost,
-                                        ref stats);
+                                        ref stats,
+                                        maxOptionalPaidPotions: maxOptionalPaidPotions);
                                     if (!nodeBound.IsDead)
                                         remPaid = HotTrackUpperBound.UnionOf(in remPaid, in nodeBound);
                                 }

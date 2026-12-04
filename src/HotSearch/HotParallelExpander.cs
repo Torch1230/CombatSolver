@@ -971,7 +971,8 @@ internal sealed class HotParallelExpander : IDisposable
         bool paidTrackRequiresSpend,
         int maxPotionUses,
         int nodeNetPotionCostCenti,
-        ref HotWaveStats stats)
+        ref HotWaveStats stats,
+        int maxOptionalPaidPotions = -1)
     {
         if (staticBound.IsDead || node.StateHandle.Length <= 0)
             return staticBound;
@@ -980,16 +981,27 @@ internal sealed class HotParallelExpander : IDisposable
         ReadOnlySpan<byte> packedSpan = mainStateArena.GetSpan(node.StateHandle);
         HotStatePacker.Unpack(packedSpan, ref ws.ParentState);
 
+        HotForcedEndTurnBoundEngine.ResolveContinuationPaidPermissions(
+            in ws.ParentState,
+            node.PotionMask,
+            node.OptionalPaidPotionCount,
+            in policy,
+            allowPaidInContinuation,
+            maxOptionalPaidPotions,
+            out bool allowPaidCont,
+            out bool allowPaidGeneratedCont);
+
         bool canUseMoreExplicit = maxPotionUses < 0 || node.ExplicitPotionCount < maxPotionUses;
         if (!HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
                 in ws.ParentState,
                 node.Cold,
                 rules,
                 in policy,
-                allowPaidInContinuation,
+                allowPaidCont,
                 allowFreeInContinuation,
                 allowForcedInContinuation,
-                canUseMoreExplicit))
+                canUseMoreExplicit,
+                allowPaidGeneratedCont))
         {
             return staticBound;
         }
@@ -1000,7 +1012,8 @@ internal sealed class HotParallelExpander : IDisposable
         byte policyId = _forcedEndTurnCache.ResolvePolicyId(rules, in policy);
 
         HotForcedEndTurnTrackFlags flags = HotForcedEndTurnTrackFlags.None;
-        if (allowPaidInContinuation) flags |= HotForcedEndTurnTrackFlags.AllowPaidInContinuation;
+        if (allowPaidCont) flags |= HotForcedEndTurnTrackFlags.AllowPaidInContinuation;
+        if (allowPaidGeneratedCont) flags |= HotForcedEndTurnTrackFlags.AllowPaidGeneratedInContinuation;
         if (allowFreeInContinuation) flags |= HotForcedEndTurnTrackFlags.AllowFreeInContinuation;
         if (allowForcedInContinuation) flags |= HotForcedEndTurnTrackFlags.AllowForcedInContinuation;
         if (paidTrackRequiresSpend) flags |= HotForcedEndTurnTrackFlags.PaidTrackRequiresSpend;
@@ -2728,6 +2741,11 @@ internal sealed class HotParallelExpander : IDisposable
             ws.ChoiceOptBuf);
         if (rawFirstCount <= 0)
             return;
+        if (rawFirstCount >= ws.ChoiceOptBuf.Length)
+        {
+            ws.WaveBranchTruncations++;
+            RecordDroppedParentBound(ws, in parent, in policy, in config, paidActionOnly: optionalPaidCountDelta > 0);
+        }
 
         HotChoiceKind firstKind = ws.Scratch.PendingChoiceKind;
         ushort firstGroupSeq = ws.Scratch.PendingChoiceGroupSeq;
@@ -2784,10 +2802,12 @@ internal sealed class HotParallelExpander : IDisposable
         bool isOptional = (firstGroupFlags & HotChoiceGroupFlags.Optional) != 0;
         bool isUnordered = (firstGroupFlags & HotChoiceGroupFlags.Unordered) != 0;
         bool isStartTurnChoice = parent.Turn == policy.StartTurnNumber;
-        bool shouldScreenOptional = isOptional && optCount > 6
-            && (optCount >= 16
-                || (1 << optCount) > resolvedCap
-                || (!isStartTurnChoice && action.Kind != HotActionKind.TurnSetup && config.ChoiceScreeningTier != 0 && optCount >= 7));
+        bool shouldScreenOptional = isOptional
+            && ((!isUnordered && (optCount >= 6 || (optCount == 5 && resolvedCap < 326)))
+                || (optCount > 6
+                    && (optCount >= 16
+                        || (1 << optCount) > resolvedCap
+                        || (!isStartTurnChoice && action.Kind != HotActionKind.TurnSetup && config.ChoiceScreeningTier != 0 && optCount >= 7))));
         bool shouldScreenFixedK = false;
         if (isMultiPick && !isOptional && optCount > 4)
         {
@@ -2953,6 +2973,8 @@ internal sealed class HotParallelExpander : IDisposable
 
                     if (subOptCount <= 0)
                         continue;
+                    if (subOptCount >= ws.ChoiceSubOptBuf.Length)
+                        choiceTreeTruncated = true;
 
                     ushort subGroupSeq = ws.Scratch.PendingChoiceGroupSeq;
                     HotChoiceGroupFlags subGroupFlags = ws.Scratch.PendingChoiceGroupFlags;
@@ -3020,6 +3042,29 @@ internal sealed class HotParallelExpander : IDisposable
         {
             ws.WaveBranchTruncations++;
             RecordDroppedParentBound(ws, in parent, in policy, in config, paidActionOnly: optionalPaidCountDelta > 0);
+        }
+
+        if (action.Kind == HotActionKind.TurnSetup
+            && (choiceTreeTruncated || hasScreenedFilter || (currCount > 0 && resolvedCount >= resolvedCap))
+            && HasUnsatisfiedHardPotionConstraint(parent.PotionMask, parent.ExplicitPotionCount, in policy))
+        {
+            TryProbeTurnSetupPlayContinuation(
+                ws,
+                in parent,
+                in replayBaseState,
+                replayBaseCold,
+                rules,
+                in policy,
+                in evalLookup,
+                in config,
+                in frozenIncumbent,
+                action,
+                resolvedCap,
+                nextExplicit,
+                nextOptionalPaid,
+                nextPotionCost,
+                nextPotionMask,
+                ref resolvedCount);
         }
 
         if (resolvedCount <= 0)
@@ -3115,9 +3160,11 @@ internal sealed class HotParallelExpander : IDisposable
             // 2) Directly evaluate greedy cumulative subsets above the exhaustive top-k core
             //    so keeping 1..3 cards and mulliganing 7..9 bricks on a 10-card hand is always explored!
             bool isStartTurnScreen = parent.Turn == policy.StartTurnNumber;
-            int exhaustiveKeep = resolvedCap >= 256
-                ? 7
-                : (!isStartTurnScreen && action.Kind != HotActionKind.TurnSetup && config.ChoiceScreeningTier != 0 ? 5 : 6);
+            int exhaustiveKeep = !isUnordered
+                ? (resolvedCap >= 326 ? 5 : 4)
+                : (resolvedCap >= 256
+                    ? 7
+                    : (!isStartTurnScreen && action.Kind != HotActionKind.TurnSetup && config.ChoiceScreeningTier != 0 ? 5 : 6));
             int maxGreedy = Math.Min(n, HotLimits.MaxChoicesPerAction - 1);
             for (int subsetSize = exhaustiveKeep + 1; subsetSize <= maxGreedy && resolvedCount < resolvedCap; subsetSize++)
             {
@@ -4148,6 +4195,19 @@ internal sealed class HotParallelExpander : IDisposable
             }
 
             SortResolvedIndicesByPrimary(selectedIndices[..selectedCount], ws.ChoiceResolved);
+        }
+
+        if (needsPruning
+            && action.Kind == HotActionKind.TurnSetup
+            && HasUnsatisfiedHardPotionConstraint(parent.PotionMask, parent.ExplicitPotionCount, in policy))
+        {
+            EnsureTurnSetupPlayContinuationSelected(
+                ws.ChoiceResolved,
+                resolvedCount,
+                ws.ParentState.PlayerTurnNumber,
+                cap,
+                selectedIndices,
+                ref selectedCount);
         }
 
         int beforeFilled = CountFilledPotions(in ws.ParentState);
@@ -5380,8 +5440,15 @@ internal sealed class HotParallelExpander : IDisposable
         prePackedLen = 0;
         prePackedHash = default;
 
-        bool allowPaidCont = config.AllowPaidOptionalPotionsInContinuation
-            && (config.MaxOptionalPaidPotions < 0 || nextOptionalPaid < config.MaxOptionalPaidPotions);
+        HotForcedEndTurnBoundEngine.ResolveContinuationPaidPermissions(
+            in workingState,
+            nextPotionMask,
+            nextOptionalPaid,
+            in policy,
+            config.AllowPaidOptionalPotionsInContinuation,
+            config.MaxOptionalPaidPotions,
+            out bool allowPaidCont,
+            out bool allowPaidGeneratedCont);
         bool allowFreeCont = config.AllowZeroCostOptionalPotionsInContinuation;
         bool allowForcedCont = config.AllowForcedPotionsInContinuation;
         bool canUseMoreExplicit = config.MaxPotionUses < 0 || nextExplicit < config.MaxPotionUses;
@@ -5394,7 +5461,8 @@ internal sealed class HotParallelExpander : IDisposable
                 allowPaidCont,
                 allowFreeCont,
                 allowForcedCont,
-                canUseMoreExplicit))
+                canUseMoreExplicit,
+                allowPaidGeneratedCont))
         {
             return false;
         }
@@ -5410,6 +5478,7 @@ internal sealed class HotParallelExpander : IDisposable
 
         HotForcedEndTurnTrackFlags flags = HotForcedEndTurnTrackFlags.None;
         if (allowPaidCont) flags |= HotForcedEndTurnTrackFlags.AllowPaidInContinuation;
+        if (allowPaidGeneratedCont) flags |= HotForcedEndTurnTrackFlags.AllowPaidGeneratedInContinuation;
         if (allowFreeCont) flags |= HotForcedEndTurnTrackFlags.AllowFreeInContinuation;
         if (allowForcedCont) flags |= HotForcedEndTurnTrackFlags.AllowForcedInContinuation;
         if (canUseMoreExplicit) flags |= HotForcedEndTurnTrackFlags.CanUseMoreExplicitPotions;
@@ -5453,7 +5522,252 @@ internal sealed class HotParallelExpander : IDisposable
             nextExplicit,
             in frozenIncumbent,
             in policy,
-            allowPaidCont);
+            allowPaidCont || allowPaidGeneratedCont);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasUnsatisfiedHardPotionConstraint(
+        ushort potionMask,
+        int explicitPotionCount,
+        in HotSearchPolicy policy)
+        => policy.HasHardPotionConstraint
+            && ((potionMask & policy.ForcedPotionSlotMask) != policy.ForcedPotionSlotMask
+                || (policy.EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne
+                    && explicitPotionCount < policy.MinimumRequiredPotionUses));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsSurvivingOngoing(in HotFastSummary summary)
+        => summary.Outcome == HotCombatOutcome.Ongoing && !summary.IsDefeat && !summary.IsEventDefeat;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsHandCardSlyByUid(in CombatHotState state, ushort cardUid)
+    {
+        int handCount = state.HandCount;
+        for (int i = 0; i < handCount; i++)
+        {
+            if (state.Cards[i].CardUid == cardUid)
+            {
+                return (state.Cards[i].LocalKeywordsMask & HotCardKeywordMask.Sly) != 0
+                    || (state.Cards[i].Flags & HotCardFlags.IsSlyThisTurn) != 0;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// When a Depth-0 <see cref="HotActionKind.TurnSetup"/> choice tree truncates under an unsatisfied
+    /// hard potion constraint and every resolved branch ended combat before <c>Play</c> phase,
+    /// greedily probes one non-Sly / optional-skip continuation (0 B heap allocation) so a legal
+    /// <c>Play</c>-phase branch with potion opportunity is not lost to screening or cap truncation.
+    /// </summary>
+    private static void TryProbeTurnSetupPlayContinuation(
+        HotExpansionWorkspace ws,
+        in HotSearchNode parent,
+        in CombatHotState replayBaseState,
+        HotColdSidecar? replayBaseCold,
+        HotRules rules,
+        in HotSearchPolicy policy,
+        in HotEvalLookup evalLookup,
+        in HotWaveExpansionConfig config,
+        in HotIncumbentBound frozenIncumbent,
+        HotAction action,
+        int resolvedCap,
+        int nextExplicit,
+        int nextOptionalPaid,
+        int nextPotionCost,
+        ushort nextPotionMask,
+        ref int resolvedCount)
+    {
+        for (int i = 0; i < resolvedCount; i++)
+        {
+            if (IsSurvivingOngoing(in ws.ChoiceResolved[i].Summary))
+                return;
+        }
+
+        HotChoicePrefix pfx = default;
+        for (int step = 0; step <= HotLimits.MaxChoicesPerAction; step++)
+        {
+            CombatHotState.CopyLiveFrom(in replayBaseState, ref ws.WorkingState);
+            HotColdSidecar? branchCold = replayBaseCold;
+            ws.WaveChoiceBranches++;
+
+            HotStepResult res;
+            try
+            {
+                res = HotCombatEngine.Step(ref ws.WorkingState, ref branchCold, rules, ws.Scratch, action, pfx.AsSpan());
+            }
+            catch (HotCapacityExceededException)
+            {
+                return;
+            }
+
+            if (!res.Executed)
+                return;
+
+            if (!res.NeedsChoice)
+            {
+                bool isOngoingSurviving = ws.WorkingState.TerminalOutcome == HotCombatOutcome.Ongoing
+                    && (ws.WorkingState.Player.Flags & HotCreatureFlags.Alive) != 0
+                    && (ws.WorkingState.CombatFlags & (HotCombatFlags.IsAboutToLose | HotCombatFlags.BattlewornDummyTimedOut)) == 0;
+                if (!isOngoingSurviving)
+                    return;
+
+                bool evicted = false;
+                HotResolvedChoice saved = default;
+                if (resolvedCount >= resolvedCap && resolvedCap > 0)
+                {
+                    saved = ws.ChoiceResolved[resolvedCount - 1];
+                    ws.ChoiceResolved[resolvedCount - 1].Cold = null;
+                    resolvedCount--;
+                    evicted = true;
+                }
+
+                int before = resolvedCount;
+                ws.WaveTransitions++;
+                TryRecordResolvedChoice(
+                    ws,
+                    in parent,
+                    branchCold,
+                    rules,
+                    in policy,
+                    in evalLookup,
+                    in config,
+                    in frozenIncumbent,
+                    action.Kind,
+                    in pfx,
+                    resolvedCap,
+                    nextExplicit,
+                    nextOptionalPaid,
+                    nextPotionCost,
+                    nextPotionMask,
+                    ref resolvedCount);
+
+                if (evicted && resolvedCount == before)
+                    ws.ChoiceResolved[resolvedCount++] = saved;
+                return;
+            }
+
+            if (pfx.Count >= HotLimits.MaxChoicesPerAction)
+                return;
+
+            int subCount;
+            try
+            {
+                subCount = HotCombatEngine.EnumerateChoiceOptions(
+                    in ws.WorkingState,
+                    branchCold,
+                    rules,
+                    ws.Scratch,
+                    ws.ChoiceSubOptBuf);
+            }
+            catch (HotCapacityExceededException)
+            {
+                return;
+            }
+
+            if (subCount <= 0)
+                return;
+
+            HotChoiceSelection chosen;
+            if (ws.Scratch.PendingChoiceMin == 0)
+            {
+                chosen = new HotChoiceSelection(HotChoiceKind.None, 0, 0);
+            }
+            else if (ws.Scratch.PendingChoiceKind == HotChoiceKind.HandCard)
+            {
+                int bestIdx = -1;
+                int bestPriority = -1; // 2 = non-Sly, 1 = non-Attack Sly, 0 = any non-None
+                for (int i = 0; i < subCount; i++)
+                {
+                    HotChoiceSelection opt = ws.ChoiceSubOptBuf[i];
+                    if (opt.Kind == HotChoiceKind.None)
+                        continue;
+                    int priority;
+                    if (!IsHandCardSlyByUid(in ws.WorkingState, opt.CardUidOrIndex))
+                        priority = 2;
+                    else if (opt.CardDefId < rules.Cards.Length && rules.Cards[opt.CardDefId].Type != CardType.Attack)
+                        priority = 1;
+                    else
+                        priority = 0;
+
+                    if (priority > bestPriority)
+                    {
+                        bestPriority = priority;
+                        bestIdx = i;
+                        if (priority == 2)
+                            break;
+                    }
+                }
+                chosen = bestIdx >= 0 ? ws.ChoiceSubOptBuf[bestIdx] : ws.ChoiceSubOptBuf[0];
+            }
+            else
+            {
+                chosen = ws.ChoiceSubOptBuf[0];
+                for (int i = 0; i < subCount; i++)
+                {
+                    if (ws.ChoiceSubOptBuf[i].Kind != HotChoiceKind.None)
+                    {
+                        chosen = ws.ChoiceSubOptBuf[i];
+                        break;
+                    }
+                }
+            }
+
+            pfx.Selections[pfx.Count++] = chosen;
+        }
+    }
+
+    /// <summary>
+    /// Guarantees that a truncated <see cref="HotActionKind.TurnSetup"/> choice selection retains at
+    /// least one surviving ongoing continuation (preferring a same-turn <c>Play</c>-phase branch) when
+    /// an unsatisfied hard potion constraint is active and such a branch exists in <paramref name="resolved"/>.
+    /// </summary>
+    private static void EnsureTurnSetupPlayContinuationSelected(
+        HotResolvedChoice[] resolved,
+        int resolvedCount,
+        int parentTurn,
+        int cap,
+        Span<int> selectedIndices,
+        ref int selectedCount)
+    {
+        for (int i = 0; i < selectedCount; i++)
+        {
+            if (IsSurvivingOngoing(in resolved[selectedIndices[i]].Summary))
+                return;
+        }
+
+        int bestIdx = -1;
+        bool bestSameTurn = false;
+        long bestScore = long.MinValue;
+        int bestHpLost = int.MaxValue;
+
+        for (int i = 0; i < resolvedCount; i++)
+        {
+            ref readonly HotResolvedChoice c = ref resolved[i];
+            if (!IsSurvivingOngoing(in c.Summary))
+                continue;
+
+            bool sameTurn = c.Summary.Turn == parentTurn;
+            if (bestIdx < 0
+                || (sameTurn && !bestSameTurn)
+                || (sameTurn == bestSameTurn
+                    && (c.Eval.Score > bestScore
+                        || (c.Eval.Score == bestScore && c.Summary.HpLost < bestHpLost))))
+            {
+                bestIdx = i;
+                bestSameTurn = sameTurn;
+                bestScore = c.Eval.Score;
+                bestHpLost = c.Summary.HpLost;
+            }
+        }
+
+        if (bestIdx < 0)
+            return;
+
+        if (selectedCount < cap)
+            selectedIndices[selectedCount++] = bestIdx;
+        else if (selectedCount > 0)
+            selectedIndices[selectedCount - 1] = bestIdx;
     }
 
     internal static byte DetectAutoPotionDelta(

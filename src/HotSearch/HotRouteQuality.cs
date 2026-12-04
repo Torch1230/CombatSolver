@@ -859,9 +859,11 @@ internal readonly struct HotSearchPolicy
         ushort rootRegenPotionSlotMask = 0,
         int[]? potionCarryHp = null,
         ushort zeroCostOptionalSlotMask = 0,
-        bool canSubtreeBecomeBounded = false)
+        bool canSubtreeBecomeBounded = false,
+        bool includeTurnSetup = false)
     {
         this = default;
+        IncludeTurnSetup = includeTurnSetup;
         StartTurnNumber = startTurnNumber;
         InitialPlayerHp = initialPlayerHp;
         InitialPlayerMaxHp = initialPlayerMaxHp;

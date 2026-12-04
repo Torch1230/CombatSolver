@@ -459,7 +459,10 @@ internal static class HotPotions
                 int maxPicks = Math.Min((int)s.HandCount, HotLimits.MaxChoicesPerAction);
                 Span<ushort> pickedUids = stackalloc ushort[HotLimits.MaxChoicesPerAction];
                 int pickedCount = 0;
-                scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.Optional | HotChoiceGroupFlags.MultiPick);
+                HotChoiceGroupFlags groupFlags = HotCombatEngine.HasOrderSensitiveMultiDiscardInHand(in s, maxPicks)
+                    ? HotChoiceGroupFlags.Optional | HotChoiceGroupFlags.MultiPick
+                    : HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.Optional | HotChoiceGroupFlags.MultiPick;
+                scratch.BeginChoiceGroup(groupFlags);
                 for (int pick = 0; pick < maxPicks; pick++)
                 {
                     if (pickedCount >= s.HandCount || HotCombatEngine.IsOverOrEnding(in s))

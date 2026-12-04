@@ -3507,7 +3507,9 @@ internal static class HotKernelChecks
                 int maxCardBranchesPerNode = 64,
                 int maxHandChoiceBranches = 64,
                 int maxPileChoiceBranches = 64,
-                bool warmupSameExpander = false)
+                bool warmupSameExpander = false,
+                int maxOptionalPaidPotions = -1,
+                int maxNodesForPass = 50_000)
             {
                 HotEvalLookup lookup = new(bundle.Rules);
                 using HotNodeArena nodes = new();
@@ -3518,7 +3520,7 @@ internal static class HotKernelChecks
                 using HotBeamRetention retention = new();
                 using HotParallelExpander expander = new(dop);
                 HotSearchBudget budget = new(Stopwatch.StartNew(), 10_000, CancellationToken.None);
-                SolverSearchProfile profile = SolverSearchProfile.Wide(beamWidth, 50_000) with
+                SolverSearchProfile profile = SolverSearchProfile.Wide(beamWidth, maxNodesForPass) with
                 {
                     MaxCardBranchesPerNode = maxCardBranchesPerNode,
                     MaxHandChoiceBranchesPerAction = maxHandChoiceBranches,
@@ -3532,7 +3534,7 @@ internal static class HotKernelChecks
                         _ = HotSearchCoordinator.RunBeamPass(
                             bundle, in pol, in lookup, rootPotionCosts, profile, budget,
                             nodes, ref main, ref compact, tt, retention, expander, null,
-                            beamWidth: beamWidth, maxNodesForPass: 50_000,
+                            beamWidth: beamWidth, maxNodesForPass: maxNodesForPass,
                             allowPaidOptionalPotions: allowPaid,
                             allowZeroCostOptionalPotions: allowFree,
                             allowForcedPotions: allowForced,
@@ -3546,6 +3548,7 @@ internal static class HotKernelChecks
                             reviewedOffset: 0,
                             enableTurnBoundaryRollouts: false,
                             rolloutHorizonTurns: 0,
+                            maxOptionalPaidPotions: maxOptionalPaidPotions,
                             allowExportZeroPaidUpperBound: allowExportZeroPaidUpperBound,
                             allowExportPaidUpperBound: allowExportPaidUpperBound,
                             disableDuplicateHandPruning: disableDuplicateHandPruning,
@@ -3564,7 +3567,7 @@ internal static class HotKernelChecks
                 return HotSearchCoordinator.RunBeamPass(
                     bundle, in pol, in lookup, rootPotionCosts, profile, budget,
                     nodes, ref main, ref compact, tt, retention, expander, null,
-                    beamWidth: beamWidth, maxNodesForPass: 50_000,
+                    beamWidth: beamWidth, maxNodesForPass: maxNodesForPass,
                     allowPaidOptionalPotions: allowPaid,
                     allowZeroCostOptionalPotions: allowFree,
                     allowForcedPotions: allowForced,
@@ -3578,6 +3581,7 @@ internal static class HotKernelChecks
                     reviewedOffset: 0,
                     enableTurnBoundaryRollouts: false,
                     rolloutHorizonTurns: 0,
+                    maxOptionalPaidPotions: maxOptionalPaidPotions,
                     allowExportZeroPaidUpperBound: allowExportZeroPaidUpperBound,
                     allowExportPaidUpperBound: allowExportPaidUpperBound,
                     disableDuplicateHandPruning: disableDuplicateHandPruning,
@@ -3901,6 +3905,7 @@ internal static class HotKernelChecks
                 out HotSearchPolicy forcedHighDmgPol,
                 out HotRootBundle paidBlockPotBundle,
                 out HotSearchPolicy paidBlockPotPol);
+            RunSuite7Rc109Astra3P1();
             RunSuite7Opt1(
                 out HotRootBundle quasarOracleBundle,
                 out HotSearchPolicy quasarOraclePol,
@@ -5693,6 +5698,359 @@ internal static class HotKernelChecks
                 Check(allocDelta == 0,
                     $"Suite 7 (Opt4-5): forced-EndTurn boundary check + pack + hash + cache hit + real-kernel lookahead MUST allocate 0 B on hot path, got {allocDelta} B.");
             }
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7Rc109Astra3P1()
+            {
+                // ---- RC109 Astra P1-1: Multi-discard Sly ordering in ToolsOfTheTrade & HotForcedEndTurnBoundCache ----
+                {
+                    HotCardEffectOp[] slyOps =
+                    [
+                        new HotCardEffectOp(HotCardOpKind.AttackAll, HotCardOpFlags.UseCardDamage),
+                        new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                    ];
+                    HotCardDef flickFlack = MakeTestCard(1, "FLICK_FLACK", CardType.Attack, TargetType.AllEnemies, cost: 1, damage: 4, opStart: 0, opCount: 1, baseKeywords: HotCardKeywordMask.Sly);
+                    HotCardDef flickFlackPlus = MakeTestCard(2, "FLICK_FLACK_PLUS", CardType.Attack, TargetType.AllEnemies, cost: 1, damage: 5, opStart: 0, opCount: 1, baseKeywords: HotCardKeywordMask.Sly);
+                    HotCardDef untouchable = MakeTestCard(3, "UNTOUCHABLE", CardType.Skill, TargetType.Self, cost: 1, block: 6, opStart: 1, opCount: 1, baseKeywords: HotCardKeywordMask.Sly);
+                    HotCardDef plainCost2 = MakeTestCard(4, "PLAIN_COST2", CardType.Skill, TargetType.Self, cost: 2);
+                    HotPowerDef toolsPow = MakeSyntheticPowerDef(1, HotPowerId.ToolsOfTheTradePower, HotPowerDomain.Silent, "TOOLS_OF_THE_TRADE_POWER", PowerType.Buff, HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart);
+                    HotPowerDef thornsPow = MakeSyntheticPowerDef(2, HotPowerId.ThornsPower, HotPowerDomain.Core, "THORNS_POWER", PowerType.Buff, HotHookMask.BeforeDamageReceived);
+                    HotPowerDef poisonPow = MakeSyntheticPowerDef(3, HotPowerId.PoisonPower, HotPowerDomain.Core, "POISON_POWER", PowerType.Debuff, HotHookMask.AfterSideTurnStart);
+                    HotRules slyRules = BuildRichSyntheticRules(
+                        [null!, flickFlack, flickFlackPlus, untouchable, plainCost2],
+                        slyOps,
+                        [null!, toolsPow, thornsPow, poisonPow],
+                        [null!],
+                        enemyDamage: 0,
+                        baseMaxEnergy: 1,
+                        baseHandDraw: 1);
+                    HotSearchPolicy slyPol = new(4, 80, effectivePotionPolicy: SolverPotionPolicy.Disabled);
+
+                    // Turn 1: Player 4 HP, 2 stacks ToolsOfTheTrade, 0 energy, unplayable cost-2 card in hand;
+                    // Enemy 15 HP with 5 Thorns + 10 Poison (takes 10 Poison at Turn 1 Enemy Start -> 5 HP, 9 Poison; fatal on Turn 2 Enemy Start).
+                    // Turn 2 draws [Flick Flack (lowest UID), Flick Flack+ (mid UID), Untouchable (highest UID)] (1 base + 2 Tools = 3 cards) and must discard 2.
+                    // Ascending-only UID pairs ALL fire Flick Flack before Untouchable -> 5 Thorns kills 4 HP player.
+                    // Legal reverse order (Untouchable -> Flick Flack) gains 6 Block first, absorbs 5 Thorns, preserves 4 HP, and wins via Poison next turn!
+                    CombatHotState slyState = MakeBaseState(4, 80, enemyHp: 15, energy: 0);
+                    slyState.Counters[(int)HotCounterSlot.BaseHandDraw] = 1;
+                    slyState.PowerCount = 3;
+                    slyState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 2 }; // ToolsOfTheTrade(2)
+                    slyState.Powers[1] = new HotPower { OwnerSlot = 3, PowerDefId = 2, Amount = 5 }; // Enemy Thorns(5)
+                    slyState.Powers[2] = new HotPower { OwnerSlot = 3, PowerDefId = 3, Amount = 10 }; // Enemy Poison(10)
+                    slyState.ActiveHookMask = (ulong)(HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart | HotHookMask.BeforeDamageReceived);
+                    HotPiles.AddCard(ref slyState, new HotCard { CardDefId = 4, CardUid = 10, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                    HotPiles.AddCard(ref slyState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 0);
+                    HotPiles.AddCard(ref slyState, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 1);
+                    HotPiles.AddCard(ref slyState, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 2);
+
+                    CombatHotState baseBuf = default, workBuf = default;
+                    HotExecScratch fScratch = new();
+                    HotChoiceSelection[] fOptBuf = new HotChoiceSelection[128];
+                    HotChoicePrefix[] fLayerA = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                    HotChoicePrefix[] fLayerB = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                    HotForcedEndTurnConstraintKey zKey = new(0, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.None);
+
+                    Check(HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                            in slyState, null, slyRules, in slyPol, false, false, false, false),
+                        "RC109 P1-1: Turn-1 0-energy ToolsOfTheTrade state must be a forced EndTurn boundary.");
+                    HotTrackUpperBound slyBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in slyState, null, slyRules, in slyPol, in zKey,
+                        ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    Check(slyBound.IsBounded && !slyBound.IsDead && slyBound.MinProjectedBattleHpLost == 0,
+                        $"RC109 P1-1: HotForcedEndTurnBoundCache MUST enumerate reverse Sly order (Untouchable->FlickFlack) and NOT return Dead (got b={slyBound.IsBounded}, dead={slyBound.IsDead}, hp={slyBound.MinProjectedBattleHpLost}).");
+
+                    // Full search with active certified incumbent MUST NOT prune Turn 1 and MUST find the 4 HP surviving win!
+                    HotIncumbentBound worseInc = HotIncumbentBound.None;
+                    HotRouteKey worseWin = MakeCleanWinKey(-300, 0, projectedBattleHpLost: 3, endTurn: 4);
+                    HotEvaluator.TryUpdateCertifiedIncumbent(ref worseInc, in worseWin, in slyPol);
+                    HotPassOutcome slyPass = RunPassCustom(
+                        new HotRootBundle(slyRules, slyState, null), in slyPol, [],
+                        allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                        seedIncumbent: worseInc);
+                    Check(slyPass.HasVictory && slyPass.BestKey.Survives && slyPass.BestKey.PlayerHp == 4 && slyPass.BestKey.ProjectedBattleHpLost == 0,
+                        $"RC109 P1-1: search MUST find 4 HP surviving victory via Untouchable->FlickFlack (got won={slyPass.HasVictory}, surv={slyPass.BestKey.Survives}, hp={slyPass.BestKey.PlayerHp}, lost={slyPass.BestKey.ProjectedBattleHpLost}).");
+
+                    // >8 ordered permutations (4 distinct cards pick 2 => P(4,2) = 12 > 8) MUST strictly return Unbounded!
+                    HotRules slyOverflowRules = BuildRichSyntheticRules(
+                        [null!, flickFlack, flickFlackPlus, untouchable, plainCost2],
+                        slyOps,
+                        [null!, toolsPow, thornsPow, poisonPow],
+                        [null!],
+                        enemyDamage: 0,
+                        baseMaxEnergy: 1,
+                        baseHandDraw: 2);
+                    CombatHotState slyOverflow = slyState;
+                    slyOverflow.Counters[(int)HotCounterSlot.BaseHandDraw] = 2; // 2 + 2 = 4 cards drawn on Turn 2
+                    HotPiles.AddCard(ref slyOverflow, new HotCard { CardDefId = 4, CardUid = 4, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Draw, 3);
+                    HotTrackUpperBound overflowBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in slyOverflow, null, slyOverflowRules, in slyPol, in zKey,
+                        ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    Check(!overflowBound.IsBounded,
+                        $"RC109 P1-1: >8 ordered multi-discard permutations MUST strictly return Unbounded (got IsBounded={overflowBound.IsBounded}, dead={overflowBound.IsDead}).");
+
+                    // Non-Sly / single-Sly multi-discard MUST keep Unordered (0 extra branching) + 0 B hot-path allocation!
+                    CombatHotState noSlyHand = MakeBaseState(40, 80, enemyHp: 15, energy: 1);
+                    HotPiles.AddCard(ref noSlyHand, new HotCard { CardDefId = 4, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                    HotPiles.AddCard(ref noSlyHand, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Hand, 1);
+                    HotPiles.AddCard(ref noSlyHand, new HotCard { CardDefId = 4, CardUid = 3, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 2);
+                    Check(!HotCombatEngine.HasOrderSensitiveMultiDiscardInHand(in noSlyHand, maxPicks: 2),
+                        "RC109 P1-1: hand with <2 Sly cards must remain unordered (zero overhead).");
+                    HotPiles.AddCard(ref noSlyHand, new HotCard { CardDefId = 3, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Hand, 3);
+                    Check(HotCombatEngine.HasOrderSensitiveMultiDiscardInHand(in noSlyHand, maxPicks: 2)
+                        && !HotCombatEngine.HasOrderSensitiveMultiDiscardInHand(in noSlyHand, maxPicks: 1),
+                        "RC109 P1-1: hand with >=2 Sly cards must be order-sensitive iff maxPicks >= 2.");
+
+                    _ = HotForcedEndTurnBoundEngine.ComputeUncached(in slyState, null, slyRules, in slyPol, in zKey, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    long p1AllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                    for (int iter = 0; iter < 50; iter++)
+                    {
+                        _ = HotCombatEngine.HasOrderSensitiveMultiDiscardInHand(in noSlyHand, maxPicks: 2);
+                        _ = HotForcedEndTurnBoundEngine.ComputeUncached(in slyState, null, slyRules, in slyPol, in zKey, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    }
+                    long p1Alloc = GC.GetAllocatedBytesForCurrentThread() - p1AllocBefore;
+                    Check(p1Alloc == 0, $"RC109 P1-1: Sly multi-discard forced-EndTurn hot path allocated {p1Alloc} B (expected 0).");
+                }
+
+                // ---- RC109 Astra P1-2: CanUseEntropicGeneratedBeyondPaidCap in TryCheckForcedEndTurnIncumbentPrune & L2 & Cache ----
+                {
+                    HotCardDef plainCost2 = MakeTestCard(1, "PLAIN_COST2", CardType.Skill, TargetType.Self, cost: 2);
+                    HotPotionDef entropicDef = MakeTestPotion(1, HotCustomPotionId.EntropicBrew, "ENTROPIC_BREW", PotionRarity.Rare, TargetType.Self, primaryValue: 1, canHeal: false, canGenerateUnknown: true);
+                    HotPotionDef fireDef = MakeTestPotion(2, HotCustomPotionId.FirePotion, "FIRE_POTION", PotionRarity.Common, TargetType.AnyEnemy, primaryValue: 20);
+                    HotRules entRules = BuildRichSyntheticRules(
+                        [null!, plainCost2],
+                        [],
+                        [null!],
+                        [null!, entropicDef, fireDef],
+                        enemyDamage: 10,
+                        baseMaxEnergy: 1,
+                        baseHandDraw: 1,
+                        unlockedPotionPool: [2]);
+
+                    HotSearchPolicy entPol = new(
+                        6, 80, effectivePotionPolicy: SolverPotionPolicy.Smart,
+                        emptyRootPotionSlots: 1, beltFullAtRoot: false, replacementHpCredit: 0,
+                        paidOptionalSlotMask: 0b0001,
+                        paidEntropicBrewSlotMask: 0b0001,
+                        paidUnknownGenSlotMask: 0b0001,
+                        paidSlotMinSpendCenti: [1000],
+                        paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                        paidSlotHealParam: [0],
+                        potionCarryHp: [0, 10, 9]);
+
+                    // Direct permission + forced boundary check after consuming root EntropicBrew (bit 0) generating FirePotion at slot 0 under MaxOptionalPaidPotions=1
+                    CombatHotState postEntropic = MakeBaseState(6, 80, enemyHp: 15, energy: 0, potionSlots: 2);
+                    postEntropic.Potions[0] = 2; // combat-generated FirePotion
+                    postEntropic.CombatGeneratedPotionMask = 0b0001;
+                    HotPiles.AddCard(ref postEntropic, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+                    HotForcedEndTurnBoundEngine.ResolveContinuationPaidPermissions(
+                        in postEntropic, currentPotionMask: 0b0001, currentOptionalPaidCount: 1, in entPol,
+                        allowPaidOptionalPotionsInContinuation: true, maxOptionalPaidPotions: 1,
+                        out bool allowPaidCont, out bool allowPaidGenCont);
+                    Check(!allowPaidCont && allowPaidGenCont,
+                        "RC109 P1-2: post-EntropicBrew at MaxOptionalPaidPotions=1 must keep root paid blocked while allowing generated paid potion.");
+                    Check(!HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                            in postEntropic, null, entRules, in entPol,
+                            allowPaidCont, allowFreeInContinuation: true, allowForcedInContinuation: false,
+                            canUseMoreExplicitPotions: true, allowPaidGeneratedInContinuation: allowPaidGenCont),
+                        "RC109 P1-2: post-EntropicBrew state with generated FirePotion MUST NOT be treated as a forced EndTurn boundary.");
+
+                    // Root non-generated FirePotion at slot 1 with no generated potions MUST stay blocked at MaxOptionalPaidPotions=1
+                    CombatHotState rootOnlyFire = MakeBaseState(6, 80, enemyHp: 15, energy: 0, potionSlots: 2);
+                    rootOnlyFire.Potions[1] = 2;
+                    rootOnlyFire.CombatGeneratedPotionMask = 0;
+                    HotPiles.AddCard(ref rootOnlyFire, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                    HotForcedEndTurnBoundEngine.ResolveContinuationPaidPermissions(
+                        in rootOnlyFire, currentPotionMask: 0b0001, currentOptionalPaidCount: 1, in entPol,
+                        allowPaidOptionalPotionsInContinuation: true, maxOptionalPaidPotions: 1,
+                        out bool allowPaidRootOnly, out bool allowPaidGenRootOnly);
+                    Check(!allowPaidRootOnly && !allowPaidGenRootOnly
+                        && HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                            in rootOnlyFire, null, entRules, in entPol,
+                            allowPaidRootOnly, allowFreeInContinuation: true, allowForcedInContinuation: false,
+                            canUseMoreExplicitPotions: true, allowPaidGeneratedInContinuation: allowPaidGenRootOnly),
+                        "RC109 P1-2: root paid potion without generated potion must stay blocked at MaxOptionalPaidPotions=1.");
+
+                    // Cache key isolation: AllowPaidGeneratedInContinuation must not alias None or AllowPaidInContinuation
+                    using (HotForcedEndTurnBoundCache entCache = new())
+                    {
+                        byte pid = entCache.ResolvePolicyId(entRules, in entPol);
+                        byte[] packBuf = new byte[HotLimits.MaxPackedStateBytes];
+                        HotColdSidecar? cNull = null;
+                        CombatHotState packState = rootOnlyFire;
+                        int pLen = HotStatePacker.Pack(ref packState, ref cNull, packBuf, canonicalize: true);
+                        HotHash128 pHash = HotHash.ComputeHash(packBuf.AsSpan(0, pLen), null);
+                        HotForcedEndTurnConstraintKey kNone = new(pid, 0b0001, 1, 1, 1, 1000, HotForcedEndTurnTrackFlags.CanUseMoreExplicitPotions);
+                        HotForcedEndTurnConstraintKey kGen = new(pid, 0b0001, 1, 1, 1, 1000, HotForcedEndTurnTrackFlags.CanUseMoreExplicitPotions | HotForcedEndTurnTrackFlags.AllowPaidGeneratedInContinuation);
+                        HotForcedEndTurnConstraintKey kFull = new(pid, 0b0001, 1, 1, 1, 1000, HotForcedEndTurnTrackFlags.CanUseMoreExplicitPotions | HotForcedEndTurnTrackFlags.AllowPaidInContinuation);
+                        HotTrackUpperBound unboundedVal = HotTrackUpperBound.Unbounded;
+                        Check(entCache.TryInsert(in pHash, packBuf.AsSpan(0, pLen), null, in kGen, in unboundedVal)
+                            && entCache.TryGet(in pHash, packBuf.AsSpan(0, pLen), null, in kGen, out _)
+                            && !entCache.TryGet(in pHash, packBuf.AsSpan(0, pLen), null, in kNone, out _)
+                            && !entCache.TryGet(in pHash, packBuf.AsSpan(0, pLen), null, in kFull, out _),
+                            "RC109 P1-2: AllowPaidGeneratedInContinuation cache key must be strictly isolated from None and AllowPaidInContinuation.");
+                    }
+
+                    // L2 RefineL2FrontierNodeBound MUST also respect CanUseEntropicGeneratedBeyondPaidCap!
+                    using (PackedStateArena l2Arena = new())
+                    using (HotParallelExpander l2Expander = new(1))
+                    {
+                        byte[] pBuf = new byte[HotLimits.MaxPackedStateBytes];
+                        HotColdSidecar? cNull = null;
+                        CombatHotState packPost = postEntropic;
+                        int pLen = HotStatePacker.Pack(ref packPost, ref cNull, pBuf, canonicalize: true);
+                        pBuf.AsSpan(0, pLen).CopyTo(l2Arena.Reserve(pLen));
+                        HotStateHandle hPost = l2Arena.CommitReserved(pLen);
+                        HotSearchNode postNode = new()
+                        {
+                            Hash = HotHash.ComputeHash(pBuf.AsSpan(0, pLen), null),
+                            StateHandle = hPost,
+                            PotionMask = 0b0001,
+                            OptionalPaidPotionCount = 1,
+                            ExplicitPotionCount = 1,
+                            PotionCount = 1,
+                            PotionStrategicCost = 10,
+                            Turn = 1,
+                            PlayerHp = 6,
+                        };
+                        HotTrackUpperBound staticUnbounded = HotTrackUpperBound.Unbounded;
+                        HotWaveStats l2Stats = default;
+                        HotTrackUpperBound refined = l2Expander.RefineL2FrontierNodeBound(
+                            in postNode, l2Arena, entRules, in entPol, in staticUnbounded,
+                            allowPaidInContinuation: true, allowFreeInContinuation: true, allowForcedInContinuation: false,
+                            paidTrackRequiresSpend: false, maxPotionUses: -1, nodeNetPotionCostCenti: 1000,
+                            ref l2Stats, maxOptionalPaidPotions: 1);
+                        Check(!refined.IsDead && !refined.IsBounded,
+                            "RC109 P1-2: L2 RefineL2FrontierNodeBound must not tighten post-EntropicBrew node with generated FirePotion to Dead.");
+                    }
+
+                    // End-to-end search with MaxOptionalPaidPotions=1 and active certified incumbent (activating TryCheckForcedEndTurnIncumbentPrune!):
+                    // Player 6 HP drinks EntropicBrew -> generates FirePotion -> kills 15 HP enemy (avoiding lethal 10 incoming dmg) -> wins at 6 HP!
+                    CombatHotState rootEntropic = MakeBaseState(6, 80, enemyHp: 15, energy: 0, potionSlots: 2);
+                    rootEntropic.Potions[0] = 1; // EntropicBrew
+                    HotPiles.AddCard(ref rootEntropic, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+                    HotIncumbentBound seedInc = HotIncumbentBound.None;
+                    HotRouteKey seedWin = MakeCleanWinKey(-5000, 0, projectedBattleHpLost: 50, endTurn: 5);
+                    HotEvaluator.TryUpdateCertifiedIncumbent(ref seedInc, in seedWin, in entPol);
+
+                    HotPassOutcome entPass = RunPassCustom(
+                        new HotRootBundle(entRules, rootEntropic, null), in entPol, [10, 0],
+                        allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                        seedIncumbent: seedInc, maxOptionalPaidPotions: 1);
+                    Check(entPass.HasVictory && entPass.BestKey.Survives && entPass.BestKey.PlayerHp == 6 && entPass.BestKey.ExplicitPotionCount >= 2,
+                        $"RC109 P1-2: MaxOptionalPaidPotions=1 + EntropicBrew->FirePotion MUST NOT be pruned by TryCheckForcedEndTurnIncumbentPrune (got won={entPass.HasVictory}, hp={entPass.BestKey.PlayerHp}, expPot={entPass.BestKey.ExplicitPotionCount}, fPrunes={entPass.Stats.ForcedEndTurnPrunes}).");
+                }
+
+                // ---- RC109 Astra P1-3: Truncated TurnSetup MUST NOT bypass RequireAtLeastOne & MUST preserve Play-phase continuation ----
+                {
+                    HotCardEffectOp[] p3Ops =
+                    [
+                        new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                        new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                    ];
+                    HotCardDef[] p3Cards = new HotCardDef[11];
+                    for (int i = 1; i <= 6; i++)
+                        p3Cards[i] = MakeTestCard((ushort)i, $"SLY_LETHAL_{i}", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: (short)(4 + i), opStart: 0, opCount: 1, baseKeywords: HotCardKeywordMask.Sly);
+                    for (int i = 7; i <= 10; i++)
+                        p3Cards[i] = MakeTestCard((ushort)i, $"NORM_SKILL_{i - 6}", CardType.Skill, TargetType.Self, cost: 1, block: (short)(i - 5), opStart: 1, opCount: 1);
+                    HotPowerDef toolsPow = MakeSyntheticPowerDef(1, HotPowerId.ToolsOfTheTradePower, HotPowerDomain.Silent, "TOOLS_OF_THE_TRADE_POWER", PowerType.Buff, HotHookMask.AfterSideTurnStart);
+                    HotPotionDef fireDef = MakeTestPotion(1, HotCustomPotionId.FirePotion, "FIRE_POTION", PotionRarity.Common, TargetType.AnyEnemy, primaryValue: 20);
+                    HotRules p3Rules = BuildRichSyntheticRules(
+                        p3Cards, p3Ops, [null!, toolsPow], [null!, fireDef],
+                        enemyDamage: 0, baseMaxEnergy: 1, baseHandDraw: 5);
+
+                    HotSearchPolicy p3Pol = new(
+                        50, 80,
+                        effectivePotionPolicy: SolverPotionPolicy.RequireAtLeastOne,
+                        emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 0,
+                        paidOptionalSlotMask: 0b0001,
+                        paidSlotMinSpendCenti: [900],
+                        paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                        paidSlotHealParam: [0],
+                        potionCarryHp: [0, 9],
+                        includeTurnSetup: true);
+                    PotionStrategySnapshot reqOneStrategy = new(SolverPotionPolicy.RequireAtLeastOne, []);
+
+                    // 3a: Exact repro — Enemy 1 HP, 4 stacks ToolsOfTheTrade, 9 cards (5 lethal Sly + 4 normal), FirePotion, RequireAtLeastOne, Beam 45 / 15,000 nodes:
+                    // MUST retain Play-phase continuation (discarding the 4 normal cards), drink FirePotion, and win satisfying RequireAtLeastOne without bypass!
+                    CombatHotState p3Playable = MakeBaseState(50, 80, enemyHp: 1, energy: 1, potionSlots: 1);
+                    p3Playable.CombatFlags |= HotCombatFlags.PendingTurnSetup;
+                    p3Playable.PlayerPhase = (byte)PlayerTurnPhase.Start;
+                    p3Playable.Potions[0] = 1; // FirePotion
+                    p3Playable.PowerCount = 1;
+                    p3Playable.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 4 };
+                    p3Playable.ActiveHookMask = (ulong)HotHookMask.AfterSideTurnStart;
+                    for (int i = 0; i < 5; i++)
+                        HotPiles.AddCard(ref p3Playable, new HotCard { CardDefId = (ushort)(i + 1), CardUid = (ushort)(i + 1), BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Hand, i);
+                    for (int i = 0; i < 4; i++)
+                        HotPiles.AddCard(ref p3Playable, new HotCard { CardDefId = (ushort)(7 + i), CardUid = (ushort)(6 + i), BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 5 + i);
+
+                    HotPassOutcome p3Dop1 = RunPassCustom(
+                        new HotRootBundle(p3Rules, p3Playable, null), in p3Pol, [9],
+                        allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                        beamWidth: 45, maxNodesForPass: 15_000);
+                    Check(p3Dop1.HasVictory && p3Dop1.BestKey.Survives && p3Dop1.BestKey.ExplicitPotionCount == 1
+                        && !p3Dop1.HardPotionConstraintBypassedByPrePlayVictory,
+                        $"RC109 P1-3a: 9-pick-4 (5 lethal Sly + 4 normal) MUST preserve Play continuation and win using FirePotion (got won={p3Dop1.HasVictory}, expPot={p3Dop1.BestKey.ExplicitPotionCount}, bypass={p3Dop1.HardPotionConstraintBypassedByPrePlayVictory}, trunc={p3Dop1.Stats.BranchTruncations}).");
+                    HotRouteKey p3Key1 = p3Dop1.BestKey;
+                    HotSearchCoordinator.ValidateHardPotionConstraints(in p3Key1, p3Dop1.HasBest, in p3Pol, reqOneStrategy, allowPrePlayVictoryBypass: p3Dop1.HardPotionConstraintBypassedByPrePlayVictory);
+
+                    // 3b: Truncated TurnSetup with NO discovered Play continuation (6 distinct lethal Sly + 3 distinct normal, pick 4 -> truncated P(9,4)=3024):
+                    // MUST NOT grant HardPotionConstraintBypassedByPrePlayVictory and MUST fail ValidateHardPotionConstraints!
+                    CombatHotState p3TruncatedAllLethal = MakeBaseState(50, 80, enemyHp: 1, energy: 1, potionSlots: 1);
+                    p3TruncatedAllLethal.CombatFlags |= HotCombatFlags.PendingTurnSetup;
+                    p3TruncatedAllLethal.PlayerPhase = (byte)PlayerTurnPhase.Start;
+                    p3TruncatedAllLethal.Potions[0] = 1;
+                    p3TruncatedAllLethal.PowerCount = 1;
+                    p3TruncatedAllLethal.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 4 };
+                    p3TruncatedAllLethal.ActiveHookMask = (ulong)HotHookMask.AfterSideTurnStart;
+                    for (int i = 0; i < 6; i++)
+                        HotPiles.AddCard(ref p3TruncatedAllLethal, new HotCard { CardDefId = (ushort)(i + 1), CardUid = (ushort)(i + 1), BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Hand, i);
+                    for (int i = 0; i < 3; i++)
+                        HotPiles.AddCard(ref p3TruncatedAllLethal, new HotCard { CardDefId = (ushort)(7 + i), CardUid = (ushort)(7 + i), BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 6 + i);
+
+                    HotPassOutcome p3TruncPass = RunPassCustom(
+                        new HotRootBundle(p3Rules, p3TruncatedAllLethal, null), in p3Pol, [9],
+                        allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                        beamWidth: 45, maxNodesForPass: 15_000);
+                    Check(p3TruncPass.Stats.BranchTruncations > 0 && !p3TruncPass.HardPotionConstraintBypassedByPrePlayVictory,
+                        $"RC109 P1-3b: truncated TurnSetup MUST NEVER grant HardPotionConstraintBypassedByPrePlayVictory (trunc={p3TruncPass.Stats.BranchTruncations}, bypass={p3TruncPass.HardPotionConstraintBypassedByPrePlayVictory}).");
+                    bool threwOnTruncBypass = false;
+                    try
+                    {
+                        HotRouteKey tk = p3TruncPass.BestKey;
+                        HotSearchCoordinator.ValidateHardPotionConstraints(in tk, p3TruncPass.HasBest, in p3Pol, reqOneStrategy, allowPrePlayVictoryBypass: p3TruncPass.HardPotionConstraintBypassedByPrePlayVictory);
+                    }
+                    catch (PotionPolicyUnsatisfiedException)
+                    {
+                        threwOnTruncBypass = true;
+                    }
+                    Check(threwOnTruncBypass,
+                        "RC109 P1-3b: ValidateHardPotionConstraints MUST reject truncated TurnSetup 0-potion victory.");
+
+                    // 3c: True exhaustive (0-truncation) pre-Play victory (3 lethal Sly cards, pick 1) MUST STILL grant bypass & CertifiedCompletion!
+                    CombatHotState p3ExhaustiveLethal = MakeBaseState(50, 80, enemyHp: 1, energy: 1, potionSlots: 1);
+                    p3ExhaustiveLethal.CombatFlags |= HotCombatFlags.PendingTurnSetup;
+                    p3ExhaustiveLethal.PlayerPhase = (byte)PlayerTurnPhase.Start;
+                    p3ExhaustiveLethal.Potions[0] = 1;
+                    p3ExhaustiveLethal.PowerCount = 1;
+                    p3ExhaustiveLethal.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 1 };
+                    p3ExhaustiveLethal.ActiveHookMask = (ulong)HotHookMask.AfterSideTurnStart;
+                    for (int i = 0; i < 3; i++)
+                        HotPiles.AddCard(ref p3ExhaustiveLethal, new HotCard { CardDefId = (ushort)(i + 1), CardUid = (ushort)(i + 1), BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Hand, i);
+
+                    HotPassOutcome p3ExhaustPass = RunPassCustom(
+                        new HotRootBundle(p3Rules, p3ExhaustiveLethal, null), in p3Pol, [9],
+                        allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                        beamWidth: 45, maxNodesForPass: 15_000);
+                    Check(p3ExhaustPass.Stats.BranchTruncations == 0
+                        && p3ExhaustPass.HardPotionConstraintBypassedByPrePlayVictory
+                        && p3ExhaustPass.HasVictory && p3ExhaustPass.BestKey.Won && p3ExhaustPass.BestKey.Survives
+                        && p3ExhaustPass.WasLosslesslyExhausted,
+                        $"RC109 P1-3c: exhaustive 0-truncation TurnSetup auto-victory MUST keep bypass & CertifiedCompletion (trunc={p3ExhaustPass.Stats.BranchTruncations}, bypass={p3ExhaustPass.HardPotionConstraintBypassedByPrePlayVictory}, won={p3ExhaustPass.HasVictory}, cert={p3ExhaustPass.WasLosslesslyExhausted}).");
+                }
             }
 
             [MethodImpl(MethodImplOptions.NoInlining)]

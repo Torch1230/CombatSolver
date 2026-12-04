@@ -19,6 +19,7 @@ internal enum HotForcedEndTurnTrackFlags : byte
     AllowForcedInContinuation = 1 << 2,
     PaidTrackRequiresSpend = 1 << 3,
     CanUseMoreExplicitPotions = 1 << 4,
+    AllowPaidGeneratedInContinuation = 1 << 5,
 }
 
 /// <summary>
@@ -61,6 +62,7 @@ internal readonly struct HotForcedEndTurnConstraintKey : IEquatable<HotForcedEnd
     public bool AllowForcedInContinuation => (TrackFlags & HotForcedEndTurnTrackFlags.AllowForcedInContinuation) != 0;
     public bool PaidTrackRequiresSpend => (TrackFlags & HotForcedEndTurnTrackFlags.PaidTrackRequiresSpend) != 0;
     public bool CanUseMoreExplicitPotions => (TrackFlags & HotForcedEndTurnTrackFlags.CanUseMoreExplicitPotions) != 0;
+    public bool AllowPaidGeneratedInContinuation => (TrackFlags & HotForcedEndTurnTrackFlags.AllowPaidGeneratedInContinuation) != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Equals(HotForcedEndTurnConstraintKey other)
@@ -333,6 +335,37 @@ internal static class HotForcedEndTurnBoundEngine
     internal const int MaxLookaheadChoiceQueue = 16;
 
     /// <summary>
+    /// Resolves continuation paid-potion permissions consistently with normal expansion
+    /// (<see cref="HotPotionPolicy.CanUseEntropicGeneratedBeyondPaidCap"/>): when a restricted
+    /// <paramref name="maxOptionalPaidPotions"/> cap is reached after consuming root <c>EntropicBrew</c>,
+    /// root paid potions remain blocked while combat-generated paid potions stay legal.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ResolveContinuationPaidPermissions(
+        in CombatHotState state,
+        ushort currentPotionMask,
+        int currentOptionalPaidCount,
+        in HotSearchPolicy policy,
+        bool allowPaidOptionalPotionsInContinuation,
+        int maxOptionalPaidPotions,
+        out bool allowPaidInContinuation,
+        out bool allowPaidGeneratedInContinuation)
+    {
+        if (!allowPaidOptionalPotionsInContinuation)
+        {
+            allowPaidInContinuation = false;
+            allowPaidGeneratedInContinuation = false;
+            return;
+        }
+
+        bool underPaidCap = maxOptionalPaidPotions < 0 || currentOptionalPaidCount < maxOptionalPaidPotions;
+        allowPaidInContinuation = underPaidCap;
+        allowPaidGeneratedInContinuation = underPaidCap
+            || HotPotionPolicy.CanUseEntropicGeneratedBeyondPaidCap(
+                in state, currentPotionMask, in policy, maxOptionalPaidPotions);
+    }
+
+    /// <summary>
     /// Strictly verifies that <paramref name="s"/> is in <see cref="PlayerTurnPhase.Play"/> with no
     /// pending turn setup, no legal playable hand cards, and no legal usable potions permitted under
     /// the target continuation track—so <see cref="HotActionKind.EndTurn"/> is provably the UNIQUE
@@ -346,7 +379,8 @@ internal static class HotForcedEndTurnBoundEngine
         bool allowPaidInContinuation,
         bool allowFreeInContinuation,
         bool allowForcedInContinuation,
-        bool canUseMoreExplicitPotions)
+        bool canUseMoreExplicitPotions,
+        bool allowPaidGeneratedInContinuation = false)
     {
         if (!HotCombatEngine.IsInProgress(in s)
             || s.TerminalOutcome != HotCombatOutcome.Ongoing
@@ -362,12 +396,13 @@ internal static class HotForcedEndTurnBoundEngine
         // Critical soundness red line: check potions BEFORE cards or alongside cards—if ANY potion
         // in the belt is legally usable under the target track permissions, this is NOT an EndTurn-only boundary!
         if (canUseMoreExplicitPotions
-            && (allowPaidInContinuation || allowFreeInContinuation || allowForcedInContinuation)
+            && (allowPaidInContinuation || allowPaidGeneratedInContinuation || allowFreeInContinuation || allowForcedInContinuation)
             && HasAnyLegalPotionInTrack(
                 in s,
                 rules,
                 in policy,
                 allowPaidInContinuation,
+                allowPaidGeneratedInContinuation,
                 allowFreeInContinuation,
                 allowForcedInContinuation))
         {
@@ -395,6 +430,7 @@ internal static class HotForcedEndTurnBoundEngine
         HotRules rules,
         in HotSearchPolicy policy,
         bool allowPaidInContinuation,
+        bool allowPaidGeneratedInContinuation,
         bool allowFreeInContinuation,
         bool allowForcedInContinuation)
     {
@@ -428,7 +464,7 @@ internal static class HotForcedEndTurnBoundEngine
 
             if (isGenerated)
             {
-                if (isZeroCost ? allowFreeInContinuation : allowPaidInContinuation)
+                if (isZeroCost ? allowFreeInContinuation : (allowPaidInContinuation || allowPaidGeneratedInContinuation))
                     return true;
                 continue;
             }
@@ -621,7 +657,7 @@ internal static class HotForcedEndTurnBoundEngine
             return false;
         }
 
-        if (rawFirstCount <= 0 || rawFirstCount > MaxLookaheadChoiceQueue)
+        if (rawFirstCount <= 0 || rawFirstCount > MaxLookaheadChoiceQueue || rawFirstCount >= optBuf.Length)
             return false;
 
         ushort firstGroupSeq = scratch.PendingChoiceGroupSeq;
@@ -700,7 +736,7 @@ internal static class HotForcedEndTurnBoundEngine
                         return false;
                     }
 
-                    if (subOptCount <= 0)
+                    if (subOptCount <= 0 || subOptCount >= optBuf.Length)
                         return false;
 
                     ushort subGroupSeq = scratch.PendingChoiceGroupSeq;
@@ -874,7 +910,7 @@ internal static class HotForcedEndTurnBoundEngine
                 emptyPotionSlots: summary.EmptyPotionSlots,
                 potionMask: key.CurrentPotionMask,
                 currentNetPotionCostCenti: key.CurrentNetPotionCostCenti,
-                allowPaidOptionalPotions: key.AllowPaidInContinuation,
+                allowPaidOptionalPotions: key.AllowPaidInContinuation || key.AllowPaidGeneratedInContinuation,
                 in policy,
                 out nodeMaxV,
                 out nodeMaxHpDelta,

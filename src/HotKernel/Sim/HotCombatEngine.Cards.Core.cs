@@ -1344,7 +1344,10 @@ internal static partial class HotCombatEngine
                     else
                     {
                         int discCount = Math.Min(reqDisc, HotLimits.MaxChoicesPerAction);
-                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
+                        HotChoiceGroupFlags groupFlags = HasOrderSensitiveMultiDiscardInHand(in s, discCount)
+                            ? HotChoiceGroupFlags.MultiPick
+                            : HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick;
+                        scratch.BeginChoiceGroup(groupFlags);
                         for (int k = 0; k < discCount && pickedCount < s.HandCount; k++)
                         {
                             if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.HandCard, playedCard.CardDefId, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, intent: HotChoiceIntent.Discard))
@@ -1516,7 +1519,10 @@ internal static partial class HotCombatEngine
                     else
                     {
                         int discCount = Math.Min(count, HotLimits.MaxChoicesPerAction);
-                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
+                        HotChoiceGroupFlags groupFlags = HasOrderSensitiveMultiDiscardInHand(in s, discCount)
+                            ? HotChoiceGroupFlags.MultiPick
+                            : HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick;
+                        scratch.BeginChoiceGroup(groupFlags);
                         for (int k = 0; k < discCount && pickedCount < s.HandCount; k++)
                         {
                             if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.HandCard, playedCard.CardDefId, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, intent: HotChoiceIntent.Discard))
