@@ -222,6 +222,9 @@ internal static class HotKernelChecks
         VerifyEnergyCarryoverRelics();
         Console.WriteLine("[PASS] 18. PaelsTears (2->4->4->5) & IceCream (0->0->9 Whirlwind) energy carryover planning, beam protection & CostsX rollout (0 B alloc)");
 
+        VerifyTurnSetupStratifiedRetention();
+        Console.WriteLine("[PASS] 19. Depth-0 TurnSetup stratified beam protection (skewed branch retention, post-horizon release, determinism, 0 B alloc)");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -7243,6 +7246,107 @@ internal static class HotKernelChecks
             Check(retAlloc == 0 && retKept == 8, $"HotBeamRetention allocated {retAlloc} B (kept={retKept}) under PaelsTears+IceCream.");
         }
     }
+
+    private static void VerifyTurnSetupStratifiedRetention()
+    {
+        using HotNodeArena arena = new();
+        using HotBeamRetention retention = new();
+
+        int rootId = arena.AddNode(new HotSearchNode { ParentId = -1, Score = 0, Turn = 1, PlayerHp = 60, EnemyHp = 100, Hash = new HotHash128(1000, 0) });
+        int groupSloth = arena.AddNode(new HotSearchNode { ParentId = rootId, Score = -1_152_000L, Turn = 1, PlayerHp = 60, EnemyHp = 100, Hash = new HotHash128(1001, 0) });
+        int groupAmnesia = arena.AddNode(new HotSearchNode { ParentId = rootId, Score = -216_000L, Turn = 1, PlayerHp = 60, EnemyHp = 100, Hash = new HotHash128(1002, 0) });
+
+        // Build 2-hop descendants under each TurnSetup branch with strong constant static skew (-1,152,000 vs 0).
+        int[] candidates = new int[24];
+        int slothParent = arena.AddNode(new HotSearchNode { ParentId = groupSloth, Score = -1_100_000L, Turn = 1, PlayerHp = 58, EnemyHp = 90, Hash = new HotHash128(1010, 0) });
+        int amnesiaParent = arena.AddNode(new HotSearchNode { ParentId = groupAmnesia, Score = 10_000L, Turn = 1, PlayerHp = 58, EnemyHp = 90, Hash = new HotHash128(1020, 0) });
+        for (int i = 0; i < 12; i++)
+        {
+            candidates[i] = arena.AddNode(new HotSearchNode
+            {
+                ParentId = slothParent,
+                Score = -1_150_000L + (12 - i) * 1000L,
+                Turn = 2,
+                PlayerHp = 55 - (i % 4),
+                EnemyHp = 80 - i * 2,
+                Hash = new HotHash128((ulong)(2000 + i), 0),
+                StructuralHash = (ulong)(0xA000 + i),
+            });
+            candidates[12 + i] = arena.AddNode(new HotSearchNode
+            {
+                ParentId = amnesiaParent,
+                Score = 50_000L + (12 - i) * 1000L,
+                Turn = 2,
+                PlayerHp = 55 - (i % 4),
+                EnemyHp = 80 - i * 2,
+                Hash = new HotHash128((ulong)(3000 + i), 0),
+                StructuralHash = (ulong)(0xB000 + i),
+            });
+        }
+
+        Span<int> outBuf = stackalloc int[10];
+        Span<int> outBuf2 = stackalloc int[10];
+        retention.PrepareMember(24, 10);
+
+        // Without TurnSetup stratification, the heavily skewed Sloth branch gets 0/10 seats.
+        int keptUnprotected = retention.PruneLayer(candidates, arena, beamWidth: 10, outBuf, isTurnBoundary: true, turnLayer: 2);
+        int unprotectedSlothCount = 0;
+        for (int i = 0; i < keptUnprotected; i++)
+        {
+            if (arena.GetRef(outBuf[i]).ParentId == slothParent)
+                unprotectedSlothCount++;
+        }
+        Check(keptUnprotected == 10 && unprotectedSlothCount == 0,
+            $"Expected unprotected skewed branch to get 0/10 seats, got {unprotectedSlothCount}/{keptUnprotected}.");
+
+        // With TurnSetup stratification (maxProtectedTurnLayer=3), both branches retain >= 40% floor through turnLayer <= 3.
+        ReadOnlySpan<int> groups = [groupSloth, groupAmnesia];
+        retention.SetTurnSetupGroups(rootId, groups, maxProtectedTurnLayer: 3);
+        int keptProtected = retention.PruneLayer(candidates, arena, beamWidth: 10, outBuf, isTurnBoundary: true, turnLayer: 2);
+        int protectedSlothCount = 0;
+        int protectedAmnesiaCount = 0;
+        for (int i = 0; i < keptProtected; i++)
+        {
+            int pid = arena.GetRef(outBuf[i]).ParentId;
+            if (pid == slothParent) protectedSlothCount++;
+            else if (pid == amnesiaParent) protectedAmnesiaCount++;
+        }
+        Check(keptProtected == 10 && protectedSlothCount >= 4 && protectedAmnesiaCount >= 4,
+            $"TurnSetup stratification failed to preserve both branches: sloth={protectedSlothCount}, amnesia={protectedAmnesiaCount}.");
+
+        // Determinism + 0 B steady-state allocation check.
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        int keptRepeat = retention.PruneLayer(candidates, arena, beamWidth: 10, outBuf2, isTurnBoundary: true, turnLayer: 2);
+        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        Check(keptRepeat == keptProtected && outBuf[..keptProtected].SequenceEqual(outBuf2[..keptRepeat]),
+            "TurnSetup stratified pruning was not deterministic.");
+        Check(allocDelta == 0,
+            $"TurnSetup stratified pruning allocated {allocDelta} B in steady state (expected 0 B).");
+
+        // Beyond maxProtectedTurnLayer (turnLayer=4), stratification cleanly hands back to merit pruning.
+        int keptLate = retention.PruneLayer(candidates, arena, beamWidth: 10, outBuf, isTurnBoundary: true, turnLayer: 4);
+        int lateSlothCount = 0;
+        for (int i = 0; i < keptLate; i++)
+        {
+            if (arena.GetRef(outBuf[i]).ParentId == slothParent)
+                lateSlothCount++;
+        }
+        Check(keptLate == 10 && lateSlothCount == 0,
+            $"TurnSetup stratification did not release past maxProtectedTurnLayer: lateSloth={lateSlothCount}.");
+
+        // ClearTurnSetupGroups restores standard pruning immediately.
+        retention.ClearTurnSetupGroups();
+        int keptCleared = retention.PruneLayer(candidates, arena, beamWidth: 10, outBuf, isTurnBoundary: true, turnLayer: 1);
+        int clearedSlothCount = 0;
+        for (int i = 0; i < keptCleared; i++)
+        {
+            if (arena.GetRef(outBuf[i]).ParentId == slothParent)
+                clearedSlothCount++;
+        }
+        Check(keptCleared == 10 && clearedSlothCount == 0,
+            $"ClearTurnSetupGroups did not deactivate stratification: clearedSloth={clearedSlothCount}.");
+    }
+
 
     public static int RunParityChecks(string[] args)
     {

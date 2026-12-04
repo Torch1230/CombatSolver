@@ -10,6 +10,7 @@ using CombatSolver;
 using CombatSolver.HotKernel;
 using CombatSolver.HotSearch;
 using CombatSolver.Replay;
+using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
@@ -792,6 +793,7 @@ internal static class PlayerBeatReplayRunner
         bool lockstepActions = false;
         bool lockstepOnly = false;
         bool deploySolver = false;
+        bool solveTurnSetup = false;
         string? dumpDiffPath = null;
         string profile = "Medium";
         int? beamOverride = null;
@@ -820,6 +822,9 @@ internal static class PlayerBeatReplayRunner
                     break;
                 case "--deploy":
                     deploySolver = true;
+                    break;
+                case "--turn-setup":
+                    solveTurnSetup = true;
                     break;
                 case "--dump-diff":
                     dumpDiffPath = Path.GetFullPath(NextVal());
@@ -953,6 +958,28 @@ internal static class PlayerBeatReplayRunner
                     exitCode = 1;
                 if (lockstepOnly)
                     return exitCode;
+            }
+
+            if (solveTurnSetup)
+            {
+                FightOutcomeRecord setupOutcome = SolveBundleTurnSetupRoot(
+                    loop, bundle, gt, resolvedProfile, searchMode, parsedPotionPolicy, dop, budgetMs,
+                    out RestoreVerification setupVerify, out RootCanonicalContext setupRootContext, out SolverResult? setupResult);
+                Console.WriteLine(
+                    $"[restore:turn-setup] {setupVerify.RestoreMs:F1}ms | start_stamp={(setupVerify.CombatStartStampMatched ? "OK" : "DIFF")} " +
+                    $"start_native={(setupVerify.CombatStartNativeMatched ? "OK" : "DIFF/NA")}");
+                if (setupResult != null)
+                {
+                    string choicesDesc = setupResult.TurnSetupChoices.Count == 0
+                        ? "(none)"
+                        : string.Join(", ", setupResult.TurnSetupChoices.Select(static c =>
+                            $"{c.Effect}:{string.Join("+", c.Cards.Select(static x => x.CardId))}"));
+                    Console.WriteLine($"[turn-setup:choices] count={setupResult.TurnSetupChoices.Count} choices={choicesDesc}");
+                }
+                PrintSingleBundleComparison(gt, setupOutcome, in setupRootContext, bundle.PlayerTelemetry, []);
+                if (setupOutcome.HardErrors > 0)
+                    exitCode = 1;
+                return exitCode;
             }
 
             // Always also restore Turn-1 root and solve (or deploy) so user sees Solver vs Player & Old Solver
@@ -2459,6 +2486,181 @@ internal static class PlayerBeatReplayRunner
         }
     }
 
+    private const string BundleTurnSetupHarmonyId = "OfflineSearchHarness.BundleReplay.TurnSetup";
+    private static readonly Type BundleCombatTurnStateType = typeof(CombatManager).Assembly.GetType(
+        "MegaCrit.Sts2.Core.Combat.CombatTurnState", throwOnError: true)!;
+    private static readonly MethodInfo BundleSetupPlayerTurnMethod = typeof(CombatManager).GetMethod(
+        "SetupPlayerTurn",
+        BindingFlags.Instance | BindingFlags.NonPublic,
+        binder: null,
+        [BundleCombatTurnStateType, typeof(Player), typeof(HookPlayerChoiceContext)],
+        modifiers: null) ?? throw new MissingMethodException(typeof(CombatManager).FullName, "SetupPlayerTurn");
+    private static readonly MethodInfo BundleSetupPlayerTurnPrefixMethod = typeof(PlayerBeatReplayRunner).GetMethod(
+        nameof(BundleSetupPlayerTurnPrefix), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+    [ThreadStatic]
+    private static bool _invokingOriginalBundleTurnSetup;
+    private static BundleTurnSetupHook? _activeBundleTurnSetupHook;
+
+    private sealed class BundleTurnSetupHook(
+        SolverSearchProfile profile,
+        string searchMode,
+        SolverPotionPolicy potionPolicy,
+        int dop,
+        int budgetMs)
+    {
+        public SolverSearchProfile Profile { get; } = profile;
+        public string SearchMode { get; } = searchMode;
+        public SolverPotionPolicy PotionPolicy { get; } = potionPolicy;
+        public int Dop { get; } = dop;
+        public int BudgetMs { get; } = budgetMs;
+        public bool Intercepted { get; set; }
+        public SolverResult? SolvedResult { get; set; }
+        public CombatRootSnapshot? RootSnapshot { get; set; }
+        public SearchPolicySnapshot? SearchPolicy { get; set; }
+        public BattleDamageSnapshot? DamageSnapshot { get; set; }
+        public double SolveMs { get; set; }
+        public Exception? Error { get; set; }
+    }
+
+    [HarmonyPriority(Priority.First)]
+    private static bool BundleSetupPlayerTurnPrefix(
+        CombatManager __instance,
+        object __0,
+        Player __1,
+        HookPlayerChoiceContext __2,
+        ref Task __result)
+    {
+        BundleTurnSetupHook? hook = _activeBundleTurnSetupHook;
+        if (_invokingOriginalBundleTurnSetup
+            || hook == null
+            || hook.Intercepted
+            || __1.PlayerCombatState is not { TurnNumber: 1, Phase: PlayerTurnPhase.Start })
+        {
+            return true;
+        }
+
+        CombatState? combat = __instance.DebugOnlyGetState();
+        if (combat == null || !ReferenceEquals(LocalContext.GetMe(combat), __1))
+            return true;
+
+        hook.Intercepted = true;
+        __result = RunInterceptedBundleTurnSetupAsync(__instance, __0, __1, __2, combat, hook);
+        return false;
+    }
+
+    private static async Task RunInterceptedBundleTurnSetupAsync(
+        CombatManager manager,
+        object turnState,
+        Player player,
+        HookPlayerChoiceContext choiceContext,
+        CombatState combat,
+        BundleTurnSetupHook hook)
+    {
+        try
+        {
+            BattleDamageSnapshot damage = BattleDamageTracker.Observe(combat);
+            CombatRootSnapshot root = CombatRootSnapshot.Capture(combat);
+            SolverDisplayNames names = SolverDisplayNames.Capture(combat);
+            SolverSettingsSnapshot settings = SolverSettings.Capture();
+            SearchPolicySnapshot policy = SolverController.CaptureSearchPolicy(
+                settings, combat, includeTurnSetup: true,
+                theftPolicy: SolverController.ResolveTheftPolicy(combat)) with
+            {
+                Profile = hook.Profile,
+                FixedBudget = true,
+                BudgetOverrideMilliseconds = hook.BudgetMs,
+                MaxDegreeOfParallelism = hook.Dop,
+                PotionPolicy = hook.PotionPolicy,
+                EnableTurnBoundaryRollouts = !ModRuntime.DisableTurnBoundaryRolloutsOverride,
+            };
+            policy = ApplyMemberTraceSwitch(policy);
+
+            Stopwatch sw = Stopwatch.StartNew();
+            SolverResult solved = hook.SearchMode == "Coordinator"
+                ? HotSearchCoordinator.Solve(root, names, damage, policy, CancellationToken.None, null)
+                : HotSearchCoordinator.SolveSingleBeam(root, names, damage, policy, CancellationToken.None);
+            sw.Stop();
+
+            hook.SolvedResult = solved;
+            hook.RootSnapshot = root;
+            hook.SearchPolicy = policy;
+            hook.DamageSnapshot = damage;
+            hook.SolveMs = sw.Elapsed.TotalMilliseconds;
+
+            if (System.Environment.GetEnvironmentVariable("OFFLINE_HARNESS_TRACE_SEARCH_MEMBERS") == "1")
+            {
+                string acts = string.Join(" | ", solved.BestNode.Actions.Take(10).Select(static a =>
+                    $"T{a.Turn}:{a.Kind}:{(string.IsNullOrEmpty(a.CardId) ? a.PotionId : a.CardId)}"
+                    + (a.Choice != null ? $"({string.Join(",", a.Choice.Cards.Select(static x => x.CardId))})" : "")));
+                Console.WriteLine($"[trace:plan] {acts}");
+            }
+
+            PlanDrivenCardSelector turnSetupSelector = new(solved.TurnSetupChoices);
+            using (RunManager.Instance.CardSelectorStack.PushSelector(player, turnSetupSelector))
+            {
+                Task originalTask;
+                _invokingOriginalBundleTurnSetup = true;
+                try
+                {
+                    originalTask = (Task)BundleSetupPlayerTurnMethod.Invoke(manager, [turnState, player, choiceContext])!;
+                }
+                finally
+                {
+                    _invokingOriginalBundleTurnSetup = false;
+                }
+                await originalTask;
+            }
+        }
+        catch (Exception ex)
+        {
+            hook.Error = ex;
+            throw;
+        }
+    }
+
+    private static FightOutcomeRecord SolveBundleTurnSetupRoot(
+        MainLoopContext loop,
+        PreparedBundle bundle,
+        BundleGroundTruth gt,
+        SolverSearchProfile resolvedProfile,
+        string searchMode,
+        SolverPotionPolicy potionPolicy,
+        int dop,
+        int budgetMs,
+        out RestoreVerification verification,
+        out RootCanonicalContext rootContext,
+        out SolverResult? solvedResult)
+    {
+        BundleTurnSetupHook hook = new(resolvedProfile, searchMode, potionPolicy, dop, budgetMs);
+        _activeBundleTurnSetupHook = hook;
+        Harmony harmony = new(BundleTurnSetupHarmonyId);
+        harmony.Patch(
+            BundleSetupPlayerTurnMethod,
+            prefix: new HarmonyMethod(BundleSetupPlayerTurnPrefixMethod) { priority = Priority.First });
+        try
+        {
+            _ = RestoreBundleToTurn1Playable(loop, bundle, out verification);
+        }
+        finally
+        {
+            harmony.UnpatchAll(BundleTurnSetupHarmonyId);
+            _activeBundleTurnSetupHook = null;
+        }
+
+        if (hook.Error != null)
+            throw hook.Error;
+        if (!hook.Intercepted || hook.SolvedResult == null || hook.RootSnapshot == null || hook.SearchPolicy == null || hook.DamageSnapshot == null)
+            throw new InvalidOperationException("Turn-1 PendingTurnSetup 拦截未触发。");
+
+        solvedResult = hook.SolvedResult;
+        rootContext = CaptureRootCanonicalContext(hook.RootSnapshot, hook.DamageSnapshot.Value, hook.SearchPolicy);
+        return BenchmarkOutcomeHelper.FromSolverResult(
+            gt.CaseId, "single", $"{gt.CharacterId.ToLowerInvariant()}_{gt.EncounterType.ToLowerInvariant()}",
+            gt.CharacterId, gt.EncounterId,
+            hook.RootSnapshot, hook.SearchPolicy, hook.SolvedResult, hook.SolveMs);
+    }
+
     private static CombatState RestoreBundleToTurn1Playable(
         MainLoopContext loop,
         PreparedBundle bundle,
@@ -2883,6 +3085,14 @@ internal static class PlayerBeatReplayRunner
             ? HotSearchCoordinator.Solve(root, names, damage, policy, CancellationToken.None, null)
             : HotSearchCoordinator.SolveSingleBeam(root, names, damage, policy, CancellationToken.None);
         sw.Stop();
+
+        if (System.Environment.GetEnvironmentVariable("OFFLINE_HARNESS_TRACE_SEARCH_MEMBERS") == "1")
+        {
+            string acts = string.Join(" | ", solved.BestNode.Actions.Take(12).Select(static a =>
+                $"T{a.Turn}:{a.Kind}:{(string.IsNullOrEmpty(a.CardId) ? a.PotionId : a.CardId)}"
+                + (a.Choice != null ? $"({string.Join(",", a.Choice.Cards.Select(static x => x.CardId))})" : "")));
+            Console.WriteLine($"[trace:plan] {acts}");
+        }
 
         return BenchmarkOutcomeHelper.FromSolverResult(
             fightId, tier, group, characterId, encounterId,

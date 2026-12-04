@@ -4334,6 +4334,7 @@ internal static class HotSearchCoordinator
             Span<int> unexpandedParents = parentTailBuf.AsSpan(0, maxFrontierWidth);
 
             // ---- DEPTH-0 TURN SETUP EXPANSION (GamblingChip / ToolsOfTheTrade / HistoryCourse / Dread / Entropy / Toolbox) ----
+            retention.ClearTurnSetupGroups();
             if (!checkpointSeed.HasValue && hotPolicy.IncludeTurnSetup && !budget.IsTimeExpired && !budget.IsTakeoverRequested && HotCombatEngine.HasPendingTurnSetup(in passRootState))
             {
                 // Full Depth-0 expansion (#294 Pillar 2): never starve TurnSetup options before Turn-1 plays.
@@ -4543,6 +4544,11 @@ internal static class HotSearchCoordinator
                         stats.HitBeamLimit |= setupKept == beamWidth && nextStepCandidates.Count > setupKept;
                         for (int i = 0; i < setupKept; i++)
                             currentTurnFrontier.Add(pruneOutBuf[i]);
+                        if (currentTurnFrontier.Count is >= 2 and <= HotBeamRetention.MaxTurnSetupProtectedGroups
+                            && turnSetupEndedTurnNodes.Count == 0)
+                        {
+                            retention.SetTurnSetupGroups(rootNodeId, CollectionsMarshal.AsSpan(currentTurnFrontier), maxProtectedTurnLayer: 3);
+                        }
                     }
                 }
             }
@@ -5736,6 +5742,7 @@ internal static class HotSearchCoordinator
         }
         finally
         {
+            retention.ClearTurnSetupGroups();
             retention.AllowDeathSaveRescue = prevAllowDeathSaveRescue;
             if (pruneOutBuf != null)
                 ArrayPool<int>.Shared.Return(pruneOutBuf, clearArray: false);
