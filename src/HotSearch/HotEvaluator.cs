@@ -1305,7 +1305,9 @@ internal static class HotEvaluator
         in HotIncumbentBound bound,
         in HotSearchPolicy policy,
         ushort currentPotionMask = 0,
-        bool allowPaidOptionalPotions = true)
+        bool allowPaidOptionalPotions = true,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         if (!bound.HasCertifiedOverallBound && !bound.HasCertifiedZeroPotionBound && !bound.HasCleanTheftIncumbent)
             return false;
@@ -1323,7 +1325,7 @@ internal static class HotEvaluator
         if (policy.HasForcedDirectives)
             return false;
 
-        if (!HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+        if (!HotEconomicUpperBounds.TryComputeNodeTerminalUpperBoundWithMinPotions(
                 playerHp: summary.PlayerHp,
                 playerMaxHp: summary.PlayerMaxHp,
                 deathSaveUseCount: summary.DeathSaveUseCount,
@@ -1335,9 +1337,14 @@ internal static class HotEvaluator
                 in policy,
                 out long upperBoundValueCenti,
                 out int upperBoundHpDeltaCenti,
+                out byte minAddedPaidPotions,
                 activeRegenStacks: summary.ActiveRegenStacks,
                 combatGeneratedPotionMask: summary.CombatGeneratedPotionMask,
-                isVictory: summary.IsVictory))
+                isVictory: summary.IsVictory,
+                currentExplicitPotionCount: explicitPotionCount,
+                currentOptionalPaidPotionCount: optionalPaidCount,
+                maxPotionUses: maxPotionUses,
+                maxOptionalPaidPotions: maxOptionalPaidPotions))
         {
             return false;
         }
@@ -1379,7 +1386,7 @@ internal static class HotEvaluator
                 // Tie on V is broken by NetPersistentHpDeltaCenti DESC -> StrategyGoals -> BattleHpLost ASC -> PotionCount ASC -> Turn ASC!
                 if (upperBoundHpDeltaCenti < bound.BestOverallHpDeltaCenti)
                     return true;
-                int projectedBattlePotions = policy.BattlePotionsUsedSoFar + explicitPotionCount;
+                int projectedBattlePotions = policy.BattlePotionsUsedSoFar + explicitPotionCount + minAddedPaidPotions;
                 if (upperBoundHpDeltaCenti == bound.BestOverallHpDeltaCenti
                     && !summary.IsVictory
                     && !policy.HasPotentialGrowthUpside

@@ -58,6 +58,41 @@ internal readonly struct HotRelicTargetEntry
 }
 
 /// <summary>
+/// Precomputed root-invariant aggregate for one subset <c>S</c> of paid optional root potion slots
+/// (cached once per root in <see cref="HotSearchPolicy.PaidSubsetTable"/> when
+/// <see cref="HotSearchPolicy.PaidOptionalPotionCount"/> &lt;= <see cref="HotEconomicUpperBounds.ExactSubsetMaxPaidSlots"/>)
+/// for zero-allocation exact joint subset evaluation on the L1/L2/L3 hot path.
+/// </summary>
+internal readonly struct HotPaidSubsetEntry
+{
+    public readonly long MinSpendCenti;
+    public readonly long RootPercentHealHp;
+    public readonly int FruitJuiceMaxHpGain;
+    public readonly int AddedRegenStacks;
+    public readonly byte PotionCount;
+    public readonly byte PercentHealLocalMask;
+    public readonly bool HasUnboundedOrUnknown;
+
+    public HotPaidSubsetEntry(
+        long minSpendCenti,
+        long rootPercentHealHp,
+        int fruitJuiceMaxHpGain,
+        int addedRegenStacks,
+        byte potionCount,
+        byte percentHealLocalMask,
+        bool hasUnboundedOrUnknown)
+    {
+        MinSpendCenti = minSpendCenti;
+        RootPercentHealHp = rootPercentHealHp;
+        FruitJuiceMaxHpGain = fruitJuiceMaxHpGain;
+        AddedRegenStacks = addedRegenStacks;
+        PotionCount = potionCount;
+        PercentHealLocalMask = percentHealLocalMask;
+        HasUnboundedOrUnknown = hasUnboundedOrUnknown;
+    }
+}
+
+/// <summary>
 /// Zero-allocation distilled search policy frozen once at root entry.
 /// Single source of truth consumed by evaluator, potion policy, retention, incumbent pruning, and coordinator.
 /// </summary>
@@ -94,6 +129,7 @@ internal readonly struct HotSearchPolicy
     public readonly ushort PaidUnknownGenSlotMask;
     public readonly ushort PaidUnboundedHealSlotMask;
     public readonly ushort EntropicBrewSlotMask;
+    public readonly ushort ZeroCostOptionalSlotMask;
     public readonly ushort RootRegenPotionSlotMask;
     public readonly ushort RegenPowerDefId;
     public readonly byte ForcedDirectiveCount;
@@ -103,6 +139,10 @@ internal readonly struct HotSearchPolicy
     public readonly byte ZeroCostOptionalPotionCount;
     public readonly byte RootPotionSlotCount;
     public readonly byte EmptyRootPotionSlots;
+    public readonly byte PaidOptionalCompactCount;
+    public readonly byte PaidPureNonHealCompactMask;
+    public readonly uint PaidCompactSlotMap;
+    public readonly HotPaidSubsetEntry[] PaidSubsetTable;
     public readonly int MinPaidOptionalRawHpCost;
     public readonly bool BeltFullAtRoot;
     public readonly int[] PotionCarryHp;
@@ -400,6 +440,7 @@ internal readonly struct HotSearchPolicy
         ushort paidUnknownGenMask = 0;
         ushort paidUnboundedHealMask = 0;
         ushort entropicMask = 0;
+        ushort zeroCostOptionalMask = 0;
         ushort rootRegenMask = 0;
         bool hasForcedOrZeroCostHealOrUnknown = false;
         int[] paidSlotMinSpendCenti = slotCount > 0 ? new int[HotLimits.MaxPotions] : Array.Empty<int>();
@@ -477,6 +518,7 @@ internal readonly struct HotSearchPolicy
                 if (PotionValuationRegistry.HasZeroCarryValue(pId, pDef.Rarity))
                 {
                     zeroCostOptionalCount++;
+                    zeroCostOptionalMask |= (ushort)(1 << slot);
                     if ((pDef.CanHealPlayer && pId != HotCustomPotionId.FairyInABottle && pId != HotCustomPotionId.HeartOfIron)
                         || pDef.CanGenerateUnknown)
                     {
@@ -589,6 +631,7 @@ internal readonly struct HotSearchPolicy
         PaidUnknownGenSlotMask = paidUnknownGenMask;
         PaidUnboundedHealSlotMask = paidUnboundedHealMask;
         EntropicBrewSlotMask = entropicMask;
+        ZeroCostOptionalSlotMask = zeroCostOptionalMask;
         RootRegenPotionSlotMask = rootRegenMask;
         HasForcedOrZeroCostHealOrUnknownPotion = hasForcedOrZeroCostHealOrUnknown;
         PaidSlotMinSpendCenti = paidSlotMinSpendCenti;
@@ -599,6 +642,21 @@ internal readonly struct HotSearchPolicy
         SearchablePotionCount = searchableCount;
         PaidOptionalPotionCount = paidOptionalCount;
         ZeroCostOptionalPotionCount = zeroCostOptionalCount;
+        BuildPaidSubsetCache(
+            paidOptionalMask,
+            paidHealMask,
+            paidUnknownGenMask,
+            paidEntropicMask,
+            paidUnboundedHealMask,
+            HasModifyHealAmountHook,
+            InitialPlayerMaxHp,
+            paidSlotMinSpendCenti,
+            paidSlotHealKind,
+            paidSlotHealParam,
+            out PaidOptionalCompactCount,
+            out PaidPureNonHealCompactMask,
+            out PaidCompactSlotMap,
+            out PaidSubsetTable);
         MinPaidOptionalRawHpCost = paidOptionalCount > 0 ? minPaidOptionalRawCost : 0;
         HasPaidHealPotion = hasPaidHeal;
         HasPaidFruitJuice = hasPaidFruitJuice;
@@ -674,6 +732,7 @@ internal readonly struct HotSearchPolicy
         PaidSlotMinSpendCenti = [];
         PaidSlotHealKind = [];
         PaidSlotHealParam = [];
+        PaidSubsetTable = [];
         ForcedDirectiveCount = (byte)System.Numerics.BitOperations.PopCount(forcedPotionSlotMask);
         EntropicBrewSlotMask = entropicBrewSlotMask;
         HasSozu = hasSozu;
@@ -720,7 +779,8 @@ internal readonly struct HotSearchPolicy
         ushort regenPowerDefId = 0,
         bool hasPotentialGrowthUpside = false,
         ushort rootRegenPotionSlotMask = 0,
-        int[]? potionCarryHp = null)
+        int[]? potionCarryHp = null,
+        ushort zeroCostOptionalSlotMask = 0)
     {
         this = default;
         StartTurnNumber = startTurnNumber;
@@ -764,11 +824,27 @@ internal readonly struct HotSearchPolicy
         PaidUnknownGenSlotMask = paidUnknownGenSlotMask;
         PaidUnboundedHealSlotMask = paidUnboundedHealSlotMask;
         ZeroCostOptionalPotionCount = zeroCostOptionalPotionCount;
+        ZeroCostOptionalSlotMask = zeroCostOptionalSlotMask;
         ForcedPotionSlotMask = forcedPotionSlotMask;
         ForcedDirectiveCount = (byte)System.Numerics.BitOperations.PopCount(forcedPotionSlotMask);
         PaidSlotMinSpendCenti = paidSlotMinSpendCenti ?? [];
         PaidSlotHealKind = paidSlotHealKind ?? [];
         PaidSlotHealParam = paidSlotHealParam ?? [];
+        BuildPaidSubsetCache(
+            PaidOptionalSlotMask,
+            PaidHealPotionSlotMask,
+            PaidUnknownGenSlotMask,
+            PaidEntropicBrewSlotMask,
+            PaidUnboundedHealSlotMask,
+            HasModifyHealAmountHook,
+            InitialPlayerMaxHp,
+            PaidSlotMinSpendCenti,
+            PaidSlotHealKind,
+            PaidSlotHealParam,
+            out PaidOptionalCompactCount,
+            out PaidPureNonHealCompactMask,
+            out PaidCompactSlotMap,
+            out PaidSubsetTable);
         ushort derivedRegenMask = rootRegenPotionSlotMask;
         if (PaidSlotHealKind.Length > 0 && paidHealPotionSlotMask != 0)
         {
@@ -895,6 +971,200 @@ internal readonly struct HotSearchPolicy
             && rewards.ForbiddenGrimoire >= required[8]
             && rewards.MadScience >= required[9]
             && rewards.ShowOff >= required[10];
+    }
+
+    private static void BuildPaidSubsetCache(
+        ushort paidOptionalSlotMask,
+        ushort paidHealPotionSlotMask,
+        ushort paidUnknownGenSlotMask,
+        ushort paidEntropicBrewSlotMask,
+        ushort paidUnboundedHealSlotMask,
+        bool hasModifyHealAmountHook,
+        int initialPlayerMaxHp,
+        int[] paidSlotMinSpendCenti,
+        byte[] paidSlotHealKind,
+        short[] paidSlotHealParam,
+        out byte compactCount,
+        out byte pureNonHealCompactMask,
+        out uint compactSlotMap,
+        out HotPaidSubsetEntry[] subsetTable)
+    {
+        compactCount = 0;
+        pureNonHealCompactMask = 0;
+        compactSlotMap = 0;
+        subsetTable = Array.Empty<HotPaidSubsetEntry>();
+
+        int slotCount = System.Numerics.BitOperations.PopCount(paidOptionalSlotMask);
+        if (slotCount == 0
+            || slotCount > HotEconomicUpperBounds.ExactSubsetMaxPaidSlots
+            || paidSlotMinSpendCenti == null
+            || paidSlotMinSpendCenti.Length == 0)
+        {
+            return;
+        }
+
+        Span<int> pureSlots = stackalloc int[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        Span<int> pureSpends = stackalloc int[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        Span<int> otherSlots = stackalloc int[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        int pureLen = 0;
+        int otherLen = 0;
+
+        ushort unboundedMask = (ushort)(paidUnknownGenSlotMask | paidEntropicBrewSlotMask | paidUnboundedHealSlotMask);
+        uint scan = paidOptionalSlotMask;
+        while (scan != 0)
+        {
+            int slot = System.Numerics.BitOperations.TrailingZeroCount(scan);
+            scan &= scan - 1;
+            ushort bit = (ushort)(1 << slot);
+
+            bool validSpend = (uint)slot < (uint)paidSlotMinSpendCenti.Length && paidSlotMinSpendCenti[slot] >= 0;
+            byte kind = paidSlotHealKind != null && (uint)slot < (uint)paidSlotHealKind.Length
+                ? paidSlotHealKind[slot]
+                : HotEconomicUpperBounds.HealKindNone;
+            bool isHealSlot = kind != HotEconomicUpperBounds.HealKindNone || (paidHealPotionSlotMask & bit) != 0;
+            bool isPureNonHeal = validSpend && !isHealSlot && (unboundedMask & bit) == 0;
+
+            if (isPureNonHeal)
+            {
+                int spend = paidSlotMinSpendCenti[slot];
+                int pos = pureLen++;
+                while (pos > 0 && pureSpends[pos - 1] > spend)
+                {
+                    pureSlots[pos] = pureSlots[pos - 1];
+                    pureSpends[pos] = pureSpends[pos - 1];
+                    pos--;
+                }
+                pureSlots[pos] = slot;
+                pureSpends[pos] = spend;
+            }
+            else
+            {
+                otherSlots[otherLen++] = slot;
+            }
+        }
+
+        Span<int> orderedSlots = stackalloc int[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        Span<long> orderedSpend = stackalloc long[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        Span<byte> orderedKind = stackalloc byte[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        Span<long> orderedParam = stackalloc long[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+        Span<bool> orderedUnbounded = stackalloc bool[HotEconomicUpperBounds.ExactSubsetMaxPaidSlots];
+
+        int totalK = pureLen + otherLen;
+        uint map = 0U;
+        for (int i = 0; i < totalK; i++)
+        {
+            int slot = i < pureLen ? pureSlots[i] : otherSlots[i - pureLen];
+            orderedSlots[i] = slot;
+            map |= (uint)(slot & 0xF) << (i * 4);
+
+            ushort bit = (ushort)(1 << slot);
+            bool bad = (unboundedMask & bit) != 0
+                || (uint)slot >= (uint)paidSlotMinSpendCenti.Length
+                || paidSlotMinSpendCenti[slot] < 0;
+            orderedSpend[i] = !bad ? paidSlotMinSpendCenti[slot] : 0L;
+
+            byte kind = paidSlotHealKind != null && (uint)slot < (uint)paidSlotHealKind.Length
+                ? paidSlotHealKind[slot]
+                : HotEconomicUpperBounds.HealKindNone;
+            if ((paidHealPotionSlotMask & bit) != 0 && kind == HotEconomicUpperBounds.HealKindNone)
+                bad = true;
+
+            long param = 0L;
+            if (kind != HotEconomicUpperBounds.HealKindNone)
+            {
+                if (hasModifyHealAmountHook
+                    || paidSlotHealParam == null
+                    || (uint)slot >= (uint)paidSlotHealParam.Length
+                    || kind is not (HotEconomicUpperBounds.HealKindBloodPotion
+                        or HotEconomicUpperBounds.HealKindAmbergris
+                        or HotEconomicUpperBounds.HealKindRegenPotion
+                        or HotEconomicUpperBounds.HealKindFruitJuice))
+                {
+                    bad = true;
+                }
+                else
+                {
+                    param = Math.Max(0, (int)paidSlotHealParam[slot]);
+                }
+            }
+
+            orderedKind[i] = kind;
+            orderedParam[i] = param;
+            orderedUnbounded[i] = bad;
+        }
+
+        int tableLen = 1 << totalK;
+        HotPaidSubsetEntry[] table = new HotPaidSubsetEntry[tableLen];
+        long rootMaxHpBase = Math.Max(1L, (long)initialPlayerMaxHp);
+
+        for (int sub = 1; sub < tableLen; sub++)
+        {
+            long minSpendSum = 0L;
+            int fjGain = 0;
+            int regenStacks = 0;
+            byte potionCount = 0;
+            byte percentLocalMask = 0;
+            bool hasUnbounded = false;
+
+            uint m = (uint)sub;
+            while (m != 0)
+            {
+                int ci = System.Numerics.BitOperations.TrailingZeroCount(m);
+                m &= m - 1;
+                potionCount++;
+
+                if (orderedUnbounded[ci])
+                {
+                    hasUnbounded = true;
+                    continue;
+                }
+
+                minSpendSum += orderedSpend[ci];
+                if (minSpendSum > int.MaxValue)
+                    hasUnbounded = true;
+
+                switch (orderedKind[ci])
+                {
+                    case HotEconomicUpperBounds.HealKindBloodPotion:
+                    case HotEconomicUpperBounds.HealKindAmbergris:
+                        percentLocalMask |= (byte)(1 << ci);
+                        break;
+                    case HotEconomicUpperBounds.HealKindRegenPotion:
+                        regenStacks += (int)orderedParam[ci];
+                        break;
+                    case HotEconomicUpperBounds.HealKindFruitJuice:
+                        fjGain += (int)orderedParam[ci];
+                        break;
+                }
+            }
+
+            long rootPercentHeal = 0L;
+            if (!hasUnbounded && percentLocalMask != 0)
+            {
+                long rootMaxHpS = rootMaxHpBase + fjGain;
+                uint pm = percentLocalMask;
+                while (pm != 0)
+                {
+                    int ci = System.Numerics.BitOperations.TrailingZeroCount(pm);
+                    pm &= pm - 1;
+                    rootPercentHeal += (rootMaxHpS * orderedParam[ci]) / 100L;
+                }
+            }
+
+            table[sub] = new HotPaidSubsetEntry(
+                minSpendCenti: minSpendSum,
+                rootPercentHealHp: rootPercentHeal,
+                fruitJuiceMaxHpGain: fjGain,
+                addedRegenStacks: regenStacks,
+                potionCount: potionCount,
+                percentHealLocalMask: percentLocalMask,
+                hasUnboundedOrUnknown: hasUnbounded);
+        }
+
+        compactCount = (byte)totalK;
+        pureNonHealCompactMask = (byte)((1 << pureLen) - 1);
+        compactSlotMap = map;
+        subsetTable = table;
     }
 
     private static bool IsRootUpgradeCard(HotCardDef def)
@@ -1923,6 +2193,7 @@ internal readonly struct HotTrackUpperBound
 /// </summary>
 internal static class HotEconomicUpperBounds
 {
+    internal const int ExactSubsetMaxPaidSlots = 6;
     internal const byte HealKindNone = 0;
     internal const byte HealKindBloodPotion = 1;
     internal const byte HealKindAmbergris = 2;
@@ -2124,6 +2395,7 @@ internal static class HotEconomicUpperBounds
             || policy.HasRootCombatGeneratedPotion
             || hasAlchemizeOrForcedEntropic
             || policy.PaidUnknownGenSlotMask != 0
+            || policy.PaidEntropicBrewSlotMask != 0
             || policy.PaidUnboundedHealSlotMask != 0
             || (policy.HasPaidHealPotion && policy.HasModifyHealAmountHook)
             || policy.HasPureGrowthTargets
@@ -2132,15 +2404,27 @@ internal static class HotEconomicUpperBounds
             return HotTrackUpperBound.Unbounded;
         }
 
-        if (!TryComputeNonEmptyPaidSubsetBound(
+        if (!TryEvaluatePaidSubsetBoundCore(
                 playerHp: policy.InitialPlayerHp,
                 playerMaxHp: policy.InitialPlayerMaxHp,
+                deathSaveUseCount: 0,
+                potionInventoryCreditHp: 0,
                 emptyPotionSlots: policy.EmptyRootPotionSlots,
-                consumedPotionMask: 0,
+                potionMask: 0,
                 currentNetPotionCostCenti: 0,
+                allowPaidOptionalPotions: true,
+                requireNonEmptyPaid: true,
                 in policy,
                 out long maxV,
-                out int maxNetHpDelta))
+                out int maxNetHpDelta,
+                out byte minAddedPaidPotions,
+                activeRegenStacks: 0,
+                combatGeneratedPotionMask: 0,
+                isVictory: false,
+                currentExplicitPotionCount: 0,
+                currentOptionalPaidPotionCount: 0,
+                maxPotionUses: -1,
+                maxOptionalPaidPotions: -1))
         {
             return HotTrackUpperBound.Unbounded;
         }
@@ -2149,7 +2433,7 @@ internal static class HotEconomicUpperBounds
             return HotTrackUpperBound.Dead;
 
         int minPaidPotions = policy.BattlePotionsUsedSoFar
-            + Math.Max(policy.MinimumRequiredPotionUses, policy.ForcedDirectiveCount + 1);
+            + Math.Max(policy.MinimumRequiredPotionUses, policy.ForcedDirectiveCount + Math.Max(1, (int)minAddedPaidPotions));
         return new HotTrackUpperBound(
             isBounded: true,
             maxValueCenti: maxV,
@@ -2190,7 +2474,8 @@ internal static class HotEconomicUpperBounds
     /// Sound O(1) terminal upper bound for any clean (<c>DeathSaveUseCount == 0</c>) victory reachable from
     /// a node on either <c>ZeroPaid</c> (<paramref name="allowPaidOptionalPotions"/> == <c>false</c>) or
     /// <c>AnyPotion</c> (<paramref name="allowPaidOptionalPotions"/> == <c>true</c>) track.
-    /// Shared by L2 frontier extraction and L3 in-tree incumbent pruning.
+    /// Uses exact joint subset enumeration cached by mask when remaining paid optional slots &lt;= 6,
+    /// falling back smoothly to O(k) per-slot relaxation for larger modded belts.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryComputeNodeTerminalUpperBound(
@@ -2207,24 +2492,204 @@ internal static class HotEconomicUpperBounds
         out int upperBoundHpDeltaCenti,
         int activeRegenStacks = -1,
         ushort combatGeneratedPotionMask = 0,
-        bool isVictory = false)
+        bool isVictory = false,
+        int currentExplicitPotionCount = -1,
+        int currentOptionalPaidPotionCount = -1,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
+        => TryEvaluatePaidSubsetBoundCore(
+            playerHp,
+            playerMaxHp,
+            deathSaveUseCount,
+            potionInventoryCreditHp,
+            emptyPotionSlots,
+            potionMask,
+            currentNetPotionCostCenti,
+            allowPaidOptionalPotions,
+            requireNonEmptyPaid: false,
+            in policy,
+            out upperBoundValueCenti,
+            out upperBoundHpDeltaCenti,
+            out _,
+            activeRegenStacks,
+            combatGeneratedPotionMask,
+            isVictory,
+            currentExplicitPotionCount,
+            currentOptionalPaidPotionCount,
+            maxPotionUses,
+            maxOptionalPaidPotions);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryComputeNodeTerminalUpperBoundWithMinPotions(
+        int playerHp,
+        int playerMaxHp,
+        byte deathSaveUseCount,
+        int potionInventoryCreditHp,
+        byte emptyPotionSlots,
+        ushort potionMask,
+        int currentNetPotionCostCenti,
+        bool allowPaidOptionalPotions,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        out byte minAddedPaidPotions,
+        int activeRegenStacks = -1,
+        ushort combatGeneratedPotionMask = 0,
+        bool isVictory = false,
+        int currentExplicitPotionCount = -1,
+        int currentOptionalPaidPotionCount = -1,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
+        => TryEvaluatePaidSubsetBoundCore(
+            playerHp,
+            playerMaxHp,
+            deathSaveUseCount,
+            potionInventoryCreditHp,
+            emptyPotionSlots,
+            potionMask,
+            currentNetPotionCostCenti,
+            allowPaidOptionalPotions,
+            requireNonEmptyPaid: false,
+            in policy,
+            out upperBoundValueCenti,
+            out upperBoundHpDeltaCenti,
+            out minAddedPaidPotions,
+            activeRegenStacks,
+            combatGeneratedPotionMask,
+            isVictory,
+            currentExplicitPotionCount,
+            currentOptionalPaidPotionCount,
+            maxPotionUses,
+            maxOptionalPaidPotions);
+
+    /// <summary>
+    /// Sound O(1) upper bound specifically for clean <c>Paid</c>-track victories (<c>OptionalPaidPotionCount &gt;= 1</c>)
+    /// extending a node in a full-policy pass. When <paramref name="optionalPaidPotionCount"/> == 0, enforces that
+    /// at least one remaining paid potion slot must be spent.
+    /// </summary>
+    public static bool TryComputeNodePaidTrackUpperBound(
+        int playerHp,
+        int playerMaxHp,
+        byte deathSaveUseCount,
+        int potionInventoryCreditHp,
+        byte emptyPotionSlots,
+        ushort potionMask,
+        byte optionalPaidPotionCount,
+        int currentNetPotionCostCenti,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        int activeRegenStacks = -1,
+        ushort combatGeneratedPotionMask = 0,
+        bool isVictory = false,
+        int currentExplicitPotionCount = -1,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
+        => TryEvaluatePaidSubsetBoundCore(
+            playerHp,
+            playerMaxHp,
+            deathSaveUseCount,
+            potionInventoryCreditHp,
+            emptyPotionSlots,
+            potionMask,
+            currentNetPotionCostCenti,
+            allowPaidOptionalPotions: true,
+            requireNonEmptyPaid: optionalPaidPotionCount == 0,
+            in policy,
+            out upperBoundValueCenti,
+            out upperBoundHpDeltaCenti,
+            out _,
+            activeRegenStacks,
+            combatGeneratedPotionMask,
+            isVictory,
+            currentExplicitPotionCount,
+            currentOptionalPaidPotionCount: optionalPaidPotionCount,
+            maxPotionUses,
+            maxOptionalPaidPotions);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryComputeNodePaidTrackUpperBoundWithMinPotions(
+        int playerHp,
+        int playerMaxHp,
+        byte deathSaveUseCount,
+        int potionInventoryCreditHp,
+        byte emptyPotionSlots,
+        ushort potionMask,
+        byte optionalPaidPotionCount,
+        int currentNetPotionCostCenti,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        out byte minAddedPaidPotions,
+        int activeRegenStacks = -1,
+        ushort combatGeneratedPotionMask = 0,
+        bool isVictory = false,
+        int currentExplicitPotionCount = -1,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
+        => TryEvaluatePaidSubsetBoundCore(
+            playerHp,
+            playerMaxHp,
+            deathSaveUseCount,
+            potionInventoryCreditHp,
+            emptyPotionSlots,
+            potionMask,
+            currentNetPotionCostCenti,
+            allowPaidOptionalPotions: true,
+            requireNonEmptyPaid: optionalPaidPotionCount == 0,
+            in policy,
+            out upperBoundValueCenti,
+            out upperBoundHpDeltaCenti,
+            out minAddedPaidPotions,
+            activeRegenStacks,
+            combatGeneratedPotionMask,
+            isVictory,
+            currentExplicitPotionCount,
+            currentOptionalPaidPotionCount: optionalPaidPotionCount,
+            maxPotionUses,
+            maxOptionalPaidPotions);
+
+    private static bool TryEvaluatePaidSubsetBoundCore(
+        int playerHp,
+        int playerMaxHp,
+        byte deathSaveUseCount,
+        int potionInventoryCreditHp,
+        byte emptyPotionSlots,
+        ushort potionMask,
+        int currentNetPotionCostCenti,
+        bool allowPaidOptionalPotions,
+        bool requireNonEmptyPaid,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        out byte minAddedPaidPotions,
+        int activeRegenStacks,
+        ushort combatGeneratedPotionMask,
+        bool isVictory,
+        int currentExplicitPotionCount,
+        int currentOptionalPaidPotionCount,
+        int maxPotionUses,
+        int maxOptionalPaidPotions)
     {
         upperBoundValueCenti = long.MaxValue;
         upperBoundHpDeltaCenti = int.MaxValue;
+        minAddedPaidPotions = 0;
 
         if (!CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions))
             return false;
         if (currentNetPotionCostCenti < 0 || currentNetPotionCostCenti >= int.MaxValue)
             return false;
 
-        // P0-2: Active RegenPower stacks (or a consumed root RegenPotion whose live ticks are not inspected)
-        // can continue healing on future turns and interact quadratically with remaining Regen potions.
-        if (activeRegenStacks > 0
-            || ((activeRegenStacks < 0 || policy.RegenPowerDefId == 0)
-                && (potionMask & policy.RootRegenPotionSlotMask) != 0))
+        // P0-2 soundness guard: when a root RegenPotion was consumed and live stacks were NOT inspected
+        // (activeRegenStacks < 0 or RegenPowerDefId == 0), remain Unbounded. When live stacks ARE inspected
+        // (activeRegenStacks > 0), also require !HasModifyHealAmountHook before bounding via exact T(live + added).
+        if ((activeRegenStacks < 0 || policy.RegenPowerDefId == 0)
+            && (potionMask & policy.RootRegenPotionSlotMask) != 0)
         {
             return false;
         }
+        if (activeRegenStacks > 0 && policy.HasModifyHealAmountHook)
+            return false;
 
         // P0-3: Descendants of any consumed generator / unknown-gen / unbounded-heal potion, or any node
         // currently carrying a combat-generated potion in the belt, remain unbounded until resolved.
@@ -2249,161 +2714,484 @@ internal static class HotEconomicUpperBounds
         {
             upperBoundValueCenti = long.MinValue;
             upperBoundHpDeltaCenti = int.MinValue;
+            minAddedPaidPotions = byte.MaxValue;
             return true;
         }
 
-        ushort remainingPaidMask = allowPaidOptionalPotions
+        ushort remainingPaidMask = (!isVictory && allowPaidOptionalPotions)
             ? (ushort)(policy.PaidOptionalSlotMask & ~potionMask)
             : (ushort)0;
+        int remainingCount = System.Numerics.BitOperations.PopCount(remainingPaidMask);
 
-        if (allowPaidOptionalPotions)
+        bool hasUnconsumedForcedOrFree = !isVictory
+            && ((policy.ForcedPotionSlotMask & ~potionMask) != 0
+                || (policy.ZeroCostOptionalSlotMask != 0
+                    ? (policy.ZeroCostOptionalSlotMask & ~potionMask) != 0
+                    : policy.ZeroCostOptionalPotionCount > 0));
+
+        int minSubsetSize = requireNonEmptyPaid ? 1 : 0;
+        if (policy.EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne
+            && currentExplicitPotionCount >= 0
+            && currentExplicitPotionCount < policy.MinimumRequiredPotionUses
+            && !hasUnconsumedForcedOrFree
+            && (isVictory || !policy.CanGenerateRockAtTurnSetup))
         {
-            if ((remainingPaidMask & (policy.PaidUnknownGenSlotMask | policy.PaidUnboundedHealSlotMask)) != 0)
-                return false;
+            int neededPaid = policy.MinimumRequiredPotionUses - currentExplicitPotionCount;
+            if (neededPaid > minSubsetSize)
+                minSubsetSize = neededPaid;
         }
 
-        long baseHpAndMeatCenti = ComputeMaxHpAndPostHealCenti(playerHp, playerMaxHp, in policy);
-        long replacementUpperCenti = ComputeReplacementCreditUpperCenti(
-            emptyPotionSlots, potionMask, allowPaidOptionalPotions, in policy);
-        long baseNetHpDeltaCenti = baseHpAndMeatCenti + policy.MaxNonMeatRelicCreditCenti + replacementUpperCenti;
+        int maxSubsetSize = isVictory ? 0 : remainingCount;
+        if (maxPotionUses >= 0 && currentExplicitPotionCount >= 0)
+            maxSubsetSize = Math.Min(maxSubsetSize, Math.Max(0, maxPotionUses - currentExplicitPotionCount));
+        if (maxOptionalPaidPotions >= 0 && currentOptionalPaidPotionCount >= 0)
+            maxSubsetSize = Math.Min(maxSubsetSize, Math.Max(0, maxOptionalPaidPotions - currentOptionalPaidPotionCount));
 
-        ushort remainingHealMask = allowPaidOptionalPotions
-            ? (ushort)(remainingPaidMask & policy.PaidHealPotionSlotMask)
-            : (ushort)0;
-
-        if (remainingHealMask == 0)
-        {
-            long valLong = baseNetHpDeltaCenti - currentNetPotionCostCenti;
-            if (!FitsIntCenti(baseNetHpDeltaCenti) || !FitsLongValue(valLong))
-                return false;
-            upperBoundHpDeltaCenti = (int)baseNetHpDeltaCenti;
-            upperBoundValueCenti = valLong;
-            return true;
-        }
-
-        return TryAddBoundedPaidHealMargins(
-            playerHp,
-            playerMaxHp,
-            baseHpAndMeatCenti,
-            baseNetHpDeltaCenti,
-            currentNetPotionCostCenti,
-            remainingHealMask,
-            in policy,
-            out upperBoundValueCenti,
-            out upperBoundHpDeltaCenti);
-    }
-
-    /// <summary>
-    /// Sound O(1) upper bound specifically for clean <c>Paid</c>-track victories (<c>OptionalPaidPotionCount &gt;= 1</c>)
-    /// extending a node in a full-policy pass. When <paramref name="optionalPaidPotionCount"/> == 0, enforces that
-    /// at least one remaining paid potion slot must be spent.
-    /// </summary>
-    public static bool TryComputeNodePaidTrackUpperBound(
-        int playerHp,
-        int playerMaxHp,
-        byte deathSaveUseCount,
-        int potionInventoryCreditHp,
-        byte emptyPotionSlots,
-        ushort potionMask,
-        byte optionalPaidPotionCount,
-        int currentNetPotionCostCenti,
-        in HotSearchPolicy policy,
-        out long upperBoundValueCenti,
-        out int upperBoundHpDeltaCenti,
-        int activeRegenStacks = -1,
-        ushort combatGeneratedPotionMask = 0,
-        bool isVictory = false)
-    {
-        if (optionalPaidPotionCount > 0)
-        {
-            return TryComputeNodeTerminalUpperBound(
-                playerHp,
-                playerMaxHp,
-                deathSaveUseCount,
-                potionInventoryCreditHp,
-                emptyPotionSlots,
-                potionMask,
-                currentNetPotionCostCenti,
-                allowPaidOptionalPotions: true,
-                in policy,
-                out upperBoundValueCenti,
-                out upperBoundHpDeltaCenti,
-                activeRegenStacks,
-                combatGeneratedPotionMask,
-                isVictory);
-        }
-
-        upperBoundValueCenti = long.MaxValue;
-        upperBoundHpDeltaCenti = int.MaxValue;
-
-        if (!CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions: true))
-            return false;
-        if (currentNetPotionCostCenti < 0 || currentNetPotionCostCenti >= int.MaxValue)
-            return false;
-
-        if (activeRegenStacks > 0
-            || ((activeRegenStacks < 0 || policy.RegenPowerDefId == 0)
-                && (potionMask & policy.RootRegenPotionSlotMask) != 0))
-        {
-            return false;
-        }
-
-        if ((potionMask & (policy.PaidUnknownGenSlotMask | policy.EntropicBrewSlotMask | policy.PaidUnboundedHealSlotMask)) != 0
-            || combatGeneratedPotionMask != 0)
-        {
-            return false;
-        }
-
-        if (!isVictory && potionInventoryCreditHp > 0)
-            return false;
-        if (isVictory)
-        {
-            if (!policy.BeltFullAtRoot && potionInventoryCreditHp > 0)
-                return false;
-            if (policy.BeltFullAtRoot && potionInventoryCreditHp > policy.ReplacementHpCredit)
-                return false;
-        }
-
-        if (deathSaveUseCount > 0)
+        if (maxSubsetSize < minSubsetSize || remainingCount < minSubsetSize)
         {
             upperBoundValueCenti = long.MinValue;
             upperBoundHpDeltaCenti = int.MinValue;
+            minAddedPaidPotions = byte.MaxValue;
             return true;
         }
 
-        return TryComputeNonEmptyPaidSubsetBound(
-            playerHp,
-            playerMaxHp,
-            emptyPotionSlots,
-            potionMask,
-            currentNetPotionCostCenti,
-            in policy,
-            out upperBoundValueCenti,
-            out upperBoundHpDeltaCenti);
-    }
-
-    private static bool TryComputeNonEmptyPaidSubsetBound(
-        int playerHp,
-        int playerMaxHp,
-        byte emptyPotionSlots,
-        ushort consumedPotionMask,
-        int currentNetPotionCostCenti,
-        in HotSearchPolicy policy,
-        out long upperBoundValueCenti,
-        out int upperBoundHpDeltaCenti)
-    {
-        upperBoundValueCenti = long.MinValue;
-        upperBoundHpDeltaCenti = int.MinValue;
-
-        ushort remainingPaidMask = (ushort)(policy.PaidOptionalSlotMask & ~consumedPotionMask);
-        if (remainingPaidMask == 0)
-            return true;
-
-        if ((remainingPaidMask & (policy.PaidUnknownGenSlotMask | policy.PaidUnboundedHealSlotMask)) != 0)
+        long liveRegenStacks = isVictory ? 0L : Math.Max(0L, (long)activeRegenStacks);
+        if (liveRegenStacks > 100_000_000L)
             return false;
 
-        ushort remainingHealMask = (ushort)(remainingPaidMask & policy.PaidHealPotionSlotMask);
-        if (remainingHealMask != 0 && policy.HasModifyHealAmountHook)
+        long clampedPlayerMaxHp = Math.Max(1L, (long)playerMaxHp);
+        bool beltDropActive = policy.BeltFullAtRoot && policy.BaseReplacementCreditCenti > 0;
+        bool canFreeSlotWithoutPaid = emptyPotionSlots > 0 || hasUnconsumedForcedOrFree;
+        long baseReplacementCenti = policy.BaseReplacementCreditCenti;
+        long maxNonMeatRelicCenti = policy.MaxNonMeatRelicCreditCenti;
+
+        // Fast exact O(1) evaluation when only the empty subset S = {} is legal (ZeroPaid or cap reached).
+        if (maxSubsetSize == 0)
+        {
+            long regenHeal0 = TriangularLong(liveRegenStacks);
+            long maxReachableHp0 = Math.Min(clampedPlayerMaxHp, (long)playerHp + regenHeal0);
+            long hpAndMeat0 = ComputeMaxHpAndPostHealCenti(maxReachableHp0, clampedPlayerMaxHp, in policy);
+            long repl0 = (beltDropActive && canFreeSlotWithoutPaid) ? baseReplacementCenti : 0L;
+            long h0 = hpAndMeat0 + maxNonMeatRelicCenti + repl0;
+            long v0 = h0 - currentNetPotionCostCenti;
+            if (!FitsIntCenti(h0) || !FitsLongValue(v0))
+                return false;
+            upperBoundHpDeltaCenti = (int)h0;
+            upperBoundValueCenti = v0;
+            minAddedPaidPotions = 0;
+            return true;
+        }
+
+        // At least one non-empty paid subset is legal; any unknown-gen / EntropicBrew / unbounded-heal
+        // slot in remainingPaidMask can belong to a legal subset and must return Unbounded until resolved.
+        if ((remainingPaidMask & (policy.PaidUnknownGenSlotMask | policy.PaidEntropicBrewSlotMask | policy.PaidUnboundedHealSlotMask)) != 0)
+            return false;
+        if ((remainingPaidMask & policy.PaidHealPotionSlotMask) != 0 && policy.HasModifyHealAmountHook)
+            return false;
+
+        if (remainingCount <= ExactSubsetMaxPaidSlots)
+        {
+            if (policy.PaidOptionalCompactCount > 0 && policy.PaidSubsetTable.Length > 0)
+            {
+                return TryEvaluateCachedSmallBeltSubsets(
+                    playerHp,
+                    clampedPlayerMaxHp,
+                    liveRegenStacks,
+                    remainingPaidMask,
+                    currentNetPotionCostCenti,
+                    minSubsetSize,
+                    maxSubsetSize,
+                    beltDropActive,
+                    canFreeSlotWithoutPaid,
+                    baseReplacementCenti,
+                    maxNonMeatRelicCenti,
+                    in policy,
+                    out upperBoundValueCenti,
+                    out upperBoundHpDeltaCenti,
+                    out minAddedPaidPotions);
+            }
+
+            return TryEvaluateUncachedSmallBeltSubsets(
+                playerHp,
+                clampedPlayerMaxHp,
+                liveRegenStacks,
+                remainingPaidMask,
+                currentNetPotionCostCenti,
+                minSubsetSize,
+                maxSubsetSize,
+                beltDropActive,
+                canFreeSlotWithoutPaid,
+                baseReplacementCenti,
+                maxNonMeatRelicCenti,
+                in policy,
+                out upperBoundValueCenti,
+                out upperBoundHpDeltaCenti,
+                out minAddedPaidPotions);
+        }
+
+        return TryEvaluateOverCapPaidRelaxation(
+            playerHp,
+            clampedPlayerMaxHp,
+            liveRegenStacks,
+            remainingPaidMask,
+            currentNetPotionCostCenti,
+            minSubsetSize,
+            beltDropActive,
+            canFreeSlotWithoutPaid,
+            baseReplacementCenti,
+            maxNonMeatRelicCenti,
+            in policy,
+            out upperBoundValueCenti,
+            out upperBoundHpDeltaCenti,
+            out minAddedPaidPotions);
+    }
+
+    private static bool TryEvaluateCachedSmallBeltSubsets(
+        int playerHp,
+        long clampedPlayerMaxHp,
+        long liveRegenStacks,
+        ushort remainingPaidMask,
+        int currentNetPotionCostCenti,
+        int minSubsetSize,
+        int maxSubsetSize,
+        bool beltDropActive,
+        bool canFreeSlotWithoutPaid,
+        long baseReplacementCenti,
+        long maxNonMeatRelicCenti,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        out byte minAddedPaidPotions)
+    {
+        upperBoundValueCenti = long.MaxValue;
+        upperBoundHpDeltaCenti = int.MaxValue;
+        minAddedPaidPotions = 0;
+
+        int k = policy.PaidOptionalCompactCount;
+        uint slotMap = policy.PaidCompactSlotMap;
+        int remCompact = 0;
+        for (int i = 0; i < k; i++)
+        {
+            int slot = (int)((slotMap >> (i * 4)) & 0xFU);
+            if ((remainingPaidMask & (1 << slot)) != 0)
+                remCompact |= 1 << i;
+        }
+
+        // Pure non-heal valid slots are ordered by ascending minSpend at the LSBs of PaidCompactSlotMap.
+        // When minSubsetSize <= 1, drinking >=2 pure non-heal potions is strictly dominated by drinking only
+        // the single cheapest remaining pure non-heal slot (lowest set bit), giving 100% identical bounds faster.
+        int remNonHeal = remCompact & policy.PaidPureNonHealCompactMask;
+        int effectiveCompact = (minSubsetSize <= 1 && remNonHeal != 0)
+            ? (remCompact & ~remNonHeal) | (remNonHeal & -remNonHeal)
+            : remCompact;
+
+        HotPaidSubsetEntry[] table = policy.PaidSubsetTable;
+        short[] healParams = policy.PaidSlotHealParam;
+        bool atRootMaxHp = clampedPlayerMaxHp == policy.InitialPlayerMaxHp;
+
+        bool foundAny = false;
+        long bestV = long.MinValue;
+        int bestH = int.MinValue;
+        byte bestPotions = byte.MaxValue;
+
+        for (int sub = effectiveCompact; ; sub = (sub - 1) & effectiveCompact)
+        {
+            ref readonly HotPaidSubsetEntry e = ref table[sub];
+            if (e.PotionCount >= minSubsetSize && e.PotionCount <= maxSubsetSize)
+            {
+                if (e.HasUnboundedOrUnknown)
+                    return false;
+
+                long totalSpend = (long)currentNetPotionCostCenti + e.MinSpendCenti;
+                if (totalSpend > int.MaxValue)
+                    return false;
+
+                long fjGain = e.FruitJuiceMaxHpGain;
+                long maxHpS = clampedPlayerMaxHp + fjGain;
+                if (maxHpS > int.MaxValue)
+                    return false;
+
+                long percentHealHp = 0L;
+                if (e.PercentHealLocalMask != 0)
+                {
+                    if (atRootMaxHp)
+                    {
+                        percentHealHp = e.RootPercentHealHp;
+                    }
+                    else
+                    {
+                        uint pm = e.PercentHealLocalMask;
+                        while (pm != 0)
+                        {
+                            int ci = System.Numerics.BitOperations.TrailingZeroCount(pm);
+                            pm &= pm - 1;
+                            int slot = (int)((slotMap >> (ci * 4)) & 0xFU);
+                            long param = Math.Max(0, (int)healParams[slot]);
+                            percentHealHp += (maxHpS * param) / 100L;
+                        }
+                    }
+                }
+
+                long totalRegen = liveRegenStacks + e.AddedRegenStacks;
+                if (totalRegen > 100_000_000L)
+                    return false;
+
+                long regenHealHp = TriangularLong(totalRegen);
+                long maxReachableHpS = (long)playerHp + fjGain + percentHealHp + regenHealHp;
+                if (maxReachableHpS > maxHpS)
+                    maxReachableHpS = maxHpS;
+
+                long hpAndMeat = ComputeMaxHpAndPostHealCenti(maxReachableHpS, maxHpS, in policy);
+                long repl = (beltDropActive && (canFreeSlotWithoutPaid || e.PotionCount > 0))
+                    ? baseReplacementCenti
+                    : 0L;
+                long hLong = hpAndMeat + maxNonMeatRelicCenti + repl;
+                long vLong = hLong - totalSpend;
+                if (!FitsIntCenti(hLong) || !FitsLongValue(vLong))
+                    return false;
+
+                int hInt = (int)hLong;
+                if (!foundAny
+                    || vLong > bestV
+                    || (vLong == bestV && (hInt > bestH || (hInt == bestH && e.PotionCount < bestPotions))))
+                {
+                    foundAny = true;
+                    bestV = vLong;
+                    bestH = hInt;
+                    bestPotions = e.PotionCount;
+                }
+            }
+
+            if (sub == 0)
+                break;
+        }
+
+        if (!foundAny)
+        {
+            upperBoundValueCenti = long.MinValue;
+            upperBoundHpDeltaCenti = int.MinValue;
+            minAddedPaidPotions = byte.MaxValue;
+            return true;
+        }
+
+        upperBoundValueCenti = bestV;
+        upperBoundHpDeltaCenti = bestH;
+        minAddedPaidPotions = bestPotions;
+        return true;
+    }
+
+    /// <summary>
+    /// Zero-allocation exact subset enumeration for nodes with &lt;= 6 remaining paid slots whose root belt had &gt; 6 slots
+    /// (so no root subset table was precomputed).
+    /// </summary>
+    private static bool TryEvaluateUncachedSmallBeltSubsets(
+        int playerHp,
+        long clampedPlayerMaxHp,
+        long liveRegenStacks,
+        ushort remainingPaidMask,
+        int currentNetPotionCostCenti,
+        int minSubsetSize,
+        int maxSubsetSize,
+        bool beltDropActive,
+        bool canFreeSlotWithoutPaid,
+        long baseReplacementCenti,
+        long maxNonMeatRelicCenti,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        out byte minAddedPaidPotions)
+    {
+        upperBoundValueCenti = long.MaxValue;
+        upperBoundHpDeltaCenti = int.MaxValue;
+        minAddedPaidPotions = 0;
+
+        int[] minSpend = policy.PaidSlotMinSpendCenti;
+        byte[] healKinds = policy.PaidSlotHealKind;
+        short[] healParams = policy.PaidSlotHealParam;
+        if (minSpend == null || minSpend.Length == 0)
+            return false;
+
+        Span<long> slotSpend = stackalloc long[ExactSubsetMaxPaidSlots];
+        Span<byte> slotKind = stackalloc byte[ExactSubsetMaxPaidSlots];
+        Span<long> slotParam = stackalloc long[ExactSubsetMaxPaidSlots];
+        int k = 0;
+        int cheapestNonHealIdx = -1;
+        long cheapestNonHealSpend = long.MaxValue;
+
+        uint scan = remainingPaidMask;
+        while (scan != 0)
+        {
+            int slot = System.Numerics.BitOperations.TrailingZeroCount(scan);
+            scan &= scan - 1;
+            if ((uint)slot >= (uint)minSpend.Length || minSpend[slot] < 0)
+                return false;
+
+            ushort bit = (ushort)(1 << slot);
+            byte kind = healKinds != null && (uint)slot < (uint)healKinds.Length ? healKinds[slot] : HealKindNone;
+            if ((policy.PaidHealPotionSlotMask & bit) != 0 && kind == HealKindNone)
+                return false;
+
+            long param = 0L;
+            if (kind != HealKindNone)
+            {
+                if (policy.HasModifyHealAmountHook
+                    || healParams == null
+                    || (uint)slot >= (uint)healParams.Length
+                    || kind is not (HealKindBloodPotion or HealKindAmbergris or HealKindRegenPotion or HealKindFruitJuice))
+                {
+                    return false;
+                }
+                param = Math.Max(0, (int)healParams[slot]);
+            }
+            else if (minSubsetSize <= 1)
+            {
+                if (minSpend[slot] < cheapestNonHealSpend)
+                {
+                    cheapestNonHealSpend = minSpend[slot];
+                    if (cheapestNonHealIdx < 0)
+                    {
+                        cheapestNonHealIdx = k;
+                        slotSpend[k] = minSpend[slot];
+                        slotKind[k] = HealKindNone;
+                        slotParam[k] = 0L;
+                        k++;
+                    }
+                    else
+                    {
+                        slotSpend[cheapestNonHealIdx] = minSpend[slot];
+                    }
+                }
+                continue;
+            }
+
+            slotSpend[k] = minSpend[slot];
+            slotKind[k] = kind;
+            slotParam[k] = param;
+            k++;
+        }
+
+        bool foundAny = false;
+        long bestV = long.MinValue;
+        int bestH = int.MinValue;
+        byte bestPotions = byte.MaxValue;
+
+        int limit = 1 << k;
+        for (int sub = 0; sub < limit; sub++)
+        {
+            int count = System.Numerics.BitOperations.PopCount((uint)sub);
+            if (count < minSubsetSize || count > maxSubsetSize)
+                continue;
+
+            long totalSpend = currentNetPotionCostCenti;
+            long fjGain = 0L;
+            long addedRegen = 0L;
+            uint percentMask = 0U;
+
+            uint m = (uint)sub;
+            while (m != 0)
+            {
+                int i = System.Numerics.BitOperations.TrailingZeroCount(m);
+                m &= m - 1;
+                totalSpend += slotSpend[i];
+                if (totalSpend > int.MaxValue)
+                    return false;
+                switch (slotKind[i])
+                {
+                    case HealKindBloodPotion:
+                    case HealKindAmbergris:
+                        percentMask |= 1U << i;
+                        break;
+                    case HealKindRegenPotion:
+                        addedRegen += slotParam[i];
+                        break;
+                    case HealKindFruitJuice:
+                        fjGain += slotParam[i];
+                        break;
+                }
+            }
+
+            long maxHpS = clampedPlayerMaxHp + fjGain;
+            if (maxHpS > int.MaxValue)
+                return false;
+
+            long percentHealHp = 0L;
+            while (percentMask != 0)
+            {
+                int i = System.Numerics.BitOperations.TrailingZeroCount(percentMask);
+                percentMask &= percentMask - 1;
+                percentHealHp += (maxHpS * slotParam[i]) / 100L;
+            }
+
+            long totalRegen = liveRegenStacks + addedRegen;
+            if (totalRegen > 100_000_000L)
+                return false;
+
+            long maxReachableHpS = (long)playerHp + fjGain + percentHealHp + TriangularLong(totalRegen);
+            if (maxReachableHpS > maxHpS)
+                maxReachableHpS = maxHpS;
+
+            long hpAndMeat = ComputeMaxHpAndPostHealCenti(maxReachableHpS, maxHpS, in policy);
+            long repl = (beltDropActive && (canFreeSlotWithoutPaid || count > 0))
+                ? baseReplacementCenti
+                : 0L;
+            long hLong = hpAndMeat + maxNonMeatRelicCenti + repl;
+            long vLong = hLong - totalSpend;
+            if (!FitsIntCenti(hLong) || !FitsLongValue(vLong))
+                return false;
+
+            int hInt = (int)hLong;
+            byte pCount = (byte)count;
+            if (!foundAny
+                || vLong > bestV
+                || (vLong == bestV && (hInt > bestH || (hInt == bestH && pCount < bestPotions))))
+            {
+                foundAny = true;
+                bestV = vLong;
+                bestH = hInt;
+                bestPotions = pCount;
+            }
+        }
+
+        if (!foundAny)
+        {
+            upperBoundValueCenti = long.MinValue;
+            upperBoundHpDeltaCenti = int.MinValue;
+            minAddedPaidPotions = byte.MaxValue;
+            return true;
+        }
+
+        upperBoundValueCenti = bestV;
+        upperBoundHpDeltaCenti = bestH;
+        minAddedPaidPotions = bestPotions;
+        return true;
+    }
+
+    /// <summary>
+    /// Smooth O(k) per-slot additive relaxation fallback when more than <see cref="ExactSubsetMaxPaidSlots"/> (6)
+    /// optional paid potion slots remain unconsumed (e.g. modded &gt;6-slot belts), preserving bounded O(1) latency
+    /// and full 64-bit soundness.
+    /// </summary>
+    private static bool TryEvaluateOverCapPaidRelaxation(
+        int playerHp,
+        long clampedPlayerMaxHp,
+        long liveRegenStacks,
+        ushort remainingPaidMask,
+        int currentNetPotionCostCenti,
+        int minSubsetSize,
+        bool beltDropActive,
+        bool canFreeSlotWithoutPaid,
+        long baseReplacementCenti,
+        long maxNonMeatRelicCenti,
+        in HotSearchPolicy policy,
+        out long upperBoundValueCenti,
+        out int upperBoundHpDeltaCenti,
+        out byte minAddedPaidPotions)
+    {
+        upperBoundValueCenti = long.MaxValue;
+        upperBoundHpDeltaCenti = int.MaxValue;
+        minAddedPaidPotions = 0;
+
+        if (minSubsetSize > 1)
             return false;
 
         int[] minSpend = policy.PaidSlotMinSpendCenti;
@@ -2412,12 +3200,7 @@ internal static class HotEconomicUpperBounds
         if (minSpend == null || minSpend.Length == 0)
             return false;
 
-        long clampedPlayerMaxHp = Math.Max(1L, (long)playerMaxHp);
-        long baseHpAndMeatCenti = ComputeMaxHpAndPostHealCenti(playerHp, clampedPlayerMaxHp, in policy);
-        long replacementUpperCenti = ComputeReplacementCreditUpperCenti(
-            emptyPotionSlots, consumedPotionMask, allowPaidOptionalPotions: true, in policy);
-        long baseNetHpDeltaCenti = baseHpAndMeatCenti + policy.MaxNonMeatRelicCreditCenti + replacementUpperCenti;
-
+        ushort remainingHealMask = (ushort)(remainingPaidMask & policy.PaidHealPotionSlotMask);
         long remFjGain = 0L;
         long remRegenStacks = 0L;
         uint scan = remainingHealMask;
@@ -2425,7 +3208,7 @@ internal static class HotEconomicUpperBounds
         {
             int slot = System.Numerics.BitOperations.TrailingZeroCount(scan);
             scan &= scan - 1;
-            if ((uint)slot >= (uint)healKinds.Length)
+            if (healKinds == null || healParams == null || (uint)slot >= (uint)healKinds.Length || (uint)slot >= (uint)healParams.Length)
                 return false;
             byte kind = healKinds[slot];
             if (kind == HealKindFruitJuice)
@@ -2435,11 +3218,24 @@ internal static class HotEconomicUpperBounds
         }
 
         long maxReachableMaxHp = clampedPlayerMaxHp + remFjGain;
+        if (maxReachableMaxHp > int.MaxValue)
+            return false;
+        long totalRegenAll = liveRegenStacks + remRegenStacks;
+        if (totalRegenAll > 100_000_000L)
+            return false;
+
+        long baseReachableHp = Math.Min(clampedPlayerMaxHp, (long)playerHp + TriangularLong(liveRegenStacks));
+        long baseHpAndMeatCenti = ComputeMaxHpAndPostHealCenti(baseReachableHp, clampedPlayerMaxHp, in policy);
+        long replacementUpperCenti = (beltDropActive && (canFreeSlotWithoutPaid || remainingPaidMask != 0))
+            ? baseReplacementCenti
+            : 0L;
+        long baseNetHpDeltaCenti = baseHpAndMeatCenti + maxNonMeatRelicCenti + replacementUpperCenti;
+
         long hpScale = HotRouteQuality.PersistentHpScale(policy.StrategicBossHpRelief);
         long hpAtFull = ComputeMaxHpAndPostHealCenti(clampedPlayerMaxHp, clampedPlayerMaxHp, in policy);
         long nonFjHeadroomCenti = Math.Max(0L, hpAtFull - baseHpAndMeatCenti);
 
-        long totalNonFjHealHp = TriangularLong(remRegenStacks);
+        long totalNonFjHealHp = TriangularLong(totalRegenAll);
         bool hasAnyPositiveNet = false;
         long sumPositiveNet = 0L;
         long maxSingleSlotNet = long.MinValue;
@@ -2450,40 +3246,41 @@ internal static class HotEconomicUpperBounds
         {
             int slot = System.Numerics.BitOperations.TrailingZeroCount(paidScan);
             paidScan &= paidScan - 1;
-            if ((uint)slot >= (uint)minSpend.Length)
-                return false;
-            if (minSpend[slot] < 0)
+            if ((uint)slot >= (uint)minSpend.Length || minSpend[slot] < 0)
                 return false;
             totalMinSpend += minSpend[slot];
             if (totalMinSpend > int.MaxValue)
                 return false;
 
             long slotCapGrossCenti = 0L;
-            byte kind = (uint)slot < (uint)healKinds.Length ? healKinds[slot] : HealKindNone;
+            byte kind = healKinds != null && (uint)slot < (uint)healKinds.Length ? healKinds[slot] : HealKindNone;
+            if ((remainingHealMask & (1 << slot)) != 0 && kind == HealKindNone)
+                return false;
+
             if (kind != HealKindNone)
             {
+                if (healParams == null || (uint)slot >= (uint)healParams.Length)
+                    return false;
                 long param = Math.Max(0, (int)healParams[slot]);
                 switch (kind)
                 {
                     case HealKindBloodPotion:
                     case HealKindAmbergris:
                     {
-                        long healHp = (long)((decimal)maxReachableMaxHp * ((decimal)param / 100m));
+                        long healHp = (maxReachableMaxHp * param) / 100L;
                         totalNonFjHealHp += healHp;
                         slotCapGrossCenti = Math.Min(nonFjHeadroomCenti, healHp * hpScale);
                         break;
                     }
                     case HealKindRegenPotion:
                     {
-                        long otherRegen = remRegenStacks - param;
-                        long maxMarginalRegenHp = TriangularLong(remRegenStacks) - TriangularLong(otherRegen);
+                        long otherRegen = totalRegenAll - param;
+                        long maxMarginalRegenHp = TriangularLong(totalRegenAll) - TriangularLong(otherRegen);
                         slotCapGrossCenti = Math.Min(nonFjHeadroomCenti, maxMarginalRegenHp * hpScale);
                         break;
                     }
                     case HealKindFruitJuice:
                     {
-                        // P1-9: evaluate exact piecewise MaxHP delta at both endpoints so below-initial
-                        // MaxHP deficit removal is accounted for even when IgnoreLongTermRewards == true.
                         long maxHpDeltaFirst = ComputeMaxHpTermCenti(clampedPlayerMaxHp + param, in policy)
                             - ComputeMaxHpTermCenti(clampedPlayerMaxHp, in policy);
                         long maxHpDeltaLast = ComputeMaxHpTermCenti(maxReachableMaxHp, in policy)
@@ -2509,127 +3306,18 @@ internal static class HotEconomicUpperBounds
 
         long maxReachableHp = Math.Min(maxReachableMaxHp, (long)playerHp + remFjGain + totalNonFjHealHp);
         long maxHpAndMeat = ComputeMaxHpAndPostHealCenti(maxReachableHp, maxReachableMaxHp, in policy);
-        long upperBoundHpDeltaLong = maxHpAndMeat + policy.MaxNonMeatRelicCreditCenti + replacementUpperCenti;
-        long upperBoundValueLong = baseNetHpDeltaCenti - currentNetPotionCostCenti
-            + (hasAnyPositiveNet ? sumPositiveNet : maxSingleSlotNet);
+        long upperBoundHpDeltaLong = maxHpAndMeat + maxNonMeatRelicCenti + replacementUpperCenti;
+        long netAdjustment = minSubsetSize >= 1
+            ? (hasAnyPositiveNet ? sumPositiveNet : maxSingleSlotNet)
+            : sumPositiveNet;
+        long upperBoundValueLong = baseNetHpDeltaCenti - currentNetPotionCostCenti + netAdjustment;
 
         if (!FitsIntCenti(upperBoundHpDeltaLong) || !FitsLongValue(upperBoundValueLong))
             return false;
 
         upperBoundHpDeltaCenti = (int)upperBoundHpDeltaLong;
         upperBoundValueCenti = upperBoundValueLong;
-        return true;
-    }
-
-    private static bool TryAddBoundedPaidHealMargins(
-        int playerHp,
-        int playerMaxHp,
-        long baseHpAndMeatCenti,
-        long baseNetHpDeltaCenti,
-        int currentNetPotionCostCenti,
-        ushort remainingHealMask,
-        in HotSearchPolicy policy,
-        out long upperBoundValueCenti,
-        out int upperBoundHpDeltaCenti)
-    {
-        upperBoundValueCenti = long.MaxValue;
-        upperBoundHpDeltaCenti = int.MaxValue;
-
-        int[] minSpend = policy.PaidSlotMinSpendCenti;
-        byte[] healKinds = policy.PaidSlotHealKind;
-        short[] healParams = policy.PaidSlotHealParam;
-        if (minSpend == null || healKinds == null || healParams == null)
-            return false;
-
-        long clampedPlayerMaxHp = Math.Max(1L, (long)playerMaxHp);
-        long remFjGain = 0L;
-        long remRegenStacks = 0L;
-        uint scan = remainingHealMask;
-        while (scan != 0)
-        {
-            int slot = System.Numerics.BitOperations.TrailingZeroCount(scan);
-            scan &= scan - 1;
-            if ((uint)slot >= (uint)healKinds.Length)
-                return false;
-            byte kind = healKinds[slot];
-            if (kind == HealKindFruitJuice)
-                remFjGain += Math.Max(0, (int)healParams[slot]);
-            else if (kind == HealKindRegenPotion)
-                remRegenStacks += Math.Max(0, (int)healParams[slot]);
-        }
-
-        long maxReachableMaxHp = clampedPlayerMaxHp + remFjGain;
-        long hpScale = HotRouteQuality.PersistentHpScale(policy.StrategicBossHpRelief);
-        long hpAtFull = ComputeMaxHpAndPostHealCenti(clampedPlayerMaxHp, clampedPlayerMaxHp, in policy);
-        long nonFjHeadroomCenti = Math.Max(0L, hpAtFull - baseHpAndMeatCenti);
-
-        long totalNonFjHealHp = TriangularLong(remRegenStacks);
-        long extraNetValueCenti = 0L;
-        long totalMinSpend = currentNetPotionCostCenti;
-
-        scan = remainingHealMask;
-        while (scan != 0)
-        {
-            int slot = System.Numerics.BitOperations.TrailingZeroCount(scan);
-            scan &= scan - 1;
-            if ((uint)slot >= (uint)minSpend.Length)
-                return false;
-            if (minSpend[slot] < 0)
-                return false;
-            totalMinSpend += minSpend[slot];
-            if (totalMinSpend > int.MaxValue)
-                return false;
-
-            byte kind = healKinds[slot];
-            long param = Math.Max(0, (int)healParams[slot]);
-            long slotCapGrossCenti;
-            switch (kind)
-            {
-                case HealKindBloodPotion:
-                case HealKindAmbergris:
-                {
-                    long healHp = (long)((decimal)maxReachableMaxHp * ((decimal)param / 100m));
-                    totalNonFjHealHp += healHp;
-                    slotCapGrossCenti = Math.Min(nonFjHeadroomCenti, healHp * hpScale);
-                    break;
-                }
-                case HealKindRegenPotion:
-                {
-                    long otherRegen = remRegenStacks - param;
-                    long maxMarginalRegenHp = TriangularLong(remRegenStacks) - TriangularLong(otherRegen);
-                    slotCapGrossCenti = Math.Min(nonFjHeadroomCenti, maxMarginalRegenHp * hpScale);
-                    break;
-                }
-                case HealKindFruitJuice:
-                {
-                    long maxHpDeltaFirst = ComputeMaxHpTermCenti(clampedPlayerMaxHp + param, in policy)
-                        - ComputeMaxHpTermCenti(clampedPlayerMaxHp, in policy);
-                    long maxHpDeltaLast = ComputeMaxHpTermCenti(maxReachableMaxHp, in policy)
-                        - ComputeMaxHpTermCenti(maxReachableMaxHp - param, in policy);
-                    long maxHpMargin = Math.Max(maxHpDeltaFirst, maxHpDeltaLast);
-                    slotCapGrossCenti = param * hpScale + maxHpMargin;
-                    break;
-                }
-                default:
-                    return false;
-            }
-
-            long slotNet = slotCapGrossCenti - minSpend[slot];
-            if (slotNet > 0L)
-                extraNetValueCenti += slotNet;
-        }
-
-        long maxReachableHp = Math.Min(maxReachableMaxHp, (long)playerHp + remFjGain + totalNonFjHealHp);
-        long maxHpAndMeat = ComputeMaxHpAndPostHealCenti(maxReachableHp, maxReachableMaxHp, in policy);
-        long replacementDelta = baseNetHpDeltaCenti - baseHpAndMeatCenti;
-        long upperBoundHpDeltaLong = maxHpAndMeat + replacementDelta;
-        long upperBoundValueLong = baseNetHpDeltaCenti - currentNetPotionCostCenti + extraNetValueCenti;
-
-        if (!FitsIntCenti(upperBoundHpDeltaLong) || !FitsLongValue(upperBoundValueLong))
-            return false;
-
-        upperBoundHpDeltaCenti = (int)upperBoundHpDeltaLong;
-        upperBoundValueCenti = upperBoundValueLong;
+        minAddedPaidPotions = (byte)minSubsetSize;
         return true;
     }
 
@@ -2817,7 +3505,10 @@ internal static class HotEconomicUpperBounds
         in HotSearchPolicy policy,
         int activeRegenStacks = -1,
         ushort combatGeneratedPotionMask = 0,
-        bool playerMaxHpOverflowed = false)
+        bool playerMaxHpOverflowed = false,
+        int currentExplicitPotionCount = -1,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         if (isDefeatOrEventDefeat || deathSaveUseCount > 0 || optionalPaidPotionCount > 0)
             return HotTrackUpperBound.Dead;
@@ -2845,7 +3536,11 @@ internal static class HotEconomicUpperBounds
                 out int nodeMaxHpDelta,
                 activeRegenStacks: activeRegenStacks,
                 combatGeneratedPotionMask: combatGeneratedPotionMask,
-                isVictory: isVictory))
+                isVictory: isVictory,
+                currentExplicitPotionCount: currentExplicitPotionCount,
+                currentOptionalPaidPotionCount: optionalPaidPotionCount,
+                maxPotionUses: maxPotionUses,
+                maxOptionalPaidPotions: maxOptionalPaidPotions))
         {
             return HotTrackUpperBound.Unbounded;
         }
@@ -2898,7 +3593,10 @@ internal static class HotEconomicUpperBounds
         in HotSearchPolicy policy,
         int activeRegenStacks = -1,
         ushort combatGeneratedPotionMask = 0,
-        bool playerMaxHpOverflowed = false)
+        bool playerMaxHpOverflowed = false,
+        int currentExplicitPotionCount = -1,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         if (isDefeatOrEventDefeat || deathSaveUseCount > 0)
             return HotTrackUpperBound.Dead;
@@ -2914,7 +3612,7 @@ internal static class HotEconomicUpperBounds
 
         int nodeNetPotionCost = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             potionStrategicCost, optionalPaidPotionCount, in policy);
-        if (!TryComputeNodePaidTrackUpperBound(
+        if (!TryComputeNodePaidTrackUpperBoundWithMinPotions(
                 playerHp: playerHp,
                 playerMaxHp: playerMaxHp,
                 deathSaveUseCount: deathSaveUseCount,
@@ -2926,9 +3624,13 @@ internal static class HotEconomicUpperBounds
                 in policy,
                 out long nodeMaxV,
                 out int nodeMaxHpDelta,
+                out byte minAddedPaidPotions,
                 activeRegenStacks: activeRegenStacks,
                 combatGeneratedPotionMask: combatGeneratedPotionMask,
-                isVictory: isVictory))
+                isVictory: isVictory,
+                currentExplicitPotionCount: currentExplicitPotionCount,
+                maxPotionUses: maxPotionUses,
+                maxOptionalPaidPotions: maxOptionalPaidPotions))
         {
             return HotTrackUpperBound.Unbounded;
         }
@@ -2939,9 +3641,20 @@ internal static class HotEconomicUpperBounds
         int trackFloorPotions = Math.Max(
             policy.MinimumRequiredPotionUses,
             policy.ForcedDirectiveCount + 1);
-        int minNodePaidPots = optionalPaidPotionCount > 0
-            ? Math.Max(potionCount, trackFloorPotions)
-            : Math.Max(potionCount + 1, trackFloorPotions);
+        int minNodePaidPots;
+        if (isVictory)
+        {
+            minNodePaidPots = Math.Max(potionCount, trackFloorPotions);
+        }
+        else
+        {
+            int remForced = System.Numerics.BitOperations.PopCount(
+                (uint)(policy.ForcedPotionSlotMask & ~potionMask));
+            int minAddedTotal = remForced + (optionalPaidPotionCount > 0
+                ? (int)minAddedPaidPotions
+                : Math.Max(1, (int)minAddedPaidPotions));
+            minNodePaidPots = Math.Max(potionCount + minAddedTotal, trackFloorPotions);
+        }
         int minHpLost = (int)Math.Min(int.MaxValue, (long)policy.BattleHpLostSoFar + hpLost);
         int minPaidPotions = (int)Math.Min(
             int.MaxValue,
@@ -2962,7 +3675,9 @@ internal static class HotEconomicUpperBounds
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static HotTrackUpperBound ComputeZeroPaidTrackNodeBound(
         in HotSearchNode node,
-        in HotSearchPolicy policy)
+        in HotSearchPolicy policy,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
         => ComputeZeroPaidTrackNodeBound(
             playerHp: node.PlayerHp,
             playerMaxHp: Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta),
@@ -2983,12 +3698,17 @@ internal static class HotEconomicUpperBounds
             in policy,
             activeRegenStacks: -1,
             combatGeneratedPotionMask: 0,
-            playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue);
+            playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue,
+            currentExplicitPotionCount: node.ExplicitPotionCount,
+            maxPotionUses: maxPotionUses,
+            maxOptionalPaidPotions: maxOptionalPaidPotions);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static HotTrackUpperBound ComputePaidTrackNodeBound(
         in HotSearchNode node,
-        in HotSearchPolicy policy)
+        in HotSearchPolicy policy,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
         => ComputePaidTrackNodeBound(
             playerHp: node.PlayerHp,
             playerMaxHp: Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta),
@@ -3010,5 +3730,8 @@ internal static class HotEconomicUpperBounds
             in policy,
             activeRegenStacks: -1,
             combatGeneratedPotionMask: 0,
-            playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue);
+            playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue,
+            currentExplicitPotionCount: node.ExplicitPotionCount,
+            maxPotionUses: maxPotionUses,
+            maxOptionalPaidPotions: maxOptionalPaidPotions);
 }

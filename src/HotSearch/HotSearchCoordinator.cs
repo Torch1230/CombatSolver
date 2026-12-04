@@ -4482,7 +4482,9 @@ internal static class HotSearchCoordinator
                                     canTrackZeroPaidPrefix,
                                     canTrackPaidPrefix,
                                     ref keptNodeSet,
-                                    ref boundLedger);
+                                    ref boundLedger,
+                                    maxPotionUses,
+                                    maxOptionalPaidPotions);
                             }
                         }
                         stats.HitBeamLimit |= setupKept == beamWidth && nextStepCandidates.Count > setupKept;
@@ -4633,7 +4635,7 @@ internal static class HotSearchCoordinator
                                 preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
                                 triggerMultiplier: 4, minTrigger: 2048,
                                 canTrackZeroPaidPrefix, canTrackPaidPrefix, ref keptNodeSet, ref boundLedger,
-                                ref anyLossyTruncation, ref stats);
+                                ref anyLossyTruncation, ref stats, maxPotionUses, maxOptionalPaidPotions);
                             ReadOnlySpan<int> bossTurnRoots = hotPolicy.IsBossEncounter
                                 ? CollectionsMarshal.AsSpan(currentTurnFrontier) : default;
                             int bossSetupRoot = hotPolicy.IsBossEncounter && turnLayer == 0 ? rootNodeId : -1;
@@ -4795,7 +4797,9 @@ internal static class HotSearchCoordinator
                                 canTrackZeroPaidPrefix,
                                 canTrackPaidPrefix,
                                 ref keptNodeSet,
-                                ref boundLedger);
+                                ref boundLedger,
+                                maxPotionUses,
+                                maxOptionalPaidPotions);
                         }
                     }
                     stats.HitBeamLimit |= kept == effectiveMidTurnWidth && nextStepCandidates.Count > kept;
@@ -4813,7 +4817,7 @@ internal static class HotSearchCoordinator
                             preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
                             triggerMultiplier: 4, minTrigger: 2048,
                             canTrackZeroPaidPrefix, canTrackPaidPrefix, ref keptNodeSet, ref boundLedger,
-                            ref anyLossyTruncation, ref stats);
+                            ref anyLossyTruncation, ref stats, maxPotionUses, maxOptionalPaidPotions);
                         long tCmpMid = Stopwatch.GetTimestamp();
                         if (CompactPackedStates(nodeArena, ref mainStateArena, ref compactStateArena, tt, expander,
                             ref stats, ref peakTranspositionCount, ref peakStandPatCacheCount,
@@ -4836,7 +4840,7 @@ internal static class HotSearchCoordinator
                             preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
                             triggerMultiplier: 8, minTrigger: 4096,
                             canTrackZeroPaidPrefix, canTrackPaidPrefix, ref keptNodeSet, ref boundLedger,
-                            ref anyLossyTruncation, ref stats);
+                            ref anyLossyTruncation, ref stats, maxPotionUses, maxOptionalPaidPotions);
                     }
 
                     if (progressCallback != null
@@ -5181,7 +5185,9 @@ internal static class HotSearchCoordinator
                         in hotPolicy,
                         canTrackZeroPaidPrefix,
                         canTrackPaidPrefix,
-                        ref boundLedger);
+                        ref boundLedger,
+                        maxPotionUses,
+                        maxOptionalPaidPotions);
                 }
                 if (unexpandedParentCount > 0)
                 {
@@ -5191,7 +5197,9 @@ internal static class HotSearchCoordinator
                         in hotPolicy,
                         canTrackZeroPaidPrefix,
                         canTrackPaidPrefix,
-                        ref boundLedger);
+                        ref boundLedger,
+                        maxPotionUses,
+                        maxOptionalPaidPotions);
                 }
 
                 // L2 + Opt #2: Three-set (open ∪ dropped ∪ pruned ∪ terminal wins) upper-bound extraction BEFORE
@@ -5233,7 +5241,10 @@ internal static class HotSearchCoordinator
                             for (int i = 0; i < nextTurnCandidates.Count; i++)
                             {
                                 HotTrackUpperBound nodeBound = HotEconomicUpperBounds.ComputeZeroPaidTrackNodeBound(
-                                    in nodeArena.GetRef(nextTurnCandidates[i]), in hotPolicy);
+                                    in nodeArena.GetRef(nextTurnCandidates[i]),
+                                    in hotPolicy,
+                                    maxPotionUses,
+                                    maxOptionalPaidPotions);
                                 if (!nodeBound.IsBounded)
                                 {
                                     allBounded = false;
@@ -5268,7 +5279,10 @@ internal static class HotSearchCoordinator
                             for (int i = 0; i < nextTurnCandidates.Count; i++)
                             {
                                 HotTrackUpperBound nodeBound = HotEconomicUpperBounds.ComputePaidTrackNodeBound(
-                                    in nodeArena.GetRef(nextTurnCandidates[i]), in hotPolicy);
+                                    in nodeArena.GetRef(nextTurnCandidates[i]),
+                                    in hotPolicy,
+                                    maxPotionUses,
+                                    maxOptionalPaidPotions);
                                 if (!nodeBound.IsBounded)
                                 {
                                     allBounded = false;
@@ -5541,7 +5555,9 @@ internal static class HotSearchCoordinator
                             canTrackZeroPaidPrefix,
                             canTrackPaidPrefix,
                             ref keptNodeSet,
-                            ref boundLedger);
+                            ref boundLedger,
+                            maxPotionUses,
+                            maxOptionalPaidPotions);
                     }
                 }
                 stats.HitBeamLimit |= nextKept == effectiveTurnBoundaryWidth && nextTurnCandidates.Count > nextKept;
@@ -6138,7 +6154,9 @@ internal static class HotSearchCoordinator
         in HotSearchPolicy hotPolicy,
         bool canTrackZeroPaidPrefix,
         bool canTrackPaidPrefix,
-        ref HotPassBoundLedger boundLedger)
+        ref HotPassBoundLedger boundLedger,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         if (node.IsDefeat || node.IsEventDefeat)
             return;
@@ -6146,12 +6164,14 @@ internal static class HotSearchCoordinator
         boundLedger.DroppedAnyUnprovenWin = true;
         if (canTrackZeroPaidPrefix && boundLedger.DroppedZeroPaidBound.IsBounded)
         {
-            HotTrackUpperBound z = HotEconomicUpperBounds.ComputeZeroPaidTrackNodeBound(in node, in hotPolicy);
+            HotTrackUpperBound z = HotEconomicUpperBounds.ComputeZeroPaidTrackNodeBound(
+                in node, in hotPolicy, maxPotionUses, maxOptionalPaidPotions);
             boundLedger.DroppedZeroPaidBound = HotTrackUpperBound.UnionOf(in boundLedger.DroppedZeroPaidBound, in z);
         }
         if (canTrackPaidPrefix && boundLedger.DroppedPaidBound.IsBounded)
         {
-            HotTrackUpperBound p = HotEconomicUpperBounds.ComputePaidTrackNodeBound(in node, in hotPolicy);
+            HotTrackUpperBound p = HotEconomicUpperBounds.ComputePaidTrackNodeBound(
+                in node, in hotPolicy, maxPotionUses, maxOptionalPaidPotions);
             boundLedger.DroppedPaidBound = HotTrackUpperBound.UnionOf(in boundLedger.DroppedPaidBound, in p);
         }
     }
@@ -6162,7 +6182,9 @@ internal static class HotSearchCoordinator
         in HotSearchPolicy hotPolicy,
         bool canTrackZeroPaidPrefix,
         bool canTrackPaidPrefix,
-        ref HotPassBoundLedger boundLedger)
+        ref HotPassBoundLedger boundLedger,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         if (droppedNodes.Length == 0)
             return;
@@ -6180,7 +6202,9 @@ internal static class HotSearchCoordinator
                 in hotPolicy,
                 canTrackZeroPaidPrefix,
                 canTrackPaidPrefix,
-                ref boundLedger);
+                ref boundLedger,
+                maxPotionUses,
+                maxOptionalPaidPotions);
         }
     }
 
@@ -6192,7 +6216,9 @@ internal static class HotSearchCoordinator
         bool canTrackZeroPaidPrefix,
         bool canTrackPaidPrefix,
         ref KeptNodeStampSet keptSet,
-        ref HotPassBoundLedger boundLedger)
+        ref HotPassBoundLedger boundLedger,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         if (kept.Length >= allCandidates.Length)
             return;
@@ -6214,7 +6240,9 @@ internal static class HotSearchCoordinator
                 in hotPolicy,
                 canTrackZeroPaidPrefix,
                 canTrackPaidPrefix,
-                ref boundLedger);
+                ref boundLedger,
+                maxPotionUses,
+                maxOptionalPaidPotions);
         }
     }
 
@@ -6648,7 +6676,9 @@ internal static class HotSearchCoordinator
         ref KeptNodeStampSet keptNodeSet,
         ref HotPassBoundLedger boundLedger,
         ref bool anyLossyTruncation,
-        ref HotWaveStats stats)
+        ref HotWaveStats stats,
+        int maxPotionUses = -1,
+        int maxOptionalPaidPotions = -1)
     {
         int tbWidth = (turnLayer <= 2 && KeepEarlyBeamWidth(hasVictory, in bestVictoryKey, in hotPolicy))
             ? earlyTurnBoundaryWidth
@@ -6686,7 +6716,9 @@ internal static class HotSearchCoordinator
                 canTrackZeroPaidPrefix,
                 canTrackPaidPrefix,
                 ref keptNodeSet,
-                ref boundLedger);
+                ref boundLedger,
+                maxPotionUses,
+                maxOptionalPaidPotions);
             nextTurnCandidates.Clear();
             for (int i = 0; i < pruned; i++)
                 nextTurnCandidates.Add(pruneBuf[i]);

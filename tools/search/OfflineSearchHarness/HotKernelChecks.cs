@@ -3546,20 +3546,38 @@ internal static class HotKernelChecks
                 Check(regenStaticPaid.IsBounded && regenStaticPaid.MaxValueCenti == -700 && regenStaticPaid.MaxNetHpDeltaCenti == 1500,
                     $"Suite 7 (P0-2): expected pre-use Regen static Paid ceiling (-700,1500), got ({regenStaticPaid.IsBounded},{regenStaticPaid.MaxValueCenti},{regenStaticPaid.MaxNetHpDeltaCenti}).");
 
-                // Immediately after drinking RegenPotion (slot 0 consumed, 5 live stacks still ticking): MUST be unbounded!
+                // Immediately after drinking RegenPotion (slot 0 consumed):
+                // - Uninspected live Regen stacks (activeRegenStacks: -1) or ModifyHealAmount hook MUST stay unbounded!
+                // - Inspected live Regen stacks (activeRegenStacks: 5, !HasModifyHealAmountHook) compute exact joint T(5)=15 -> (-700, +1500), NEVER -2200!
                 bool boundedWithActive5 = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
                     60, 90, 0, 0, 1, potionMask: 0b0001, currentNetPotionCostCenti: 2200,
-                    allowPaidOptionalPotions: true, in regenPol, out _, out _, activeRegenStacks: 5);
+                    allowPaidOptionalPotions: true, in regenPol, out long vActive5, out int hActive5, activeRegenStacks: 5);
                 bool boundedDefaultUninspected = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
                     60, 90, 0, 0, 1, potionMask: 0b0001, currentNetPotionCostCenti: 2200,
                     allowPaidOptionalPotions: true, in regenPol, out _, out _);
                 bool paidBoundedWithActive5 = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
                     60, 90, 0, 0, 1, potionMask: 0b0001, optionalPaidPotionCount: 1, currentNetPotionCostCenti: 2200,
-                    in regenPol, out _, out _, activeRegenStacks: 5);
-                Check(!boundedWithActive5 && !boundedDefaultUninspected && !paidBoundedWithActive5,
-                    "Suite 7 (P0-2): post-RegenPotion node with live/uninspected Regen stacks MUST return unbounded.");
+                    in regenPol, out long vpActive5, out int hpActive5, activeRegenStacks: 5);
+                HotSearchPolicy regenModHookPol = new(
+                    initialPlayerHp: 60, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    hasModifyHealAmountHook: true,
+                    paidOptionalSlotMask: 0b0001,
+                    paidHealPotionSlotMask: 0b0001,
+                    paidSlotMinSpendCenti: [2200],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindRegenPotion],
+                    paidSlotHealParam: [5],
+                    regenPowerDefId: 1);
+                bool boundedModHook = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    60, 90, 0, 0, 1, potionMask: 0b0001, currentNetPotionCostCenti: 2200,
+                    allowPaidOptionalPotions: true, in regenModHookPol, out _, out _, activeRegenStacks: 5);
+                Check(!boundedDefaultUninspected && !boundedModHook
+                    && boundedWithActive5 && vActive5 == -700 && hActive5 == 1500
+                    && paidBoundedWithActive5 && vpActive5 == -700 && hpActive5 == 1500,
+                    $"Suite 7 (P0-2): uninspected/hook-modified Regen MUST stay unbounded while inspected activeRegen=5 computes exact (-700,+1500), got uninsp={boundedDefaultUninspected}, hook={boundedModHook}, active5=({boundedWithActive5},{vActive5},{hActive5}), paid5=({paidBoundedWithActive5},{vpActive5},{hpActive5}).");
 
-                // Incumbent at V = -1000 MUST NOT prune post-RegenPotion node (reachable V = -700 > -1000)!
+                // Incumbent at V = -1000 MUST NOT prune post-RegenPotion node (reachable V = -700 > -1000),
+                // whereas incumbent at V = -500 CAN soundly prune (-700 < -500)!
                 HotIncumbentBound incMinus1000 = HotIncumbentBound.None;
                 HotRouteKey winMinus1000 = MakeCleanWinKey(-1000, 0, projectedBattleHpLost: 10);
                 Check(HotEvaluator.TryUpdateCertifiedIncumbent(ref incMinus1000, in winMinus1000, in regenPol),
@@ -3569,6 +3587,13 @@ internal static class HotKernelChecks
                         in postRegenSummary, optionalPaidCount: 1, explicitPotionCount: 1, netPotionCostCenti: 2200,
                         in incMinus1000, in regenPol, currentPotionMask: 0b0001, allowPaidOptionalPotions: true),
                     "Suite 7 (P0-2): incumbent V=-1000 MUST NOT prune post-RegenPotion continuation with 5 live Regen stacks.");
+                HotIncumbentBound incMinus500 = HotIncumbentBound.None;
+                HotRouteKey winMinus500 = MakeCleanWinKey(-500, 0, projectedBattleHpLost: 5);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref incMinus500, in winMinus500, in regenPol);
+                Check(HotEvaluator.IsPrunedByCertifiedIncumbent(
+                        in postRegenSummary, optionalPaidCount: 1, explicitPotionCount: 1, netPotionCostCenti: 2200,
+                        in incMinus500, in regenPol, currentPotionMask: 0b0001, allowPaidOptionalPotions: true),
+                    "Suite 7 (P0-2): incumbent V=-500 MUST soundly prune post-RegenPotion continuation capped at V=-700.");
             }
 
             // ---- P0-3: Consumed EntropicBrew on full belt + surviving generated 9-HP potion MUST stay unbounded ----
@@ -4450,6 +4475,392 @@ internal static class HotKernelChecks
                     $"Suite 7 (Opt2-5b): Parent-fallback branch-truncation certification MUST have DOP=1 == DOP=8 bit-exact parity and 0 B worker alloc (nodes={detBr1.Stats.ExpandedParents}/{detBr8.Stats.ExpandedParents}, alloc={detBr1.Stats.WorkerAllocatedBytes}/{detBr8.Stats.WorkerAllocatedBytes}, stop={detBr1.StopReason}/{detBr8.StopReason}).");
             }
 
+            // ---- Wave A Opt #3 (1): Full belt mixed [BloodPotion, FruitJuice, RegenPotion] + drop credit: strictly tighter & early Paid retirement ----
+            {
+                // 1a: Full belt at 90/90 + IgnoreLongTermRewards=true + 9-HP drop credit:
+                // Old per-slot relaxation gave phantom +900 replacement credit without paying potion spend!
+                // Exact subsets: {} -> (0,0); {FJ} -> (-200,+1400); {Blood} -> (-300,+900); {Regen} -> (-1300,+900).
+                HotSearchPolicy mixedFull90 = new(
+                    initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    ignoreLongTermRewards: true,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b0111,
+                    paidHealPotionSlotMask: 0b0111,
+                    paidFruitJuiceSlotMask: 0b0010,
+                    paidSlotMinSpendCenti: [1200, 1600, 2200],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                    ],
+                    paidSlotHealParam: [20, 5, 5],
+                    regenPowerDefId: 1);
+
+                HotTrackUpperBound paidCeil90 = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in mixedFull90);
+                bool okNode90 = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, emptyPotionSlots: 0, potionMask: 0, currentNetPotionCostCenti: 0,
+                    allowPaidOptionalPotions: true, in mixedFull90, out long nodeV90, out int nodeH90, activeRegenStacks: 0);
+                HotRouteKey zeroWin90 = MakeCleanWinKey(0, 0, optionalPaidCount: 0, projectedBattleHpLost: 0, endTurn: 1);
+                Check(paidCeil90.IsBounded && paidCeil90.MaxValueCenti == -200 && paidCeil90.MaxNetHpDeltaCenti == 1400
+                    && okNode90 && nodeV90 == 0 && nodeH90 == 0
+                    && HotEconomicUpperBounds.CannotBeat(in paidCeil90, in zeroWin90, in mixedFull90, allowScoreTie: true)
+                    && !HotPotionPolicy.CanAnyPaidPotionImproveOn(in zeroWin90, in mixedFull90),
+                    $"Suite 7 (Opt3-1a): full-belt mixed [Blood,FJ,Regen]+drop9 at 90/90 MUST tighten node to (0,0) (vs old +900) and retire Paid (-200 < 0); got paid=({paidCeil90.IsBounded},{paidCeil90.MaxValueCenti},{paidCeil90.MaxNetHpDeltaCenti}), node=({okNode90},{nodeV90},{nodeH90}).");
+
+                // 1b: Shared headroom + FruitJuice-Blood interaction at 70/90 (headroom=20) with [Blood(1200), FJ(1600), Regen(1400)] + drop 900:
+                // Old per-slot relaxation summed Blood(+700) + Regen(+100) + drop(+900) = +1700.
+                // Exact subsets: {Blood} -> (+1500, +2700), {Blood,FJ} -> (+1500, +4300, 2 pots), {Blood,Regen} -> (+300), {FJ,Regen} -> (+900).
+                HotSearchPolicy mixedShared70 = new(
+                    initialPlayerHp: 70, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    ignoreLongTermRewards: false,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b0111,
+                    paidHealPotionSlotMask: 0b0111,
+                    paidFruitJuiceSlotMask: 0b0010,
+                    paidSlotMinSpendCenti: [1200, 1600, 1400],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                    ],
+                    paidSlotHealParam: [20, 5, 5],
+                    regenPowerDefId: 1);
+                HotTrackUpperBound paidCeil70 = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in mixedShared70);
+                Check(paidCeil70.IsBounded
+                    && paidCeil70.MaxValueCenti == 1500
+                    && paidCeil70.MaxNetHpDeltaCenti == 4300
+                    && paidCeil70.MinProjectedBattlePotions == 2,
+                    $"Suite 7 (Opt3-1b): shared-headroom [Blood,FJ,Regen]+drop9 MUST tighten to (+1500,+4300,pot>=2) vs old +1700; got ({paidCeil70.IsBounded},{paidCeil70.MaxValueCenti},{paidCeil70.MaxNetHpDeltaCenti},pot>={paidCeil70.MinProjectedBattlePotions}).");
+
+                // 1c: MeatOnTheBone(12, 50%) non-monotone dual-endpoint with BloodPotion(20%, cost=2000) at 40/90:
+                // Old relaxation double-counted Meat(+1200) + Blood(+1800) - 2000 = +1000; exact subset evaluates max(58, 45+12)-40-20 = -200!
+                PostCombatRelicHealProfile meat12 = new(UnconditionalHeal: 0, WoundedHeal: 12, WoundedHpPercent: 50);
+                HotRelicTargetEntry meatTarget = new(RelicCounterId.MeatOnTheBone, 0xFF, 1, 1, 1, 1, 0);
+                HotSearchPolicy meatBloodPol = new(
+                    initialPlayerHp: 40, initialPlayerMaxHp: 90,
+                    postCombatRelicHeal: meat12,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    paidOptionalSlotMask: 0b0001,
+                    paidHealPotionSlotMask: 0b0001,
+                    paidSlotMinSpendCenti: [2000],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindBloodPotion],
+                    paidSlotHealParam: [20],
+                    relicTargets: [meatTarget]);
+                HotTrackUpperBound meatPaidCeil = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in meatBloodPol);
+                HotRouteKey meatZeroWin = MakeCleanWinKey(1200, 0, optionalPaidCount: 0, projectedBattleHpLost: 0, endTurn: 1, allRelicSatisfied: true);
+                Check(meatPaidCeil.IsBounded && meatPaidCeil.MaxValueCenti == -200 && meatPaidCeil.MaxNetHpDeltaCenti == 1800
+                    && HotEconomicUpperBounds.CannotBeat(in meatPaidCeil, in meatZeroWin, in meatBloodPol, allowScoreTie: true),
+                    $"Suite 7 (Opt3-1c): MeatOnTheBone + BloodPotion at 40/90 MUST tighten Paid ceiling to (-200,+1800) vs old +1000 and retire Paid against +1200 Meat win; got ({meatPaidCeil.IsBounded},{meatPaidCeil.MaxValueCenti},{meatPaidCeil.MaxNetHpDeltaCenti}).");
+
+                // 1d: End-to-end Coordinator Solve on full belt [Blood,FJ,Regen] + drop9 + IgnoreLongTermRewards=true retires Paid track cleanly!
+                HotCardEffectOp[] killOps = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef kill10 = MakeTestCard(1, "KILL10", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, opStart: 0, opCount: 1);
+                HotPowerDef regenPow1d = MakeSyntheticPowerDef(1, HotPowerId.RegenPower, HotPowerDomain.Core, "REGEN_POWER", PowerType.Buff, HotHookMask.BeforeTurnEnd);
+                HotPotionDef bloodPot1d = MakeTestPotion(1, HotCustomPotionId.BloodPotion, "BLOOD_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 20, canHeal: true);
+                HotPotionDef fjPot1d = MakeTestPotion(2, HotCustomPotionId.FruitJuice, "FRUIT_JUICE", PotionRarity.Rare, TargetType.Self, primaryValue: 5, canHeal: true);
+                HotPotionDef regenPot1d = MakeTestPotion(3, HotCustomPotionId.RegenPotion, "REGEN_POTION", PotionRarity.Uncommon, TargetType.Self, primaryValue: 5, canHeal: true);
+                HotRules rules1d = BuildRichSyntheticRules(
+                    [null!, kill10], killOps, [null!, regenPow1d], [null!, bloodPot1d, fjPot1d, regenPot1d],
+                    enemyDamage: 0, baseMaxEnergy: 1, baseHandDraw: 1);
+                CombatHotState state1d = MakeBaseState(90, 90, enemyHp: 10, energy: 1, potionSlots: 3);
+                state1d.Potions[0] = 1;
+                state1d.Potions[1] = 2;
+                state1d.Potions[2] = 3;
+                HotPiles.AddCard(ref state1d, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                CombatRootSnapshot root1d = CombatRootSnapshot.CreateSyntheticForTest(
+                    new HotRootBundle(rules1d, state1d, null),
+                    potionRewardOutlook: new PotionRewardOutlook(
+                        DropChance: 1f,
+                        BeltFull: true,
+                        ProcureBlocked: false,
+                        Forecast: PotionRewardForecast.Drop,
+                        ForecastPotionId: "FIRE_POTION",
+                        ForecastPotionStrategicHpCost: 9)
+                    {
+                        Enabled = true,
+                    });
+                SolverResult res1d = HotSearchCoordinator.Solve(
+                    root1d, SolverDisplayNames.CreateEmptyForTest(), new BattleDamageSnapshot(0, 0, 0, []),
+                    MakeCoordinatorTestPolicy(SolverPotionPolicy.Smart, ignoreLongTermRewards: true, dop: 1),
+                    CancellationToken.None);
+                Check(res1d.Snapshot.AllEnemiesDead && res1d.ProjectedBattleHpLost == 0 && res1d.PotionCount == 0
+                    && res1d.StopReason == SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt3-1d): Coordinator full-belt [Blood,FJ,Regen]+drop9 MUST retire Paid track and certify 0-potion win; got won={res1d.Snapshot.AllEnemiesDead}, hpLost={res1d.ProjectedBattleHpLost}, pot={res1d.PotionCount}, stop={res1d.StopReason}.");
+            }
+
+            // ---- Wave A Opt #3 (2): Live RegenPower(3) + remaining RegenPotion(5) exact joint triangular sum (3+5)*9/2 = 36 ----
+            {
+                HotSearchPolicy jointRegenPol = new(
+                    initialPlayerHp: 50, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    paidOptionalSlotMask: 0b0001,
+                    paidHealPotionSlotMask: 0b0001,
+                    paidSlotMinSpendCenti: [2200],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindRegenPotion],
+                    paidSlotHealParam: [5],
+                    regenPowerDefId: 1);
+
+                // At 50/90 with activeRegenStacks=3 and remaining RegenPotion(5, cost=2200):
+                // S={} -> T(3)=6 -> 56/90 -> (+600, +600);
+                // S={Regen(5)} -> T(3+5)=36 -> 86/90 -> H=+3600, V=3600-2200=+1400 (NEVER naive T(3)+T(5)=21 -> -100!).
+                bool okTerm = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    50, 90, 0, 0, 1, potionMask: 0, currentNetPotionCostCenti: 0,
+                    allowPaidOptionalPotions: true, in jointRegenPol, out long vTerm, out int hTerm, activeRegenStacks: 3);
+                bool okPaid = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                    50, 90, 0, 0, 1, potionMask: 0, optionalPaidPotionCount: 0, currentNetPotionCostCenti: 0,
+                    in jointRegenPol, out long vPaid, out int hPaid, activeRegenStacks: 3);
+                Check(okTerm && vTerm == 1400 && hTerm == 3600
+                    && okPaid && vPaid == 1400 && hPaid == 3600,
+                    $"Suite 7 (Opt3-2a): live Regen(3) + RegenPotion(5) MUST use exact joint T(8)=36 -> (+1400,+3600), got term=({okTerm},{vTerm},{hTerm}), paid=({okPaid},{vPaid},{hPaid}).");
+
+                // MaxHP capping: at 70/90 (headroom=20 < 36), S={} gives 76/90 (+600,+600), S={Regen(5)} caps at 90/90 (-200,+2000) -> Any=(+600,+600), Paid=(-200,+2000)!
+                bool okCapTerm = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    70, 90, 0, 0, 1, potionMask: 0, currentNetPotionCostCenti: 0,
+                    allowPaidOptionalPotions: true, in jointRegenPol, out long vCapTerm, out int hCapTerm, activeRegenStacks: 3);
+                bool okCapPaid = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                    70, 90, 0, 0, 1, potionMask: 0, optionalPaidPotionCount: 0, currentNetPotionCostCenti: 0,
+                    in jointRegenPol, out long vCapPaid, out int hCapPaid, activeRegenStacks: 3);
+                Check(okCapTerm && vCapTerm == 2600 && hCapTerm == 2600
+                    && okCapPaid && vCapPaid == 1800 && hCapPaid == 4000,
+                    $"Suite 7 (Opt3-2b): live Regen(3) + RegenPotion(5) at 70/90 (root 50/90) MUST cap at 90/90; expected Any=(+2600,+2600) Paid=(+1800,+4000), got Any=({okCapTerm},{vCapTerm},{hCapTerm}), Paid=({okCapPaid},{vCapPaid},{hCapPaid}).");
+            }
+
+            // ---- Wave A Opt #3 (3): FruitJuice under IgnoreLongTermRewards=true reversing MaxHP deficit below InitialPlayerMaxHp ----
+            {
+                // Two FruitJuice(+5, cost=900) at 60/85 (5 below InitialPlayerMaxHp=90) with IgnoreLongTermRewards=true:
+                // S={} -> 60/85 -> (-500, -500)
+                // S={FJ1} -> 65/90 -> H=+500 (deficit reversed!), V=-400
+                // S={FJ1,FJ2} -> 70/95 -> H=+1000 (above 90 gets 0 MaxHP bonus), V=-800
+                // Exact bound = (-400, +500), strictly tighter than old per-slot additive (-300)!
+                HotSearchPolicy twoFjDeficitPol = new(
+                    initialPlayerHp: 60, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    ignoreLongTermRewards: true,
+                    paidOptionalSlotMask: 0b0011,
+                    paidHealPotionSlotMask: 0b0011,
+                    paidFruitJuiceSlotMask: 0b0011,
+                    paidSlotMinSpendCenti: [900, 900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindFruitJuice, HotEconomicUpperBounds.HealKindFruitJuice],
+                    paidSlotHealParam: [5, 5]);
+                bool okTwoFjNode = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    60, 85, 0, 0, 1, 0, 0, allowPaidOptionalPotions: true, in twoFjDeficitPol, out long vTwoFjNode, out int hTwoFjNode, activeRegenStacks: 0);
+                bool okTwoFjPaid = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                    60, 85, 0, 0, 1, 0, 0, 0, in twoFjDeficitPol, out long vTwoFjPaid, out int hTwoFjPaid, activeRegenStacks: 0);
+                Check(okTwoFjNode && vTwoFjNode == -400 && hTwoFjNode == 500
+                    && okTwoFjPaid && vTwoFjPaid == -400 && hTwoFjPaid == 500,
+                    $"Suite 7 (Opt3-3a): two FruitJuice(9) at 60/85 with IgnoreLongTermRewards=true MUST bound exactly at (-400,+500) vs old -300; got node=({okTwoFjNode},{vTwoFjNode},{hTwoFjNode}) paid=({okTwoFjPaid},{vTwoFjPaid},{hTwoFjPaid}).");
+
+                // Straddling InitialPlayerMaxHp: 60/88 -> 65/93 reverses 2 MaxHP deficit (+200) + 5 HP (+500) - 900 = -200... wait: H=+500, V=500-900=-400 vs S={} (-200,-200).
+                bool okStraddleNode = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    60, 88, 0, 0, 1, potionMask: 0b0010, currentNetPotionCostCenti: 0,
+                    allowPaidOptionalPotions: true, in twoFjDeficitPol, out long vStrNode, out int hStrNode, activeRegenStacks: 0);
+                bool okStraddlePaid = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                    60, 88, 0, 0, 1, potionMask: 0b0010, optionalPaidPotionCount: 0, currentNetPotionCostCenti: 0,
+                    in twoFjDeficitPol, out long vStrPaid, out int hStrPaid, activeRegenStacks: 0);
+                Check(okStraddleNode && vStrNode == -200 && hStrNode == -200
+                    && okStraddlePaid && vStrPaid == -400 && hStrPaid == 500,
+                    $"Suite 7 (Opt3-3b): single FruitJuice(9) straddling 60/88->65/93 under IgnoreLongTermRewards=true MUST give Any=(-200,-200) and Paid=(-400,+500); got Any=({okStraddleNode},{vStrNode},{hStrNode}), Paid=({okStraddlePaid},{vStrPaid},{hStrPaid}).");
+            }
+
+            // ---- Wave A Opt #3 (4): EntropicBrew / unknown-gen in subset explicitly returns Unbounded until disallowed/resolved ----
+            {
+                HotSearchPolicy entropicMixPol = new(
+                    initialPlayerHp: 80, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    paidOptionalSlotMask: 0b0011,
+                    paidEntropicBrewSlotMask: 0b0010,
+                    paidUnknownGenSlotMask: 0b0010,
+                    paidSlotMinSpendCenti: [900, 1800],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone, HotEconomicUpperBounds.HealKindNone],
+                    paidSlotHealParam: [0, 0]);
+                bool paidOpen = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in entropicMixPol).IsBounded;
+                bool nodeOpen = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    80, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: true, in entropicMixPol, out _, out _, activeRegenStacks: 0);
+                bool paidNodeOpen = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                    80, 90, 0, 0, 1, 0, 0, 0, in entropicMixPol, out _, out _, activeRegenStacks: 0);
+                // Once maxPotionUses=0 forbids drinking any paid potion (only S={} legal) or allowPaid=false, EntropicBrew is excluded -> bounded!
+                bool cappedZero = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    80, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: true, in entropicMixPol, out long vCap0, out int hCap0,
+                    activeRegenStacks: 0, currentExplicitPotionCount: 0, maxPotionUses: 0);
+                bool zeroTrack = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    80, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: false, in entropicMixPol, out long vZero0, out int hZero0,
+                    activeRegenStacks: 0);
+                Check(!paidOpen && !nodeOpen && !paidNodeOpen
+                    && cappedZero && vCap0 == 0 && hCap0 == 0
+                    && zeroTrack && vZero0 == 0 && hZero0 == 0,
+                    $"Suite 7 (Opt3-4): EntropicBrew in legal subset MUST return Unbounded, while maxPotionUses=0 / ZeroPaid returns exact (0,0); got open=({paidOpen},{nodeOpen},{paidNodeOpen}), cap0=({cappedZero},{vCap0},{hCap0}), zero=({zeroTrack},{vZero0},{hZero0}).");
+            }
+
+            // ---- Wave A Opt #3 (5): RequireAtLeastOne, MaxPotionUses, and >6-slot smooth fallback ----
+            {
+                HotSearchPolicy reqOnePaidPol = new(
+                    initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.RequireAtLeastOne,
+                    paidOptionalSlotMask: 0b0011,
+                    paidSlotMinSpendCenti: [1800, 900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone, HotEconomicUpperBounds.HealKindNone],
+                    paidSlotHealParam: [0, 0]);
+                // ExplicitPotionCount=0: empty set excluded -> must spend cheapest (900) -> (-900, 0)!
+                bool reqOk = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: true, in reqOnePaidPol, out long reqV, out int reqH,
+                    activeRegenStacks: 0, currentExplicitPotionCount: 0);
+                // allowPaid=false or maxPotionUses=0 when ExplicitPotionCount=0 -> Dead!
+                bool reqZeroDead = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: false, in reqOnePaidPol, out long reqZV, out _,
+                    activeRegenStacks: 0, currentExplicitPotionCount: 0);
+                bool reqCapDead = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: true, in reqOnePaidPol, out long reqCV, out _,
+                    activeRegenStacks: 0, currentExplicitPotionCount: 0, maxPotionUses: 0);
+                // Once ExplicitPotionCount=1, S={} is legal -> (0, 0)!
+                bool reqSatOk = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, potionMask: 0b0010, currentNetPotionCostCenti: 900, allowPaidOptionalPotions: true,
+                    in reqOnePaidPol, out long reqSatV, out int reqSatH, activeRegenStacks: 0, currentExplicitPotionCount: 1);
+                // With a free POTION_SHAPED_ROCK available, RequireAtLeastOne can be satisfied without spending paid slots -> S={} legal (0, 0)!
+                HotSearchPolicy reqOneWithRockPol = new(
+                    initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.RequireAtLeastOne,
+                    paidOptionalSlotMask: 0b0001,
+                    zeroCostOptionalPotionCount: 1,
+                    paidSlotMinSpendCenti: [900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                    paidSlotHealParam: [0],
+                    zeroCostOptionalSlotMask: 0b0010);
+                bool reqRockOk = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, 0, 0, allowPaidOptionalPotions: true, in reqOneWithRockPol, out long reqRockV, out int reqRockH,
+                    activeRegenStacks: 0, currentExplicitPotionCount: 0);
+                Check(reqOk && reqV == -900 && reqH == 0
+                    && reqZeroDead && reqZV == long.MinValue
+                    && reqCapDead && reqCV == long.MinValue
+                    && reqSatOk && reqSatV == -900 && reqSatH == 0
+                    && reqRockOk && reqRockV == 0 && reqRockH == 0,
+                    $"Suite 7 (Opt3-5a): RequireAtLeastOne constraints failed: req=({reqOk},{reqV},{reqH}), zeroDead=({reqZeroDead},{reqZV}), capDead=({reqCapDead},{reqCV}), sat=({reqSatOk},{reqSatV},{reqSatH}), rock=({reqRockOk},{reqRockV},{reqRockH}).");
+
+                // MaxPotionUses cap on 2 cheap FruitJuice(+5, cost=1400 -> +100 net each)
+                HotSearchPolicy twoCheapFjPol = new(
+                    initialPlayerHp: 90, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    paidOptionalSlotMask: 0b0011,
+                    paidHealPotionSlotMask: 0b0011,
+                    paidFruitJuiceSlotMask: 0b0011,
+                    paidSlotMinSpendCenti: [1400, 1400],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindFruitJuice, HotEconomicUpperBounds.HealKindFruitJuice],
+                    paidSlotHealParam: [5, 5]);
+                bool capUnlim = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, 0, 0, true, in twoCheapFjPol, out long vUnlim, out int hUnlim, activeRegenStacks: 0, currentExplicitPotionCount: 0, maxPotionUses: -1);
+                bool capOne = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    90, 90, 0, 0, 1, 0, 0, true, in twoCheapFjPol, out long vCap1, out int hCap1, activeRegenStacks: 0, currentExplicitPotionCount: 0, maxPotionUses: 1);
+                Check(capUnlim && vUnlim == 200 && hUnlim == 3000
+                    && capOne && vCap1 == 100 && hCap1 == 1500,
+                    $"Suite 7 (Opt3-5b): MaxPotionUses cap failed: unlim=({vUnlim},{hUnlim}), cap1=({vCap1},{hCap1}).");
+
+                // >6 paid slots (7-slot belt) smooth fallback at root + uncached exact enumeration once <=6 slots remain!
+                HotSearchPolicy sevenSlotPol = new(
+                    initialPlayerHp: 60, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b111_1111,
+                    paidHealPotionSlotMask: 0b011_1111,
+                    paidFruitJuiceSlotMask: 0b010_0000,
+                    paidSlotMinSpendCenti: [1200, 1200, 1200, 2200, 2200, 1600, 900],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindNone,
+                    ],
+                    paidSlotHealParam: [20, 20, 20, 5, 5, 5, 0],
+                    regenPowerDefId: 1);
+                Check(sevenSlotPol.PaidOptionalCompactCount == 0 && sevenSlotPol.PaidSubsetTable.Length == 0,
+                    "Suite 7 (Opt3-5c): >6 paid slots must skip root subset table and use smooth fallback.");
+                HotTrackUpperBound sevenPaidCeil = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in sevenSlotPol);
+                // Brute-force exact optimum for 7 slots at 60/90:
+                // Best subset is {Blood0, Blood1, FJ}: maxHp=95, hp=min(95,60+5+19+19)=95 -> +3500 + 1000(MaxHP) + 900(drop) - 4000 = +1400;
+                // Wait: {Blood0, Blood1}: maxHp=90, hp=min(90,60+36)=90 -> +3000 + 900 - 2400 = +1500!
+                // Fallback relaxation MUST stay bounded and >= exact +1500!
+                Check(sevenPaidCeil.IsBounded && sevenPaidCeil.MaxValueCenti >= 1500 && sevenPaidCeil.MaxNetHpDeltaCenti >= 3900,
+                    $"Suite 7 (Opt3-5c): 7-slot fallback must be bounded and >= exact (+1500,+3900); got ({sevenPaidCeil.IsBounded},{sevenPaidCeil.MaxValueCenti},{sevenPaidCeil.MaxNetHpDeltaCenti}).");
+                // After consuming slots 0 and 1 (5 remaining <= 6: Blood2, Regen3, Regen4, FJ5, Fire6), uncached exact path runs!
+                // Remaining best at 60/90 (emptySlots=1, cost=0): {Blood2, FJ5}: maxHp=95, hp=min(95,60+5+19)=84 -> +2400 + 1000 + 900 - 2800 = +1500, H=+4300;
+                // {Blood2}: 78/90 -> +1800 + 900 - 1200 = +1500, H=+2700! Exact max_lex = (+1500, +4300)!
+                bool okUncached5 = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                    60, 90, 0, 0, emptyPotionSlots: 1, potionMask: 0b000_0011, currentNetPotionCostCenti: 0,
+                    allowPaidOptionalPotions: true, in sevenSlotPol, out long vUnc5, out int hUnc5, activeRegenStacks: 0);
+                Check(okUncached5 && vUnc5 == 1500 && hUnc5 == 4300,
+                    $"Suite 7 (Opt3-5d): 5 remaining slots from 7-slot root MUST run uncached exact subset enumeration -> (+1500,+4300); got ({okUncached5},{vUnc5},{hUnc5}).");
+            }
+
+            // ---- Wave A Opt #3 (6): Zero hot-path heap allocation (0 B) across cached <=6, uncached <=6, and >6 fallback ----
+            {
+                PostCombatRelicHealProfile meat12 = new(6, 12, 50);
+                HotRelicTargetEntry meatTarget = new(RelicCounterId.MeatOnTheBone, 0xFF, 1, 1, 1, 1, 0);
+                HotSearchPolicy cachedMixedPol = new(
+                    initialPlayerHp: 65, initialPlayerMaxHp: 90,
+                    postCombatRelicHeal: meat12,
+                    effectivePotionPolicy: SolverPotionPolicy.RequireAtLeastOne,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b1_1111,
+                    paidHealPotionSlotMask: 0b0_0111,
+                    paidFruitJuiceSlotMask: 0b0_0010,
+                    paidSlotMinSpendCenti: [1200, 1600, 2200, 900, 1800],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                        HotEconomicUpperBounds.HealKindNone,
+                        HotEconomicUpperBounds.HealKindNone,
+                    ],
+                    paidSlotHealParam: [20, 5, 5, 0, 0],
+                    relicTargets: [meatTarget],
+                    regenPowerDefId: 1);
+                HotSearchPolicy sevenAllocPol = new(
+                    initialPlayerHp: 60, initialPlayerMaxHp: 90,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    paidOptionalSlotMask: 0b111_1111,
+                    paidHealPotionSlotMask: 0b000_0111,
+                    paidFruitJuiceSlotMask: 0b000_0010,
+                    paidSlotMinSpendCenti: [1200, 1600, 2200, 900, 900, 1400, 1800],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                        HotEconomicUpperBounds.HealKindNone,
+                        HotEconomicUpperBounds.HealKindNone,
+                        HotEconomicUpperBounds.HealKindNone,
+                        HotEconomicUpperBounds.HealKindNone,
+                    ],
+                    paidSlotHealParam: [20, 5, 5, 0, 0, 0, 0],
+                    regenPowerDefId: 1);
+
+                // JIT warm-up
+                _ = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in cachedMixedPol);
+                _ = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(60, 88, 0, 0, 0, 0, 0, true, in cachedMixedPol, out _, out _, activeRegenStacks: 3, currentExplicitPotionCount: 0, maxPotionUses: 2);
+                _ = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(60, 88, 0, 0, 0, 0, 0, 0, in cachedMixedPol, out _, out _, activeRegenStacks: 3, currentExplicitPotionCount: 0, maxPotionUses: 2);
+                _ = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in sevenAllocPol);
+                _ = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(60, 88, 0, 0, 1, 0b000_0011, 0, true, in sevenAllocPol, out _, out _, activeRegenStacks: 2);
+
+                long allocBeforeOpt3 = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 1000; i++)
+                {
+                    _ = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in cachedMixedPol);
+                    _ = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(60, 88, 0, 0, 0, 0, 0, true, in cachedMixedPol, out _, out _, activeRegenStacks: 3, currentExplicitPotionCount: 0, maxPotionUses: 2);
+                    _ = HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(60, 88, 0, 0, 0, 0, 0, 0, in cachedMixedPol, out _, out _, activeRegenStacks: 3, currentExplicitPotionCount: 0, maxPotionUses: 2);
+                    _ = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in sevenAllocPol);
+                    _ = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(60, 88, 0, 0, 1, 0b000_0011, 0, true, in sevenAllocPol, out _, out _, activeRegenStacks: 2);
+                }
+                long allocOpt3 = GC.GetAllocatedBytesForCurrentThread() - allocBeforeOpt3;
+                Check(allocOpt3 == 0, $"Suite 7 (Opt3-6): exact potion subset hot path allocated {allocOpt3} managed bytes (expected 0).");
+            }
+
             // =========================================================================
             // Suite 8: Small-tree truly unpruned exhaustive oracle vs L0–L3 + policy-pruned exact full-comparator parity
             // =========================================================================
@@ -4670,6 +5081,139 @@ internal static class HotKernelChecks
                     && br8.StopReason == SearchStopReason.CertifiedCompletion
                     && cmpB1 == 0 && cmpB8 == 0 && b1Key == b8Key,
                     $"Suite 8 [BranchTrunc-ParentBound-Cert]: branch-truncated CertifiedCompletion diverged from true unpruned oracle! cmp1={cmpB1}, cmp8={cmpB8}, stop1={br1.StopReason}, stop8={br8.StopReason}, brTrunc={br1.Stats.BranchTruncations}/{br8.Stats.BranchTruncations}.");
+            }
+
+            // 8j: Full-belt mixed [BloodPotion, FruitJuice, RegenPotion] + 9-HP drop credit + MeatOnTheBone exact oracle parity (DOP=1 & DOP=4)!
+            {
+                HotCardEffectOp[] ops =
+                [
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                ];
+                HotCardDef hit8 = MakeTestCard(1, "HIT8", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 8, opStart: 0, opCount: 1);
+                HotCardDef blk5 = MakeTestCard(2, "BLK5", CardType.Skill, TargetType.Self, cost: 1, block: 5, opStart: 1, opCount: 1);
+                HotPowerDef regenPow = MakeSyntheticPowerDef(1, HotPowerId.RegenPower, HotPowerDomain.Core, "REGEN_POWER", PowerType.Buff, HotHookMask.BeforeTurnEnd);
+                HotPotionDef bloodPot = MakeTestPotion(1, HotCustomPotionId.BloodPotion, "BLOOD_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 20, canHeal: true);
+                HotPotionDef fjPot = MakeTestPotion(2, HotCustomPotionId.FruitJuice, "FRUIT_JUICE", PotionRarity.Rare, TargetType.Self, primaryValue: 5, canHeal: true);
+                HotPotionDef regenPot = MakeTestPotion(3, HotCustomPotionId.RegenPotion, "REGEN_POTION", PotionRarity.Uncommon, TargetType.Self, primaryValue: 5, canHeal: true);
+                PostCombatRelicHealProfile meat12 = new(UnconditionalHeal: 0, WoundedHeal: 12, WoundedHpPercent: 50);
+                HotRules r8i = BuildRichSyntheticRules(
+                    [null!, hit8, blk5], ops, [null!, regenPow], [null!, bloodPot, fjPot, regenPot],
+                    enemyDamage: 6, postHeal: meat12, baseMaxEnergy: 1, baseHandDraw: 2);
+                CombatHotState s8i = MakeBaseState(44, 90, enemyHp: 16, energy: 1, potionSlots: 3);
+                s8i.Potions[0] = 1;
+                s8i.Potions[1] = 2;
+                s8i.Potions[2] = 3;
+                HotPiles.AddCard(ref s8i, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref s8i, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref s8i, new HotCard { CardDefId = 1, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref s8i, new HotCard { CardDefId = 2, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+
+                HotRelicTargetEntry meatTarget = new(RelicCounterId.MeatOnTheBone, 0xFF, 1, 1, 1, 1, 0);
+                HotSearchPolicy p8iKeep = new(
+                    44, 90, postCombatRelicHeal: meat12,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart, ignoreLongTermRewards: false,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b0111, paidHealPotionSlotMask: 0b0111, paidFruitJuiceSlotMask: 0b0010,
+                    paidSlotMinSpendCenti: [1200, 1600, 2200],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                    ],
+                    paidSlotHealParam: [20, 5, 5],
+                    relicTargets: [meatTarget],
+                    regenPowerDefId: 1,
+                    potionCarryHp: [0, 20, 16, 22]);
+                HotSearchPolicy p8iIgnore = new(
+                    44, 90, postCombatRelicHeal: meat12,
+                    effectivePotionPolicy: SolverPotionPolicy.Smart, ignoreLongTermRewards: true,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b0111, paidHealPotionSlotMask: 0b0111, paidFruitJuiceSlotMask: 0b0010,
+                    paidSlotMinSpendCenti: [1200, 1600, 2200],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                    ],
+                    paidSlotHealParam: [20, 5, 5],
+                    relicTargets: [meatTarget],
+                    regenPowerDefId: 1,
+                    potionCarryHp: [0, 20, 16, 22]);
+                HotRootBundle b8i = new(r8i, s8i, null);
+                AssertExactOracleParity("MixedFullBelt-Meat-Drop9-LongTerm", b8i, in p8iKeep, [20, 16, 22], allowPaid: true, allowFree: true);
+                AssertExactOracleParity("MixedFullBelt-Meat-Drop9-IgnoreLT", b8i, in p8iIgnore, [20, 16, 22], allowPaid: true, allowFree: true);
+            }
+
+            // 8k: RequireAtLeastOne with mixed [FirePotion(9), BloodPotion(20), FruitJuice(16)] exact oracle parity (DOP=1 & DOP=4)!
+            {
+                HotCardEffectOp[] ops = [new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage)];
+                HotCardDef hit8 = MakeTestCard(1, "HIT8", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 8, opStart: 0, opCount: 1);
+                HotPotionDef firePot = MakeTestPotion(1, HotCustomPotionId.FirePotion, "FIRE_POTION", PotionRarity.Common, TargetType.AnyEnemy, primaryValue: 20);
+                HotPotionDef bloodPot = MakeTestPotion(2, HotCustomPotionId.BloodPotion, "BLOOD_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 20, canHeal: true);
+                HotPotionDef fjPot = MakeTestPotion(3, HotCustomPotionId.FruitJuice, "FRUIT_JUICE", PotionRarity.Rare, TargetType.Self, primaryValue: 5, canHeal: true);
+                HotRules r8j = BuildRichSyntheticRules([null!, hit8], ops, [null!], [null!, firePot, bloodPot, fjPot], enemyDamage: 5, baseMaxEnergy: 1, baseHandDraw: 1);
+                CombatHotState s8j = MakeBaseState(72, 90, enemyHp: 16, energy: 1, potionSlots: 3);
+                s8j.Potions[0] = 1;
+                s8j.Potions[1] = 2;
+                s8j.Potions[2] = 3;
+                HotPiles.AddCard(ref s8j, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref s8j, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotSearchPolicy p8j = new(
+                    72, 90, effectivePotionPolicy: SolverPotionPolicy.RequireAtLeastOne,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 9,
+                    paidOptionalSlotMask: 0b0111, paidHealPotionSlotMask: 0b0110, paidFruitJuiceSlotMask: 0b0100,
+                    paidSlotMinSpendCenti: [900, 1200, 1600],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindNone,
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                        HotEconomicUpperBounds.HealKindFruitJuice,
+                    ],
+                    paidSlotHealParam: [0, 20, 5],
+                    potionCarryHp: [0, 9, 20, 16]);
+                AssertExactOracleParity("RequireAtLeastOne-MixedBelt", new HotRootBundle(r8j, s8j, null), in p8j, [9, 20, 16], allowPaid: true, allowFree: true);
+            }
+
+            // 8l: Dual RegenPotion(5) (live RegenPower stacking across turns!) + BloodPotion exact oracle parity (DOP=1 & DOP=4)!
+            {
+                HotCardEffectOp[] ops =
+                [
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                ];
+                HotCardDef hit6 = MakeTestCard(1, "HIT6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                HotCardDef blk4 = MakeTestCard(2, "BLK4", CardType.Skill, TargetType.Self, cost: 1, block: 4, opStart: 1, opCount: 1);
+                HotPowerDef regenPow = MakeSyntheticPowerDef(1, HotPowerId.RegenPower, HotPowerDomain.Core, "REGEN_POWER", PowerType.Buff, HotHookMask.BeforeTurnEnd);
+                HotPotionDef regenPot = MakeTestPotion(1, HotCustomPotionId.RegenPotion, "REGEN_POTION", PotionRarity.Uncommon, TargetType.Self, primaryValue: 5, canHeal: true);
+                HotPotionDef bloodPot = MakeTestPotion(2, HotCustomPotionId.BloodPotion, "BLOOD_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 20, canHeal: true);
+                HotRules r8k = BuildRichSyntheticRules([null!, hit6, blk4], ops, [null!, regenPow], [null!, regenPot, bloodPot], enemyDamage: 6, baseMaxEnergy: 1, baseHandDraw: 2);
+                CombatHotState s8k = MakeBaseState(45, 90, enemyHp: 18, energy: 1, potionSlots: 3);
+                s8k.Potions[0] = 1;
+                s8k.Potions[1] = 1;
+                s8k.Potions[2] = 2;
+                HotPiles.AddCard(ref s8k, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref s8k, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref s8k, new HotCard { CardDefId = 1, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref s8k, new HotCard { CardDefId = 2, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotPiles.AddCard(ref s8k, new HotCard { CardDefId = 1, CardUid = 5, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 2);
+                HotSearchPolicy p8k = new(
+                    45, 90, effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 0,
+                    paidOptionalSlotMask: 0b0111, paidHealPotionSlotMask: 0b0111,
+                    paidSlotMinSpendCenti: [2200, 2200, 1200],
+                    paidSlotHealKind:
+                    [
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                        HotEconomicUpperBounds.HealKindRegenPotion,
+                        HotEconomicUpperBounds.HealKindBloodPotion,
+                    ],
+                    paidSlotHealParam: [5, 5, 20],
+                    regenPowerDefId: 1,
+                    potionCarryHp: [0, 22, 20]);
+                AssertExactOracleParity("DualRegen-PlusBlood-LiveStacking", new HotRootBundle(r8k, s8k, null), in p8k, [22, 22, 20], allowPaid: true, allowFree: true);
             }
         }
     }

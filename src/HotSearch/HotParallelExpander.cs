@@ -4545,7 +4545,10 @@ internal sealed class HotParallelExpander : IDisposable
                 in policy,
                 activeRegenStacks: activeRegenStacks,
                 combatGeneratedPotionMask: generatedMask,
-                playerMaxHpOverflowed: false);
+                playerMaxHpOverflowed: false,
+                currentExplicitPotionCount: parent.ExplicitPotionCount,
+                maxPotionUses: config.MaxPotionUses,
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
             ws.WaveDroppedZeroPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedZeroPaidBound, in zBound);
         }
 
@@ -4572,7 +4575,10 @@ internal sealed class HotParallelExpander : IDisposable
                 in policy,
                 activeRegenStacks: activeRegenStacks,
                 combatGeneratedPotionMask: generatedMask,
-                playerMaxHpOverflowed: false);
+                playerMaxHpOverflowed: false,
+                currentExplicitPotionCount: parent.ExplicitPotionCount,
+                maxPotionUses: config.MaxPotionUses,
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
             ws.WaveDroppedPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedPaidBound, in pBound);
         }
     }
@@ -4607,6 +4613,7 @@ internal sealed class HotParallelExpander : IDisposable
         byte autoPotionDelta = totalConsumed > explicitPotionDelta ? (byte)(totalConsumed - explicitPotionDelta) : (byte)0;
         byte totalPotionDelta = (byte)(explicitPotionDelta + autoPotionDelta);
         int candPotionCount = Math.Min(byte.MaxValue, parent.PotionCount + totalPotionDelta);
+        int candExplicitPotionCount = Math.Min(byte.MaxValue, parent.ExplicitPotionCount + explicitPotionDelta);
         ushort candPotionMask = (ushort)(parent.PotionMask | potionSlotBit);
         int candPotionCost = parent.PotionStrategicCost + potionCostDelta;
         bool isVictory = cand.Summary.IsVictory;
@@ -4633,7 +4640,10 @@ internal sealed class HotParallelExpander : IDisposable
                 in policy,
                 activeRegenStacks: cand.Summary.ActiveRegenStacks,
                 combatGeneratedPotionMask: cand.Summary.CombatGeneratedPotionMask,
-                playerMaxHpOverflowed: false);
+                playerMaxHpOverflowed: false,
+                currentExplicitPotionCount: candExplicitPotionCount,
+                maxPotionUses: config.MaxPotionUses,
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
             ws.WaveDroppedZeroPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedZeroPaidBound, in zBound);
         }
 
@@ -4660,7 +4670,10 @@ internal sealed class HotParallelExpander : IDisposable
                 in policy,
                 activeRegenStacks: cand.Summary.ActiveRegenStacks,
                 combatGeneratedPotionMask: cand.Summary.CombatGeneratedPotionMask,
-                playerMaxHpOverflowed: false);
+                playerMaxHpOverflowed: false,
+                currentExplicitPotionCount: candExplicitPotionCount,
+                maxPotionUses: config.MaxPotionUses,
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
             ws.WaveDroppedPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedPaidBound, in pBound);
         }
     }
@@ -4739,7 +4752,9 @@ internal sealed class HotParallelExpander : IDisposable
                 in frozenIncumbent,
                 in policy,
                 (ushort)(parent.PotionMask | potionSlotBit),
-                config.AllowPaidOptionalPotionsInContinuation))
+                config.AllowPaidOptionalPotionsInContinuation,
+                config.MaxPotionUses,
+                config.MaxOptionalPaidPotions))
         {
             ws.WaveIncumbentPrunes++;
             return;

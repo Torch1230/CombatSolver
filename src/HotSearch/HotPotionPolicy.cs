@@ -579,6 +579,18 @@ internal static class HotPotionPolicy
             return true;
         }
 
+        // Fast exact small-belt subset retirement: if the root static Paid ceiling (exact joint subset enumeration
+        // for <= 6 paid slots) provably cannot beat this clean 0-potion victory, no paid optional subset can improve on it.
+        if (key.HasCentiPrecision)
+        {
+            HotTrackUpperBound staticPaid = HotEconomicUpperBounds.ComputeStaticPaidCeiling(in policy);
+            if (staticPaid.IsBounded
+                && HotEconomicUpperBounds.CannotBeat(in staticPaid, in key, in policy, allowScoreTie: true))
+            {
+                return false;
+            }
+        }
+
         int hpScale = HotRouteQuality.PersistentHpScale(policy.StrategicBossHpRelief);
 
         // Price the cheapest remaining unused paid slot (falls back to root minimum if slot costs unavailable).
