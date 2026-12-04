@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate maintained Markdown links, anchors and document size budgets."""
+"""Validate maintained Markdown links, anchors, repo path references, and document size budgets."""
 from pathlib import Path
 import argparse
 from collections import defaultdict
@@ -9,6 +9,23 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+
+REPO_PATH_PREFIXES = ('tools/', 'src/', 'coverage/', 'docs/')
+# 待 Wave A-2 合入后移除
+PLANNED_WAVE_A2_PATHS = {
+    'tools/search/vast_runner.py',
+    'tools/search/bundle_triage.py',
+}
+RETIRED_GHOST_PATHS = {
+    'mod_manifest.json',
+    'CHANGELOG.md',
+    'CHANGELOG.en.md',
+    'README.en.md',
+    'CombatSolver.pck',
+    'diagnostics/logs/events.jsonl',
+}
+INLINE_CODE_RE = re.compile(r'`([^`\n]+)`')
+TOKEN_SPLIT_RE = re.compile(r'[\s,;()"\'=]+')
 
 
 def prose(text):
@@ -41,6 +58,44 @@ def anchors(text):
     return result
 
 
+def should_check_repo_paths(name):
+    return (
+        name == 'AGENTS.md'
+        or bool(re.fullmatch(r'\.agents/skills/[^/]+/SKILL\.md', name))
+        or bool(re.fullmatch(r'docs/[^/]+\.md', name))
+    )
+
+
+def check_repo_paths(root, name, text, errors):
+    checked = 0
+    fence = None
+    for line_no, line in enumerate(text.splitlines(), 1):
+        match = re.match(r'^\s*(`{3,}|~{3,})', line)
+        if match:
+            marker = match[1][0]
+            fence = marker if fence is None else None if fence == marker else fence
+            continue
+        spans = [line] if fence is not None else INLINE_CODE_RE.findall(line)
+        for span in spans:
+            for raw_tok in TOKEN_SPLIT_RE.split(span):
+                tok = raw_tok.replace('\\', '/').removeprefix('./')
+                tok = re.sub(r':\d+(?:-\d+)?$', '', tok.split('#', 1)[0]).rstrip('.,:;)')
+                if not tok or any(ch in tok for ch in '<>*{}'):
+                    continue
+                if tok in RETIRED_GHOST_PATHS:
+                    checked += 1
+                    errors.append(f'{name}:{line_no}: retired ghost path {tok}')
+                    continue
+                if not tok.startswith(REPO_PATH_PREFIXES) or tok.startswith('docs/archive/'):
+                    continue
+                if tok in PLANNED_WAVE_A2_PATHS:
+                    continue
+                checked += 1
+                if not (root / tok.rstrip('/')).exists():
+                    errors.append(f'{name}:{line_no}: missing repo path {tok}')
+    return checked
+
+
 def verify(root=ROOT):
     listed = subprocess.check_output(
         ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], cwd=root
@@ -49,6 +104,7 @@ def verify(root=ROOT):
     errors = []
     cache = {}
     links = 0
+    checked_paths = 0
     # Full datasets and generated inventories keep all records. These files have
     # explicit scope, while their navigation lives in concise separate entries.
     inventories = {'docs/COMBAT_HOOK_COVERAGE.md', 'docs/MULTIPLAYER_CONTENT_INVENTORY.md'}
@@ -68,6 +124,8 @@ def verify(root=ROOT):
             for n, line in enumerate(text.splitlines(), 1):
                 if re.match(r'^>.*(当前批次|本轮追加|当前工作重点|批量扩展完成|本轮任务|本批|当前阶段|当前任务)', line):
                     errors.append(f'{name}:{n}: temporary task note in rules')
+        if should_check_repo_paths(name):
+            checked_paths += check_repo_paths(root, name, text, errors)
         for line in prose(text):
             line = re.sub(r'(`+).*?\1', '', line)
             destinations = re.findall(r'!?\[[^\]\n]*\]\((<?)([^\s)>]+)>?(?:\s+[^)]*)?\)', line)
@@ -91,7 +149,7 @@ def verify(root=ROOT):
                         errors.append(f'{name}: missing anchor {raw}')
     for error in errors:
         print(error)
-    print(f'DOCUMENTATION_{"FAILED" if errors else "OK"} files={len(names)} links={links} errors={len(errors)}')
+    print(f'DOCUMENTATION_{"FAILED" if errors else "OK"} files={len(names)} links={links} paths={checked_paths} errors={len(errors)}')
     return 1 if errors else 0
 
 
