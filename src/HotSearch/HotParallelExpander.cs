@@ -1180,6 +1180,7 @@ internal sealed class HotParallelExpander : IDisposable
                     Hash = staged.Hash,
                     StructuralHash = staged.StructuralHash,
                     Score = staged.Eval.Score,
+                    SubtreeHazardFlags = (byte)staged.Summary.SubtreeHazardFlags,
                     RolloutScore = (flags & HotNodeFlags.HasChoiceLookahead) != 0 ? staged.RolloutScore : 0,
                     Cold = staged.Cold,
                     StateHandle = committedHandle,
@@ -1506,6 +1507,7 @@ internal sealed class HotParallelExpander : IDisposable
                 Hash = cached.Hash,
                 StructuralHash = cached.StructuralHash,
                 Score = eval.Score,
+                SubtreeHazardFlags = (byte)summary.SubtreeHazardFlags,
                 RolloutScore = 0,
                 Cold = cached.Cold,
                 StateHandle = committed,
@@ -1660,7 +1662,7 @@ internal sealed class HotParallelExpander : IDisposable
         HotHash128 hash = HotHash.ComputeHash(packedSpan, cold);
         ulong structHash = enableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, cold) : 0UL;
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy);
+        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy, cold, rules);
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             parent.PotionStrategicCost,
             parent.OptionalPaidPotionCount,
@@ -3675,7 +3677,7 @@ internal sealed class HotParallelExpander : IDisposable
             return;
         }
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy);
+        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy, branchCold, rules);
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             nextPotionCost,
             nextOptionalPaid,
@@ -4903,7 +4905,11 @@ internal sealed class HotParallelExpander : IDisposable
                 playerMaxHpOverflowed: false,
                 currentExplicitPotionCount: parent.ExplicitPotionCount,
                 maxPotionUses: config.MaxPotionUses,
-                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions,
+                subtreeHazards: (HotSubtreeHazardFlags)parent.SubtreeHazardFlags,
+                nodeGrowthHpCredit: parent.GrowthHpCredit,
+                nodeAlchemizeCount: parent.AlchemizeCount,
+                nodeGrowthRewardCount: parent.GrowthRewardCount);
             ws.WaveDroppedZeroPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedZeroPaidBound, in zBound);
         }
 
@@ -4933,7 +4939,11 @@ internal sealed class HotParallelExpander : IDisposable
                 playerMaxHpOverflowed: false,
                 currentExplicitPotionCount: parent.ExplicitPotionCount,
                 maxPotionUses: config.MaxPotionUses,
-                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions,
+                subtreeHazards: (HotSubtreeHazardFlags)parent.SubtreeHazardFlags,
+                nodeGrowthHpCredit: parent.GrowthHpCredit,
+                nodeAlchemizeCount: parent.AlchemizeCount,
+                nodeGrowthRewardCount: parent.GrowthRewardCount);
             ws.WaveDroppedPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedPaidBound, in pBound);
         }
     }
@@ -4998,7 +5008,11 @@ internal sealed class HotParallelExpander : IDisposable
                 playerMaxHpOverflowed: false,
                 currentExplicitPotionCount: candExplicitPotionCount,
                 maxPotionUses: config.MaxPotionUses,
-                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions,
+                subtreeHazards: cand.Summary.SubtreeHazardFlags,
+                nodeGrowthHpCredit: cand.Summary.GrowthHpCredit,
+                nodeAlchemizeCount: cand.Summary.AlchemizeCount,
+                nodeGrowthRewardCount: cand.Summary.GrowthRewardCount);
             ws.WaveDroppedZeroPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedZeroPaidBound, in zBound);
         }
 
@@ -5028,7 +5042,11 @@ internal sealed class HotParallelExpander : IDisposable
                 playerMaxHpOverflowed: false,
                 currentExplicitPotionCount: candExplicitPotionCount,
                 maxPotionUses: config.MaxPotionUses,
-                maxOptionalPaidPotions: config.MaxOptionalPaidPotions);
+                maxOptionalPaidPotions: config.MaxOptionalPaidPotions,
+                subtreeHazards: cand.Summary.SubtreeHazardFlags,
+                nodeGrowthHpCredit: cand.Summary.GrowthHpCredit,
+                nodeAlchemizeCount: cand.Summary.AlchemizeCount,
+                nodeGrowthRewardCount: cand.Summary.GrowthRewardCount);
             ws.WaveDroppedPaidBound = HotTrackUpperBound.UnionOf(in ws.WaveDroppedPaidBound, in pBound);
         }
     }
@@ -5087,7 +5105,7 @@ internal sealed class HotParallelExpander : IDisposable
         byte autoPotionDelta = DetectAutoPotionDelta(in ws.ParentState, in ws.WorkingState, explicitPotionDelta);
         byte totalPotionDelta = (byte)(explicitPotionDelta + autoPotionDelta);
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy);
+        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy, childCold, rules);
 
         int nextExplicit = parent.ExplicitPotionCount + explicitPotionDelta;
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;

@@ -539,7 +539,7 @@ internal static class HotForcedEndTurnBoundEngine
         // Combat already terminated during PlayerTurnEnd or EnemyTurn (Defeat, EventDefeat, or Thorns/Poison Victory!).
         if (preRes.Outcome != HotCombatOutcome.Ongoing || !HotCombatEngine.IsInProgress(in workStateBuf))
         {
-            return ComputeLeafUpperBound(in canonicalPreEndTurnState, in workStateBuf, in policy, in key);
+            return ComputeLeafUpperBound(in canonicalPreEndTurnState, in workStateBuf, prefixCold, rules, in policy, in key);
         }
 
         // Capture post-enemy-turn prefix into baseStateBuf in case StepStartPlayerTurn prompts choices.
@@ -566,7 +566,7 @@ internal static class HotForcedEndTurnBoundEngine
 
         if (!startRes.NeedsChoice)
         {
-            return ComputeLeafUpperBound(in canonicalPreEndTurnState, in workStateBuf, in policy, in key);
+            return ComputeLeafUpperBound(in canonicalPreEndTurnState, in workStateBuf, turnCold, rules, in policy, in key);
         }
 
         return TryComputeChoiceEnvelope(
@@ -675,7 +675,7 @@ internal static class HotForcedEndTurnBoundEngine
                         return false;
 
                     HotTrackUpperBound leafBound = ComputeLeafUpperBound(
-                        in originalPreEndTurnState, in workStateBuf, in policy, in key);
+                        in originalPreEndTurnState, in workStateBuf, branchCold, rules, in policy, in key);
                     envelope = HotTrackUpperBound.UnionOf(in envelope, in leafBound);
                     if (!envelope.IsBounded)
                         return true;
@@ -741,6 +741,8 @@ internal static class HotForcedEndTurnBoundEngine
     internal static HotTrackUpperBound ComputeLeafUpperBound(
         in CombatHotState preEndTurnState,
         in CombatHotState leafState,
+        HotColdSidecar? leafCold,
+        HotRules? rules,
         in HotSearchPolicy policy,
         in HotForcedEndTurnConstraintKey key)
     {
@@ -750,7 +752,7 @@ internal static class HotForcedEndTurnBoundEngine
             return HotTrackUpperBound.Dead;
         }
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in leafState, in policy);
+        HotFastSummary summary = HotEvaluator.ExtractStage1(in leafState, in policy, leafCold, rules);
 
         // Leaf Case 1: Defeat, EventDefeat, DeathSave consumed, or irreversible Theft gold forfeit ->
         // provably zero clean surviving victories reachable!
@@ -816,12 +818,15 @@ internal static class HotForcedEndTurnBoundEngine
                 return HotTrackUpperBound.Unbounded;
 
             int minVictoryPotions = (int)Math.Min((long)policy.BattlePotionsUsedSoFar + leafTotalPotionCount, int.MaxValue);
+            bool winHasGrowthUpside = summary.GrowthHpCredit > 0
+                || summary.GrowthRewardCount > 0
+                || (policy.HasPotentialGrowthUpside && !policy.CanSubtreeBecomeBounded);
             return new HotTrackUpperBound(
                 isBounded: true,
                 maxValueCenti: vCenti,
                 maxNetHpDeltaCenti: netHpDeltaCenti,
                 requiresAllTargets: policy.HasAnyStrategyTargets,
-                hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+                hasUnboundedGrowthUpside: winHasGrowthUpside,
                 minProjectedBattleHpLost: minBattleHpLost,
                 minProjectedBattlePotions: minVictoryPotions,
                 minCombatEndedTurn: leafTurn,
@@ -854,7 +859,10 @@ internal static class HotForcedEndTurnBoundEngine
                 combatGeneratedPotionMask: summary.CombatGeneratedPotionMask,
                 isVictory: false,
                 currentExplicitPotionCount: key.CurrentExplicitPotionCount,
-                maxPotionUses: effectiveMaxPotionUses);
+                maxPotionUses: effectiveMaxPotionUses,
+                subtreeHazards: summary.SubtreeHazardFlags,
+                nodeGrowthHpCredit: summary.GrowthHpCredit,
+                nodeAlchemizeCount: summary.AlchemizeCount);
         }
         else
         {
@@ -875,7 +883,10 @@ internal static class HotForcedEndTurnBoundEngine
                 isVictory: false,
                 currentExplicitPotionCount: key.CurrentExplicitPotionCount,
                 currentOptionalPaidPotionCount: key.CurrentOptionalPaidCount,
-                maxPotionUses: effectiveMaxPotionUses);
+                maxPotionUses: effectiveMaxPotionUses,
+                subtreeHazards: summary.SubtreeHazardFlags,
+                nodeGrowthHpCredit: summary.GrowthHpCredit,
+                nodeAlchemizeCount: summary.AlchemizeCount);
         }
 
         if (!bounded)
@@ -898,12 +909,20 @@ internal static class HotForcedEndTurnBoundEngine
             minNodePotions = Math.Max(leafTotalPotionCount, policy.MinimumRequiredPotionUses);
         }
 
+        bool leafScanned = (summary.SubtreeHazardFlags & HotSubtreeHazardFlags.Scanned) != 0;
+        bool leafHasGrowthUpside = leafScanned
+            ? ((summary.SubtreeHazardFlags & HotSubtreeHazardFlags.GrowthUpside) != 0
+                || summary.GrowthHpCredit > 0
+                || summary.GrowthRewardCount > 0
+                || policy.HasPureGrowthTargets)
+            : policy.HasPotentialGrowthUpside;
+
         return new HotTrackUpperBound(
             isBounded: true,
             maxValueCenti: nodeMaxV,
             maxNetHpDeltaCenti: nodeMaxHpDelta,
             requiresAllTargets: policy.HasAnyStrategyTargets,
-            hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+            hasUnboundedGrowthUpside: leafHasGrowthUpside,
             minProjectedBattleHpLost: minBattleHpLost,
             minProjectedBattlePotions: (int)Math.Min((long)policy.BattlePotionsUsedSoFar + minNodePotions, int.MaxValue),
             minCombatEndedTurn: leafTurn,
@@ -960,6 +979,7 @@ internal static class HotForcedEndTurnBoundEngine
             || a.HasModifyHealAmountHook != b.HasModifyHealAmountHook
             || a.HasPureGrowthTargets != b.HasPureGrowthTargets
             || a.HasPotentialGrowthUpside != b.HasPotentialGrowthUpside
+            || a.CanSubtreeBecomeBounded != b.CanSubtreeBecomeBounded
             || a.HasRelicTargets != b.HasRelicTargets
             || a.HasAnyStrategyTargets != b.HasAnyStrategyTargets
             || a.HasBoundedGrowthTargets != b.HasBoundedGrowthTargets

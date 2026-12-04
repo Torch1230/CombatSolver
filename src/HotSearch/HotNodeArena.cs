@@ -52,6 +52,7 @@ internal struct HotSearchNode
     public ulong StructuralHash;        // 8 B (complete zero-RNG order-invariant structural hash when enabled; 0 when disabled)
     public long Score;                  // 8 B
     public ushort RolloutRank;          // 2 B
+    public byte SubtreeHazardFlags;     // 1 B (fits inside former alignment padding before EnemyDistSig -> 0 B growth)
     public uint EnemyDistSig;           // 4 B (sits inside former alignment padding before RolloutScore)
     public long RolloutScore;           // 8 B (valid iff HasRolloutScore is set; reserved for P1 rollouts)
     public HotColdSidecar? Cold;        // 8 B (null >99% of vanilla states)

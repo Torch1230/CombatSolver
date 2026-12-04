@@ -814,7 +814,7 @@ internal static partial class HotRootBuilder
         ushort oddMushroomId = ctx.RelicDefIdByEntry.GetValueOrDefault("ODD_MUSHROOM");
         ushort paperPhrogId = relicDefIdByRelicId[(int)HotRelicId.PaperPhrog];
 
-        return new HotRules
+        HotRules rules = new()
         {
             Cards = ctx.Cards.ToArray(),
             Powers = ctx.Powers.ToArray(),
@@ -916,6 +916,16 @@ internal static partial class HotRootBuilder
             HasPaperFrog = hasPaperPhrogAny,
             HasPaperKraneRelic = hasPaperKraneAny,
         };
+
+        // Eagerly precompute frozen generation-pool transitive closure and root subtree hazards once off the hot path.
+        _ = rules.SubtreeCapabilities;
+        bool hasSozu = rules.HasRelic(HotRelicId.Sozu);
+        rules.RootSubtreeHazardsWithGrowth = HotSubtreeReachability.ScanStateHazards(
+            in hot, rootCold, rules, hasSozu, ignoreLongTermRewards: false);
+        rules.RootSubtreeHazardsIgnoreGrowth = HotSubtreeReachability.ScanStateHazards(
+            in hot, rootCold, rules, hasSozu, ignoreLongTermRewards: true);
+        rules.HasRootSubtreeHazards = true;
+        return rules;
     }
 
     // =========================================================================

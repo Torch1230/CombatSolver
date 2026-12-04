@@ -4033,7 +4033,7 @@ internal static class HotSearchCoordinator
             ? HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(seedPotionStrategicCost, seedOptionalPaidCount, in hotPolicy)
             : 0;
 
-        HotFastSummary rootSummary = HotEvaluator.ExtractStage1(in passRootState, in hotPolicy);
+        HotFastSummary rootSummary = HotEvaluator.ExtractStage1(in passRootState, in hotPolicy, passRootCold, rootBundle.Rules);
         HotEvaluator.EvaluateState(
             in passRootState,
             passRootCold,
@@ -4064,6 +4064,7 @@ internal static class HotSearchCoordinator
         {
             Hash = rootHash,
             Score = rootEval.Score,
+            SubtreeHazardFlags = (byte)rootSummary.SubtreeHazardFlags,
             RolloutScore = 0,
             Cold = passRootCold,
             StateHandle = rootHandle,
@@ -4282,10 +4283,12 @@ internal static class HotSearchCoordinator
                 checkpointSeed.HasValue);
         bool canTrackZeroPaidPrefix = !disableUpperBoundEarlyStop
             && passCoversZeroPaid
-            && HotEconomicUpperBounds.CanComputeNodeUpperBound(in hotPolicy, allowPaidOptionalPotions: false);
+            && (HotEconomicUpperBounds.CanComputeNodeUpperBound(in hotPolicy, allowPaidOptionalPotions: false)
+                || hotPolicy.CanSubtreeBecomeBounded);
         bool canTrackPaidPrefix = !disableUpperBoundEarlyStop
             && passCoversPaid
-            && HotEconomicUpperBounds.CanComputeNodeUpperBound(in hotPolicy, allowPaidOptionalPotions: true);
+            && (HotEconomicUpperBounds.CanComputeNodeUpperBound(in hotPolicy, allowPaidOptionalPotions: true)
+                || hotPolicy.CanSubtreeBecomeBounded);
         bool canTrackUpperBounds = canTrackZeroPaidPrefix || canTrackPaidPrefix;
         bool hadExternalIncumbent = incumbent.HasCertifiedOverallBound || incumbent.HasCertifiedZeroPotionBound;
 
@@ -6401,12 +6404,15 @@ internal static class HotSearchCoordinator
         // so MinEnemyHp = int.MaxValue and MaxVictoryScore = long.MinValue certifies it cannot beat any incumbent >=_{1..9} usedBound.
         if (!waveAllowPaid && usedBound.HasCertifiedZeroPotionBound)
         {
+            bool zeroPrunedHasGrowth = usedBound.BestZeroPotionStrategyGoalHpCredit > 0
+                || usedBound.BestZeroPotionStrategyGoalCount > 0
+                || (policy.HasPotentialGrowthUpside && !policy.CanSubtreeBecomeBounded);
             HotTrackUpperBound zPruned = new(
                 isBounded: true,
                 maxValueCenti: usedBound.BestZeroPotionHpDeltaCenti,
                 maxNetHpDeltaCenti: usedBound.BestZeroPotionHpDeltaCenti,
                 requiresAllTargets: policy.HasAnyStrategyTargets,
-                hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+                hasUnboundedGrowthUpside: zeroPrunedHasGrowth,
                 minProjectedBattleHpLost: usedBound.BestZeroPotionBattleHpLost,
                 minProjectedBattlePotions: policy.BattlePotionsUsedSoFar,
                 minCombatEndedTurn: usedBound.BestZeroPotionEndTurn,
@@ -6417,12 +6423,15 @@ internal static class HotSearchCoordinator
 
         if (usedBound.HasCertifiedOverallBound)
         {
+            bool overallPrunedHasGrowth = usedBound.BestOverallStrategyGoalHpCredit > 0
+                || usedBound.BestOverallStrategyGoalCount > 0
+                || (policy.HasPotentialGrowthUpside && !policy.CanSubtreeBecomeBounded);
             HotTrackUpperBound oPruned = new(
                 isBounded: true,
                 maxValueCenti: usedBound.BestOverallValueCenti,
                 maxNetHpDeltaCenti: usedBound.BestOverallHpDeltaCenti,
                 requiresAllTargets: policy.HasAnyStrategyTargets,
-                hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+                hasUnboundedGrowthUpside: overallPrunedHasGrowth,
                 minProjectedBattleHpLost: usedBound.BestOverallBattleHpLost,
                 minProjectedBattlePotions: usedBound.BestOverallPotionCount,
                 minCombatEndedTurn: usedBound.BestOverallEndTurn,
@@ -6473,12 +6482,15 @@ internal static class HotSearchCoordinator
                 && IsCleanTheftRecovery(in key, in hotPolicy))
             {
                 long vCenti = (long)key.NetPersistentHpDeltaCenti - key.NetPotionOpportunityCostCenti;
+                bool winHasGrowthUpside = key.StrategyGoalHpCredit > 0
+                    || key.StrategyGoalCount > 0
+                    || (hotPolicy.HasPotentialGrowthUpside && !hotPolicy.CanSubtreeBecomeBounded);
                 HotTrackUpperBound winBound = new(
                     isBounded: true,
                     maxValueCenti: vCenti,
                     maxNetHpDeltaCenti: key.NetPersistentHpDeltaCenti,
                     requiresAllTargets: hotPolicy.HasAnyStrategyTargets,
-                    hasUnboundedGrowthUpside: hotPolicy.HasPotentialGrowthUpside,
+                    hasUnboundedGrowthUpside: winHasGrowthUpside,
                     minProjectedBattleHpLost: key.ProjectedBattleHpLost,
                     minProjectedBattlePotions: key.ProjectedBattlePotionCount,
                     minCombatEndedTurn: key.CombatEndedTurn,

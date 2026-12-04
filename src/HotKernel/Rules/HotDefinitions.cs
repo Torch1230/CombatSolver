@@ -278,6 +278,7 @@ internal sealed class HotCardDef
     public required HotHookMask HookMask { get; init; }
     public required bool CanHealPlayer { get; init; }
     public required bool CanGenerateUnknown { get; init; }
+    public bool CanReturnFromExhaust { get; init; }
     public required short SetupWeight { get; init; }
     public required int OpStart { get; init; }
     public required byte OpCount { get; init; }

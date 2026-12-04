@@ -172,6 +172,7 @@ internal readonly struct HotSearchPolicy
     public readonly bool HasModifyHealAmountHook;
     public readonly bool HasPureGrowthTargets;
     public readonly bool HasPotentialGrowthUpside;
+    public readonly bool CanSubtreeBecomeBounded;
     public readonly bool HasRelicTargets;
     public readonly bool HasAnyStrategyTargets;
     public readonly bool HasGrowthTargets;
@@ -287,11 +288,6 @@ internal readonly struct HotSearchPolicy
         BattlePotionsUsedSoFar = battleDamage.PotionsUsedSoFar;
         AcceptableBattleHpLoss = policy.AcceptableBattleHpLoss;
         HasRenewablePotionShapedRock = root.HasRenewablePotionShapedRock || rules.HasRenewablePotionShapedRock;
-        HasAnyHealOrUnknownGeneration = rules.HasAnyHealOrUnknownGeneration;
-        HasNonPotionHealOrUnknownGeneration = rules.HasNonPotionHealOrUnknownGeneration;
-        HasNonDeathSaveHealOrUnknown = rules.HasNonDeathSaveHealOrUnknown;
-        HasNonPotionNonDeathSaveHealOrUnknown = rules.HasNonPotionNonDeathSaveHealOrUnknown;
-        HasNonPotionNonDeathSaveHeal = rules.HasNonPotionNonDeathSaveHeal;
         HasRootCombatGeneratedPotion = rootState.CombatGeneratedPotionMask != 0;
         HasModifyHealAmountHook = (rootState.ActiveHookMask & (ulong)HotHookMask.ModifyHealAmount) != 0;
         IgnoreLongTermRewards = policy.IgnoreLongTermRewards;
@@ -426,14 +422,46 @@ internal readonly struct HotSearchPolicy
         HasOnPotionUsedRelic = rules.HasRelic(HotRelicId.ReptileTrinket) || rules.HasRelic(HotRelicId.BeltBuckle);
         HasPaelsTears = rules.HasRelic(HotRelicId.PaelsTears);
         HasIceCream = rules.HasRelic(HotRelicId.IceCream);
-        HasAlchemizeInDeck = rules.HasAlchemizeSource || root.PlayerCardIds.Contains("ALCHEMIZE");
-        HasPotentialGrowthUpside = !IgnoreLongTermRewards
-            && (HasPureGrowthTargets || rules.HasGrowthSource || HasAlchemizeInDeck);
         RegenPowerDefId = rules.GetPowerDefId(HotPowerId.RegenPower);
+
+        HotSubtreeCapabilityTable subtreeCaps = rules.SubtreeCapabilities;
+        HotSubtreeHazardFlags rootSubtreeHazards = rules.HasRootSubtreeHazards
+            ? (IgnoreLongTermRewards ? rules.RootSubtreeHazardsIgnoreGrowth : rules.RootSubtreeHazardsWithGrowth)
+            : HotSubtreeReachability.ScanStateHazards(in rootState, root.HotRoot?.RootCold, rules, HasSozu, IgnoreLongTermRewards);
+
+        bool rootSubtreeNonPotHazard = (rootSubtreeHazards & (HotSubtreeHazardFlags.NonPotionHealOrMaxHp
+            | HotSubtreeHazardFlags.PotionGeneration
+            | HotSubtreeHazardFlags.UnknownGeneration
+            | HotSubtreeHazardFlags.ActiveRegenPower)) != 0;
+        bool rootSubtreeGrowthHazard = (rootSubtreeHazards & HotSubtreeHazardFlags.GrowthUpside) != 0;
+        if ((rootSubtreeHazards & HotSubtreeHazardFlags.ModifyHealHook) != 0)
+            HasModifyHealAmountHook = true;
+
+        bool refinedNonPotNonDsHealOrUnknown = rules.HasRootSubtreeHazards
+            ? rootSubtreeNonPotHazard
+            : (rules.HasNonPotionNonDeathSaveHealOrUnknown || rootSubtreeNonPotHazard);
+        bool hasLizardTailOnlyHazard = rules.HasNonPotionHealOrUnknownGeneration && !rules.HasNonPotionNonDeathSaveHealOrUnknown;
+        HasNonPotionNonDeathSaveHealOrUnknown = refinedNonPotNonDsHealOrUnknown;
+        HasNonPotionHealOrUnknownGeneration = refinedNonPotNonDsHealOrUnknown || hasLizardTailOnlyHazard;
+        HasNonPotionNonDeathSaveHeal = rules.HasRootSubtreeHazards
+            ? (rootSubtreeHazards & (HotSubtreeHazardFlags.NonPotionHealOrMaxHp | HotSubtreeHazardFlags.PotionGeneration | HotSubtreeHazardFlags.ActiveRegenPower)) != 0
+            : (rules.HasNonPotionNonDeathSaveHeal || (rootSubtreeHazards & (HotSubtreeHazardFlags.NonPotionHealOrMaxHp | HotSubtreeHazardFlags.PotionGeneration | HotSubtreeHazardFlags.ActiveRegenPower)) != 0);
+
+        bool rootHasAlchemizeSource = rules.HasRootSubtreeHazards
+            ? ((rootSubtreeHazards & HotSubtreeHazardFlags.PotionGeneration) != 0
+                || (HasSozu && (rules.HasAlchemizeSource || root.PlayerCardIds.Contains("ALCHEMIZE"))))
+            : (rules.HasAlchemizeSource || root.PlayerCardIds.Contains("ALCHEMIZE") || (rootSubtreeHazards & HotSubtreeHazardFlags.PotionGeneration) != 0);
+        HasAlchemizeInDeck = rootHasAlchemizeSource;
+        HasPotentialGrowthUpside = !IgnoreLongTermRewards
+            && (HasPureGrowthTargets
+                || rootSubtreeGrowthHazard
+                || (!rules.HasRootSubtreeHazards && (rules.HasGrowthSource || HasAlchemizeInDeck)));
 
         int slotCount = Math.Min((int)rootState.PotionSlotCount, HotLimits.MaxPotions);
         RootPotionSlotCount = (byte)slotCount;
         int emptySlots = 0;
+        bool anyPotionHealOrUnknown = false;
+        bool anyNonDeathSavePotionHealOrUnknown = false;
 
         ushort forcedMask = 0;
         ushort disabledMask = 0;
@@ -478,11 +506,19 @@ internal readonly struct HotSearchPolicy
             }
 
             HotPotionDef pDef = rules.Potions[defId];
+            HotCustomPotionId pId = HotPotionPolicy.ResolvePotionId(pDef);
+            bool potionUnknownGen = pDef.CanGenerateUnknown
+                && !subtreeCaps.IsPotionCardGenClean(defId, IgnoreLongTermRewards, HasSozu);
+            if (pDef.CanHealPlayer || potionUnknownGen)
+            {
+                anyPotionHealOrUnknown = true;
+                if (pId != HotCustomPotionId.FairyInABottle)
+                    anyNonDeathSavePotionHealOrUnknown = true;
+            }
             if (!HotPotionPolicy.IsDefCombatUsable(pDef))
                 continue;
 
             searchableCount++;
-            HotCustomPotionId pId = HotPotionPolicy.ResolvePotionId(pDef);
             bool isAmbergris = pId == HotCustomPotionId.Ambergris;
             if (isAmbergris)
                 ambergrisMask |= (ushort)(1 << slot);
@@ -507,7 +543,7 @@ internal readonly struct HotSearchPolicy
                 if (pId == HotCustomPotionId.EntropicBrew)
                     entropicMask |= (ushort)(1 << slot);
                 if ((pDef.CanHealPlayer && pId != HotCustomPotionId.FairyInABottle && pId != HotCustomPotionId.HeartOfIron)
-                    || pDef.CanGenerateUnknown)
+                    || potionUnknownGen)
                 {
                     hasForcedOrZeroCostHealOrUnknown = true;
                 }
@@ -525,7 +561,7 @@ internal readonly struct HotSearchPolicy
                     zeroCostOptionalCount++;
                     zeroCostOptionalMask |= (ushort)(1 << slot);
                     if ((pDef.CanHealPlayer && pId != HotCustomPotionId.FairyInABottle && pId != HotCustomPotionId.HeartOfIron)
-                        || pDef.CanGenerateUnknown)
+                        || potionUnknownGen)
                     {
                         hasForcedOrZeroCostHealOrUnknown = true;
                     }
@@ -548,7 +584,7 @@ internal readonly struct HotSearchPolicy
                         ? HotSearchConstants.RunEndingPotionTieBreakCenti
                         : (int)Math.Min((long)Math.Max(0, minRawSpend) * HotSearchConstants.HpFixedScale, int.MaxValue);
 
-                    if (pDef.CanGenerateUnknown)
+                    if (potionUnknownGen)
                         paidUnknownGenMask |= slotBit;
 
                     if (pId == HotCustomPotionId.BloodPotion)
@@ -626,6 +662,9 @@ internal readonly struct HotSearchPolicy
         ReplacementHpCredit = replacementHp;
         BaseReplacementCreditCenti = replacementHp * HotSearchConstants.HpFixedScale;
 
+        HasAnyHealOrUnknownGeneration = HasNonPotionHealOrUnknownGeneration || anyPotionHealOrUnknown;
+        HasNonDeathSaveHealOrUnknown = HasNonPotionNonDeathSaveHealOrUnknown || anyNonDeathSavePotionHealOrUnknown;
+
         ForcedPotionSlotMask = forcedMask;
         DisabledPotionSlotMask = disabledMask;
         AmbergrisSlotMask = ambergrisMask;
@@ -672,6 +711,21 @@ internal readonly struct HotSearchPolicy
             (int)forcedCount,
             EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne ? 1 : 0);
         EarlyStopPotionUses = policy.MinimumRequiredPotionUses(battleDamage.PotionsUsedSoFar);
+
+        bool hasPermanentSubtreeBlocker = InitialPlayerMaxHp <= 0
+            || forcedCount > 0
+            || hasForcedOrZeroCostHealOrUnknown
+            || HasPureGrowthTargets
+            || ((entropicMask & forcedMask) != 0 && !HasSozu)
+            || subtreeCaps.HasPermanentRelicBlocker(HasSozu, IgnoreLongTermRewards);
+        bool rootZeroTrackBounded = InitialPlayerMaxHp > 0
+            && !HasNonPotionNonDeathSaveHealOrUnknown
+            && !hasForcedOrZeroCostHealOrUnknown
+            && !HasPureGrowthTargets
+            && !HasPotentialGrowthUpside
+            && !HasRootCombatGeneratedPotion
+            && !((HasAlchemizeInDeck || (entropicMask & forcedMask) != 0) && !HasSozu);
+        CanSubtreeBecomeBounded = !hasPermanentSubtreeBlocker && !rootZeroTrackBounded;
     }
 
     internal HotSearchPolicy(
@@ -803,7 +857,8 @@ internal readonly struct HotSearchPolicy
         bool hasPotentialGrowthUpside = false,
         ushort rootRegenPotionSlotMask = 0,
         int[]? potionCarryHp = null,
-        ushort zeroCostOptionalSlotMask = 0)
+        ushort zeroCostOptionalSlotMask = 0,
+        bool canSubtreeBecomeBounded = false)
     {
         this = default;
         StartTurnNumber = startTurnNumber;
@@ -904,6 +959,7 @@ internal readonly struct HotSearchPolicy
         HasPureGrowthTargets = hasUnboundedPureGrowthTargets || effectiveGrowthBudgets.IsEnabled || (requiredGrowthCounts is { Length: > 0 });
         HasPotentialGrowthUpside = !ignoreLongTermRewards
             && (hasPotentialGrowthUpside || HasPureGrowthTargets || hasAlchemizeInDeck);
+        CanSubtreeBecomeBounded = canSubtreeBecomeBounded;
         HasBoundedGrowthTargets = !hasUnboundedPureGrowthTargets && requiredGrowthCounts is { Length: > 0 };
         RequiredGrowthCounts = requiredGrowthCounts ?? [];
         if (HasBoundedGrowthTargets && RequiredGrowthCounts.Length >= 11)
@@ -2518,6 +2574,40 @@ internal static class HotEconomicUpperBounds
     }
 
     /// <summary>
+    /// Shared per-node eligibility check supporting both root-static clean gates and per-subtree
+    /// dynamically scanned <see cref="HotSubtreeHazardFlags"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool CanComputeNodeUpperBoundForSubtree(
+        in HotSearchPolicy policy,
+        bool allowPaidOptionalPotions,
+        HotSubtreeHazardFlags subtreeHazards)
+    {
+        if ((subtreeHazards & HotSubtreeHazardFlags.Scanned) == 0)
+            return CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions);
+
+        if (policy.InitialPlayerMaxHp <= 0
+            || policy.HasForcedOrZeroCostHealOrUnknownPotion
+            || policy.HasPureGrowthTargets
+            || (policy.HasForcedEntropicBrew && !policy.HasSozu))
+        {
+            return false;
+        }
+
+        if ((subtreeHazards & HotSubtreeHazardFlags.BlocksZeroPaidBound) != 0)
+            return false;
+
+        if (allowPaidOptionalPotions
+            && policy.HasPaidHealPotion
+            && (policy.HasModifyHealAmountHook || (subtreeHazards & HotSubtreeHazardFlags.ModifyHealHook) != 0))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Sound O(1) terminal upper bound for any clean (<c>DeathSaveUseCount == 0</c>) victory reachable from
     /// a node on either <c>ZeroPaid</c> (<paramref name="allowPaidOptionalPotions"/> == <c>false</c>) or
     /// <c>AnyPotion</c> (<paramref name="allowPaidOptionalPotions"/> == <c>true</c>) track.
@@ -2543,7 +2633,10 @@ internal static class HotEconomicUpperBounds
         int currentExplicitPotionCount = -1,
         int currentOptionalPaidPotionCount = -1,
         int maxPotionUses = -1,
-        int maxOptionalPaidPotions = -1)
+        int maxOptionalPaidPotions = -1,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0)
         => TryEvaluatePaidSubsetBoundCore(
             playerHp,
             playerMaxHp,
@@ -2564,7 +2657,10 @@ internal static class HotEconomicUpperBounds
             currentExplicitPotionCount,
             currentOptionalPaidPotionCount,
             maxPotionUses,
-            maxOptionalPaidPotions);
+            maxOptionalPaidPotions,
+            subtreeHazards,
+            nodeGrowthHpCredit,
+            nodeAlchemizeCount);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryComputeNodeTerminalUpperBoundWithMinPotions(
@@ -2586,7 +2682,10 @@ internal static class HotEconomicUpperBounds
         int currentExplicitPotionCount = -1,
         int currentOptionalPaidPotionCount = -1,
         int maxPotionUses = -1,
-        int maxOptionalPaidPotions = -1)
+        int maxOptionalPaidPotions = -1,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0)
         => TryEvaluatePaidSubsetBoundCore(
             playerHp,
             playerMaxHp,
@@ -2607,7 +2706,10 @@ internal static class HotEconomicUpperBounds
             currentExplicitPotionCount,
             currentOptionalPaidPotionCount,
             maxPotionUses,
-            maxOptionalPaidPotions);
+            maxOptionalPaidPotions,
+            subtreeHazards,
+            nodeGrowthHpCredit,
+            nodeAlchemizeCount);
 
     /// <summary>
     /// Sound O(1) upper bound specifically for clean <c>Paid</c>-track victories (<c>OptionalPaidPotionCount &gt;= 1</c>)
@@ -2631,7 +2733,10 @@ internal static class HotEconomicUpperBounds
         bool isVictory = false,
         int currentExplicitPotionCount = -1,
         int maxPotionUses = -1,
-        int maxOptionalPaidPotions = -1)
+        int maxOptionalPaidPotions = -1,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0)
         => TryEvaluatePaidSubsetBoundCore(
             playerHp,
             playerMaxHp,
@@ -2652,7 +2757,10 @@ internal static class HotEconomicUpperBounds
             currentExplicitPotionCount,
             currentOptionalPaidPotionCount: optionalPaidPotionCount,
             maxPotionUses,
-            maxOptionalPaidPotions);
+            maxOptionalPaidPotions,
+            subtreeHazards,
+            nodeGrowthHpCredit,
+            nodeAlchemizeCount);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryComputeNodePaidTrackUpperBoundWithMinPotions(
@@ -2673,7 +2781,10 @@ internal static class HotEconomicUpperBounds
         bool isVictory = false,
         int currentExplicitPotionCount = -1,
         int maxPotionUses = -1,
-        int maxOptionalPaidPotions = -1)
+        int maxOptionalPaidPotions = -1,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0)
         => TryEvaluatePaidSubsetBoundCore(
             playerHp,
             playerMaxHp,
@@ -2694,7 +2805,10 @@ internal static class HotEconomicUpperBounds
             currentExplicitPotionCount,
             currentOptionalPaidPotionCount: optionalPaidPotionCount,
             maxPotionUses,
-            maxOptionalPaidPotions);
+            maxOptionalPaidPotions,
+            subtreeHazards,
+            nodeGrowthHpCredit,
+            nodeAlchemizeCount);
 
     private static bool TryEvaluatePaidSubsetBoundCore(
         int playerHp,
@@ -2716,13 +2830,16 @@ internal static class HotEconomicUpperBounds
         int currentExplicitPotionCount,
         int currentOptionalPaidPotionCount,
         int maxPotionUses,
-        int maxOptionalPaidPotions)
+        int maxOptionalPaidPotions,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0)
     {
         upperBoundValueCenti = long.MaxValue;
         upperBoundHpDeltaCenti = int.MaxValue;
         minAddedPaidPotions = 0;
 
-        if (!CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions))
+        if (!CanComputeNodeUpperBoundForSubtree(in policy, allowPaidOptionalPotions, subtreeHazards))
             return false;
         if (currentNetPotionCostCenti < 0 || currentNetPotionCostCenti >= int.MaxValue)
             return false;
@@ -2735,7 +2852,9 @@ internal static class HotEconomicUpperBounds
         {
             return false;
         }
-        if (activeRegenStacks > 0 && policy.HasModifyHealAmountHook)
+        bool hasModifyHeal = policy.HasModifyHealAmountHook
+            || (subtreeHazards & HotSubtreeHazardFlags.ModifyHealHook) != 0;
+        if (activeRegenStacks > 0 && hasModifyHeal)
             return false;
 
         // P0-3: Descendants of any consumed generator / unknown-gen / unbounded-heal potion, or any node
@@ -2810,7 +2929,10 @@ internal static class HotEconomicUpperBounds
         bool beltDropActive = policy.BeltFullAtRoot && policy.BaseReplacementCreditCenti > 0;
         bool canFreeSlotWithoutPaid = emptyPotionSlots > 0 || hasUnconsumedForcedOrFree;
         long baseReplacementCenti = policy.BaseReplacementCreditCenti;
-        long maxNonMeatRelicCenti = policy.MaxNonMeatRelicCreditCenti;
+        long earnedGrowthCenti = nodeGrowthHpCredit != 0
+            ? (long)policy.EconomicGrowthHp(nodeGrowthHpCredit, nodeAlchemizeCount) * HotSearchConstants.HpFixedScale
+            : 0L;
+        long maxNonMeatRelicCenti = policy.MaxNonMeatRelicCreditCenti + earnedGrowthCenti;
 
         // Fast exact O(1) evaluation when only the empty subset S = {} is legal (ZeroPaid or cap reached).
         if (maxSubsetSize == 0)
@@ -2831,9 +2953,9 @@ internal static class HotEconomicUpperBounds
 
         // At least one non-empty paid subset is legal; any unknown-gen / EntropicBrew / unbounded-heal
         // slot in remainingPaidMask can belong to a legal subset and must return Unbounded until resolved.
-        if ((remainingPaidMask & (policy.PaidUnknownGenSlotMask | policy.PaidEntropicBrewSlotMask | policy.PaidUnboundedHealSlotMask)) != 0)
+        if ((remainingPaidMask & (policy.PaidUnknownGenSlotMask | policy.EntropicBrewSlotMask | policy.PaidUnboundedHealSlotMask)) != 0)
             return false;
-        if ((remainingPaidMask & policy.PaidHealPotionSlotMask) != 0 && policy.HasModifyHealAmountHook)
+        if ((remainingPaidMask & policy.PaidHealPotionSlotMask) != 0 && hasModifyHeal)
             return false;
 
         if (remainingCount <= ExactSubsetMaxPaidSlots)
@@ -3411,7 +3533,7 @@ internal static class HotEconomicUpperBounds
             return false;
 
         // Step 6: strategy goals & realized growth count (P1-8)
-        if (bound.HasUnboundedGrowthUpside || policy.HasPotentialGrowthUpside)
+        if (bound.HasUnboundedGrowthUpside || (policy.HasPotentialGrowthUpside && !policy.CanSubtreeBecomeBounded))
             return false;
         if ((bound.RequiresAllTargets || policy.HasAnyStrategyTargets) && !incumbent.AllStrategyTargetsSatisfied)
             return false;
@@ -3473,7 +3595,7 @@ internal static class HotEconomicUpperBounds
         if (bound.MaxNetHpDeltaCenti > incumbent.BestOverallHpDeltaCenti)
             return false;
 
-        if (bound.HasUnboundedGrowthUpside || policy.HasPotentialGrowthUpside)
+        if (bound.HasUnboundedGrowthUpside || (policy.HasPotentialGrowthUpside && !policy.CanSubtreeBecomeBounded))
             return false;
         if ((bound.RequiresAllTargets || policy.HasAnyStrategyTargets) && !incumbent.BestOverallAllTargetsSatisfied)
             return false;
@@ -3555,7 +3677,11 @@ internal static class HotEconomicUpperBounds
         bool playerMaxHpOverflowed = false,
         int currentExplicitPotionCount = -1,
         int maxPotionUses = -1,
-        int maxOptionalPaidPotions = -1)
+        int maxOptionalPaidPotions = -1,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0,
+        byte nodeGrowthRewardCount = 0)
     {
         if (isDefeatOrEventDefeat || deathSaveUseCount > 0 || optionalPaidPotionCount > 0)
             return HotTrackUpperBound.Dead;
@@ -3587,7 +3713,10 @@ internal static class HotEconomicUpperBounds
                 currentExplicitPotionCount: currentExplicitPotionCount,
                 currentOptionalPaidPotionCount: optionalPaidPotionCount,
                 maxPotionUses: maxPotionUses,
-                maxOptionalPaidPotions: maxOptionalPaidPotions))
+                maxOptionalPaidPotions: maxOptionalPaidPotions,
+                subtreeHazards: subtreeHazards,
+                nodeGrowthHpCredit: nodeGrowthHpCredit,
+                nodeAlchemizeCount: nodeAlchemizeCount))
         {
             return HotTrackUpperBound.Unbounded;
         }
@@ -3595,6 +3724,13 @@ internal static class HotEconomicUpperBounds
         if (nodeMaxV == long.MinValue)
             return HotTrackUpperBound.Dead;
 
+        bool nodeScanned = (subtreeHazards & HotSubtreeHazardFlags.Scanned) != 0;
+        bool nodeHasGrowthUpside = nodeScanned
+            ? ((subtreeHazards & HotSubtreeHazardFlags.GrowthUpside) != 0
+                || nodeGrowthHpCredit > 0
+                || nodeGrowthRewardCount > 0
+                || policy.HasPureGrowthTargets)
+            : policy.HasPotentialGrowthUpside;
         int minHpLost = (int)Math.Min(int.MaxValue, (long)policy.BattleHpLostSoFar + hpLost);
         int minZeroPotions = (int)Math.Min(
             int.MaxValue,
@@ -3604,7 +3740,7 @@ internal static class HotEconomicUpperBounds
             maxValueCenti: nodeMaxV,
             maxNetHpDeltaCenti: nodeMaxHpDelta,
             requiresAllTargets: policy.HasAnyStrategyTargets,
-            hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+            hasUnboundedGrowthUpside: nodeHasGrowthUpside,
             minProjectedBattleHpLost: minHpLost,
             minProjectedBattlePotions: minZeroPotions,
             minCombatEndedTurn: turn,
@@ -3643,7 +3779,11 @@ internal static class HotEconomicUpperBounds
         bool playerMaxHpOverflowed = false,
         int currentExplicitPotionCount = -1,
         int maxPotionUses = -1,
-        int maxOptionalPaidPotions = -1)
+        int maxOptionalPaidPotions = -1,
+        HotSubtreeHazardFlags subtreeHazards = HotSubtreeHazardFlags.None,
+        int nodeGrowthHpCredit = 0,
+        ushort nodeAlchemizeCount = 0,
+        byte nodeGrowthRewardCount = 0)
     {
         if (isDefeatOrEventDefeat || deathSaveUseCount > 0)
             return HotTrackUpperBound.Dead;
@@ -3677,7 +3817,10 @@ internal static class HotEconomicUpperBounds
                 isVictory: isVictory,
                 currentExplicitPotionCount: currentExplicitPotionCount,
                 maxPotionUses: maxPotionUses,
-                maxOptionalPaidPotions: maxOptionalPaidPotions))
+                maxOptionalPaidPotions: maxOptionalPaidPotions,
+                subtreeHazards: subtreeHazards,
+                nodeGrowthHpCredit: nodeGrowthHpCredit,
+                nodeAlchemizeCount: nodeAlchemizeCount))
         {
             return HotTrackUpperBound.Unbounded;
         }
@@ -3702,6 +3845,13 @@ internal static class HotEconomicUpperBounds
                 : Math.Max(1, (int)minAddedPaidPotions));
             minNodePaidPots = Math.Max(potionCount + minAddedTotal, trackFloorPotions);
         }
+        bool nodeScanned = (subtreeHazards & HotSubtreeHazardFlags.Scanned) != 0;
+        bool nodeHasGrowthUpside = nodeScanned
+            ? ((subtreeHazards & HotSubtreeHazardFlags.GrowthUpside) != 0
+                || nodeGrowthHpCredit > 0
+                || nodeGrowthRewardCount > 0
+                || policy.HasPureGrowthTargets)
+            : policy.HasPotentialGrowthUpside;
         int minHpLost = (int)Math.Min(int.MaxValue, (long)policy.BattleHpLostSoFar + hpLost);
         int minPaidPotions = (int)Math.Min(
             int.MaxValue,
@@ -3711,7 +3861,7 @@ internal static class HotEconomicUpperBounds
             maxValueCenti: nodeMaxV,
             maxNetHpDeltaCenti: nodeMaxHpDelta,
             requiresAllTargets: policy.HasAnyStrategyTargets,
-            hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+            hasUnboundedGrowthUpside: nodeHasGrowthUpside,
             minProjectedBattleHpLost: minHpLost,
             minProjectedBattlePotions: minPaidPotions,
             minCombatEndedTurn: turn,
@@ -3725,7 +3875,16 @@ internal static class HotEconomicUpperBounds
         in HotSearchPolicy policy,
         int maxPotionUses = -1,
         int maxOptionalPaidPotions = -1)
-        => ComputeZeroPaidTrackNodeBound(
+    {
+        HotSubtreeHazardFlags nodeHazards = (HotSubtreeHazardFlags)node.SubtreeHazardFlags;
+        bool nodeScanned = (nodeHazards & HotSubtreeHazardFlags.Scanned) != 0;
+        int nodeRegenStacks = nodeScanned
+            ? ((nodeHazards & HotSubtreeHazardFlags.ActiveRegenPower) != 0 ? 1 : 0)
+            : -1;
+        ushort nodeCombatGenMask = (nodeHazards & HotSubtreeHazardFlags.LiveCombatGeneratedPotion) != 0
+            ? (ushort)1
+            : (ushort)0;
+        return ComputeZeroPaidTrackNodeBound(
             playerHp: node.PlayerHp,
             playerMaxHp: Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta),
             deathSaveUseCount: node.DeathSaveUseCount,
@@ -3743,12 +3902,17 @@ internal static class HotEconomicUpperBounds
             enemyHp: node.EnemyHp,
             score: node.Score,
             in policy,
-            activeRegenStacks: -1,
-            combatGeneratedPotionMask: 0,
+            activeRegenStacks: nodeRegenStacks,
+            combatGeneratedPotionMask: nodeCombatGenMask,
             playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue,
             currentExplicitPotionCount: node.ExplicitPotionCount,
             maxPotionUses: maxPotionUses,
-            maxOptionalPaidPotions: maxOptionalPaidPotions);
+            maxOptionalPaidPotions: maxOptionalPaidPotions,
+            subtreeHazards: nodeHazards,
+            nodeGrowthHpCredit: node.GrowthHpCredit,
+            nodeAlchemizeCount: node.AlchemizeCount,
+            nodeGrowthRewardCount: node.GrowthRewardCount);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static HotTrackUpperBound ComputePaidTrackNodeBound(
@@ -3756,7 +3920,16 @@ internal static class HotEconomicUpperBounds
         in HotSearchPolicy policy,
         int maxPotionUses = -1,
         int maxOptionalPaidPotions = -1)
-        => ComputePaidTrackNodeBound(
+    {
+        HotSubtreeHazardFlags nodeHazards = (HotSubtreeHazardFlags)node.SubtreeHazardFlags;
+        bool nodeScanned = (nodeHazards & HotSubtreeHazardFlags.Scanned) != 0;
+        int nodeRegenStacks = nodeScanned
+            ? ((nodeHazards & HotSubtreeHazardFlags.ActiveRegenPower) != 0 ? 1 : 0)
+            : -1;
+        ushort nodeCombatGenMask = (nodeHazards & HotSubtreeHazardFlags.LiveCombatGeneratedPotion) != 0
+            ? (ushort)1
+            : (ushort)0;
+        return ComputePaidTrackNodeBound(
             playerHp: node.PlayerHp,
             playerMaxHp: Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta),
             deathSaveUseCount: node.DeathSaveUseCount,
@@ -3775,10 +3948,15 @@ internal static class HotEconomicUpperBounds
             enemyHp: node.EnemyHp,
             score: node.Score,
             in policy,
-            activeRegenStacks: -1,
-            combatGeneratedPotionMask: 0,
+            activeRegenStacks: nodeRegenStacks,
+            combatGeneratedPotionMask: nodeCombatGenMask,
             playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue,
             currentExplicitPotionCount: node.ExplicitPotionCount,
             maxPotionUses: maxPotionUses,
-            maxOptionalPaidPotions: maxOptionalPaidPotions);
+            maxOptionalPaidPotions: maxOptionalPaidPotions,
+            subtreeHazards: nodeHazards,
+            nodeGrowthHpCredit: node.GrowthHpCredit,
+            nodeAlchemizeCount: node.AlchemizeCount,
+            nodeGrowthRewardCount: node.GrowthRewardCount);
+    }
 }

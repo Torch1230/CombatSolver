@@ -109,6 +109,29 @@ internal sealed class HotRules
     /// </summary>
     public bool HasGrowthSource { get; init; }
 
+    private HotSubtreeCapabilityTable? _subtreeCapabilities;
+
+    /// <summary>
+    /// Precomputed zero-allocation transitive-closure capability table over all frozen combat generation pools.
+    /// Eagerly populated by <see cref="HotRootBuilder"/> and lazily built for synthetic test rules.
+    /// </summary>
+    public HotSubtreeCapabilityTable SubtreeCapabilities
+    {
+        get
+        {
+            HotSubtreeCapabilityTable? table = Volatile.Read(ref _subtreeCapabilities);
+            if (table != null)
+                return table;
+            HotSubtreeCapabilityTable built = HotSubtreeReachability.BuildCapabilityTable(this);
+            return Interlocked.CompareExchange(ref _subtreeCapabilities, built, null) ?? built;
+        }
+        init => _subtreeCapabilities = value;
+    }
+
+    public bool HasRootSubtreeHazards { get; internal set; }
+    public HotSubtreeHazardFlags RootSubtreeHazardsWithGrowth { get; internal set; }
+    public HotSubtreeHazardFlags RootSubtreeHazardsIgnoreGrowth { get; internal set; }
+
     public int PostCombatRelicUnconditionalHeal { get; init; }
     public int PostCombatRelicWoundedHeal { get; init; }
     public int PostCombatRelicWoundedHpPercent { get; init; }

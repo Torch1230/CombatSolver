@@ -3601,7 +3601,10 @@ internal static class HotKernelChecks
                 ushort[]? unlockedPotionPool = null,
                 bool hasAnyHealOrUnknown = false,
                 bool hasAlchemizeSource = false,
-                bool hasGrowthSource = false)
+                bool hasGrowthSource = false,
+                ushort[]? combatColorlessPool = null,
+                ushort[]? unlockedCharPool = null,
+                ushort[]? otherCharPool = null)
             {
                 HotMonsterNode hitNode = new()
                 {
@@ -3653,14 +3656,20 @@ internal static class HotKernelChecks
                         powerByEntry[powers[i].Entry] = powers[i].DefId;
                 }
 
+                ushort[] cardDefByCardId = new ushort[(int)HotCustomCardId.Count];
                 Dictionary<string, ushort> cardByEntry = new(StringComparer.Ordinal);
                 bool[] supCards = new bool[cards.Length];
                 supCards[0] = true;
                 for (int i = 1; i < cards.Length; i++)
                 {
                     supCards[i] = true;
-                    if (cards[i] != null && !string.IsNullOrEmpty(cards[i].Entry))
-                        cardByEntry[cards[i].Entry] = cards[i].DefId;
+                    if (cards[i] != null)
+                    {
+                        if (!string.IsNullOrEmpty(cards[i].Entry))
+                            cardByEntry[cards[i].Entry] = cards[i].DefId;
+                        if (cards[i].CardId != HotCustomCardId.None && (uint)(int)cards[i].CardId < (uint)cardDefByCardId.Length)
+                            cardDefByCardId[(int)cards[i].CardId] = cards[i].DefId;
+                    }
                 }
                 bool[] supPowers = new bool[powers.Length];
                 Array.Fill(supPowers, true);
@@ -3677,7 +3686,11 @@ internal static class HotKernelChecks
                     Monsters = monsters,
                     EffectOps = ops,
                     MonsterMachines = machines,
+                    CardDefIdByCardId = cardDefByCardId,
                     PowerDefIdByPowerId = powerDefByPowerId,
+                    CombatColorlessPool = combatColorlessPool ?? [],
+                    UnlockedCharacterCardPool = unlockedCharPool ?? [],
+                    OtherCharacterCardPool = otherCharPool ?? [],
                     UnlockedPotionPool = unlockedPotionPool ?? [],
                     ActiveRelicDefIds = [],
                     ActiveRelics = [],
@@ -3774,17 +3787,21 @@ internal static class HotKernelChecks
                 HotCustomCardId cardId = HotCustomCardId.None,
                 bool canHeal = false,
                 bool canGenerateUnknown = false,
-                HotCardKeywordMask baseKeywords = HotCardKeywordMask.None) => new()
+                HotCardKeywordMask baseKeywords = HotCardKeywordMask.None,
+                bool canReturnFromExhaust = false,
+                sbyte baseStarCost = -1,
+                CardRarity rarity = CardRarity.Common) => new()
             {
                 DefId = defId,
                 CanonicalDefId = defId,
                 CardId = cardId,
                 Entry = entry,
                 Type = type,
+                Rarity = rarity,
                 Target = target,
                 BaseCost = cost,
                 UpgradedCost = cost,
-                BaseStarCost = -1,
+                BaseStarCost = baseStarCost,
                 BaseKeywords = (byte)baseKeywords,
                 BaseDamage = damage,
                 UpgradedDamage = damage,
@@ -3797,6 +3814,7 @@ internal static class HotKernelChecks
                 HookMask = HotHookMask.None,
                 CanHealPlayer = canHeal,
                 CanGenerateUnknown = canGenerateUnknown,
+                CanReturnFromExhaust = canReturnFromExhaust,
                 SetupWeight = 0,
                 OpStart = opStart,
                 OpCount = opCount,
@@ -3877,6 +3895,11 @@ internal static class HotKernelChecks
                 out HotSearchPolicy forcedHighDmgPol,
                 out HotRootBundle paidBlockPotBundle,
                 out HotSearchPolicy paidBlockPotPol);
+            RunSuite7Opt1(
+                out HotRootBundle quasarOracleBundle,
+                out HotSearchPolicy quasarOraclePol,
+                out HotRootBundle eidolonOracleBundle,
+                out HotSearchPolicy eidolonOraclePol);
             RunSuite8(
                 fleeingMinionBundle, in fleeingMinionPol,
                 rockCoordBundle, in rockCoordPol,
@@ -3885,7 +3908,9 @@ internal static class HotKernelChecks
                 opt2NarrowBeamBundle, in opt2NarrowBeamPol,
                 opt2BranchTruncBundle, in opt2BranchTruncPol,
                 forcedHighDmgBundle, in forcedHighDmgPol,
-                paidBlockPotBundle, in paidBlockPotPol);
+                paidBlockPotBundle, in paidBlockPotPol,
+                quasarOracleBundle, in quasarOraclePol,
+                eidolonOracleBundle, in eidolonOraclePol);
 
             [MethodImpl(MethodImplOptions.NoInlining)]
             static void RunSuite7CorePartA()
@@ -5665,6 +5690,263 @@ internal static class HotKernelChecks
             }
 
             [MethodImpl(MethodImplOptions.NoInlining)]
+            static void RunSuite7Opt1(
+                out HotRootBundle quasarOracleBundle,
+                out HotSearchPolicy quasarOraclePol,
+                out HotRootBundle eidolonOracleBundle,
+                out HotSearchPolicy eidolonOraclePol)
+            {
+            // ---- Wave B Opt #1: Per-subtree reachable healing, generation & growth analysis ----
+            {
+                // Opt1-1a: Filtered generation pool transitive closure (clean pool vs hazardous 2nd-order pool)
+                HotCardEffectOp[] closureOps =
+                [
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.Heal, HotCardOpFlags.UseCardMagic),
+                ];
+                HotCardDef cleanHit = MakeTestCard(1, "CLEAN_HIT", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                HotCardDef quasarCard = MakeTestCard(2, "QUASAR", CardType.Skill, TargetType.Self, cost: 0, cardId: HotCustomCardId.Quasar, canGenerateUnknown: true, baseKeywords: HotCardKeywordMask.Exhaust, baseStarCost: 0);
+                HotCardDef discoveryCard = MakeTestCard(3, "DISCOVERY", CardType.Skill, TargetType.Self, cost: 1, cardId: HotCustomCardId.Discovery, canGenerateUnknown: true, baseKeywords: HotCardKeywordMask.Exhaust);
+                HotCardDef deckOnlyGa = MakeTestCard(4, "GENETIC_ALGORITHM", CardType.Skill, TargetType.Self, cost: 1, cardId: HotCustomCardId.GeneticAlgorithm);
+                HotCardDef bandageUp = MakeTestCard(5, "BANDAGE_UP", CardType.Skill, TargetType.Self, cost: 0, magic: 4, opStart: 1, opCount: 1, canHeal: true, baseKeywords: HotCardKeywordMask.Exhaust);
+
+                // Clean 2-hop closure: QUASAR -> CombatColorlessPool [CLEAN_HIT, DISCOVERY] -> UnlockedChar [CLEAN_HIT, GENETIC_ALGORITHM (DeckOnlyGrowth)]
+                // Generated GeneticAlgorithm has HasDeckVersion == false so cannot grow -> entire closure is 0-hazard!
+                HotRules cleanClosureRules = BuildRichSyntheticRules(
+                    [null!, cleanHit, quasarCard, discoveryCard, deckOnlyGa],
+                    closureOps, [null!], [null!], enemyDamage: 6,
+                    combatColorlessPool: [1, 3],
+                    unlockedCharPool: [1, 4]);
+                CombatHotState cleanQuasarState = MakeBaseState(70, 90, enemyHp: 12, energy: 2);
+                HotPiles.AddCard(ref cleanQuasarState, new HotCard { CardDefId = 2, CardUid = 1, UpgradeLevel = 1, BaseEnergyCost = 0, BaseStarCost = 0, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Hand, 0);
+                HotSubtreeHazardFlags cleanClosureHazards = HotSubtreeReachability.ScanStateHazards(
+                    in cleanQuasarState, null, cleanClosureRules, hasSozu: false, ignoreLongTermRewards: false);
+                Check(cleanClosureHazards == HotSubtreeHazardFlags.Scanned,
+                    $"Suite 7 (Opt1-1a): clean 2-hop QUASAR->Discovery->DeckOnlyGA closure MUST be 0-hazard Scanned, got {cleanClosureHazards}.");
+
+                // Hazardous 2-hop closure: QUASAR -> CombatColorlessPool [DISCOVERY] -> UnlockedChar [BANDAGE_UP] -> MUST flag NonPotionHealOrMaxHp!
+                HotRules twoHopHazardRules = BuildRichSyntheticRules(
+                    [null!, cleanHit, quasarCard, discoveryCard, bandageUp],
+                    closureOps, [null!], [null!], enemyDamage: 6,
+                    combatColorlessPool: [3],
+                    unlockedCharPool: [4]);
+                HotSubtreeHazardFlags twoHopHazards = HotSubtreeReachability.ScanStateHazards(
+                    in cleanQuasarState, null, twoHopHazardRules, hasSozu: false, ignoreLongTermRewards: false);
+                Check((twoHopHazards & HotSubtreeHazardFlags.NonPotionHealOrMaxHp) != 0,
+                    $"Suite 7 (Opt1-1a): 2-hop QUASAR->Discovery->BandageUp closure MUST flag NonPotionHealOrMaxHp, got {twoHopHazards}.");
+
+                // Opt1-1b: QUASAR+1 (Exhaust) with hazardous CombatColorlessPool [CLEAN_HIT, BANDAGE_UP]:
+                // Before QUASAR resolves -> Unbounded (cannot prune); after QUASAR resolves harmless CLEAN_HIT -> L2/L3 re-enables and certifies!
+                HotCardDef quasarStrike5 = MakeTestCard(1, "Q_STRIKE5", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 5, opStart: 0, opCount: 1);
+                HotCardDef quasarHit6 = MakeTestCard(2, "Q_HIT6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                HotCardDef quasarBandage = MakeTestCard(3, "BANDAGE_UP", CardType.Skill, TargetType.Self, cost: 0, magic: 6, opStart: 1, opCount: 1, canHeal: true, baseKeywords: HotCardKeywordMask.Exhaust);
+                HotCardDef quasarExh = MakeTestCard(4, "QUASAR", CardType.Skill, TargetType.Self, cost: 0, cardId: HotCustomCardId.Quasar, canGenerateUnknown: true, baseKeywords: HotCardKeywordMask.Exhaust, baseStarCost: 0);
+                HotCardDef quasarPing10 = MakeTestCard(5, "Q_PING10", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, opStart: 0, opCount: 1);
+                HotRules qRules = BuildRichSyntheticRules(
+                    [null!, quasarStrike5, quasarHit6, quasarBandage, quasarExh, quasarPing10],
+                    closureOps, [null!], [null!], enemyDamage: 8, baseMaxEnergy: 2, baseHandDraw: 2,
+                    hasAnyHealOrUnknown: true,
+                    combatColorlessPool: [2, 3]);
+                CombatHotState qState = MakeBaseState(70, 90, enemyHp: 15, energy: 2);
+                qState.Rng[(int)HotRngStream.CombatCardGeneration] = new HotRngState { S0 = 11, S1 = 22, S2 = 33, S3 = 44 };
+                HotPiles.AddCard(ref qState, new HotCard { CardDefId = 4, CardUid = 1, UpgradeLevel = 1, BaseEnergyCost = 0, BaseStarCost = 0, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref qState, new HotCard { CardDefId = 5, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref qState, new HotCard { CardDefId = 1, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 2);
+                HotPiles.AddCard(ref qState, new HotCard { CardDefId = 1, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref qState, new HotCard { CardDefId = 1, CardUid = 5, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotSearchPolicy qPol = new(
+                    70, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled,
+                    hasNonDeathSaveHealOrUnknown: true,
+                    hasNonPotionNonDeathSaveHealOrUnknown: true,
+                    canSubtreeBecomeBounded: true);
+                quasarOracleBundle = new HotRootBundle(qRules, qState, null);
+                quasarOraclePol = qPol;
+
+                // Direct pre-resolution vs post-resolution subtree scan check
+                HotFastSummary qPreSum = HotEvaluator.ExtractStage1(in qState, in qPol, null, qRules);
+                Check((qPreSum.SubtreeHazardFlags & HotSubtreeHazardFlags.NonPotionHealOrMaxHp) != 0
+                    && !HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                        70, 90, 0, 0, 0, 0, 0, allowPaidOptionalPotions: false, in qPol, out _, out _,
+                        subtreeHazards: qPreSum.SubtreeHazardFlags),
+                    $"Suite 7 (Opt1-1b): unresolved hazardous-pool QUASAR+1 MUST stay Unbounded (flags={qPreSum.SubtreeHazardFlags}).");
+
+                // Simulate QUASAR+1 moved to Exhaust and harmless Q_HIT6 added to Hand -> subtree MUST flip safe and prune!
+                CombatHotState qResolvedHarmless = qState;
+                HotPiles.MoveCard(ref qResolvedHarmless, 0, HotPileKind.Exhaust, 0);
+                HotPiles.AddCard(ref qResolvedHarmless, new HotCard { CardDefId = 2, CardUid = 60, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                qResolvedHarmless.Player.CurrentHp = 62;
+                qResolvedHarmless.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost] = 8;
+                HotFastSummary qHarmlessSum = HotEvaluator.ExtractStage1(in qResolvedHarmless, in qPol, null, qRules);
+                HotIncumbentBound qInc = HotIncumbentBound.None;
+                HotRouteKey qWin0 = MakeCleanWinKey(0, 0, projectedBattleHpLost: 0, endTurn: 1);
+                Check(qHarmlessSum.SubtreeHazardFlags == HotSubtreeHazardFlags.Scanned
+                    && HotEvaluator.TryUpdateCertifiedIncumbent(ref qInc, in qWin0, in qPol)
+                    && HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                        qHarmlessSum.PlayerHp, qHarmlessSum.PlayerMaxHp, 0, 0, 0, 0, 0, false, in qPol,
+                        out long qUval, out int qUhp, subtreeHazards: qHarmlessSum.SubtreeHazardFlags)
+                    && qUval == -800 && qUhp == -800
+                    && HotEvaluator.IsPrunedByCertifiedIncumbent(in qHarmlessSum, 0, 0, 0, in qInc, in qPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-1b): post-QUASAR harmless subtree MUST re-enable L2/L3 with bound (-800,-800) and prune (flags={qHarmlessSum.SubtreeHazardFlags}).");
+
+                // End-to-end RunBeamPass on QUASAR+1 with clean pool (only harmless Q_HIT6 in pool) -> MUST re-enable L2/L3 & certify!
+                HotRules qHarmlessOnlyRules = BuildRichSyntheticRules(
+                    [null!, quasarStrike5, quasarHit6, quasarBandage, quasarExh, quasarPing10],
+                    closureOps, [null!], [null!], enemyDamage: 8, baseMaxEnergy: 2, baseHandDraw: 2,
+                    hasAnyHealOrUnknown: true,
+                    combatColorlessPool: [2]);
+                HotPassOutcome qRun = RunPassCustom(
+                    new HotRootBundle(qHarmlessOnlyRules, qState, null), in qPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1);
+                Check(qRun.HasVictory && qRun.BestKey.ProjectedBattleHpLost == 0
+                    && qRun.StopReason == SearchStopReason.CertifiedCompletion
+                    && qRun.Stats.IncumbentPrunes > 0,
+                    $"Suite 7 (Opt1-1b): QUASAR+1 harmless-resolution pass MUST certify 0-dmg win with L2/L3 active (won={qRun.HasVictory}, hpLost={qRun.BestKey.ProjectedBattleHpLost}, stop={qRun.StopReason}, prunes={qRun.Stats.IncumbentPrunes}).");
+
+                // Opt1-2: BandageUp exhausted -> subtree re-enables L2/L3 and certifies!
+                HotCardDef bdHit5 = MakeTestCard(1, "BD_HIT5", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 5, opStart: 0, opCount: 1);
+                HotCardDef bdHeal = MakeTestCard(2, "BANDAGE_UP", CardType.Skill, TargetType.Self, cost: 0, magic: 4, opStart: 1, opCount: 1, canHeal: true, baseKeywords: HotCardKeywordMask.Exhaust);
+                HotRules bdRules = BuildRichSyntheticRules(
+                    [null!, bdHit5, bdHeal], closureOps, [null!], [null!], enemyDamage: 10, baseMaxEnergy: 1, baseHandDraw: 1,
+                    hasAnyHealOrUnknown: true);
+                CombatHotState bdState = MakeBaseState(70, 90, enemyHp: 10, energy: 1);
+                HotPiles.AddCard(ref bdState, new HotCard { CardDefId = 2, CardUid = 1, BaseEnergyCost = 0, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref bdState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref bdState, new HotCard { CardDefId = 1, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref bdState, new HotCard { CardDefId = 1, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotSearchPolicy bdPol = new(
+                    70, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled,
+                    hasNonDeathSaveHealOrUnknown: true,
+                    hasNonPotionNonDeathSaveHealOrUnknown: true,
+                    canSubtreeBecomeBounded: true);
+
+                HotFastSummary bdPre = HotEvaluator.ExtractStage1(in bdState, in bdPol, null, bdRules);
+                Check((bdPre.SubtreeHazardFlags & HotSubtreeHazardFlags.NonPotionHealOrMaxHp) != 0,
+                    $"Suite 7 (Opt1-2): live BANDAGE_UP in Hand MUST set NonPotionHealOrMaxHp (flags={bdPre.SubtreeHazardFlags}).");
+
+                CombatHotState bdPostExhaust = bdState;
+                HotPiles.MoveCard(ref bdPostExhaust, 0, HotPileKind.Exhaust, 0);
+                bdPostExhaust.Player.CurrentHp = 60;
+                bdPostExhaust.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost] = 10;
+                HotFastSummary bdPost = HotEvaluator.ExtractStage1(in bdPostExhaust, in bdPol, null, bdRules);
+                HotIncumbentBound bdInc = HotIncumbentBound.None;
+                HotRouteKey bdWinMinus6 = MakeCleanWinKey(-600, 0, projectedBattleHpLost: 10, endTurn: 2);
+                Check(bdPost.SubtreeHazardFlags == HotSubtreeHazardFlags.Scanned
+                    && HotEvaluator.TryUpdateCertifiedIncumbent(ref bdInc, in bdWinMinus6, in bdPol)
+                    && HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                        bdPost.PlayerHp, bdPost.PlayerMaxHp, 0, 0, 0, 0, 0, false, in bdPol,
+                        out long bdUval, out int bdUhp, subtreeHazards: bdPost.SubtreeHazardFlags)
+                    && bdUval == -1000 && bdUhp == -1000
+                    && HotEvaluator.IsPrunedByCertifiedIncumbent(in bdPost, 0, 0, 0, in bdInc, in bdPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-2): exhausted BANDAGE_UP MUST re-enable L2/L3 (-1000 < -600) and prune (flags={bdPost.SubtreeHazardFlags}).");
+
+                HotPassOutcome bdRun = RunPassCustom(
+                    new HotRootBundle(bdRules, bdState, null), in bdPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1);
+                Check(bdRun.HasVictory
+                    && bdRun.BestKey.NetPersistentHpDeltaCenti == -600
+                    && bdRun.StopReason == SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt1-2): BANDAGE_UP fight MUST find optimal -600 heal win and certify after exhaust (won={bdRun.HasVictory}, H={bdRun.BestKey.NetPersistentHpDeltaCenti}, stop={bdRun.StopReason}).");
+
+                // Opt1-3: Exhaust-returner counterexample protection (Exhume + Exhaust BandageUp, Eidolon + Ethereal BandageUp,
+                // NightmarePower + Exhaust BandageUp, plus live RegenPower & CombatGeneratedPotionMask guards!)
+                HotCardDef exhumeDef = MakeTestCard(3, "EXHUME", CardType.Skill, TargetType.Self, cost: 1, baseKeywords: HotCardKeywordMask.Exhaust, canReturnFromExhaust: true);
+                HotCardDef eidolonDef = MakeTestCard(4, "EIDOLON", CardType.Skill, TargetType.Self, cost: 1, cardId: HotCustomCardId.Eidolon, baseKeywords: HotCardKeywordMask.Exhaust);
+                HotCardDef ethBandage = MakeTestCard(5, "BANDAGE_ETH", CardType.Skill, TargetType.Self, cost: 0, magic: 6, opStart: 1, opCount: 1, canHeal: true, baseKeywords: HotCardKeywordMask.Ethereal | HotCardKeywordMask.Exhaust);
+                HotPowerDef nmPowDef = MakeSyntheticPowerDef(1, HotPowerId.NightmarePower, HotPowerDomain.Core, "NIGHTMARE_POWER", PowerType.Buff, HotHookMask.BeforeHandDraw);
+                HotPowerDef rgPowDef = MakeSyntheticPowerDef(2, HotPowerId.RegenPower, HotPowerDomain.Core, "REGEN_POWER", PowerType.Buff, HotHookMask.BeforeTurnEnd);
+                HotRules exhumeRules = BuildRichSyntheticRules(
+                    [null!, bdHit5, bdHeal, exhumeDef, eidolonDef, ethBandage],
+                    closureOps, [null!, nmPowDef, rgPowDef], [null!], enemyDamage: 6, baseMaxEnergy: 2, baseHandDraw: 2,
+                    hasAnyHealOrUnknown: true);
+
+                // 3a: Live EXHUME in Hand + BANDAGE_UP in Exhaust -> MUST NOT enable L2/L3!
+                CombatHotState exhumeState = MakeBaseState(60, 90, enemyHp: 10, energy: 2);
+                exhumeState.Counters[(int)HotCounterSlot.PlayerCumulativeHpLost] = 10;
+                HotPiles.AddCard(ref exhumeState, new HotCard { CardDefId = 3, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref exhumeState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref exhumeState, new HotCard { CardDefId = 2, CardUid = 3, BaseEnergyCost = 0, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Exhaust, 0);
+                HotFastSummary exhumeLiveSum = HotEvaluator.ExtractStage1(in exhumeState, in bdPol, null, exhumeRules);
+                Check((exhumeLiveSum.SubtreeHazardFlags & HotSubtreeHazardFlags.NonPotionHealOrMaxHp) != 0
+                    && !HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                        60, 90, 0, 0, 0, 0, 0, false, in bdPol, out _, out _, subtreeHazards: exhumeLiveSum.SubtreeHazardFlags)
+                    && !HotEvaluator.IsPrunedByCertifiedIncumbent(in exhumeLiveSum, 0, 0, 0, in bdInc, in bdPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-3a): live EXHUME + Exhaust BANDAGE_UP MUST stay Unbounded and NEVER prune (flags={exhumeLiveSum.SubtreeHazardFlags}).");
+
+                // Once EXHUME itself is exhausted (no returner remains), subtree flips safe!
+                CombatHotState exhumeGoneState = exhumeState;
+                HotPiles.MoveCard(ref exhumeGoneState, 0, HotPileKind.Exhaust, 1);
+                HotFastSummary exhumeGoneSum = HotEvaluator.ExtractStage1(in exhumeGoneState, in bdPol, null, exhumeRules);
+                Check(exhumeGoneSum.SubtreeHazardFlags == HotSubtreeHazardFlags.Scanned
+                    && HotEvaluator.IsPrunedByCertifiedIncumbent(in exhumeGoneSum, 0, 0, 0, in bdInc, in bdPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-3a): once EXHUME itself is exhausted, subtree MUST re-enable L2/L3 and prune (flags={exhumeGoneSum.SubtreeHazardFlags}).");
+
+                // 3b: NightmarePower referencing Exhaust BANDAGE_UP by AuxCardUid -> MUST stay Unbounded!
+                CombatHotState nmState = exhumeGoneState;
+                nmState.Powers[0] = new HotPower { PowerDefId = 1, OwnerSlot = 0, Amount = 3, AuxCardUid = 3 };
+                nmState.PowerCount = 1;
+                HotFastSummary nmSum = HotEvaluator.ExtractStage1(in nmState, in bdPol, null, exhumeRules);
+                Check((nmSum.SubtreeHazardFlags & HotSubtreeHazardFlags.NonPotionHealOrMaxHp) != 0
+                    && !HotEvaluator.IsPrunedByCertifiedIncumbent(in nmSum, 0, 0, 0, in bdInc, in bdPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-3b): active NightmarePower targeting Exhaust BANDAGE_UP MUST stay Unbounded (flags={nmSum.SubtreeHazardFlags}).");
+
+                // 3c: Live RegenPower & live CombatGeneratedPotionMask -> MUST stay Unbounded (adfddfbf P0-2 & P0-3 guards)!
+                CombatHotState liveRegenState = exhumeGoneState;
+                liveRegenState.Powers[0] = new HotPower { PowerDefId = 2, OwnerSlot = 0, Amount = 5 };
+                liveRegenState.PowerCount = 1;
+                HotFastSummary liveRegenSum = HotEvaluator.ExtractStage1(in liveRegenState, in bdPol, null, exhumeRules);
+                Check((liveRegenSum.SubtreeHazardFlags & HotSubtreeHazardFlags.ActiveRegenPower) != 0
+                    && !HotEvaluator.IsPrunedByCertifiedIncumbent(in liveRegenSum, 0, 0, 0, in bdInc, in bdPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-3c): live RegenPower MUST stay Unbounded (flags={liveRegenSum.SubtreeHazardFlags}).");
+
+                HotSearchPolicy liveGenPotPol = new(
+                    70, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled,
+                    hasNonDeathSaveHealOrUnknown: true,
+                    hasNonPotionNonDeathSaveHealOrUnknown: true,
+                    potionCarryHp: [0, 9],
+                    canSubtreeBecomeBounded: true);
+                CombatHotState liveGenPotState = exhumeGoneState;
+                liveGenPotState.PotionSlotCount = 1;
+                liveGenPotState.Potions[0] = 1;
+                liveGenPotState.CombatGeneratedPotionMask = 0b0001;
+                HotFastSummary liveGenPotSum = HotEvaluator.ExtractStage1(in liveGenPotState, in liveGenPotPol, null, exhumeRules);
+                Check((liveGenPotSum.SubtreeHazardFlags & HotSubtreeHazardFlags.LiveCombatGeneratedPotion) != 0
+                    && !HotEvaluator.IsPrunedByCertifiedIncumbent(in liveGenPotSum, 0, 0, 0, in bdInc, in liveGenPotPol, 0, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt1-3c): live CombatGeneratedPotionMask MUST stay Unbounded (flags={liveGenPotSum.SubtreeHazardFlags}).");
+
+                // Build Eidolon + Ethereal BandageUp fight for Suite 8j Oracle parity (Turn 1 play Ethereal Bandage -> Exhaust; Turn 2 Eidolon replays it from Exhaust!)
+                CombatHotState eidState = MakeBaseState(70, 90, enemyHp: 10, energy: 2);
+                HotPiles.AddCard(ref eidState, new HotCard { CardDefId = 5, CardUid = 1, BaseEnergyCost = 0, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Ethereal | HotCardKeywordMask.Exhaust }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref eidState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref eidState, new HotCard { CardDefId = 4, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref eidState, new HotCard { CardDefId = 1, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                eidolonOracleBundle = new HotRootBundle(exhumeRules, eidState, null);
+                eidolonOraclePol = new HotSearchPolicy(
+                    70, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled,
+                    hasNonDeathSaveHealOrUnknown: true,
+                    hasNonPotionNonDeathSaveHealOrUnknown: true,
+                    canSubtreeBecomeBounded: true);
+
+                // Opt1-4: 0 B hot-path managed allocation verification across 1,000 ScanStateHazards + ExtractStage1 + Bound calls!
+                _ = exhumeRules.SubtreeCapabilities; // ensure root table warmed once off hot path
+                _ = HotSubtreeReachability.ScanStateHazards(in exhumeState, null, exhumeRules, hasSozu: false, ignoreLongTermRewards: false);
+                _ = HotEvaluator.ExtractStage1(in exhumeGoneState, in bdPol, null, exhumeRules);
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                int accMask = 0;
+                for (int i = 0; i < 1000; i++)
+                {
+                    HotSubtreeHazardFlags f1 = HotSubtreeReachability.ScanStateHazards(in exhumeState, null, exhumeRules, hasSozu: false, ignoreLongTermRewards: false);
+                    HotFastSummary fs = HotEvaluator.ExtractStage1(in exhumeGoneState, in bdPol, null, exhumeRules);
+                    bool bounded = HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                        fs.PlayerHp, fs.PlayerMaxHp, 0, 0, 0, 0, 0, false, in bdPol, out long uv, out _, subtreeHazards: fs.SubtreeHazardFlags);
+                    accMask ^= (int)f1 ^ (int)fs.SubtreeHazardFlags ^ (bounded ? (int)uv : 0);
+                }
+                long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+                Check(allocAfter - allocBefore == 0 && accMask != int.MinValue,
+                    $"Suite 7 (Opt1-4): per-subtree scan + ExtractStage1 + bound MUST allocate 0 B on hot path, got {allocAfter - allocBefore} B.");
+            }
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
             static void RunSuite8(
                 HotRootBundle fleeingMinionBundle,
                 in HotSearchPolicy fleeingMinionPol,
@@ -5681,7 +5963,11 @@ internal static class HotKernelChecks
                 HotRootBundle forcedHighDmgBundle,
                 in HotSearchPolicy forcedHighDmgPol,
                 HotRootBundle paidBlockPotBundle,
-                in HotSearchPolicy paidBlockPotPol)
+                in HotSearchPolicy paidBlockPotPol,
+                HotRootBundle quasarOracleBundle,
+                in HotSearchPolicy quasarOraclePol,
+                HotRootBundle eidolonOracleBundle,
+                in HotSearchPolicy eidolonOraclePol)
             {
             // =========================================================================
             // Suite 8: Small-tree truly unpruned exhaustive oracle vs L0–L3 + policy-pruned exact full-comparator parity
@@ -5817,6 +6103,10 @@ internal static class HotKernelChecks
             AssertExactOracleParity("EscapingPrimary-MinionEnemyHp", fleeingMinionBundle, in fleeingMinionPol, [], allowPaid: false, allowFree: false);
             AssertExactOracleParity("HalfEmptyBelt-BurstAlchemize", burstAlchBundle, in burstAlchPol, [9, -1], allowPaid: true, allowFree: true);
             AssertExactOracleParity("Turn3-ZeroWeight-GeneticAlgorithm", gaHorizonBundle, in gaHorizonPol, [], allowPaid: false, allowFree: false);
+
+            // 8i..8j: Exact true-unpruned-oracle parity for Wave B Opt #1 (QUASAR+1 hazardous-pool resolution + Eidolon Exhaust-heal return)!
+            AssertExactOracleParity("Quasar-HazardPool-SubtreeReenable", quasarOracleBundle, in quasarOraclePol, [], allowPaid: false, allowFree: false);
+            AssertExactOracleParity("Eidolon-ExhaustHeal-NoFalsePrune", eidolonOracleBundle, in eidolonOraclePol, [], allowPaid: false, allowFree: false);
 
             // 8h: Coordinator-level Solve vs true-unpruned-oracle parity for R2-2 (POTION_SHAPED_ROCK only)
             {

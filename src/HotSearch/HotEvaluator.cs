@@ -106,6 +106,7 @@ internal readonly struct HotFastSummary
     public readonly bool AllRelicTargetsSatisfied;
     public readonly int ActiveRegenStacks;
     public readonly ushort CombatGeneratedPotionMask;
+    public readonly HotSubtreeHazardFlags SubtreeHazardFlags;
 
     public HotFastSummary(
         int playerHp,
@@ -139,7 +140,8 @@ internal readonly struct HotFastSummary
         bool allRelicTargetsSatisfied = true,
         int potionInventoryCreditHp = 0,
         int activeRegenStacks = 0,
-        ushort combatGeneratedPotionMask = 0)
+        ushort combatGeneratedPotionMask = 0,
+        HotSubtreeHazardFlags subtreeHazardFlags = HotSubtreeHazardFlags.None)
     {
         PlayerHp = playerHp;
         PlayerMaxHp = playerMaxHp;
@@ -173,6 +175,7 @@ internal readonly struct HotFastSummary
         AllRelicTargetsSatisfied = allRelicTargetsSatisfied;
         ActiveRegenStacks = activeRegenStacks;
         CombatGeneratedPotionMask = combatGeneratedPotionMask;
+        SubtreeHazardFlags = subtreeHazardFlags;
     }
 
     public bool IsVictory => Outcome == HotCombatOutcome.Victory && PlayerHp > 0;
@@ -1091,8 +1094,14 @@ internal static class HotEvaluator
 
     /// <summary>
     /// Stage 1: Zero-allocation scalar extraction straight from <see cref="CombatHotState"/>.
+    /// When <paramref name="rules"/> is supplied and <see cref="HotSearchPolicy.CanSubtreeBecomeBounded"/>
+    /// is active, also computes the zero-allocation per-subtree <see cref="HotSubtreeHazardFlags"/>.
     /// </summary>
-    public static HotFastSummary ExtractStage1(in CombatHotState s, in HotSearchPolicy policy)
+    public static HotFastSummary ExtractStage1(
+        in CombatHotState s,
+        in HotSearchPolicy policy,
+        HotColdSidecar? cold = null,
+        HotRules? rules = null)
     {
         int enemyHpSum = 0;
         int enemyBlockSum = 0;
@@ -1194,6 +1203,10 @@ internal static class HotEvaluator
             }
         }
 
+        HotSubtreeHazardFlags subtreeHazards = (rules != null && policy.CanSubtreeBecomeBounded)
+            ? HotSubtreeReachability.ScanStateHazards(in s, cold, rules, policy.HasSozu, policy.IgnoreLongTermRewards)
+            : (s.CombatGeneratedPotionMask != 0 ? HotSubtreeHazardFlags.LiveCombatGeneratedPotion : HotSubtreeHazardFlags.None);
+
         return new HotFastSummary(
             playerHp: s.Player.CurrentHp,
             playerMaxHp: s.Player.MaxHp,
@@ -1226,7 +1239,8 @@ internal static class HotEvaluator
             allRelicTargetsSatisfied: allRelicSatisfied,
             potionInventoryCreditHp: HotPotionPolicy.InventoryCreditHp(in s, emptyPotionSlots, in policy),
             activeRegenStacks: activeRegenStacks,
-            combatGeneratedPotionMask: s.CombatGeneratedPotionMask);
+            combatGeneratedPotionMask: s.CombatGeneratedPotionMask,
+            subtreeHazardFlags: subtreeHazards);
     }
 
     /// <summary>
@@ -1253,7 +1267,8 @@ internal static class HotEvaluator
             || incumbent.HasCleanTheftIncumbent;
 
         bool canUpdateHpBounds = !policy.HasForcedDirectives
-            && HotEconomicUpperBounds.CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions: false);
+            && (HotEconomicUpperBounds.CanComputeNodeUpperBound(in policy, allowPaidOptionalPotions: false)
+                || policy.CanSubtreeBecomeBounded);
 
         if (!canUpdateHpBounds)
         {
@@ -1405,7 +1420,7 @@ internal static class HotEvaluator
                 return true;
             if (nodeBound.MaxNetHpDeltaCenti == bound.BestZeroPotionHpDeltaCenti
                 && !nodeBound.HasUnboundedGrowthUpside
-                && !policy.HasPotentialGrowthUpside
+                && (!policy.HasPotentialGrowthUpside || policy.CanSubtreeBecomeBounded)
                 && (!policy.HasAnyStrategyTargets || bound.BestZeroPotionAllTargetsSatisfied)
                 && (nodeBound.MinProjectedBattleHpLost > bound.BestZeroPotionBattleHpLost
                     || (nodeBound.MinProjectedBattleHpLost == bound.BestZeroPotionBattleHpLost
@@ -1427,7 +1442,7 @@ internal static class HotEvaluator
                     return true;
                 if (nodeBound.MaxNetHpDeltaCenti == bound.BestOverallHpDeltaCenti
                     && !nodeBound.HasUnboundedGrowthUpside
-                    && !policy.HasPotentialGrowthUpside
+                    && (!policy.HasPotentialGrowthUpside || policy.CanSubtreeBecomeBounded)
                     && (!policy.HasAnyStrategyTargets || bound.BestOverallAllTargetsSatisfied)
                     && nodeBound.MinProjectedBattleHpLost >= bound.BestOverallBattleHpLost
                     && (nodeBound.MinProjectedBattleHpLost > bound.BestOverallBattleHpLost
@@ -1499,10 +1514,21 @@ internal static class HotEvaluator
                 currentExplicitPotionCount: explicitPotionCount,
                 currentOptionalPaidPotionCount: optionalPaidCount,
                 maxPotionUses: maxPotionUses,
-                maxOptionalPaidPotions: maxOptionalPaidPotions))
+                maxOptionalPaidPotions: maxOptionalPaidPotions,
+                subtreeHazards: summary.SubtreeHazardFlags,
+                nodeGrowthHpCredit: summary.GrowthHpCredit,
+                nodeAlchemizeCount: summary.AlchemizeCount))
         {
             return false;
         }
+
+        bool useSubtreeScan = (summary.SubtreeHazardFlags & HotSubtreeHazardFlags.Scanned) != 0;
+        bool nodeHasGrowthUpside = useSubtreeScan
+            ? ((summary.SubtreeHazardFlags & HotSubtreeHazardFlags.GrowthUpside) != 0
+                || summary.GrowthHpCredit > 0
+                || summary.GrowthRewardCount > 0
+                || policy.HasPureGrowthTargets)
+            : policy.HasPotentialGrowthUpside;
 
         long projectedBattleHpLost = (long)policy.BattleHpLostSoFar + summary.HpLost;
 
@@ -1518,7 +1544,7 @@ internal static class HotEvaluator
                 return true;
             if (upperBoundHpDeltaCenti == bound.BestZeroPotionHpDeltaCenti
                 && !summary.IsVictory
-                && !policy.HasPotentialGrowthUpside
+                && !nodeHasGrowthUpside
                 && (!policy.HasAnyStrategyTargets || bound.BestZeroPotionAllTargetsSatisfied)
                 && (projectedBattleHpLost > bound.BestZeroPotionBattleHpLost
                     || (projectedBattleHpLost == bound.BestZeroPotionBattleHpLost && summary.Turn > bound.BestZeroPotionEndTurn)))
@@ -1544,7 +1570,7 @@ internal static class HotEvaluator
                 int projectedBattlePotions = policy.BattlePotionsUsedSoFar + explicitPotionCount + minAddedPaidPotions;
                 if (upperBoundHpDeltaCenti == bound.BestOverallHpDeltaCenti
                     && !summary.IsVictory
-                    && !policy.HasPotentialGrowthUpside
+                    && !nodeHasGrowthUpside
                     && (!policy.HasAnyStrategyTargets || bound.BestOverallAllTargetsSatisfied)
                     && projectedBattleHpLost >= bound.BestOverallBattleHpLost
                     && (projectedBattleHpLost > bound.BestOverallBattleHpLost
