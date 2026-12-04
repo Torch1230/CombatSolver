@@ -79,6 +79,7 @@ public static class Entry
         patcher.RegisterPatch<CombatPileObservationPatch>();
         patcher.RegisterPatch<HandObservationPatch>();
         patcher.RegisterPatch<HandUpgradeObservationPatch>();
+        patcher.RegisterPatch<HookPlayerChoiceBegunObservationPatch>();
         patcher.RegisterPatch<CombatInstantModePatch>();
         patcher.RegisterPatch<CombatReplayRecordingPatch>();
         patcher.RegisterPatch<CombatPreEndSnapshotPatch>();

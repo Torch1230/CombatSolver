@@ -120,7 +120,8 @@ internal static class PlayerTurnSetupCoordinator
         CombatRootSnapshot RootSnapshot,
         SolvedRouteCache? RouteCache,
         string? WorldlineCheckpointId,
-        WorldlineSearchInput? WorldlineInput);
+        WorldlineSearchInput? WorldlineInput,
+        long RootCaptureInputSequence);
 
     private sealed class ActivePlan(
         CombatState combat,
@@ -619,6 +620,7 @@ internal static class PlayerTurnSetupCoordinator
                 includeTurnSetup: true,
                 theftPolicy: SolverController.ResolveTheftPolicy(combat),
                 interaction: interaction);
+            long rootCaptureInputSequence = SolverController.CurrentCombatInputSequence;
             CombatRootSnapshot rootSnapshot = CombatRootSnapshot.Capture(combat, settings.PredictPotionReward);
             string? worldlineCheckpointId = SolverController.CaptureWorldlineSetupRoot(combat, rootSnapshot);
             initialSearch = new InitialSearchContext(
@@ -630,7 +632,8 @@ internal static class PlayerTurnSetupCoordinator
                 SolvedRouteCache.CaptureHotKernel(combat, rootSnapshot, searchPolicy, battleDamage),
                 worldlineCheckpointId,
                 worldlineCheckpointId == null ? null
-                    : WorldlineSearchInput.Capture(rootSnapshot, battleDamage, searchPolicy, settings));
+                    : WorldlineSearchInput.Capture(rootSnapshot, battleDamage, searchPolicy, settings),
+                rootCaptureInputSequence);
         }
         catch
         {
@@ -855,12 +858,15 @@ internal static class PlayerTurnSetupCoordinator
                 $"[CombatSolver/Test] TURN_SETUP_STATE_MATCH turn={player.PlayerCombatState!.TurnNumber} " +
                 "validation=exact_state_text");
             bool deployInitialResult = active.DeployAfterSetup;
+            long rootCaptureInputSequence = active.InitialSearch?.RootCaptureInputSequence
+                ?? SolverController.CurrentCombatInputSequence;
             DisposeActive(active);
             if (!SolverController.ActivateTurnSetupResult(
                     host,
                     active.Combat,
                     active.LifecycleGeneration,
-                    active.Result))
+                    active.Result,
+                    rootCaptureInputSequence))
                 throw new InvalidOperationException("回合准备搜索结果在精确状态匹配后仍无法激活。");
             if (deployInitialResult && !SolverController.FullAutoEnabled)
                 SolverController.StartDeploymentAfterTurnSetup(host, active.Combat, active.Result);
@@ -943,7 +949,8 @@ internal static class PlayerTurnSetupCoordinator
             BattleDamageTracker.Observe(active.Combat),
             SolverController.CaptureSearchPolicy(settings, active.Combat, includeTurnSetup: true,
                 theftPolicy: SolverController.ResolveTheftPolicy(active.Combat), interaction: active.Interaction),
-            original.RootSnapshot, RouteCache: null, original.WorldlineCheckpointId, original.WorldlineInput);
+            original.RootSnapshot, RouteCache: null, original.WorldlineCheckpointId, original.WorldlineInput,
+            original.RootCaptureInputSequence);
         if (refreshed.WorldlineInput is { } input)
             refreshed = refreshed with
             {
@@ -1039,7 +1046,10 @@ internal static class PlayerTurnSetupCoordinator
             {
                 active.TakeoverRequested = false;
                 active.DeployAfterSetup = false;
-                active.Interaction.PreserveStoppedResult(result, LiveCombatStamp.Capture(active.Combat));
+                active.Interaction.PreserveStoppedResult(
+                    result,
+                    LiveCombatStamp.Capture(active.Combat),
+                    context.RootCaptureInputSequence);
                 SolverOverlay.ShowSearchStopped(host);
             }
             else if (active.TakeoverRequested || SolverController.FullAutoEnabled)

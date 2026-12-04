@@ -39,6 +39,7 @@ internal sealed class SearchInteractionState
     public SolverRouteAdoptionSeed? RenderedRouteAdoptionSeed { get; set; }
     public SolverResult? StoppedResult { get; private set; }
     public LiveCombatStamp? StoppedStamp { get; private set; }
+    public long? StoppedRootInputSequence { get; private set; }
 
     public SearchTakeoverRequest? CurrentTakeoverRequest
         => Volatile.Read(ref _takeoverRequest);
@@ -79,6 +80,7 @@ internal sealed class SearchInteractionState
         RenderedRouteAdoptionSeed = null;
         StoppedResult = null;
         StoppedStamp = null;
+        StoppedRootInputSequence = null;
         ProgressDisplay.Restart(Environment.TickCount64);
     }
 
@@ -118,10 +120,14 @@ internal sealed class SearchInteractionState
         }
     }
 
-    public void PreserveStoppedResult(SolverResult result, LiveCombatStamp stamp)
+    public void PreserveStoppedResult(
+        SolverResult result,
+        LiveCombatStamp stamp,
+        long? rootInputSequence = null)
     {
         StoppedResult = result;
         StoppedStamp = stamp;
+        StoppedRootInputSequence = rootInputSequence;
     }
 
     public SolverResult? TakeStoppedResult(LiveCombatStamp currentStamp)
@@ -129,6 +135,7 @@ internal sealed class SearchInteractionState
         SolverResult? result = StoppedStamp == currentStamp ? StoppedResult : null;
         StoppedResult = null;
         StoppedStamp = null;
+        StoppedRootInputSequence = null;
         return result;
     }
 
