@@ -7267,4 +7267,85 @@ internal static class HotSearchCoordinator
             compactStateArena.Dispose();
         }
     }
+
+    internal static bool TrySolveSyntheticHotRootForTest(
+        HotRootBundle rootBundle,
+        int beamWidth,
+        int maxNodes,
+        bool enableTurnBoundaryRollouts,
+        out HotStepTrace trace,
+        out HotRouteKey bestKey)
+    {
+        trace = default;
+        bestKey = default;
+
+        CombatHotState rootState = rootBundle.RootState;
+        HotSearchPolicy hotPolicy = new(in rootState);
+        HotEvalLookup evalLookup = new(rootBundle.Rules);
+        short[] rootPotionCosts = [];
+        SolverSearchProfile profile = SolverSearchProfile.Default with
+        {
+            BeamWidth = beamWidth,
+            MaxExpandedNodes = maxNodes,
+            SoftTimeBudgetMilliseconds = 5_000,
+        };
+        Stopwatch clock = Stopwatch.StartNew();
+        HotSearchBudget budget = new(clock, 5_000L, CancellationToken.None);
+
+        using HotNodeArena nodeArena = new();
+        using HotTranspositionTable tt = new(hotPolicy.TranspositionEntryLimit);
+        using HotBeamRetention retention = new();
+        using HotParallelExpander expander = new(1);
+        using HotRolloutEvaluator? rolloutEvaluator = enableTurnBoundaryRollouts
+            ? new HotRolloutEvaluator(1, expander.Workers)
+            : null;
+        PackedStateArena mainStateArena = new(MainStateArenaPayloadBytes);
+        PackedStateArena compactStateArena = new(MainStateArenaPayloadBytes);
+
+        try
+        {
+            HotIncumbentBound incumbent = HotIncumbentBound.None;
+            HotPassOutcome pass = RunBeamPass(
+                rootBundle,
+                in hotPolicy,
+                in evalLookup,
+                rootPotionCosts,
+                profile,
+                budget,
+                nodeArena,
+                ref mainStateArena,
+                ref compactStateArena,
+                tt,
+                retention,
+                expander,
+                rolloutEvaluator,
+                beamWidth,
+                maxNodesForPass: maxNodes,
+                allowPaidOptionalPotions: false,
+                allowZeroCostOptionalPotions: false,
+                allowForcedPotions: false,
+                maxPotionUses: 0,
+                disableTt: false,
+                evalMode: HotEvalMode.Balanced,
+                preferPotionBuckets: false,
+                ref incumbent,
+                progressCallback: null,
+                phaseLabel: "test-synthetic",
+                reviewedOffset: 0,
+                enableTurnBoundaryRollouts: enableTurnBoundaryRollouts,
+                rolloutHorizonTurns: Stage1RolloutHorizon);
+
+            if (!pass.HasBest || pass.BestNodeId < 0)
+                return false;
+
+            bestKey = pass.BestKey;
+            trace = HotStepTrace.ExtractFromArena(nodeArena, pass.BestNodeId, hotPolicy.StartTurnNumber);
+            return true;
+        }
+        finally
+        {
+            mainStateArena.Dispose();
+            compactStateArena.Dispose();
+        }
+    }
 }

@@ -159,6 +159,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private struct FastTurnContext
     {
         public int UnblockedIncoming;
+        public int MinSandpitTurns;
         public int SteamNextTurnThreat;
         public int EscalatingSteamThreat;
         public int PlayerStrength;
@@ -1875,11 +1876,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
                         ref preStepState,
                         ref preStepCold,
                         rules,
-                        evalLookup.CardRoles,
+                        in evalLookup,
                         scratch,
                         chosenAction,
                         ctx.UnblockedIncoming,
                         ctx.HasRetainHand,
+                        ctx.MinSandpitTurns < int.MaxValue,
                         choiceOptBuf,
                         stepChoices,
                         out choiceCount);
@@ -2000,11 +2002,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
         ref CombatHotState preStepState,
         ref HotColdSidecar? preStepCold,
         HotRules rules,
-        HotCardRoleFlags[]? cardRoles,
+        in HotEvalLookup evalLookup,
         HotExecScratch scratch,
         HotAction action,
         int unblockedIncoming,
         bool hasRetainHand,
+        bool hasActiveSandpit,
         HotChoiceSelection[] choiceOptBuf,
         Span<HotChoiceSelection> stepChoices,
         out int choiceCount)
@@ -2053,13 +2056,15 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     in state,
                     cold,
                     rules,
-                    cardRoles,
+                    in evalLookup,
                     scratch.PendingChoiceKind,
+                    scratch.PendingChoiceIntent,
                     scratch.PendingChoiceSourceCardDefId,
                     scratch.PendingChoiceMin,
                     scratch.PendingChoiceMax,
                     choiceUnblockedIncoming,
                     hasRetainHand,
+                    hasActiveSandpit,
                     choiceOptBuf,
                     optCount,
                     stepChoices[..choiceCount],
@@ -2089,20 +2094,22 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
     /// <summary>
     /// Fast, zero-allocation, 100% domain-agnostic deterministic choice picker inside rollouts.
-    /// Avoids re-picking the same card UID within a single action's multi-pick sequence and cleanly
-    /// terminates optional (<c>minCount == 0</c>) prompts so rollouts never stall on Scry/Discard/Exhaust/Select.
+    /// Uses explicit <see cref="HotChoiceIntent"/> to separate Discard, Exhaust, PutOnDrawTop,
+    /// Discount, Transform, and beneficial prompts while preserving full legal reachability.
     /// </summary>
-    private static bool TryPickDeterministicGreedyChoice(
+    internal static bool TryPickDeterministicGreedyChoice(
         in CombatHotState s,
         HotColdSidecar? cold,
         HotRules rules,
-        HotCardRoleFlags[]? cardRoles,
+        in HotEvalLookup evalLookup,
         HotChoiceKind pendingKind,
+        HotChoiceIntent pendingIntent,
         ushort sourceCardDefId,
         byte minCount,
         byte maxCount,
         int unblockedIncoming,
         bool hasRetainHand,
+        bool hasActiveSandpit,
         HotChoiceSelection[] optBuf,
         int optCount,
         ReadOnlySpan<HotChoiceSelection> alreadyPicked,
@@ -2129,25 +2136,48 @@ internal sealed class HotRolloutEvaluator : IDisposable
             }
         }
 
-        // RO-01: Beneficial HandCard prompts (Retain, Setup, Cost-reduce, Copy, Upgrade, Forge, Replay)
-        // classified via card + HotCardDef metadata pick highest quality rather than lowest.
-        bool isUpgradePrompt = false;
-        bool isBeneficialHandChoice = pendingKind == HotChoiceKind.HandCard
-            && ShouldPreferHighestHandChoice(sourceCardDefId, rules, minCount, out isUpgradePrompt);
+        // Classify choice direction via explicit HotChoiceIntent first, falling back to source metadata
+        // only when pendingIntent == HotChoiceIntent.Unknown.
+        // Note: HandCard + PutOnDrawTop (ThinkingAhead/Glimmer/PhotonCut) keeps preferLowestQuality=true
+        // with specialized scoring (unaffordable good cards lowest -> safe basics -> core playable cards ->
+        // curses/statuses highest +600..+750) so rollouts never throw playable SovereignBlade/Powers/Block
+        // back onto the draw pile mid-turn while still never putting curses/statuses on draw top!
+        bool isUpgradePrompt = pendingIntent == HotChoiceIntent.Upgrade;
+        bool isBeneficialHandChoice;
+        if (pendingKind == HotChoiceKind.HandCard)
+        {
+            if (pendingIntent != HotChoiceIntent.Unknown)
+            {
+                isBeneficialHandChoice = pendingIntent is
+                    HotChoiceIntent.Upgrade
+                    or HotChoiceIntent.Retain
+                    or HotChoiceIntent.Copy
+                    or HotChoiceIntent.Discount
+                    or HotChoiceIntent.MakeSly
+                    or HotChoiceIntent.AutoPlay
+                    or HotChoiceIntent.ToHand;
+            }
+            else
+            {
+                isBeneficialHandChoice = ShouldPreferHighestHandChoice(sourceCardDefId, rules, minCount, out isUpgradePrompt);
+            }
+        }
+        else
+        {
+            isBeneficialHandChoice = false;
+        }
 
         // Destructive DrawPile prompts (Charge, Cleanse, Seance) transform/exhaust draw-pile cards and
-        // MUST pick lowest quality (Curses/Statuses/Strikes) rather than best Rare/Power cards!
+        // MUST pick lowest quality (Void/Curses/Statuses/Strikes) rather than best Rare/Power cards.
         bool isDestructiveDrawChoice = pendingKind == HotChoiceKind.DrawPile
-            && ShouldPreferLowestDrawChoice(sourceCardDefId, rules);
+            && (pendingIntent is HotChoiceIntent.Exhaust or HotChoiceIntent.Transform
+                || (pendingIntent == HotChoiceIntent.Unknown && ShouldPreferLowestDrawChoice(sourceCardDefId, rules)));
 
         bool isGuardsHandChoice = pendingKind == HotChoiceKind.HandCard
             && sourceCardDefId != 0
             && sourceCardDefId < rules.Cards.Length
             && rules.Cards[sourceCardDefId].CardId == HotCustomCardId.Guards;
 
-        // RO-01: Allow optional multi-pick prompts (discard/exhaust/scry/thin/Guards) to pick multiple
-        // eligible candidates up to a sensible cap (<= 5 or maxCount) instead of breaking after 1 pick.
-        // GeneratedCard options do not deduplicate by UID, so still stop after 1 pick for optional GeneratedCard.
         int maxOptionalCap = Math.Min(5, HotLimits.MaxChoicesPerAction - 1);
         int optionalPickLimit = maxCount > 1 ? Math.Min((int)maxCount, maxOptionalCap) : maxOptionalCap;
         if (isGuardsHandChoice)
@@ -2162,25 +2192,25 @@ internal sealed class HotRolloutEvaluator : IDisposable
             return true;
         }
 
-        // HandCard selections without a beneficial source card, plus destructive DrawPile prompts
-        // (Charge, Cleanse, Seance), prefer lowest quality first; other Draw/Discard/Exhaust/Generated
-        // and beneficial HandCard prompts prefer highest quality first.
         bool preferLowestQuality = (pendingKind == HotChoiceKind.HandCard && !isBeneficialHandChoice)
             || isDestructiveDrawChoice;
 
-        // Next-turn / future-pile choices (CosmicIndifference / Headbutt / WahKi putting DiscardPile cards on Draw[0],
-        // destructive DrawPile thinning like Charge/Cleanse/Seance, and beneficial HandCard prompts) do not depend
-        // on current-turn remaining energy.
         bool isNextTurnPileChoice = isDestructiveDrawChoice
+            || (pendingKind == HotChoiceKind.DiscardPile && pendingIntent == HotChoiceIntent.PutOnDrawTop)
             || (pendingKind == HotChoiceKind.DiscardPile
                 && sourceCardDefId != 0
                 && sourceCardDefId < rules.Cards.Length
                 && rules.Cards[sourceCardDefId].CardId is HotCustomCardId.CosmicIndifference or HotCustomCardId.Headbutt or HotCustomCardId.WahKi);
 
-        // Guards transforms low-value hand cards into 0-cost 9-Block MinionSacrifice, so basic Defends
-        // remain eligible to upgrade when under attack instead of getting inflated above maxAllowedQuality.
         int evalUnblockedIncoming = isGuardsHandChoice ? 0 : unblockedIncoming;
         int evalAvailableEnergy = (isBeneficialHandChoice || isNextTurnPileChoice) ? -1 : s.Energy;
+        bool hasPlayerHex = evalLookup.HexedAfflId != 0
+            && s.ActiveHookMask != 0
+            && HasPlayerPowerPositive(in s, evalLookup.HexDefId);
+        bool hasImmediateExhaustPayoff = pendingKind == HotChoiceKind.HandCard
+            && pendingIntent is HotChoiceIntent.Exhaust or HotChoiceIntent.CurseExhaustElseDiscard
+            && HasImmediateExhaustSynergy(in s, in evalLookup, unblockedIncoming);
+        bool guardsUnderThreat = isGuardsHandChoice && unblockedIncoming > 0;
 
         int bestIdx = -1;
         int bestQuality = preferLowestQuality ? int.MaxValue : int.MinValue;
@@ -2208,12 +2238,18 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 in s,
                 cold,
                 rules,
-                cardRoles,
+                evalLookup.CardRoles,
                 opt,
                 evalUnblockedIncoming,
                 evalAvailableEnergy,
                 isUpgradePrompt,
-                hasRetainHand);
+                hasRetainHand,
+                pendingIntent,
+                hasPlayerHex,
+                evalLookup.HexedAfflId,
+                hasImmediateExhaustPayoff,
+                hasActiveSandpit,
+                guardsUnderThreat);
 
             bool better;
             if (bestIdx < 0)
@@ -2247,10 +2283,6 @@ internal sealed class HotRolloutEvaluator : IDisposable
             return false;
         }
 
-        // RO-01: For optional lowest-quality prompts (GamblingChip / Purity / optional scry & thinning),
-        // allow discarding/scrying/exhausting Basic Strikes/Defends (quality == 60) when player has
-        // non-lethal safety / spare block (affordable Defends under threat are already boosted > 75).
-        // For Guards under unblocked incoming damage, allow transforming cards <= 80 into MinionSacrifice.
         if (hasNoneOption && preferLowestQuality)
         {
             bool nonLethalSafe = unblockedIncoming == 0
@@ -2273,8 +2305,6 @@ internal sealed class HotRolloutEvaluator : IDisposable
             }
         }
 
-        // For optional non-Hand prompts, pass if best available card is negative clutter,
-        // or skip low-value optional GeneratedCard picks when hand is nearly full (>= 9) to avoid 10-card overflow.
         if (hasNoneOption && !preferLowestQuality)
         {
             if (bestQuality < 0
@@ -2287,6 +2317,50 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
         picked = optBuf[bestIdx];
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasPlayerPowerPositive(in CombatHotState s, ushort powerDefId)
+    {
+        if (powerDefId == 0)
+            return false;
+        int powerCount = s.PowerCount;
+        for (int i = 0; i < powerCount; i++)
+        {
+            ref readonly HotPower p = ref s.Powers[i];
+            if (p.OwnerSlot == 0 && p.PowerDefId == powerDefId && p.Amount > 0)
+                return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasImmediateExhaustSynergy(
+        in CombatHotState s,
+        in HotEvalLookup lookup,
+        int unblockedIncoming)
+    {
+        if (lookup.HasCharonsAshes || lookup.HasForgottenSoul)
+            return true;
+        if (lookup.JossPaperStateSlot < s.RelicStateCount
+            && s.RelicStates[lookup.JossPaperStateSlot].Current == 4)
+        {
+            return true;
+        }
+        if (lookup.FeelNoPainDefId == 0 && lookup.DarkEmbraceDefId == 0)
+            return false;
+        int powerCount = s.PowerCount;
+        for (int i = 0; i < powerCount; i++)
+        {
+            ref readonly HotPower p = ref s.Powers[i];
+            if (p.OwnerSlot != 0 || p.Amount <= 0)
+                continue;
+            if (p.PowerDefId == lookup.DarkEmbraceDefId)
+                return true;
+            if (p.PowerDefId == lookup.FeelNoPainDefId && unblockedIncoming > 0)
+                return true;
+        }
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2312,7 +2386,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
         int unblockedIncoming,
         int availableEnergy,
         bool isUpgradePrompt,
-        bool hasRetainHand)
+        bool hasRetainHand,
+        HotChoiceIntent choiceIntent,
+        bool hasPlayerHex,
+        byte hexedAfflId,
+        bool hasImmediateExhaustPayoff,
+        bool hasActiveSandpit,
+        bool guardsUnderThreat)
     {
         if (opt.CardDefId == 0 || opt.CardDefId >= rules.Cards.Length)
             return 0;
@@ -2340,12 +2420,19 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     availableEnergy,
                     isUpgradePrompt,
                     cardRoles,
-                    hasRetainHand);
+                    hasRetainHand,
+                    opt.Kind,
+                    choiceIntent,
+                    hasPlayerHex,
+                    hexedAfflId,
+                    hasImmediateExhaustPayoff,
+                    hasActiveSandpit,
+                    guardsUnderThreat);
             }
         }
 
         int baseQ = ComputeCardBaseQuality(def, rules);
-        if (def.Type is not (CardType.Curse or CardType.Status))
+        if (def.Type is not (CardType.Curse or CardType.Status or CardType.Quest))
         {
             int genCost = Math.Max(0, (int)def.BaseCost);
             bool affordableNow = availableEnergy < 0 || genCost <= availableEnergy;
@@ -2401,10 +2488,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             or HotCustomCardId.Guards
             or HotCustomCardId.Florescence
             or HotCustomCardId.TheHermit
-            or HotCustomCardId.SculptingStrike
-            or HotCustomCardId.ThinkingAhead
-            or HotCustomCardId.Glimmer
-            or HotCustomCardId.PhotonCut)
+            or HotCustomCardId.SculptingStrike)
         {
             return true;
         }
@@ -2556,7 +2640,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int ComputeCardBaseQuality(HotCardDef def, HotRules rules)
     {
-        if (def.Type is CardType.Curse or CardType.Status)
+        if (def.Type is CardType.Curse or CardType.Status or CardType.Quest)
         {
             return def.CardId switch
             {
@@ -2604,10 +2688,120 @@ internal sealed class HotRolloutEvaluator : IDisposable
         int availableEnergy = -1,
         bool isUpgradePrompt = false,
         HotCardRoleFlags[]? cardRoles = null,
-        bool hasRetainHand = false)
+        bool hasRetainHand = false,
+        HotChoiceKind choiceKind = HotChoiceKind.None,
+        HotChoiceIntent choiceIntent = HotChoiceIntent.Unknown,
+        bool hasPlayerHex = false,
+        byte hexedAfflId = 0,
+        bool hasImmediateExhaustPayoff = false,
+        bool hasActiveSandpit = false,
+        bool guardsUnderThreat = false)
     {
-        if ((c.LocalKeywordsMask & HotCardKeywordMask.Unplayable) != 0)
+        bool isEthereal = (c.LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0
+            || (hasPlayerHex && hexedAfflId != 0 && c.AfflId == hexedAfflId);
+        bool isUnplayable = (c.LocalKeywordsMask & HotCardKeywordMask.Unplayable) != 0;
+
+        if (def.Type is CardType.Curse or CardType.Status or CardType.Quest)
+        {
+            if (def.CardId == HotCustomCardId.FranticEscape && hasActiveSandpit)
+                return choiceIntent == HotChoiceIntent.PutOnDrawTop ? 280 : 320;
+
+            if (choiceKind == HotChoiceKind.GeneratedCard)
+                return ComputeCardBaseQuality(def, rules);
+
+            if (choiceIntent == HotChoiceIntent.PutOnDrawTop)
+            {
+                // HandCard PutOnDrawTop uses preferLowestQuality=true (so high positive prevents putting clutter on draw top);
+                // DiscardPile PutOnDrawTop uses preferLowestQuality=false (so negative prevents picking clutter from discard).
+                if (choiceKind == HotChoiceKind.HandCard)
+                    return (isEthereal || def.CardId == HotCustomCardId.Void) ? 750 : 600;
+                return (isEthereal || def.CardId == HotCustomCardId.Void) ? -650 : -500;
+            }
+
+            bool isDestructiveIntent = choiceIntent is
+                HotChoiceIntent.Discard
+                or HotChoiceIntent.DiscardAndDraw
+                or HotChoiceIntent.Exhaust
+                or HotChoiceIntent.Transform
+                or HotChoiceIntent.MakeEthereal
+                or HotChoiceIntent.CurseExhaustElseDiscard
+                || (choiceIntent == HotChoiceIntent.Unknown && choiceKind == HotChoiceKind.HandCard);
+
+            if (!isDestructiveIntent)
+                return isUnplayable ? -450 : ComputeCardBaseQuality(def, rules);
+
+            int hazardScore = def.CardId switch
+            {
+                HotCustomCardId.BadLuck => -950,
+                HotCustomCardId.Regret => -900,
+                HotCustomCardId.Beckon => -840,
+                HotCustomCardId.Wither => -820,
+                HotCustomCardId.Toxic => -800,
+                HotCustomCardId.Enthralled => -780,
+                HotCustomCardId.Normality => -760,
+                HotCustomCardId.Infection => -740,
+                HotCustomCardId.Doubt or HotCustomCardId.Shame => -720,
+                HotCustomCardId.Burn or HotCustomCardId.Decay => -700,
+                HotCustomCardId.Debt => -660,
+                _ => 0,
+            };
+            if (hazardScore != 0)
+            {
+                if (choiceIntent == HotChoiceIntent.CurseExhaustElseDiscard && def.Type == CardType.Curse && !isEthereal)
+                    hazardScore -= 120;
+                return hazardScore;
+            }
+
+            if (isEthereal)
+            {
+                if (choiceKind == HotChoiceKind.HandCard)
+                {
+                    return choiceIntent switch
+                    {
+                        HotChoiceIntent.Discard => def.CardId == HotCustomCardId.Void ? 145 : 105,
+                        HotChoiceIntent.DiscardAndDraw => def.CardId == HotCustomCardId.Void ? 130 : 85,
+                        HotChoiceIntent.Exhaust => hasImmediateExhaustPayoff
+                            ? 72
+                            : (def.CardId == HotCustomCardId.Void ? 115 : 105),
+                        HotChoiceIntent.CurseExhaustElseDiscard => def.Type == CardType.Curse
+                            ? (hasImmediateExhaustPayoff ? 72 : 105)
+                            : (def.CardId == HotCustomCardId.Void ? 145 : 105),
+                        HotChoiceIntent.Transform => guardsUnderThreat ? 70 : 85,
+                        _ => def.CardId == HotCustomCardId.Void ? 145 : 105,
+                    };
+                }
+
+                // DrawPile Exhaust/Transform (Cleanse/Charge/Seance): Void costs -1 draw & -1 energy if drawn.
+                return def.CardId == HotCustomCardId.Void ? -750 : -300;
+            }
+
+            int clutterScore;
+            if ((c.LocalKeywordsMask & HotCardKeywordMask.Retain) != 0 && isUnplayable)
+                clutterScore = -640;
+            else if (isUnplayable || def.Type == CardType.Quest)
+                clutterScore = -500;
+            else if (def.CardId is HotCustomCardId.Debris or HotCustomCardId.SporeMind)
+                clutterScore = -420;
+            else if (def.CardId == HotCustomCardId.Slimed)
+                clutterScore = -380;
+            else
+                clutterScore = -400;
+
+            if (choiceIntent == HotChoiceIntent.CurseExhaustElseDiscard && def.Type == CardType.Curse)
+                clutterScore -= 120;
+            return clutterScore;
+        }
+
+        if (isUnplayable)
+        {
+            if (choiceKind == HotChoiceKind.HandCard && choiceIntent == HotChoiceIntent.PutOnDrawTop)
+                return 550;
+            if (def.CardId == HotCustomCardId.Tactician)
+                return choiceIntent is HotChoiceIntent.Discard or HotChoiceIntent.DiscardAndDraw or HotChoiceIntent.CurseExhaustElseDiscard ? -920 : 180;
+            if (def.CardId == HotCustomCardId.Reflex)
+                return choiceIntent is HotChoiceIntent.Discard or HotChoiceIntent.DiscardAndDraw or HotChoiceIntent.CurseExhaustElseDiscard ? -880 : 180;
             return -450;
+        }
 
         int quality = ComputeCardBaseQuality(def, rules);
         if (def.CardId == HotCustomCardId.SovereignBlade)
@@ -2648,52 +2842,78 @@ internal sealed class HotRolloutEvaluator : IDisposable
             ? 0
             : Math.Max(0, HotCombatEngine.GetEffectiveEnergyCost(in s, in c, cold, rules, isInPlayablePile: true));
 
-        if (!isCostsX && (effCost == 0 || HotCostModifiers.GetLocalEnergyCost(in c, cold) == 0))
-            quality += 30;
-
-        if (def.Type is not (CardType.Curse or CardType.Status))
+        if (choiceIntent == HotChoiceIntent.Discount)
         {
-            bool affordableNow = availableEnergy < 0 || effCost <= availableEnergy;
-
-            // RO-01: Context-aware block urgency under unblocked incoming attack so Defend (60)
-            // outranks generic 190/200 non-block picks when affordable and facing heavy threat.
-            if (unblockedIncoming > 0 && (def.GainsBlock || def.IsDefendTag) && affordableNow)
+            if (isCostsX)
             {
-                int rawBlock = def.GetBlock(c.UpgradeLevel, c.Var1Delta);
-                if (rawBlock <= 0)
-                    rawBlock = 5;
-                int usefulBlock = Math.Min(rawBlock, unblockedIncoming);
-                bool lethal = unblockedIncoming >= s.Player.CurrentHp;
-                bool heavyThreat = lethal
-                    || unblockedIncoming >= 12
-                    || (unblockedIncoming * 4 >= Math.Max(1, s.Player.CurrentHp));
-                if (lethal)
-                    quality += 220 + Math.Min(usefulBlock * 14, 180);
-                else if (heavyThreat)
-                    quality += 170 + Math.Min(usefulBlock * 10, 130);
-                else
-                    quality += 70 + Math.Min(usefulBlock * 8, 80);
+                quality -= 200;
             }
+            else
+            {
+                int starCost = Math.Max(0, HotCombatEngine.GetEffectiveStarCost(in s, in c, cold, rules, isInPlayablePile: true));
+                quality += Math.Min(effCost, 4) * 80 + Math.Min(starCost, 3) * 60;
+            }
+        }
+        else if (!isCostsX && (effCost == 0 || HotCostModifiers.GetLocalEnergyCost(in c, cold) == 0))
+        {
+            quality += 30;
+        }
 
-            bool isRetained = hasRetainHand
+        if (choiceKind == HotChoiceKind.HandCard
+            && choiceIntent == HotChoiceIntent.PutOnDrawTop
+            && !isCostsX
+            && effCost > s.Energy
+            && quality >= 120)
+        {
+            // HandCard PutOnDrawTop uses preferLowestQuality=true: prioritize putting back a strong card
+            // that cannot be afforded this turn (0..30) ahead of safe playable basics (60) and core playable cards (170..500+).
+            bool cardRetained = hasRetainHand
                 || HotCombatEngine.HasEffectiveRetainKeyword(in s, in c, rules)
                 || (c.Flags & HotCardFlags.SingleTurnRetain) != 0;
-            bool hasDraw = (cardRoles != null && (uint)def.DefId < (uint)cardRoles.Length
-                    && (cardRoles[def.DefId] & HotCardRoleFlags.HasDraw) != 0)
-                || def.CardId == HotCustomCardId.CosmicIndifference;
+            if (!cardRetained)
+                return Math.Max(0, 35 - Math.Min(effCost, 3) * 10);
+        }
 
-            if (availableEnergy >= 0 && effCost > availableEnergy && !isRetained && !hasDraw)
-            {
-                int prePenalty = quality;
-                bool urgentThreat = unblockedIncoming > 0
-                    && (unblockedIncoming >= s.Player.CurrentHp
-                        || unblockedIncoming >= 12
-                        || (unblockedIncoming * 4 >= Math.Max(1, s.Player.CurrentHp)));
-                quality -= urgentThreat ? 25 : 15;
-                int floor = (!isUpgradePrompt && prePenalty > 80) ? 85 : 10;
-                if (!isUpgradePrompt && quality < floor)
-                    quality = floor;
-            }
+        bool affordableNow = availableEnergy < 0 || effCost <= availableEnergy;
+
+        // RO-01: Context-aware block urgency under unblocked incoming attack so Defend (60)
+        // outranks generic 190/200 non-block picks when affordable and facing heavy threat.
+        if (unblockedIncoming > 0 && (def.GainsBlock || def.IsDefendTag) && affordableNow)
+        {
+            int rawBlock = def.GetBlock(c.UpgradeLevel, c.Var1Delta);
+            if (rawBlock <= 0)
+                rawBlock = 5;
+            int usefulBlock = Math.Min(rawBlock, unblockedIncoming);
+            bool lethal = unblockedIncoming >= s.Player.CurrentHp;
+            bool heavyThreat = lethal
+                || unblockedIncoming >= 12
+                || (unblockedIncoming * 4 >= Math.Max(1, s.Player.CurrentHp));
+            if (lethal)
+                quality += 220 + Math.Min(usefulBlock * 14, 180);
+            else if (heavyThreat)
+                quality += 170 + Math.Min(usefulBlock * 10, 130);
+            else
+                quality += 70 + Math.Min(usefulBlock * 8, 80);
+        }
+
+        bool isRetained = hasRetainHand
+            || HotCombatEngine.HasEffectiveRetainKeyword(in s, in c, rules)
+            || (c.Flags & HotCardFlags.SingleTurnRetain) != 0;
+        bool hasDraw = (cardRoles != null && (uint)def.DefId < (uint)cardRoles.Length
+                && (cardRoles[def.DefId] & HotCardRoleFlags.HasDraw) != 0)
+            || def.CardId == HotCustomCardId.CosmicIndifference;
+
+        if (availableEnergy >= 0 && effCost > availableEnergy && !isRetained && !hasDraw)
+        {
+            int prePenalty = quality;
+            bool urgentThreat = unblockedIncoming > 0
+                && (unblockedIncoming >= s.Player.CurrentHp
+                    || unblockedIncoming >= 12
+                    || (unblockedIncoming * 4 >= Math.Max(1, s.Player.CurrentHp)));
+            quality -= urgentThreat ? 25 : 15;
+            int floor = (!isUpgradePrompt && prePenalty > 80) ? 85 : 10;
+            if (!isUpgradePrompt && quality < floor)
+                quality = floor;
         }
 
         return quality;
@@ -2806,6 +3026,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         int playerEndTurnBlock = 0;
         int playerNextTurnBlock = 0;
         int slothRemaining = int.MaxValue;
+        int minSandpitTurns = int.MaxValue;
         bool hasActiveScaling = false;
         bool hasRetainHand = lookup.HasRunicPyramid;
         bool preservesExcessBlock = false;
@@ -2884,6 +3105,12 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 else if (defId == lookup.FlutterDefId && p.Amount > 0)
                 {
                     enemyFlutter[eSlot] = 1;
+                }
+                else if (defId == lookup.SandpitDefId && p.Amount > 0
+                    && (s.Enemies[eSlot].Vital.Flags & HotCreatureFlags.Alive) != 0
+                    && p.Amount < minSandpitTurns)
+                {
+                    minSandpitTurns = p.Amount;
                 }
             }
         }
@@ -3016,6 +3243,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         ctx = new FastTurnContext
         {
             UnblockedIncoming = Math.Max(0, totalIncoming - defense),
+            MinSandpitTurns = minSandpitTurns,
             SteamNextTurnThreat = steamNextTurnThreat,
             EscalatingSteamThreat = escalatingSteamThreat,
             PlayerStrength = playerStr,
@@ -3762,17 +3990,54 @@ internal sealed class HotRolloutEvaluator : IDisposable
         bool hasAttackOp = (metaFlags & HotRolloutCardMetaFlags.HasAttackOp) != 0;
         bool upgradesHand = (metaFlags & HotRolloutCardMetaFlags.UpgradesHand) != 0;
 
-        // Avoid wasting energy on non-helpful Status/Curse cards.
-        if (def.Type is CardType.Status or CardType.Curse)
+        // Score playable Status/Curse cards by real combat payoff (unlocking hand, preventing turn-end HP loss,
+        // escaping Sandpit, or cycling/exhausting Slimed/Debris/SporeMind) rather than blanket -200 refusal.
+        if (def.Type is CardType.Status or CardType.Curse or CardType.Quest)
         {
             info.HasEarlyReturn = true;
-            if (exhausts && !hasSelfHpLoss && energyCost == 0 && starCost == 0)
-                info.EarlyReturnScore = 80;
-            else if (exhausts && !hasSelfHpLoss && ctx.UnblockedIncoming == 0 && s.Energy > energyCost)
-                info.EarlyReturnScore = 25;
-            else
-                info.EarlyReturnScore = -200;
-            return;
+            switch (def.CardId)
+            {
+                case HotCustomCardId.Enthralled:
+                    info.EarlyReturnScore = s.HandCount > 1 && s.Energy >= energyCost ? 1_600 : -200;
+                    return;
+                case HotCustomCardId.FranticEscape:
+                    if (ctx.MinSandpitTurns <= 1)
+                        info.EarlyReturnScore = 4_000;
+                    else if (ctx.MinSandpitTurns <= 2)
+                        info.EarlyReturnScore = 2_500;
+                    else if (ctx.MinSandpitTurns < int.MaxValue)
+                        info.EarlyReturnScore = ctx.UnblockedIncoming == 0 ? 600 : 250;
+                    else
+                        info.EarlyReturnScore = -200;
+                    return;
+                case HotCustomCardId.Beckon:
+                    info.EarlyReturnScore = s.Player.CurrentHp <= evalLookup.BeckonHpLoss
+                        ? 3_500
+                        : (ctx.UnblockedIncoming == 0 ? 1_100 : 750);
+                    return;
+                case HotCustomCardId.Toxic:
+                    if (ctx.UnblockedIncoming > 0 || s.Player.Block < 5)
+                        info.EarlyReturnScore = s.Player.CurrentHp <= ctx.UnblockedIncoming + 5 ? 2_200 : 700;
+                    else
+                        info.EarlyReturnScore = 180;
+                    return;
+                case HotCustomCardId.Slimed:
+                    if (energyCost == 0 && starCost == 0)
+                        info.EarlyReturnScore = 180;
+                    else if (ctx.UnblockedIncoming == 0 || s.Energy > energyCost)
+                        info.EarlyReturnScore = 45;
+                    else
+                        info.EarlyReturnScore = -120;
+                    return;
+                default:
+                    if (exhausts && !hasSelfHpLoss && energyCost == 0 && starCost == 0)
+                        info.EarlyReturnScore = 80;
+                    else if (exhausts && !hasSelfHpLoss && ctx.UnblockedIncoming == 0)
+                        info.EarlyReturnScore = 25;
+                    else
+                        info.EarlyReturnScore = -200;
+                    return;
+            }
         }
 
         // Zero-payoff & RetainHandPower hold guards (zero heap allocation):

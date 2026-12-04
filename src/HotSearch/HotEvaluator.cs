@@ -401,6 +401,25 @@ internal readonly struct HotEvalLookup
     public readonly ushort BurnCardDefId;
     public readonly ushort DecayCardDefId;
     public readonly ushort BeckonCardDefId;
+    public readonly ushort BadLuckCardDefId;
+    public readonly ushort RegretCardDefId;
+    public readonly ushort InfectionCardDefId;
+    public readonly ushort ToxicCardDefId;
+    public readonly ushort WitherCardDefId;
+    public readonly ushort DoubtCardDefId;
+    public readonly ushort ShameCardDefId;
+    public readonly ushort DebtCardDefId;
+    public readonly ushort VoidCardDefId;
+    public readonly ushort EnthralledCardDefId;
+    public readonly ushort NormalityCardDefId;
+    public readonly bool HasAnyTurnEndHazardCard;
+    public readonly bool HasDoubtOrShameCard;
+    public readonly byte[] TurnEndHazardKind;
+    public readonly ushort FeelNoPainDefId;
+    public readonly ushort DarkEmbraceDefId;
+    public readonly bool HasCharonsAshes;
+    public readonly bool HasForgottenSoul;
+    public readonly byte JossPaperStateSlot;
     public readonly ushort FeedCardDefId;
     public readonly ushort HandOfGreedCardDefId;
     public readonly ushort LessonLearnedCardDefId;
@@ -502,9 +521,50 @@ internal readonly struct HotEvalLookup
         SovereignBladeDefId = rules.GetCardDefId(HotCustomCardId.SovereignBlade);
         TheHuntCardDefId = rules.GetCardDefId(HotCustomCardId.TheHunt);
         TheHuntPowerDefId = rules.GetPowerDefId(HotPowerId.TheHuntPower);
-        BurnCardDefId = rules.FindCardDefId("BURN");
-        DecayCardDefId = rules.FindCardDefId("DECAY");
-        BeckonCardDefId = rules.FindCardDefId("BECKON");
+        BurnCardDefId = ResolveCardDefId(rules, HotCustomCardId.Burn, "BURN");
+        DecayCardDefId = ResolveCardDefId(rules, HotCustomCardId.Decay, "DECAY");
+        BeckonCardDefId = ResolveCardDefId(rules, HotCustomCardId.Beckon, "BECKON");
+        BadLuckCardDefId = ResolveCardDefId(rules, HotCustomCardId.BadLuck, "BAD_LUCK");
+        RegretCardDefId = ResolveCardDefId(rules, HotCustomCardId.Regret, "REGRET");
+        InfectionCardDefId = ResolveCardDefId(rules, HotCustomCardId.Infection, "INFECTION");
+        ToxicCardDefId = ResolveCardDefId(rules, HotCustomCardId.Toxic, "TOXIC");
+        WitherCardDefId = ResolveCardDefId(rules, HotCustomCardId.Wither, "WITHER");
+        DoubtCardDefId = ResolveCardDefId(rules, HotCustomCardId.Doubt, "DOUBT");
+        ShameCardDefId = ResolveCardDefId(rules, HotCustomCardId.Shame, "SHAME");
+        DebtCardDefId = ResolveCardDefId(rules, HotCustomCardId.Debt, "DEBT");
+        VoidCardDefId = ResolveCardDefId(rules, HotCustomCardId.Void, "VOID");
+        EnthralledCardDefId = ResolveCardDefId(rules, HotCustomCardId.Enthralled, "ENTHRALLED");
+        NormalityCardDefId = ResolveCardDefId(rules, HotCustomCardId.Normality, "NORMALITY");
+        HasDoubtOrShameCard = DoubtCardDefId != 0 || ShameCardDefId != 0;
+        byte[] hazardKinds = new byte[rules.Cards.Length];
+        if (BurnCardDefId != 0 && BurnCardDefId < hazardKinds.Length) hazardKinds[BurnCardDefId] = 1;
+        if (DecayCardDefId != 0 && DecayCardDefId < hazardKinds.Length) hazardKinds[DecayCardDefId] = 2;
+        if (BeckonCardDefId != 0 && BeckonCardDefId < hazardKinds.Length) hazardKinds[BeckonCardDefId] = 3;
+        if (BadLuckCardDefId != 0 && BadLuckCardDefId < hazardKinds.Length) hazardKinds[BadLuckCardDefId] = 4;
+        if (RegretCardDefId != 0 && RegretCardDefId < hazardKinds.Length) hazardKinds[RegretCardDefId] = 5;
+        if (InfectionCardDefId != 0 && InfectionCardDefId < hazardKinds.Length) hazardKinds[InfectionCardDefId] = 6;
+        if (ToxicCardDefId != 0 && ToxicCardDefId < hazardKinds.Length) hazardKinds[ToxicCardDefId] = 7;
+        if (WitherCardDefId != 0 && WitherCardDefId < hazardKinds.Length) hazardKinds[WitherCardDefId] = 8;
+        if (DoubtCardDefId != 0 && DoubtCardDefId < hazardKinds.Length) hazardKinds[DoubtCardDefId] = 9;
+        if (ShameCardDefId != 0 && ShameCardDefId < hazardKinds.Length) hazardKinds[ShameCardDefId] = 10;
+        if (DebtCardDefId != 0 && DebtCardDefId < hazardKinds.Length) hazardKinds[DebtCardDefId] = 11;
+        TurnEndHazardKind = hazardKinds;
+        HasAnyTurnEndHazardCard = BurnCardDefId != 0
+            || DecayCardDefId != 0
+            || BeckonCardDefId != 0
+            || BadLuckCardDefId != 0
+            || RegretCardDefId != 0
+            || InfectionCardDefId != 0
+            || ToxicCardDefId != 0
+            || WitherCardDefId != 0
+            || DoubtCardDefId != 0
+            || ShameCardDefId != 0
+            || DebtCardDefId != 0;
+        FeelNoPainDefId = rules.GetPowerDefId(HotPowerId.FeelNoPainPower);
+        DarkEmbraceDefId = rules.GetPowerDefId(HotPowerId.DarkEmbracePower);
+        HasCharonsAshes = rules.HasRelic(HotRelicId.CharonsAshes);
+        HasForgottenSoul = rules.HasRelic(HotRelicId.ForgottenSoul);
+        JossPaperStateSlot = rules.HasRelic(HotRelicId.JossPaper) ? rules.GetRelicStateSlot(HotRelicId.JossPaper) : (byte)0xFF;
         FeedCardDefId = rules.FindCardDefId("FEED");
         HandOfGreedCardDefId = rules.FindCardDefId("HAND_OF_GREED");
         LessonLearnedCardDefId = rules.FindCardDefId("LESSON_LEARNED");
@@ -524,6 +584,13 @@ internal readonly struct HotEvalLookup
         HexedAfflId = HexDefId != 0 ? rules.GetAfflictionDefId(HotAfflictionId.Hexed) : (byte)0;
         CardRoles = HotEvaluator.BuildCardRoles(rules);
         RolloutCardMeta = HotEvaluator.BuildRolloutCardMeta(rules, CardRoles);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ushort ResolveCardDefId(HotRules rules, HotCustomCardId cardId, string entry)
+    {
+        ushort id = rules.GetCardDefId(cardId);
+        return id != 0 ? id : rules.FindCardDefId(entry);
     }
 }
 
@@ -1582,6 +1649,25 @@ internal static class HotEvaluator
                 - (long)summary.Turn * 5_000L
                 - (long)actionCount * 10L;
 
+            // Sub-action tie-break (< 10L, strictly below 1 action step and 0.01 HP):
+            // on identical pre-reshuffle early victories, prefer not rescuing an Ethereal clutter card into discard.
+            int victoryLiveClutter = 0;
+            int vHandEnd = s.HandCount;
+            int vLiveEnd = s.DiscardStart + s.DiscardCount;
+            for (int idx = 0; idx < vLiveEnd; idx++)
+            {
+                ref readonly HotCard vc = ref s.Cards[idx];
+                if (vc.CardDefId == 0 || vc.CardDefId >= rules.Cards.Length)
+                    continue;
+                HotCardDef vDef = rules.Cards[vc.CardDefId];
+                if (vDef.Type is not (CardType.Status or CardType.Curse or CardType.Quest))
+                    continue;
+                if (idx < vHandEnd && (vc.LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0)
+                    continue;
+                victoryLiveClutter++;
+            }
+            victoryScore -= (long)Math.Min(victoryLiveClutter, 8);
+
             if (!policy.IgnoreLongTermRewards && summary.GrowthRewardCount > 0)
             {
                 victoryScore += (long)summary.GrowthRewardCount
@@ -1694,6 +1780,9 @@ internal static class HotEvaluator
 
         // 3. Ongoing combat: single-pass scan over powers, enemies, orbs, hand, and resources.
         int playerVuln = 0;
+        int playerWeak = 0;
+        int playerFrail = 0;
+        int playerArtifact = 0;
         int playerIntangible = 0;
         int playerBuffer = 0;
         int playerDisintegration = 0;
@@ -1759,6 +1848,9 @@ internal static class HotEvaluator
             {
                 bool isOneTurnCarryover = false;
                 if (defId == lookup.VulnerableDefId) playerVuln += p.Amount;
+                else if (defId == lookup.WeakDefId && p.Amount > 0) playerWeak += p.Amount;
+                else if (defId == lookup.FrailDefId && p.Amount > 0) playerFrail += p.Amount;
+                else if (defId == lookup.ArtifactDefId && p.Amount > 0) playerArtifact += p.Amount;
                 else if (defId == lookup.IntangibleDefId) playerIntangible += p.Amount;
                 else if (defId == lookup.BufferDefId && p.Amount > 0) playerBuffer += p.Amount;
                 else if (defId == lookup.DisintegrationDefId && p.Amount > 0) playerDisintegration += p.Amount;
@@ -2004,37 +2096,102 @@ internal static class HotEvaluator
         int remainingBuffer = playerBuffer;
         int ostyAbsorbed = 0;
 
-        // Player turn-end self-damage (hand Burn/Decay/Beckon and Disintegration/Constrict/Demise powers)
-        // resolves BEFORE enemy attacks and bypasses Osty/Wuppy, consuming player Block/Buffer/Intangible.
+        // Player turn-end self-damage & in-hand hazards (all 11 HasTurnEndInHandEffect cards and
+        // Disintegration/Constrict/Demise powers) resolve BEFORE enemy attacks and bypass Osty/Wuppy,
+        // consuming player Block/Buffer/Intangible/Artifact.
         int incomingDamage = 0;
         int enemyAttackDamage = 0;
         int unblockedIncoming = 0;
-        if (lookup.BurnCardDefId != 0 || lookup.DecayCardDefId != 0 || lookup.BeckonCardDefId != 0)
+        long turnEndHandHazardPenalty = 0;
+        if (lookup.HasAnyTurnEndHazardCard)
         {
             int hc = s.HandCount;
+            byte[] hazardKinds = lookup.TurnEndHazardKind;
+            int remArtifact = playerArtifact;
+            int simWeak = playerWeak;
+            int simFrail = playerFrail;
+            int remGoldForDebt = Math.Max(0, s.Gold);
             for (int h = 0; h < hc; h++)
             {
                 ref readonly HotCard c = ref s.Cards[h];
                 ushort cDefId = c.CardDefId;
-                if (cDefId == 0 || cDefId >= rules.Cards.Length)
+                if ((uint)cDefId >= (uint)hazardKinds.Length)
                     continue;
-                if (cDefId == lookup.BurnCardDefId)
+                byte hz = hazardKinds[cDefId];
+                if (hz == 0)
+                    continue;
+                switch (hz)
                 {
-                    int dmg = rules.Cards[cDefId].GetDamage(c.UpgradeLevel, c.Var0Delta);
-                    if (dmg <= 0)
-                        dmg = c.UpgradeLevel > 0 ? 4 : 2;
-                    ApplySelfEndTurnHit(dmg, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
-                }
-                else if (cDefId == lookup.DecayCardDefId)
-                {
-                    int dmg = rules.Cards[cDefId].GetDamage(c.UpgradeLevel, c.Var0Delta);
-                    if (dmg <= 0)
-                        dmg = 2;
-                    ApplySelfEndTurnHit(dmg, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
-                }
-                else if (cDefId == lookup.BeckonCardDefId)
-                {
-                    ApplySelfEndTurnHit(lookup.BeckonHpLoss, blockable: false, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                    case 1: // Burn
+                    {
+                        int dmg = rules.Cards[cDefId].GetDamage(c.UpgradeLevel, c.Var0Delta);
+                        if (dmg <= 0)
+                            dmg = c.UpgradeLevel > 0 ? 4 : 2;
+                        ApplySelfEndTurnHit(dmg, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    }
+                    case 2: // Decay
+                    {
+                        int dmg = rules.Cards[cDefId].GetDamage(c.UpgradeLevel, c.Var0Delta);
+                        if (dmg <= 0)
+                            dmg = 2;
+                        ApplySelfEndTurnHit(dmg, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    }
+                    case 3: // Beckon
+                        ApplySelfEndTurnHit(lookup.BeckonHpLoss, blockable: false, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    case 4: // BadLuck
+                        ApplySelfEndTurnHit(13, blockable: false, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    case 5: // Regret
+                        ApplySelfEndTurnHit(hc, blockable: false, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    case 6: // Infection
+                        ApplySelfEndTurnHit(3, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    case 7: // Toxic
+                        ApplySelfEndTurnHit(5, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    case 8: // Wither
+                    {
+                        int dmg = rules.Cards[cDefId].GetDamage(c.UpgradeLevel, c.Var0Delta);
+                        if (dmg > 0)
+                            ApplySelfEndTurnHit(dmg, blockable: true, playerIntangible > 0, ref remainingBlock, ref remainingBuffer, ref incomingDamage, ref unblockedIncoming);
+                        break;
+                    }
+                    case 9: // Doubt
+                        if (remArtifact > 0)
+                        {
+                            remArtifact--;
+                            turnEndHandHazardPenalty += 500L;
+                        }
+                        else
+                        {
+                            turnEndHandHazardPenalty += simWeak == 0 ? 1_500L : 500L;
+                            simWeak++;
+                        }
+                        break;
+                    case 10: // Shame
+                        if (remArtifact > 0)
+                        {
+                            remArtifact--;
+                            turnEndHandHazardPenalty += 500L;
+                        }
+                        else
+                        {
+                            turnEndHandHazardPenalty += simFrail == 0 ? 1_500L : 500L;
+                            simFrail++;
+                        }
+                        break;
+                    case 11: // Debt
+                        if (!policy.IgnoreLongTermRewards && remGoldForDebt > 0)
+                        {
+                            int goldLoss = Math.Min(10, remGoldForDebt);
+                            remGoldForDebt -= goldLoss;
+                            turnEndHandHazardPenalty += (long)goldLoss * 1_200L;
+                        }
+                        break;
                 }
             }
         }
@@ -2554,6 +2711,10 @@ internal static class HotEvaluator
         bool hasCopyOrPowerInHand = false;
         bool hasPlayableBlockScaler = false;
         int handClutter = 0;
+        int handDeckClutter = 0;
+        int pendingEtherealInHand = 0;
+        long handClutterExtraPenalty = 0;
+        int cardPlayStartsThisTurn = s.Counters[(int)HotCounterSlot.CardPlayStartsThisTurn];
         long costZeroedHandBonus = 0;
         long forgedBladeBonus = 0;
         int totalForgedDelta = 0;
@@ -2594,9 +2755,35 @@ internal static class HotEvaluator
             }
 
             HotCardDef def = rules.Cards[c.CardDefId];
-            if (def.Type is CardType.Status or CardType.Curse)
+            bool isEthereal = (c.LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0
+                || (hasPlayerHex && c.AfflId == hexedAfflId);
+            if (def.Type is CardType.Status or CardType.Curse or CardType.Quest)
             {
-                handClutter++;
+                if (def.Type == CardType.Quest && !isEthereal)
+                {
+                    handDeckClutter++;
+                }
+                else if (isEthereal)
+                {
+                    // Preserve baseline in-hand Ethereal accounting (-8,500L); rescued Ethereal cards in DiscardPile
+                    // receive a strictly heavier penalty (-13,500L, BI -1) so keeping Ethereal in hand always dominates discarding it.
+                    handClutter++;
+                    handDeckClutter++;
+                    pendingEtherealInHand++;
+                }
+                else
+                {
+                    handClutter++;
+                    handDeckClutter++;
+                    bool stickyRetainDeadDraw = (c.LocalKeywordsMask & HotCardKeywordMask.Retain) != 0
+                        && (c.LocalKeywordsMask & HotCardKeywordMask.Unplayable) != 0;
+                    if (stickyRetainDeadDraw)
+                        handClutterExtraPenalty += 500L;
+                    if (c.CardDefId == lookup.EnthralledCardDefId)
+                        handClutterExtraPenalty += 12_000L;
+                    else if (c.CardDefId == lookup.NormalityCardDefId)
+                        handClutterExtraPenalty += cardPlayStartsThisTurn >= 3 ? 16_000L : 8_000L;
+                }
                 continue;
             }
 
@@ -2620,8 +2807,6 @@ internal static class HotEvaluator
                 }
             }
 
-            bool isEthereal = (c.LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0
-                || (hasPlayerHex && c.AfflId == hexedAfflId);
             bool isIntrinsicOrSingleRetain = (c.LocalKeywordsMask & HotCardKeywordMask.Retain) != 0
                 || (c.Flags & HotCardFlags.SingleTurnRetain) != 0;
             bool isRetained = isIntrinsicOrSingleRetain || (handRetainedAtTurnEnd && !isEthereal);
@@ -2746,7 +2931,8 @@ internal static class HotEvaluator
         if (noDrawSetupPenalty < 0 && playableCards >= 4 && zeroCostPlayable >= 3)
             playerSetup -= noDrawSetupPenalty;
 
-        int deckClutter = handClutter;
+        int deckClutter = handDeckClutter;
+        int rescuedEtherealClutter = 0;
         int maxUndrawnSetupWeight = 0;
         int discardStart = s.DiscardStart;
         int livePileEnd = discardStart + s.DiscardCount;
@@ -2769,9 +2955,18 @@ internal static class HotEvaluator
             }
 
             HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
-            if (pileDef.Type is CardType.Status or CardType.Curse)
+            if (pileDef.Type is CardType.Status or CardType.Curse or CardType.Quest)
             {
                 deckClutter++;
+                if (pileCard.CardDefId == lookup.VoidCardDefId)
+                    deckClutter++;
+                if (idx >= discardStart
+                    && ((pileCard.LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0
+                        || (hasPlayerHex && pileCard.AfflId == hexedAfflId)))
+                {
+                    deckClutter++;
+                    rescuedEtherealClutter++;
+                }
                 continue;
             }
 
@@ -2817,7 +3012,8 @@ internal static class HotEvaluator
             playerSetup += Math.Min(maxUndrawnSetupWeight / 3, 16);
         }
 
-        int goodThinnedCards = 0;
+        int permanentGoodThinned = 0;
+        int exhaustedEtherealClutter = 0;
         int wastedEngineExhausts = 0;
         int exhaustedTheHunts = 0;
         ulong exhaustAcc = 0UL;
@@ -2842,11 +3038,16 @@ internal static class HotEvaluator
                 continue;
 
             bool hasExhaustKeyword = ((exDef.BaseKeywords | (byte)exCard.LocalKeywordsMask) & (byte)HotCardKeywordMask.Exhaust) != 0;
-            bool isGoodThin = exDef.Type is CardType.Status or CardType.Curse
-                || (exDef.Rarity == CardRarity.Basic && (exDef.IsStrikeTag || exDef.IsDefendTag));
-            if (isGoodThin)
+            bool isClutterThin = exDef.Type is CardType.Status or CardType.Curse or CardType.Quest;
+            bool isBasicThin = exDef.Rarity == CardRarity.Basic && (exDef.IsStrikeTag || exDef.IsDefendTag);
+            if (isClutterThin || isBasicThin)
             {
-                goodThinnedCards++;
+                bool exEthereal = ((exDef.BaseKeywords | (byte)exCard.LocalKeywordsMask) & (byte)HotCardKeywordMask.Ethereal) != 0
+                    || (hasPlayerHex && exCard.AfflId == hexedAfflId);
+                if (isClutterThin && exEthereal)
+                    exhaustedEtherealClutter++;
+                else
+                    permanentGoodThinned++;
             }
             else if (!hasExhaustKeyword
                 && (exCard.Flags & HotCardFlags.IsClone) == 0
@@ -2881,6 +3082,7 @@ internal static class HotEvaluator
         runningScore += forgedBladeBonus + retainedHoldBonus;
         runningScore -= (long)handClutter * 4_000L;
         runningScore -= (long)deckClutter * 4_500L;
+        runningScore -= handClutterExtraPenalty + turnEndHandHazardPenalty;
         runningScore -= (long)wastedEngineExhausts * 20_000L;
 
         int rawTotalSetup = playerSetup + enemyDebuffValue - enemyThreatPowerPenalty;
@@ -2987,8 +3189,14 @@ internal static class HotEvaluator
         // + RetainedCards*3 + ThinDeckDelta + CombatUpgradeGain + Melodies + Sandpit + ForgedBlade + PersistentStars
         int currentLiveDeckCount = s.HandCount + s.DrawCount + s.DiscardCount;
         int rawThinDeckDelta = Math.Max(0, policy.InitialLiveDeckCount - currentLiveDeckCount);
+        int goodThinnedCards = permanentGoodThinned + exhaustedEtherealClutter;
         int netGoodThinned = Math.Max(0, Math.Min(rawThinDeckDelta, goodThinnedCards) - wastedEngineExhausts);
-        int thinDeckDelta = Math.Min((netGoodThinned + 1) >> 1, 6);
+        int netPermThinned = Math.Max(0, Math.Min(rawThinDeckDelta, permanentGoodThinned) - wastedEngineExhausts);
+        int activeDoubleThinBonus = (exhaustedEtherealClutter == 0 && pendingEtherealInHand > 0 && netPermThinned > 0) ? 1 : 0;
+        int thinDeckDelta = Math.Min(((netGoodThinned + 1) >> 1) + activeDoubleThinBonus, 6)
+            - Math.Min(rescuedEtherealClutter, 4);
+        if (netPermThinned > 0)
+            runningScore += (long)Math.Min(netPermThinned, 6) * 50L;
         int combatUpgradeGain = trackCombatUpgrades
             ? Math.Max(0, liveUpgradedDeckCards - policy.InitialUpgradedCardCount)
             : 0;

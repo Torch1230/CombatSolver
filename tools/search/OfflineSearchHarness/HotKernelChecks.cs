@@ -216,6 +216,9 @@ internal static class HotKernelChecks
         VerifyPrePlayVictoryHardPotionBypassAndTailChoiceTruncation();
         Console.WriteLine("[PASS] 16. AutoPrePlay lethal bypasses hard potion constraint (while non-wins still throw) & lockstep tail-choice truncation filter");
 
+        VerifyCurseStatusEvalAndChoiceIntent();
+        Console.WriteLine("[PASS] 17. Curse/Status/Ethereal evaluator, choice intent, rollout selection & anti-hard-ban reachability (0 B alloc)");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -7335,6 +7338,757 @@ internal static class HotKernelChecks
             RunManager.Instance.CleanUp(graceful: false);
         else if (CombatManager.Instance.IsInProgress)
             CombatManager.Instance.Reset(graceful: false);
+    }
+
+    private static void VerifyCurseStatusEvalAndChoiceIntent()
+    {
+        // Shared bytecode table:
+        // op 0 = AttackSingle (UseCardDamage)
+        // op 1 = GainBlock (UseCardBlock)
+        HotCardEffectOp[] ops =
+        [
+            new(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+            new(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+        ];
+
+        HotCardDef MakeCard(
+            ushort defId,
+            string entry,
+            CardType type,
+            TargetType target,
+            sbyte baseCost,
+            HotCustomCardId cardId = HotCustomCardId.None,
+            HotCardDomain domain = HotCardDomain.None,
+            CardRarity rarity = CardRarity.Common,
+            byte baseKeywords = 0,
+            short baseDmg = 0,
+            short upgDmg = 0,
+            short baseBlk = 0,
+            short upgBlk = 0,
+            short baseMagic = 0,
+            int opStart = 0,
+            byte opCount = 0,
+            bool isStrike = false,
+            bool isDefend = false,
+            bool gainsBlock = false,
+            HotCalcVarKind calcVarKind = HotCalcVarKind.None)
+        {
+            return new HotCardDef
+            {
+                DefId = defId,
+                CanonicalDefId = defId,
+                CardId = cardId,
+                CustomCardId = cardId,
+                Domain = domain,
+                Entry = entry,
+                Type = type,
+                Rarity = rarity,
+                Target = target,
+                BaseCost = baseCost,
+                UpgradedCost = baseCost,
+                BaseStarCost = -1,
+                BaseKeywords = baseKeywords,
+                BaseDamage = baseDmg,
+                UpgradedDamage = upgDmg != 0 ? upgDmg : baseDmg,
+                BaseBlock = baseBlk,
+                UpgradedBlock = upgBlk != 0 ? upgBlk : baseBlk,
+                BaseMagic = baseMagic,
+                UpgradedMagic = baseMagic,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = type == CardType.Power ? (short)20 : (short)0,
+                OpStart = opStart,
+                OpCount = opCount,
+                CalcVarKind = (byte)calcVarKind,
+                CustomHandlerId = opCount == 0 ? (ushort)cardId : (ushort)0,
+                OrderedVarNames = [],
+                BaseVarValues = [],
+                UpgradedVarValues = [],
+                IsAllowedInBlitz = true,
+                IsStrikeTag = isStrike,
+                IsDefendTag = isDefend,
+                GainsBlock = gainsBlock,
+                MaxUpgradeLevel = 1,
+            };
+        }
+
+        const byte KwEthUnp = (byte)(HotCardKeywordMask.Ethereal | HotCardKeywordMask.Unplayable);
+        const byte KwUnp = (byte)HotCardKeywordMask.Unplayable;
+        const byte KwRetUnp = (byte)(HotCardKeywordMask.Retain | HotCardKeywordMask.Unplayable);
+        const byte KwExh = (byte)HotCardKeywordMask.Exhaust;
+
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeCard(1, "STRIKE_SILENT", CardType.Attack, TargetType.AnyEnemy, 1, domain: HotCardDomain.Silent, rarity: CardRarity.Basic, baseDmg: 6, opStart: 0, opCount: 1, isStrike: true),
+            MakeCard(2, "DEFEND_SILENT", CardType.Skill, TargetType.Self, 1, domain: HotCardDomain.Silent, rarity: CardRarity.Basic, baseBlk: 5, opStart: 1, opCount: 1, isDefend: true, gainsBlock: true),
+            MakeCard(3, "SURVIVOR", CardType.Skill, TargetType.Self, 1, HotCustomCardId.Survivor, HotCardDomain.Silent, CardRarity.Basic, baseBlk: 8, gainsBlock: true),
+            MakeCard(4, "NEUTRALIZE", CardType.Attack, TargetType.AnyEnemy, 0, domain: HotCardDomain.Silent, rarity: CardRarity.Basic, baseDmg: 3, opStart: 0, opCount: 1),
+            MakeCard(5, "ASCENDERS_BANE", CardType.Curse, TargetType.None, -1, HotCustomCardId.AscendersBane, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwEthUnp),
+            MakeCard(6, "VOID", CardType.Status, TargetType.None, -1, HotCustomCardId.Void, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwEthUnp),
+            MakeCard(7, "WOUND", CardType.Status, TargetType.None, -1, HotCustomCardId.Wound, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwUnp),
+            MakeCard(8, "TRUE_GRIT", CardType.Skill, TargetType.Self, 1, HotCustomCardId.TrueGrit, HotCardDomain.Ironclad, CardRarity.Common, baseBlk: 7, upgBlk: 9, gainsBlock: true),
+            MakeCard(9, "BURNING_PACT", CardType.Skill, TargetType.Self, 1, HotCustomCardId.BurningPact, HotCardDomain.Ironclad, CardRarity.Uncommon, baseMagic: 2),
+            MakeCard(10, "DAGGER_THROW", CardType.Attack, TargetType.AnyEnemy, 1, HotCustomCardId.DaggerThrow, HotCardDomain.Silent, CardRarity.Common, baseDmg: 9),
+            MakeCard(11, "FINISHER_SYNTH", CardType.Attack, TargetType.AnyEnemy, 0, domain: HotCardDomain.Silent, rarity: CardRarity.Rare, baseDmg: 20, opStart: 0, opCount: 1),
+            MakeCard(12, "BODY_SLAM", CardType.Attack, TargetType.AnyEnemy, 0, HotCustomCardId.BodySlam, HotCardDomain.Ironclad, CardRarity.Common, calcVarKind: HotCalcVarKind.BodySlam),
+            MakeCard(13, "GRAND_FINALE", CardType.Attack, TargetType.AllEnemies, 0, HotCustomCardId.GrandFinale, HotCardDomain.Silent, CardRarity.Rare, baseDmg: 50),
+            MakeCard(14, "THINKING_AHEAD", CardType.Skill, TargetType.Self, 0, HotCustomCardId.ThinkingAhead, HotCardDomain.Colorless, CardRarity.Uncommon, baseMagic: 2),
+            MakeCard(15, "HEAVY_BLADE_SYNTH", CardType.Attack, TargetType.AnyEnemy, 2, domain: HotCardDomain.Ironclad, rarity: CardRarity.Rare, baseDmg: 18, opStart: 0, opCount: 1),
+            MakeCard(16, "EXPENSIVE_POWER_SYNTH", CardType.Power, TargetType.Self, 3, domain: HotCardDomain.Ironclad, rarity: CardRarity.Rare),
+            MakeCard(17, "SLIMED", CardType.Status, TargetType.None, 1, HotCustomCardId.Slimed, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwExh),
+            MakeCard(18, "BURN", CardType.Status, TargetType.None, -1, HotCustomCardId.Burn, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwUnp, baseDmg: 2, upgDmg: 4),
+            MakeCard(19, "DECAY", CardType.Curse, TargetType.None, -1, HotCustomCardId.Decay, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp, baseDmg: 2),
+            MakeCard(20, "BECKON", CardType.Status, TargetType.None, 1, HotCustomCardId.Beckon, HotCardDomain.Status, CardRarity.Status),
+            MakeCard(21, "BAD_LUCK", CardType.Curse, TargetType.None, -1, HotCustomCardId.BadLuck, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp),
+            MakeCard(22, "REGRET", CardType.Curse, TargetType.None, -1, HotCustomCardId.Regret, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp),
+            MakeCard(23, "INFECTION", CardType.Status, TargetType.None, -1, HotCustomCardId.Infection, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwUnp),
+            MakeCard(24, "TOXIC", CardType.Status, TargetType.None, 1, HotCustomCardId.Toxic, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwExh),
+            MakeCard(25, "WITHER", CardType.Status, TargetType.None, -1, HotCustomCardId.Wither, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwUnp, baseDmg: 3),
+            MakeCard(26, "DOUBT", CardType.Curse, TargetType.None, -1, HotCustomCardId.Doubt, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp),
+            MakeCard(27, "SHAME", CardType.Curse, TargetType.None, -1, HotCustomCardId.Shame, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp),
+            MakeCard(28, "DEBT", CardType.Curse, TargetType.None, -1, HotCustomCardId.Debt, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp),
+            MakeCard(29, "POOR_SLEEP", CardType.Curse, TargetType.None, -1, HotCustomCardId.PoorSleep, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwRetUnp),
+            MakeCard(30, "SADNESS", CardType.Status, TargetType.None, -1, HotCustomCardId.Sadness, HotCardDomain.Status, CardRarity.Status, baseKeywords: KwRetUnp),
+            MakeCard(31, "ENTHRALLED", CardType.Curse, TargetType.None, 2, HotCustomCardId.Enthralled, HotCardDomain.Curse, CardRarity.Curse),
+            MakeCard(32, "NORMALITY", CardType.Curse, TargetType.None, -1, HotCustomCardId.Normality, HotCardDomain.Curse, CardRarity.Curse, baseKeywords: KwUnp),
+            MakeCard(33, "BYRDONIS_EGG", CardType.Quest, TargetType.None, -1, HotCustomCardId.ByrdonisEgg, HotCardDomain.Quest, CardRarity.Quest, baseKeywords: KwUnp),
+            MakeCard(34, "TACTICIAN", CardType.Skill, TargetType.None, -1, HotCustomCardId.Tactician, HotCardDomain.Silent, CardRarity.Uncommon, baseKeywords: KwUnp),
+            MakeCard(35, "BIG_STRIKE_9", CardType.Attack, TargetType.AnyEnemy, 1, domain: HotCardDomain.Silent, rarity: CardRarity.Common, baseDmg: 9, opStart: 0, opCount: 1),
+            MakeCard(36, "PURITY", CardType.Skill, TargetType.Self, 0, HotCustomCardId.Purity, HotCardDomain.Colorless, CardRarity.Uncommon, baseKeywords: KwExh, baseMagic: 3),
+            MakeCard(37, "ACROBATICS", CardType.Skill, TargetType.Self, 1, HotCustomCardId.Acrobatics, HotCardDomain.Silent, CardRarity.Common, baseMagic: 3),
+        ];
+
+        HotPowerDef[] powers =
+        [
+            null!,
+            MakeSyntheticPowerDef(1, HotPowerId.WeakPower, HotPowerDomain.Core, "WEAK_POWER", PowerType.Debuff, HotHookMask.ModifyDamageMultiplicative),
+            MakeSyntheticPowerDef(2, HotPowerId.FrailPower, HotPowerDomain.Core, "FRAIL_POWER", PowerType.Debuff, HotHookMask.ModifyBlockMultiplicative),
+            MakeSyntheticPowerDef(3, HotPowerId.FeelNoPainPower, HotPowerDomain.Ironclad, "FEEL_NO_PAIN_POWER", PowerType.Buff, HotHookMask.AfterCardExhausted),
+            MakeSyntheticPowerDef(4, HotPowerId.DarkEmbracePower, HotPowerDomain.Ironclad, "DARK_EMBRACE_POWER", PowerType.Buff, HotHookMask.AfterCardExhausted | HotHookMask.AfterTurnEnd),
+            MakeSyntheticPowerDef(5, HotPowerId.ToolsOfTheTradePower, HotPowerDomain.Silent, "TOOLS_OF_THE_TRADE_POWER", PowerType.Buff, HotHookMask.AfterSideTurnStart),
+            MakeSyntheticPowerDef(6, HotPowerId.EntropyPower, HotPowerDomain.Necrobinder, "ENTROPY_POWER", PowerType.Buff, HotHookMask.AfterSideTurnStart),
+            MakeSyntheticPowerDef(7, HotPowerId.TyrannyPower, HotPowerDomain.Regent, "TYRANNY_POWER", PowerType.Buff, HotHookMask.AfterSideTurnStart),
+        ];
+
+        HotPotionDef[] potions =
+        [
+            null!,
+            new HotPotionDef { DefId = 1, PotionId = HotCustomPotionId.TouchOfInsanity, CustomPotionId = HotCustomPotionId.TouchOfInsanity, Entry = "TOUCH_OF_INSANITY", Rarity = PotionRarity.Rare, Target = TargetType.Self, CanHealPlayer = false, CanGenerateUnknown = false },
+            new HotPotionDef { DefId = 2, PotionId = HotCustomPotionId.Ashwater, CustomPotionId = HotCustomPotionId.Ashwater, Entry = "ASHWATER", Rarity = PotionRarity.Uncommon, Target = TargetType.Self, CanHealPlayer = false, CanGenerateUnknown = false },
+            new HotPotionDef { DefId = 3, PotionId = HotCustomPotionId.GamblersBrew, CustomPotionId = HotCustomPotionId.GamblersBrew, Entry = "GAMBLERS_BREW", Rarity = PotionRarity.Uncommon, Target = TargetType.Self, CanHealPlayer = false, CanGenerateUnknown = false },
+        ];
+
+        HotMonsterNode idleNode = new()
+        {
+            NodeId = 0,
+            MoveId = "IDLE",
+            NodeKind = HotMonsterNodeKind.Move,
+            BaseDamage = 0,
+            Repeats = 0,
+            NextNode = 0,
+            BranchTargets = [],
+            BranchWeights = [],
+            BranchRepeatTypes = [],
+            BranchMaxTimes = [],
+            BranchCooldowns = [],
+            Cooldown = 0,
+            MustPerformOnceBeforeRepeat = false,
+            CannotRepeat = false,
+            ConditionalKind = HotMonsterConditionalKind.None,
+            MoveEffects = [],
+        };
+        HotMonsterNode attack8Node = new()
+        {
+            NodeId = 0,
+            MoveId = "POKE8",
+            NodeKind = HotMonsterNodeKind.Move,
+            BaseDamage = 8,
+            Repeats = 1,
+            NextNode = 0,
+            BranchTargets = [],
+            BranchWeights = [],
+            BranchRepeatTypes = [],
+            BranchMaxTimes = [],
+            BranchCooldowns = [],
+            Cooldown = 0,
+            MustPerformOnceBeforeRepeat = false,
+            CannotRepeat = false,
+            ConditionalKind = HotMonsterConditionalKind.None,
+            MoveEffects = [],
+        };
+        HotMonsterDef[] monsters =
+        [
+            null!,
+            new HotMonsterDef { DefId = 1, Entry = "SYNTH_IDLE", TypeName = "SynthIdle", StateKind = HotMonsterStateKind.None, MachineIndex = 0, MinInitialHp = 30, MaxInitialHp = 100 },
+            new HotMonsterDef { DefId = 2, Entry = "SYNTH_POKE8", TypeName = "SynthPoke8", StateKind = HotMonsterStateKind.None, MachineIndex = 1, MinInitialHp = 30, MaxInitialHp = 100 },
+        ];
+        HotMonsterMachine[] machines =
+        [
+            new HotMonsterMachine { MonsterDefId = 1, MonsterEntry = "SYNTH_IDLE", InitialNode = 0, Nodes = [idleNode], NodeById = new Dictionary<string, short> { ["IDLE"] = 0 } },
+            new HotMonsterMachine { MonsterDefId = 2, MonsterEntry = "SYNTH_POKE8", InitialNode = 0, Nodes = [attack8Node], NodeById = new Dictionary<string, short> { ["POKE8"] = 0 } },
+        ];
+
+        HotRules BuildRulesWithOps()
+        {
+            HotRules baseRules = BuildSyntheticCombatRules(cards, powers, maxHandSize: 10);
+            int maxPotEnum = Enum.GetValues<HotCustomPotionId>().Max(static x => (int)x);
+            ushort[] potById = new ushort[maxPotEnum + 1];
+            potById[(int)HotCustomPotionId.TouchOfInsanity] = 1;
+            potById[(int)HotCustomPotionId.Ashwater] = 2;
+            potById[(int)HotCustomPotionId.GamblersBrew] = 3;
+            bool[] supCards = new bool[cards.Length];
+            Array.Fill(supCards, true);
+            bool[] supPowers = new bool[powers.Length];
+            Array.Fill(supPowers, true);
+            return new HotRules
+            {
+                Cards = baseRules.Cards,
+                Powers = baseRules.Powers,
+                Relics = baseRules.Relics,
+                Potions = potions,
+                Orbs = baseRules.Orbs,
+                Enchantments = baseRules.Enchantments,
+                Afflictions = baseRules.Afflictions,
+                Monsters = monsters,
+                EffectOps = ops,
+                MonsterMachines = machines,
+                CardDefIdByCardId = baseRules.CardDefIdByCardId,
+                PowerDefIdByPowerId = baseRules.PowerDefIdByPowerId,
+                PotionDefIdByPotionId = potById,
+                ActiveRelicDefIds = [],
+                ActiveRelics = [],
+                StatefulRelicOrder = [],
+                TrackedRelicOrder = [],
+                RelicHooksByBit = baseRules.RelicHooksByBit,
+                RelicDefIdToStateSlot = baseRules.RelicDefIdToStateSlot,
+                StaticRelicHookMask = 0,
+                RulesSnapshot = baseRules.RulesSnapshot,
+                MaxHandSize = 10,
+                EncounterGoldForfeited = false,
+                BaseMaxEnergy = 3,
+                BaseHandDraw = 5,
+                EnemySlotNames = ["E0"],
+                EnemyMonsterEntries = ["SYNTH_IDLE"],
+                RootPets = [],
+                RootAllyOwnerSlots = [],
+                CoverageManifest = new HotCoverageManifest
+                {
+                    SupportedCardDefs = supCards,
+                    SupportedPowerDefs = supPowers,
+                    SupportedRelicDefs = [true],
+                    SupportedMonsterDefs = [true, true, true],
+                    IsRootFullySupported = true,
+                    UnsupportedReasons = [],
+                },
+                CardDefIdByEntry = baseRules.CardDefIdByEntry,
+                PowerDefIdByEntry = baseRules.PowerDefIdByEntry,
+                RelicDefIdByEntry = baseRules.RelicDefIdByEntry,
+                MonsterDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal) { ["SYNTH_IDLE"] = 1, ["SYNTH_POKE8"] = 2 },
+                WeakPowerDefId = 1,
+                FrailPowerDefId = 2,
+            };
+        }
+
+        HotRules rules = BuildRulesWithOps();
+        HotEvalLookup lookup = new(rules);
+        HotExecScratch scratch = new();
+
+        HotCard MakeCardInst(ushort defId, ushort uid, byte upg = 0)
+        {
+            HotCardDef d = rules.Cards[defId];
+            return new HotCard
+            {
+                CardDefId = defId,
+                CardUid = uid,
+                UpgradeLevel = upg,
+                BaseEnergyCost = upg > 0 ? d.UpgradedCost : d.BaseCost,
+                BaseStarCost = d.BaseStarCost,
+                LocalKeywordsMask = (HotCardKeywordMask)d.BaseKeywords,
+            };
+        }
+
+        CombatHotState MakeFightState(int enemyHp, int energy, ushort monsterDefId = 1, int playerHp = 70, int gold = 50)
+        {
+            CombatHotState st = CreateSyntheticPlayerTurnState(enemyHp: enemyHp, maxHandSize: 10);
+            st.PlayerTurnNumber = 1;
+            st.RoundNumber = 1;
+            st.Energy = (short)energy;
+            st.Counters[(int)HotCounterSlot.BaseMaxEnergy] = 3;
+            st.Counters[(int)HotCounterSlot.BaseHandDraw] = 5;
+            st.Player.CurrentHp = playerHp;
+            st.Player.MaxHp = 80;
+            st.Gold = gold;
+            st.Enemies[0].MonsterDefId = monsterDefId;
+            st.Enemies[0].CurrentMoveNode = 0;
+            st.Enemies[0].Vital.CombatId = 10;
+            st.Rng[(int)HotRngStream.Shuffle] = HotRng.CreateFromSeed(123456789UL);
+            return st;
+        }
+
+        // --- 12A: Silent Survivor targeted discard (keeps AscendersBane & Void, discards redundant Strike/Defend) ---
+        {
+            CombatHotState s = MakeFightState(enemyHp: 28, energy: 3, monsterDefId: 2);
+            HotPiles.AddCard(ref s, MakeCardInst(3, 1), HotPileKind.Hand, s.HandCount); // Survivor
+            HotPiles.AddCard(ref s, MakeCardInst(5, 2), HotPileKind.Hand, s.HandCount); // AscendersBane
+            HotPiles.AddCard(ref s, MakeCardInst(1, 3), HotPileKind.Hand, s.HandCount); // Strike
+            HotPiles.AddCard(ref s, MakeCardInst(1, 4), HotPileKind.Hand, s.HandCount); // Strike
+            HotPiles.AddCard(ref s, MakeCardInst(2, 5), HotPileKind.Hand, s.HandCount); // Defend
+            HotPiles.AddCard(ref s, MakeCardInst(4, 6), HotPileKind.Hand, s.HandCount); // Neutralize(0)
+            for (ushort u = 7; u <= 11; u++)
+                HotPiles.AddCard(ref s, MakeCardInst(1, u), HotPileKind.Draw, s.DrawCount);
+
+            // Verify mid-turn Evaluator ordering & Pareto protection directly after Survivor
+            HotSearchPolicy pol = new(in s);
+            CombatHotState branchDiscardBane = s;
+            HotColdSidecar? cA = null;
+            _ = HotCombatEngine.Step(ref branchDiscardBane, ref cA, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                [new HotChoiceSelection(HotChoiceKind.HandCard, 2, 5)]);
+            CombatHotState branchDiscardStrike = s;
+            HotColdSidecar? cB = null;
+            _ = HotCombatEngine.Step(ref branchDiscardStrike, ref cB, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                [new HotChoiceSelection(HotChoiceKind.HandCard, 3, 1)]);
+
+            HotFastSummary sumA = HotEvaluator.ExtractStage1(in branchDiscardBane, in pol);
+            HotFastSummary sumB = HotEvaluator.ExtractStage1(in branchDiscardStrike, in pol);
+            HotEvaluator.EvaluateState(in branchDiscardBane, cA, rules, in pol, in lookup, in sumA, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evA);
+            HotEvaluator.EvaluateState(in branchDiscardStrike, cB, rules, in pol, in lookup, in sumB, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evB);
+            Check(evB.BoardInvestment > evA.BoardInvestment,
+                $"12A Survivor mid-turn Pareto protection failed: keepBane(BI={evB.BoardInvestment}) vs discardBane(BI={evA.BoardInvestment}).");
+
+            // At 0 remaining energy (end-of-turn boundary), keeping AscendersBane strictly dominates on BOTH Score and BoardInvestment.
+            CombatHotState endA = branchDiscardBane;
+            endA.Energy = 0;
+            CombatHotState endB = branchDiscardStrike;
+            endB.Energy = 0;
+            HotEvaluator.EvaluateState(in endA, cA, rules, in pol, in lookup, HotEvaluator.ExtractStage1(in endA, in pol), 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evEndA);
+            HotEvaluator.EvaluateState(in endB, cB, rules, in pol, in lookup, HotEvaluator.ExtractStage1(in endB, in pol), 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evEndB);
+            Check(evEndB.Score > evEndA.Score && evEndB.BoardInvestment > evEndA.BoardInvestment,
+                $"12A Survivor turn-end Score/BI failed: keepBane(Score={evEndB.Score},BI={evEndB.BoardInvestment}) vs discardBane(Score={evEndA.Score},BI={evEndA.BoardInvestment}).");
+
+            // End-to-end solver check: must win and NOT discard AscendersBane
+            HotRootBundle bundle = new(rules, s, null);
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(bundle, 32, 4000, enableTurnBoundaryRollouts: true, out HotStepTrace trace, out HotRouteKey key),
+                "12A Silent Survivor synthetic search failed.");
+            Check(key.Won, "12A Silent Survivor should win.");
+            bool sawSurvivorChoice = false;
+            for (int i = 0; i < trace.Actions.Length; i++)
+            {
+                if (trace.Choices[i] is { Length: > 0 } chs)
+                {
+                    sawSurvivorChoice = true;
+                    Check(chs[0].CardDefId != 5,
+                        $"12A Silent Survivor wrongly discarded AscendersBane (choice defId={chs[0].CardDefId})!");
+                    break;
+                }
+            }
+            Check(sawSurvivorChoice, "12A Silent Survivor trace did not contain Survivor discard choice.");
+
+            // Void in hand with Survivor: must also keep Void to self-exhaust
+            CombatHotState sVoid = MakeFightState(enemyHp: 28, energy: 3, monsterDefId: 2);
+            HotPiles.AddCard(ref sVoid, MakeCardInst(3, 1), HotPileKind.Hand, sVoid.HandCount); // Survivor
+            HotPiles.AddCard(ref sVoid, MakeCardInst(6, 2), HotPileKind.Hand, sVoid.HandCount); // Void
+            HotPiles.AddCard(ref sVoid, MakeCardInst(1, 3), HotPileKind.Hand, sVoid.HandCount); // Strike
+            HotPiles.AddCard(ref sVoid, MakeCardInst(1, 4), HotPileKind.Hand, sVoid.HandCount); // Strike
+            HotPiles.AddCard(ref sVoid, MakeCardInst(2, 5), HotPileKind.Hand, sVoid.HandCount); // Defend
+            for (ushort u = 6; u <= 10; u++)
+                HotPiles.AddCard(ref sVoid, MakeCardInst(1, u), HotPileKind.Draw, sVoid.DrawCount);
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(new HotRootBundle(rules, sVoid, null), 32, 4000, true, out HotStepTrace traceV, out HotRouteKey keyV) && keyV.Won,
+                "12A Silent Void Survivor search failed.");
+            for (int i = 0; i < traceV.Actions.Length; i++)
+            {
+                if (traceV.Choices[i] is { Length: > 0 } chs)
+                {
+                    Check(chs[0].CardDefId != 6, "12A Silent Survivor wrongly rescued Void into discard pile!");
+                    break;
+                }
+            }
+        }
+
+        // --- 12B: Ironclad TrueGrit+ & BurningPact double-thinning (exhausts Wound/Strike, keeps AscendersBane) ---
+        {
+            CombatHotState sGrit = MakeFightState(enemyHp: 24, energy: 3, monsterDefId: 2);
+            HotPiles.AddCard(ref sGrit, MakeCardInst(8, 1, upg: 1), HotPileKind.Hand, sGrit.HandCount); // TrueGrit+
+            HotPiles.AddCard(ref sGrit, MakeCardInst(5, 2), HotPileKind.Hand, sGrit.HandCount);         // AscendersBane
+            HotPiles.AddCard(ref sGrit, MakeCardInst(7, 3), HotPileKind.Hand, sGrit.HandCount);         // Wound
+            HotPiles.AddCard(ref sGrit, MakeCardInst(1, 4), HotPileKind.Hand, sGrit.HandCount);         // Strike
+            HotPiles.AddCard(ref sGrit, MakeCardInst(1, 5), HotPileKind.Hand, sGrit.HandCount);         // Strike
+            for (ushort u = 6; u <= 10; u++)
+                HotPiles.AddCard(ref sGrit, MakeCardInst(1, u), HotPileKind.Draw, sGrit.DrawCount);
+
+            HotSearchPolicy polG = new(in sGrit);
+            CombatHotState exhBane = sGrit;
+            HotColdSidecar? c1 = null;
+            _ = HotCombatEngine.Step(ref exhBane, ref c1, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                [new HotChoiceSelection(HotChoiceKind.HandCard, 2, 5)]);
+            CombatHotState exhWound = sGrit;
+            HotColdSidecar? c2 = null;
+            _ = HotCombatEngine.Step(ref exhWound, ref c2, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                [new HotChoiceSelection(HotChoiceKind.HandCard, 3, 7)]);
+
+            HotFastSummary sum1 = HotEvaluator.ExtractStage1(in exhBane, in polG);
+            HotFastSummary sum2 = HotEvaluator.ExtractStage1(in exhWound, in polG);
+            HotEvaluator.EvaluateState(in exhBane, c1, rules, in polG, in lookup, in sum1, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures ev1);
+            HotEvaluator.EvaluateState(in exhWound, c2, rules, in polG, in lookup, in sum2, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures ev2);
+            Check(ev2.Score > ev1.Score && ev2.BoardInvestment > ev1.BoardInvestment,
+                $"12B TrueGrit+ double-thin eval failed: exhWound(Score={ev2.Score},BI={ev2.BoardInvestment}) vs exhBane(Score={ev1.Score},BI={ev1.BoardInvestment}).");
+
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(new HotRootBundle(rules, sGrit, null), 32, 4000, true, out HotStepTrace traceG, out HotRouteKey keyG) && keyG.Won,
+                "12B TrueGrit+ synthetic search failed.");
+            bool sawGritChoice = false;
+            for (int i = 0; i < traceG.Actions.Length; i++)
+            {
+                if (traceG.Choices[i] is { Length: > 0 } chs)
+                {
+                    sawGritChoice = true;
+                    Check(chs[0].CardDefId == 7,
+                        $"12B TrueGrit+ should exhaust Wound(7) for double-thin, got defId={chs[0].CardDefId}.");
+                    break;
+                }
+            }
+            Check(sawGritChoice, "12B TrueGrit+ trace did not contain exhaust choice.");
+
+            // BurningPact with AscendersBane + redundant Strikes: exhaust Strike for double-thin
+            CombatHotState sPact = MakeFightState(enemyHp: 24, energy: 2, monsterDefId: 1);
+            HotPiles.AddCard(ref sPact, MakeCardInst(9, 1), HotPileKind.Hand, sPact.HandCount); // BurningPact
+            HotPiles.AddCard(ref sPact, MakeCardInst(5, 2), HotPileKind.Hand, sPact.HandCount); // AscendersBane
+            HotPiles.AddCard(ref sPact, MakeCardInst(1, 3), HotPileKind.Hand, sPact.HandCount); // Strike
+            HotPiles.AddCard(ref sPact, MakeCardInst(1, 4), HotPileKind.Hand, sPact.HandCount); // Strike
+            HotPiles.AddCard(ref sPact, MakeCardInst(2, 5), HotPileKind.Hand, sPact.HandCount); // Defend
+            for (ushort u = 6; u <= 10; u++)
+                HotPiles.AddCard(ref sPact, MakeCardInst(1, u), HotPileKind.Draw, sPact.DrawCount);
+
+            HotSearchPolicy polP = new(in sPact);
+            CombatHotState pactBane = sPact;
+            HotColdSidecar? pc1 = null;
+            _ = HotCombatEngine.Step(ref pactBane, ref pc1, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                [new HotChoiceSelection(HotChoiceKind.HandCard, 2, 5)]);
+            CombatHotState pactStrike = sPact;
+            HotColdSidecar? pc2 = null;
+            _ = HotCombatEngine.Step(ref pactStrike, ref pc2, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                [new HotChoiceSelection(HotChoiceKind.HandCard, 3, 1)]);
+            HotFastSummary psum1 = HotEvaluator.ExtractStage1(in pactBane, in polP);
+            HotFastSummary psum2 = HotEvaluator.ExtractStage1(in pactStrike, in polP);
+            HotEvaluator.EvaluateState(in pactBane, pc1, rules, in polP, in lookup, in psum1, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures pev1);
+            HotEvaluator.EvaluateState(in pactStrike, pc2, rules, in polP, in lookup, in psum2, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures pev2);
+            Check(pev2.BoardInvestment > pev1.BoardInvestment,
+                $"12B BurningPact mid-turn Pareto protection failed: exhStrike(BI={pev2.BoardInvestment}) vs exhBane(BI={pev1.BoardInvestment}).");
+            // After EndTurn resolves (AscendersBane self-exhausts), exhausting Strike beats exhausting AscendersBane on BOTH Score and BoardInvestment!
+            CombatHotState pEnd1 = pactBane;
+            HotColdSidecar? pe1 = pc1;
+            _ = HotCombatEngine.Step(ref pEnd1, ref pe1, rules, scratch, HotAction.EndTurn());
+            CombatHotState pEnd2 = pactStrike;
+            HotColdSidecar? pe2 = pc2;
+            _ = HotCombatEngine.Step(ref pEnd2, ref pe2, rules, scratch, HotAction.EndTurn());
+            HotEvaluator.EvaluateState(in pEnd1, pe1, rules, in polP, in lookup, HotEvaluator.ExtractStage1(in pEnd1, in polP), 0, 1, HotEvalMode.Balanced, out HotEvalFeatures pevEnd1);
+            HotEvaluator.EvaluateState(in pEnd2, pe2, rules, in polP, in lookup, HotEvaluator.ExtractStage1(in pEnd2, in polP), 0, 1, HotEvalMode.Balanced, out HotEvalFeatures pevEnd2);
+            Check(pevEnd2.Score > pevEnd1.Score && pevEnd2.BoardInvestment >= pevEnd1.BoardInvestment,
+                $"12B BurningPact post-turn-end double-thin eval failed: exhStrike(Score={pevEnd2.Score},BI={pevEnd2.BoardInvestment}) vs exhBane(Score={pevEnd1.Score},BI={pevEnd1.BoardInvestment}).");
+        }
+
+        // --- 12C: ANTI-HARD-BAN REACHABILITY REDLINE (all 3 genius-line exceptions MUST remain 100% reachable) ---
+        {
+            // 12C-1: All-core hand Turn-1 lethal via Acrobatics (sole playable opening card draws 3 required lethal cards;
+            // MUST explicitly discard AscendersBane from {AscendersBane, Strike9, Strike9, Neutralize} for 9+9+3=21 lethal!)
+            CombatHotState sCoreUnique = MakeFightState(enemyHp: 21, energy: 3, monsterDefId: 2);
+            HotPiles.AddCard(ref sCoreUnique, MakeCardInst(37, 1), HotPileKind.Hand, sCoreUnique.HandCount); // Acrobatics(1, draw 3, discard 1)
+            HotPiles.AddCard(ref sCoreUnique, MakeCardInst(5, 2), HotPileKind.Hand, sCoreUnique.HandCount);  // AscendersBane
+            HotPiles.AddCard(ref sCoreUnique, MakeCardInst(35, 3), HotPileKind.Draw, sCoreUnique.DrawCount); // Strike9(1, 9)
+            HotPiles.AddCard(ref sCoreUnique, MakeCardInst(35, 4), HotPileKind.Draw, sCoreUnique.DrawCount); // Strike9(1, 9)
+            HotPiles.AddCard(ref sCoreUnique, MakeCardInst(4, 5), HotPileKind.Draw, sCoreUnique.DrawCount);  // Neutralize(0, 3)
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(new HotRootBundle(rules, sCoreUnique, null), 32, 2000, true, out HotStepTrace traceCoreU, out HotRouteKey keyCoreU),
+                "12C-1 Unique all-core lethal search failed.");
+            Check(keyCoreU.Won && keyCoreU.CombatEndedTurn == 1,
+                $"12C-1 Unique all-core lethal must win on Turn 1 (won={keyCoreU.Won}, turn={keyCoreU.CombatEndedTurn}).");
+            bool discardedBaneCore = false;
+            for (int i = 0; i < traceCoreU.Choices.Length; i++)
+            {
+                if (traceCoreU.Choices[i] is { Length: > 0 } chs && chs[0].CardDefId == 5)
+                    discardedBaneCore = true;
+            }
+            Check(discardedBaneCore, "12C-1 Anti-hard-ban failed: solver MUST discard AscendersBane when all other hand cards are required for Turn-1 lethal.");
+
+            // 12C-2a: Immediate DarkEmbrace mid-turn draw lethal (must exhaust AscendersBane!)
+            CombatHotState sDe = MakeFightState(enemyHp: 26, energy: 2, monsterDefId: 2);
+            sDe.Powers[sDe.PowerCount++] = new HotPower { OwnerSlot = 0, PowerDefId = 4, Amount = 1 }; // DarkEmbracePower
+            sDe.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in sDe, rules);
+            HotPiles.AddCard(ref sDe, MakeCardInst(8, 1, upg: 1), HotPileKind.Hand, sDe.HandCount); // TrueGrit+(1)
+            HotPiles.AddCard(ref sDe, MakeCardInst(5, 2), HotPileKind.Hand, sDe.HandCount);         // AscendersBane
+            HotPiles.AddCard(ref sDe, MakeCardInst(1, 3), HotPileKind.Hand, sDe.HandCount);         // Strike(1, 6 dmg)
+            HotPiles.AddCard(ref sDe, MakeCardInst(11, 4), HotPileKind.Draw, sDe.DrawCount);        // Finisher(0, 20 dmg)
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(new HotRootBundle(rules, sDe, null), 32, 2000, true, out HotStepTrace traceDe, out HotRouteKey keyDe),
+                "12C-2a DarkEmbrace lethal search failed.");
+            Check(keyDe.Won && keyDe.CombatEndedTurn == 1,
+                $"12C-2a DarkEmbrace must win Turn 1 (won={keyDe.Won}, turn={keyDe.CombatEndedTurn}).");
+            bool exhBaneDe = false;
+            for (int i = 0; i < traceDe.Choices.Length; i++)
+            {
+                if (traceDe.Choices[i] is { Length: > 0 } chs && chs[0].CardDefId == 5)
+                    exhBaneDe = true;
+            }
+            Check(exhBaneDe, "12C-2a Anti-hard-ban failed: solver MUST exhaust AscendersBane to trigger immediate DarkEmbrace lethal draw.");
+
+            // 12C-2b: Immediate FeelNoPain + BodySlam lethal (must exhaust AscendersBane!)
+            CombatHotState sFnp = MakeFightState(enemyHp: 19, energy: 1, monsterDefId: 2);
+            sFnp.Powers[sFnp.PowerCount++] = new HotPower { OwnerSlot = 0, PowerDefId = 3, Amount = 10 }; // FeelNoPain(10)
+            sFnp.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in sFnp, rules);
+            HotPiles.AddCard(ref sFnp, MakeCardInst(8, 1, upg: 1), HotPileKind.Hand, sFnp.HandCount); // TrueGrit+(1, 9 blk)
+            HotPiles.AddCard(ref sFnp, MakeCardInst(5, 2), HotPileKind.Hand, sFnp.HandCount);         // AscendersBane
+            HotPiles.AddCard(ref sFnp, MakeCardInst(12, 3), HotPileKind.Hand, sFnp.HandCount);        // BodySlam(0)
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(new HotRootBundle(rules, sFnp, null), 32, 2000, true, out HotStepTrace traceFnp, out HotRouteKey keyFnp),
+                "12C-2b FeelNoPain+BodySlam lethal search failed.");
+            Check(keyFnp.Won && keyFnp.CombatEndedTurn == 1,
+                $"12C-2b FeelNoPain+BodySlam must win Turn 1 (won={keyFnp.Won}, turn={keyFnp.CombatEndedTurn}).");
+            bool exhBaneFnp = false;
+            for (int i = 0; i < traceFnp.Choices.Length; i++)
+            {
+                if (traceFnp.Choices[i] is { Length: > 0 } chs && chs[0].CardDefId == 5)
+                    exhBaneFnp = true;
+            }
+            Check(exhBaneFnp, "12C-2b Anti-hard-ban failed: solver MUST exhaust AscendersBane for immediate FeelNoPain+BodySlam lethal.");
+
+            // 12C-3: GrandFinale curse-rescue deck alignment (10-card deck vs 9-card unwinnable deck!)
+            // 10 cards total: Hand={Survivor, AscendersBane, GrandFinale(50 dmg), Defend, Defend}, Draw={5x Defend}.
+            // Rescuing AscendersBane keeps deck at 10 (2*5), so Turn 4 draws final 5 cards with DrawCount==0 -> GrandFinale kills!
+            // Letting AscendersBane self-exhaust drops deck to 9 (gcd(9,5)=1) where DrawCount==4 forever -> impossible to win!
+            CombatHotState sGf = MakeFightState(enemyHp: 50, energy: 1, monsterDefId: 1);
+            HotPiles.AddCard(ref sGf, MakeCardInst(3, 1), HotPileKind.Hand, sGf.HandCount);  // Survivor
+            HotPiles.AddCard(ref sGf, MakeCardInst(5, 2), HotPileKind.Hand, sGf.HandCount);  // AscendersBane
+            HotPiles.AddCard(ref sGf, MakeCardInst(13, 3), HotPileKind.Hand, sGf.HandCount); // GrandFinale
+            HotPiles.AddCard(ref sGf, MakeCardInst(2, 4), HotPileKind.Hand, sGf.HandCount);  // Defend
+            HotPiles.AddCard(ref sGf, MakeCardInst(2, 5), HotPileKind.Hand, sGf.HandCount);  // Defend
+            for (ushort u = 6; u <= 10; u++)
+                HotPiles.AddCard(ref sGf, MakeCardInst(2, u), HotPileKind.Draw, sGf.DrawCount);
+
+            // Pick a deterministic shuffle seed where GrandFinale lands in the second 5-card batch on Turn 3/4.
+            bool foundSeed = false;
+            for (uint seed = 1; seed <= 64; seed++)
+            {
+                CombatHotState probe = sGf;
+                probe.Rng[(int)HotRngStream.Shuffle] = HotRng.CreateFromSeed(seed);
+                HotColdSidecar? pc = null;
+                _ = HotCombatEngine.Step(ref probe, ref pc, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1),
+                    [new HotChoiceSelection(HotChoiceKind.HandCard, 2, 5)]); // rescue AscendersBane
+                _ = HotCombatEngine.Step(ref probe, ref pc, rules, scratch, HotAction.EndTurn()); // Turn 2: 5 Defends
+                _ = HotCombatEngine.Step(ref probe, ref pc, rules, scratch, HotAction.EndTurn()); // Turn 3: shuffle 10 -> draw 5
+                _ = HotCombatEngine.Step(ref probe, ref pc, rules, scratch, HotAction.EndTurn()); // Turn 4: draw last 5 (DrawCount==0)
+                if (probe.DrawCount == 0)
+                {
+                    for (int h = 0; h < probe.HandCount; h++)
+                    {
+                        if (probe.Cards[h].CardDefId == 13)
+                        {
+                            sGf.Rng[(int)HotRngStream.Shuffle] = HotRng.CreateFromSeed(seed);
+                            foundSeed = true;
+                            break;
+                        }
+                    }
+                }
+                if (foundSeed)
+                    break;
+            }
+            Check(foundSeed, "12C-3 Failed to find deterministic GrandFinale Turn-4 seed.");
+
+            Check(HotSearchCoordinator.TrySolveSyntheticHotRootForTest(new HotRootBundle(rules, sGf, null), 64, 6000, true, out HotStepTrace traceGf, out HotRouteKey keyGf),
+                "12C-3 GrandFinale curse-rescue search failed.");
+            Check(keyGf.Won, "12C-3 Anti-hard-ban failed: solver MUST find the GrandFinale curse-rescue victory!");
+            bool rescuedBaneGf = false;
+            for (int i = 0; i < traceGf.Choices.Length; i++)
+            {
+                if (traceGf.Choices[i] is { Length: > 0 } chs && chs[0].CardDefId == 5)
+                {
+                    rescuedBaneGf = true;
+                    break;
+                }
+            }
+            Check(rescuedBaneGf, "12C-3 Anti-hard-ban failed: GrandFinale win must rescue (discard) AscendersBane on Turn 1.");
+        }
+
+        // --- 12D: HotChoiceIntent & HotRolloutEvaluator collateral regressions ---
+        {
+            HotChoiceSelection[] optBuf = new HotChoiceSelection[16];
+
+            // 12D-1: ThinkingAhead -> HotChoiceIntent.PutOnDrawTop, Rollout picks expensive Rare Attack NOT AscendersBane/Wound!
+            CombatHotState sTa = MakeFightState(enemyHp: 40, energy: 1);
+            HotPiles.AddCard(ref sTa, MakeCardInst(14, 1), HotPileKind.Hand, sTa.HandCount); // ThinkingAhead(0)
+            HotPiles.AddCard(ref sTa, MakeCardInst(5, 2), HotPileKind.Hand, sTa.HandCount);  // AscendersBane
+            HotPiles.AddCard(ref sTa, MakeCardInst(7, 3), HotPileKind.Hand, sTa.HandCount);  // Wound
+            HotPiles.AddCard(ref sTa, MakeCardInst(15, 4), HotPileKind.Hand, sTa.HandCount); // HeavyBlade(2, Rare)
+            HotPiles.AddCard(ref sTa, MakeCardInst(1, 5), HotPileKind.Draw, sTa.DrawCount);
+            HotPiles.AddCard(ref sTa, MakeCardInst(2, 6), HotPileKind.Draw, sTa.DrawCount);
+            HotColdSidecar? taCold = null;
+            HotStepResult taRes = HotCombatEngine.Step(ref sTa, ref taCold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1));
+            Check(taRes.NeedsChoice && scratch.PendingChoiceIntent == HotChoiceIntent.PutOnDrawTop,
+                $"12D-1 ThinkingAhead expected PendingChoiceIntent=PutOnDrawTop, got {scratch.PendingChoiceIntent}.");
+            int taOpts = HotCombatEngine.EnumerateChoiceOptions(in sTa, taCold, rules, scratch, optBuf);
+            Check(HotRolloutEvaluator.TryPickDeterministicGreedyChoice(
+                    in sTa, taCold, rules, in lookup, scratch.PendingChoiceKind, scratch.PendingChoiceIntent,
+                    scratch.PendingChoiceSourceCardDefId, scratch.PendingChoiceMin, scratch.PendingChoiceMax,
+                    unblockedIncoming: 0, hasRetainHand: false, hasActiveSandpit: false, optBuf, taOpts, default, out HotChoiceSelection taPick)
+                && taPick.CardDefId == 15,
+                $"12D-1 ThinkingAhead rollout must put HeavyBlade(15) on draw top, got defId={taPick.CardDefId}.");
+
+            // 12D-2: TouchOfInsanity (sourceCardDefId == 0) -> HotChoiceIntent.Discount, Rollout picks 3-cost Power!
+            CombatHotState sToi = MakeFightState(enemyHp: 40, energy: 3);
+            sToi.PotionSlotCount = 1;
+            sToi.Potions[0] = 1; // TouchOfInsanity
+            HotPiles.AddCard(ref sToi, MakeCardInst(17, 1), HotPileKind.Hand, sToi.HandCount); // Slimed(1)
+            HotPiles.AddCard(ref sToi, MakeCardInst(1, 2), HotPileKind.Hand, sToi.HandCount);  // Strike(1)
+            HotPiles.AddCard(ref sToi, MakeCardInst(16, 3), HotPileKind.Hand, sToi.HandCount); // ExpensivePower(3, Rare)
+            HotColdSidecar? toiCold = null;
+            HotStepResult toiRes = HotCombatEngine.Step(ref sToi, ref toiCold, rules, scratch, HotAction.UsePotion(0, -1));
+            Check(toiRes.NeedsChoice && scratch.PendingChoiceSourceCardDefId == 0 && scratch.PendingChoiceIntent == HotChoiceIntent.Discount,
+                $"12D-2 TouchOfInsanity expected source=0 & intent=Discount, got source={scratch.PendingChoiceSourceCardDefId} intent={scratch.PendingChoiceIntent}.");
+            int toiOpts = HotCombatEngine.EnumerateChoiceOptions(in sToi, toiCold, rules, scratch, optBuf);
+            Check(HotRolloutEvaluator.TryPickDeterministicGreedyChoice(
+                    in sToi, toiCold, rules, in lookup, scratch.PendingChoiceKind, scratch.PendingChoiceIntent,
+                    scratch.PendingChoiceSourceCardDefId, scratch.PendingChoiceMin, scratch.PendingChoiceMax,
+                    unblockedIncoming: 0, hasRetainHand: false, hasActiveSandpit: false, optBuf, toiOpts, default, out HotChoiceSelection toiPick)
+                && toiPick.CardDefId == 16,
+                $"12D-2 TouchOfInsanity rollout must pick 3-cost Power(16), got defId={toiPick.CardDefId}.");
+
+            // 12D-3: Ashwater & GamblersBrew (sourceCardDefId == 0) intent tagging + Purity optional exhaust stops on AscendersBane
+            CombatHotState sAsh = MakeFightState(enemyHp: 40, energy: 3);
+            sAsh.PotionSlotCount = 2;
+            sAsh.Potions[0] = 2; // Ashwater
+            sAsh.Potions[1] = 3; // GamblersBrew
+            HotPiles.AddCard(ref sAsh, MakeCardInst(5, 1), HotPileKind.Hand, sAsh.HandCount);  // AscendersBane
+            HotPiles.AddCard(ref sAsh, MakeCardInst(15, 2), HotPileKind.Hand, sAsh.HandCount); // HeavyBlade(Rare)
+            HotColdSidecar? ashCold = null;
+            CombatHotState sAshRun = sAsh;
+            HotStepResult ashRes = HotCombatEngine.Step(ref sAshRun, ref ashCold, rules, scratch, HotAction.UsePotion(0, -1));
+            Check(ashRes.NeedsChoice && scratch.PendingChoiceIntent == HotChoiceIntent.Exhaust,
+                $"12D-3 Ashwater expected Exhaust intent, got {scratch.PendingChoiceIntent}.");
+            int ashOpts = HotCombatEngine.EnumerateChoiceOptions(in sAshRun, ashCold, rules, scratch, optBuf);
+            Check(HotRolloutEvaluator.TryPickDeterministicGreedyChoice(
+                    in sAshRun, ashCold, rules, in lookup, scratch.PendingChoiceKind, scratch.PendingChoiceIntent,
+                    scratch.PendingChoiceSourceCardDefId, scratch.PendingChoiceMin, scratch.PendingChoiceMax,
+                    unblockedIncoming: 0, hasRetainHand: false, hasActiveSandpit: false, optBuf, ashOpts, default, out HotChoiceSelection ashPick)
+                && ashPick.Kind == HotChoiceKind.None,
+                $"12D-3 Optional Ashwater without exhaust synergy should skip AscendersBane (None), got kind={ashPick.Kind} defId={ashPick.CardDefId}.");
+
+            // With DarkEmbrace active, optional Ashwater CAN pick AscendersBane for immediate mid-turn draw!
+            CombatHotState sAshDe = sAsh;
+            sAshDe.Powers[sAshDe.PowerCount++] = new HotPower { OwnerSlot = 0, PowerDefId = 4, Amount = 1 };
+            sAshDe.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in sAshDe, rules);
+            HotColdSidecar? ashDeCold = null;
+            _ = HotCombatEngine.Step(ref sAshDe, ref ashDeCold, rules, scratch, HotAction.UsePotion(0, -1));
+            int ashDeOpts = HotCombatEngine.EnumerateChoiceOptions(in sAshDe, ashDeCold, rules, scratch, optBuf);
+            Check(HotRolloutEvaluator.TryPickDeterministicGreedyChoice(
+                    in sAshDe, ashDeCold, rules, in lookup, scratch.PendingChoiceKind, scratch.PendingChoiceIntent,
+                    scratch.PendingChoiceSourceCardDefId, scratch.PendingChoiceMin, scratch.PendingChoiceMax,
+                    unblockedIncoming: 0, hasRetainHand: false, hasActiveSandpit: false, optBuf, ashDeOpts, default, out HotChoiceSelection ashDePick)
+                && ashDePick.CardDefId == 5,
+                $"12D-3 Optional Ashwater WITH DarkEmbrace should exhaust AscendersBane(5), got kind={ashDePick.Kind} defId={ashDePick.CardDefId}.");
+
+            CombatHotState sGb = sAsh;
+            HotColdSidecar? gbCold = null;
+            HotStepResult gbRes = HotCombatEngine.Step(ref sGb, ref gbCold, rules, scratch, HotAction.UsePotion(1, -1));
+            Check(gbRes.NeedsChoice && scratch.PendingChoiceIntent == HotChoiceIntent.DiscardAndDraw,
+                $"12D-3 GamblersBrew expected DiscardAndDraw intent, got {scratch.PendingChoiceIntent}.");
+
+            // Tactician preferred over Strike on Discard, protected on Exhaust
+            CombatHotState sTac = MakeFightState(enemyHp: 40, energy: 2);
+            HotPiles.AddCard(ref sTac, MakeCardInst(34, 1), HotPileKind.Hand, sTac.HandCount); // Tactician
+            HotPiles.AddCard(ref sTac, MakeCardInst(1, 2), HotPileKind.Hand, sTac.HandCount);  // Strike
+            HotChoiceSelection[] tacOpts = [new(HotChoiceKind.HandCard, 1, 34), new(HotChoiceKind.HandCard, 2, 1)];
+            Check(HotRolloutEvaluator.TryPickDeterministicGreedyChoice(
+                    in sTac, null, rules, in lookup, HotChoiceKind.HandCard, HotChoiceIntent.Discard, 3, 1, 1, 0, false, false, tacOpts, 2, default, out HotChoiceSelection tacDisc)
+                && tacDisc.CardDefId == 34,
+                $"12D-3 Discard rollout should pick Tactician(34), got defId={tacDisc.CardDefId}.");
+            Check(HotRolloutEvaluator.TryPickDeterministicGreedyChoice(
+                    in sTac, null, rules, in lookup, HotChoiceKind.HandCard, HotChoiceIntent.Exhaust, 8, 1, 1, 0, false, false, tacOpts, 2, default, out HotChoiceSelection tacExh)
+                && tacExh.CardDefId == 1,
+                $"12D-3 Exhaust rollout should burn Strike(1) instead of Tactician(34), got defId={tacExh.CardDefId}.");
+        }
+
+        // --- 12E: All 11 HasTurnEndInHandEffect + Quest + Sticky Retain + Void double clutter + 0 B alloc ---
+        {
+            CombatHotState baseHand = MakeFightState(enemyHp: 40, energy: 0, monsterDefId: 1, playerHp: 70, gold: 50);
+            HotPiles.AddCard(ref baseHand, MakeCardInst(1, 1), HotPileKind.Hand, baseHand.HandCount);
+            HotPiles.AddCard(ref baseHand, MakeCardInst(2, 2), HotPileKind.Hand, baseHand.HandCount);
+            HotSearchPolicy polBase = new(in baseHand);
+            HotFastSummary sumBase = HotEvaluator.ExtractStage1(in baseHand, in polBase);
+            HotEvaluator.EvaluateState(in baseHand, null, rules, in polBase, in lookup, in sumBase, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evBase);
+
+            // Every single one of the 11 turn-end hazards MUST score strictly worse than a plain Wound dead draw!
+            CombatHotState withWound = baseHand;
+            HotPiles.AddCard(ref withWound, MakeCardInst(7, 50), HotPileKind.Hand, withWound.HandCount);
+            HotFastSummary sumWound = HotEvaluator.ExtractStage1(in withWound, in polBase);
+            HotEvaluator.EvaluateState(in withWound, null, rules, in polBase, in lookup, in sumWound, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evWound);
+
+            ushort[] all11Hazards = [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+            for (int i = 0; i < all11Hazards.Length; i++)
+            {
+                ushort hDef = all11Hazards[i];
+                CombatHotState stH = baseHand;
+                HotPiles.AddCard(ref stH, MakeCardInst(hDef, 50), HotPileKind.Hand, stH.HandCount);
+                HotFastSummary sumH = HotEvaluator.ExtractStage1(in stH, in polBase);
+                HotEvaluator.EvaluateState(in stH, null, rules, in polBase, in lookup, in sumH, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evH);
+                Check(evH.Score < evWound.Score,
+                    $"12E Turn-end hazard {rules.Cards[hDef].Entry} (Score={evH.Score}) must score strictly lower than plain Wound (Score={evWound.Score}).");
+            }
+
+            // BadLuck (13 unblockable) at 13 HP must trigger lethal guard!
+            CombatHotState badLuckLethal = MakeFightState(enemyHp: 40, energy: 0, monsterDefId: 1, playerHp: 13);
+            HotPiles.AddCard(ref badLuckLethal, MakeCardInst(21, 1), HotPileKind.Hand, badLuckLethal.HandCount);
+            HotSearchPolicy polBl = new(in badLuckLethal);
+            HotFastSummary sumBl = HotEvaluator.ExtractStage1(in badLuckLethal, in polBl);
+            HotEvaluator.EvaluateState(in badLuckLethal, null, rules, in polBl, in lookup, in sumBl, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evBl);
+            Check(evBl.Score < -3_000_000L, $"12E BadLuck lethal at 13 HP must trigger lethal guard, got Score={evBl.Score}.");
+
+            // Sticky Retain dead draws (PoorSleep & Sadness) strictly worse than Wound in hand
+            foreach (ushort stickyDef in new ushort[] { 29, 30, 31, 32 })
+            {
+                CombatHotState stS = baseHand;
+                HotPiles.AddCard(ref stS, MakeCardInst(stickyDef, 50), HotPileKind.Hand, stS.HandCount);
+                HotFastSummary sumS = HotEvaluator.ExtractStage1(in stS, in polBase);
+                HotEvaluator.EvaluateState(in stS, null, rules, in polBase, in lookup, in sumS, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evS);
+                Check(evS.Score < evWound.Score,
+                    $"12E Sticky/lock clutter {rules.Cards[stickyDef].Entry} (Score={evS.Score}) must score strictly lower than Wound (Score={evWound.Score}).");
+            }
+
+            // CardType.Quest (ByrdonisEgg): penalized in hand/deck & rewarded as permanentGoodThinned when exhausted
+            CombatHotState questHand = baseHand;
+            HotPiles.AddCard(ref questHand, MakeCardInst(33, 50), HotPileKind.Hand, questHand.HandCount);
+            HotSearchPolicy polQ = new(in questHand);
+            HotFastSummary sumQh = HotEvaluator.ExtractStage1(in questHand, in polQ);
+            HotEvaluator.EvaluateState(in questHand, null, rules, in polQ, in lookup, in sumQh, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evQh);
+
+            CombatHotState questExh = baseHand;
+            HotPiles.AddCard(ref questExh, MakeCardInst(33, 50), HotPileKind.Exhaust, questExh.ExhaustCount);
+            HotFastSummary sumQe = HotEvaluator.ExtractStage1(in questExh, in polQ);
+            HotEvaluator.EvaluateState(in questExh, null, rules, in polQ, in lookup, in sumQe, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evQe);
+            Check(evQh.Score < evBase.Score && evQe.Score > evBase.Score && evQe.BoardInvestment > evQh.BoardInvestment,
+                $"12E Quest card (ByrdonisEgg) eval failed: hand={evQh.Score}/BI={evQh.BoardInvestment}, base={evBase.Score}, exh={evQe.Score}/BI={evQe.BoardInvestment}.");
+
+            // Void in discard pile strictly worse than AscendersBane in discard pile (double deckClutter)
+            CombatHotState baneDisc = baseHand;
+            HotPiles.AddCard(ref baneDisc, MakeCardInst(5, 50), HotPileKind.Discard, baneDisc.DiscardCount);
+            CombatHotState voidDisc = baseHand;
+            HotPiles.AddCard(ref voidDisc, MakeCardInst(6, 50), HotPileKind.Discard, voidDisc.DiscardCount);
+            HotEvaluator.EvaluateState(in baneDisc, null, rules, in polBase, in lookup, HotEvaluator.ExtractStage1(in baneDisc, in polBase), 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evBd);
+            HotEvaluator.EvaluateState(in voidDisc, null, rules, in polBase, in lookup, HotEvaluator.ExtractStage1(in voidDisc, in polBase), 0, 1, HotEvalMode.Balanced, out HotEvalFeatures evVd);
+            Check(evVd.Score == evBd.Score - 4_500L,
+                $"12E Void in discard expected -4500 delta vs AscendersBane in discard, got {evVd.Score - evBd.Score}.");
+
+            // Zero-allocation check on HotEvaluator.EvaluateState with full hazard hand
+            CombatHotState allocState = baseHand;
+            HotPiles.AddCard(ref allocState, MakeCardInst(21, 51), HotPileKind.Hand, allocState.HandCount);
+            HotPiles.AddCard(ref allocState, MakeCardInst(26, 52), HotPileKind.Hand, allocState.HandCount);
+            HotPiles.AddCard(ref allocState, MakeCardInst(28, 53), HotPileKind.Hand, allocState.HandCount);
+            HotPiles.AddCard(ref allocState, MakeCardInst(5, 54), HotPileKind.Hand, allocState.HandCount);
+            HotFastSummary allocSum = HotEvaluator.ExtractStage1(in allocState, in polBase);
+            HotEvaluator.EvaluateState(in allocState, null, rules, in polBase, in lookup, in allocSum, 0, 1, HotEvalMode.Balanced, out _);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            HotEvaluator.EvaluateState(in allocState, null, rules, in polBase, in lookup, in allocSum, 0, 1, HotEvalMode.Balanced, out _);
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            Check(allocAfter - allocBefore == 0,
+                $"12E HotEvaluator.EvaluateState allocated {allocAfter - allocBefore} bytes (expected 0).");
+        }
     }
 
     private static void Check(bool condition, string message)

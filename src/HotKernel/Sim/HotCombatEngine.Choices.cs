@@ -317,7 +317,8 @@ internal static partial class HotCombatEngine
         byte minCount,
         byte maxCount,
         out HotChoiceSelection selected,
-        HotColdSidecar? cold = null)
+        HotColdSidecar? cold = null,
+        HotChoiceIntent intent = HotChoiceIntent.Unknown)
     {
         if (TryResolveVakuuAutoChoice(in s, cold, scratch, kind, sourceCardDefId, maxCount, ReadOnlySpan<ushort>.Empty, ReadOnlySpan<ushort>.Empty, out selected))
             return true;
@@ -333,6 +334,7 @@ internal static partial class HotCombatEngine
         ClearPendingChoiceUidFilters();
         scratch.NeedsChoice = true;
         scratch.PendingChoiceKind = kind;
+        scratch.PendingChoiceIntent = intent;
         scratch.PendingChoiceSourceCardDefId = sourceCardDefId;
         scratch.PendingChoiceMin = minCount;
         scratch.PendingChoiceMax = maxCount;
@@ -354,7 +356,8 @@ internal static partial class HotCombatEngine
         byte maxCount,
         ReadOnlySpan<ushort> allowedUids,
         out HotChoiceSelection selected,
-        HotColdSidecar? cold = null)
+        HotColdSidecar? cold = null,
+        HotChoiceIntent intent = HotChoiceIntent.Unknown)
     {
         if (TryResolveVakuuAutoChoice(in s, cold, scratch, kind, sourceCardDefId, maxCount, allowedUids, ReadOnlySpan<ushort>.Empty, out selected))
             return true;
@@ -370,6 +373,7 @@ internal static partial class HotCombatEngine
         SetPendingFilteredChoiceUids(allowedUids);
         scratch.NeedsChoice = true;
         scratch.PendingChoiceKind = kind;
+        scratch.PendingChoiceIntent = intent;
         scratch.PendingChoiceSourceCardDefId = sourceCardDefId;
         scratch.PendingChoiceMin = minCount;
         scratch.PendingChoiceMax = maxCount;
@@ -391,7 +395,8 @@ internal static partial class HotCombatEngine
         byte maxCount,
         ReadOnlySpan<ushort> excludedUids,
         out HotChoiceSelection selected,
-        HotColdSidecar? cold = null)
+        HotColdSidecar? cold = null,
+        HotChoiceIntent intent = HotChoiceIntent.Unknown)
     {
         if (TryResolveVakuuAutoChoice(in s, cold, scratch, kind, sourceCardDefId, maxCount, ReadOnlySpan<ushort>.Empty, excludedUids, out selected))
             return true;
@@ -407,6 +412,7 @@ internal static partial class HotCombatEngine
         SetPendingExcludedChoiceUids(excludedUids);
         scratch.NeedsChoice = true;
         scratch.PendingChoiceKind = kind;
+        scratch.PendingChoiceIntent = intent;
         scratch.PendingChoiceSourceCardDefId = sourceCardDefId;
         scratch.PendingChoiceMin = minCount;
         scratch.PendingChoiceMax = maxCount;

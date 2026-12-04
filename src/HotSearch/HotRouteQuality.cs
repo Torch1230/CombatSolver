@@ -921,6 +921,28 @@ internal readonly struct HotSearchPolicy
         EarlyStopPotionUses = MinimumRequiredPotionUses;
     }
 
+    internal HotSearchPolicy(in CombatHotState rootState, int transpositionEntryLimit = 16_384, int maxDegreeOfParallelism = 1)
+    {
+        this = default;
+        ConfiguredPotionPolicy = SolverPotionPolicy.Disabled;
+        EffectivePotionPolicy = SolverPotionPolicy.Disabled;
+        StartTurnNumber = Math.Max(1, (int)rootState.PlayerTurnNumber);
+        InitialPlayerHp = rootState.Player.CurrentHp;
+        InitialPlayerMaxHp = rootState.Player.MaxHp;
+        InitialEnemyCount = rootState.RosterCount;
+        InitialLiveDeckCount = rootState.HandCount + rootState.DrawCount + rootState.DiscardCount;
+        RequiredGrowthCounts = [];
+        RelicTargets = [];
+        PotionCarryHp = [];
+        ForcedRootPotionDefs = [];
+        PaidSlotMinSpendCenti = [];
+        PaidSlotHealKind = [];
+        PaidSlotHealParam = [];
+        PaidSubsetTable = [];
+        TranspositionEntryLimit = transpositionEntryLimit;
+        MaxDegreeOfParallelism = Math.Max(1, maxDegreeOfParallelism);
+    }
+
     public int EconomicGrowthHp(int growthHp, int alchemizeCount)
         => IgnoreLongTermRewards ? 0 : growthHp - alchemizeCount * EffectiveGrowthBudgets.Alchemize;
 

@@ -758,7 +758,7 @@ internal static class HotRelics
                     {
                         HotCombatEngine.SetPendingGeneratedChoiceOptions(options[..rolled]);
                         scratch.BeginChoiceGroup(HotChoiceGroupFlags.None);
-                        if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.GeneratedCard, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel))
+                        if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.GeneratedCard, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel, intent: HotChoiceIntent.ToHand))
                             return;
                         scratch.EndChoiceGroup();
                         HotCombatEngine.FlushDeferredPlayerSideTurnStartIfInSetup(ref s, ref cold, rules, scratch);
@@ -2380,7 +2380,7 @@ internal static class HotRelics
                     {
                         HotCombatEngine.SetPendingGeneratedChoiceOptions(options[..rolled]);
                         scratch.BeginChoiceGroup(HotChoiceGroupFlags.None);
-                        if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.GeneratedCard, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel))
+                        if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.GeneratedCard, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel, intent: HotChoiceIntent.ToHand))
                             return;
                         scratch.EndChoiceGroup();
                         HotCombatEngine.FlushDeferredPlayerSideTurnStartIfInSetup(ref s, ref cold, rules, scratch);
@@ -2445,7 +2445,7 @@ internal static class HotRelics
                     {
                         if (pickedCount >= s.HandCount || HotCombatEngine.IsOverOrEnding(in s))
                             break;
-                        if (!HotCombatEngine.RequestChoiceExcluding(ref s, scratch, HotChoiceKind.HandCard, sourceCardDefId: 0, minCount: 0, maxCount: 1, pickedUids[..pickedCount], out HotChoiceSelection sel))
+                        if (!HotCombatEngine.RequestChoiceExcluding(ref s, scratch, HotChoiceKind.HandCard, sourceCardDefId: 0, minCount: 0, maxCount: 1, pickedUids[..pickedCount], out HotChoiceSelection sel, intent: HotChoiceIntent.DiscardAndDraw))
                             return;
                         if (sel.Kind == HotChoiceKind.None || sel.CardUidOrIndex == 0)
                             break;
@@ -2567,7 +2567,7 @@ internal static class HotRelics
                 if (s.HandCount > 0)
                 {
                     scratch.BeginChoiceGroup(HotChoiceGroupFlags.None);
-                    if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.HandCard, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel))
+                    if (!HotCombatEngine.RequestChoice(ref s, scratch, HotChoiceKind.HandCard, sourceCardDefId: 0, minCount: 1, maxCount: 1, out HotChoiceSelection sel, intent: HotChoiceIntent.Exhaust))
                         return;
                     scratch.EndChoiceGroup();
                     HotCombatEngine.FlushDeferredPlayerSideTurnStartIfInSetup(ref s, ref cold, rules, scratch);
