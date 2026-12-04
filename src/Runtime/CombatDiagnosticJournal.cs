@@ -1,9 +1,13 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CombatSolver.Replay;
 
 namespace CombatSolver;
 
-internal sealed record CombatLogEntry(long Time, string Level, string Message);
+internal sealed record CombatLogEntry(
+    [property: JsonPropertyName("time")] long Time,
+    [property: JsonPropertyName("level")] string Level,
+    [property: JsonPropertyName("message")] string Message);
 internal sealed record CombatLogSummary(string SessionId, string Encounter, string Seed,
     DateTimeOffset StartedAt, DateTimeOffset? EndedAt, string? EndReason, long Messages,
     long Errors, string? LastError, string? RecordingError);
@@ -16,6 +20,7 @@ internal sealed class CombatDiagnosticJournal : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
     private sealed class Session(string id, string encounter, string seed, string path)

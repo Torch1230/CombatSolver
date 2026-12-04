@@ -7,6 +7,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKS = (
+    "BundleSchemaV2Checks",
     "ClientUpdateChecks",
     "DiagnosticLogTests",
     "LoopDisplayChecks",

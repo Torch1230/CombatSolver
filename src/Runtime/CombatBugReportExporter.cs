@@ -235,7 +235,10 @@ internal static class CombatBugReportExporter
         string ManifestJson,
         string CheckpointJson,
         ForensicArchiveSession? Current,
-        ForensicArchiveSession? Recent);
+        ForensicArchiveSession? Recent,
+        bool DiagnosticOnly,
+        string? DefaultCheckpointId,
+        string? FirstErrorRootId);
 
     private static ForensicSession? _currentSession;
     private static ForensicSession? _lastSession;
@@ -424,32 +427,36 @@ internal static class CombatBugReportExporter
         string routeText = DescribeRoute(result);
         string exportContextJson = CaptureExportContext(state);
         string reportId = submissionId ?? Guid.NewGuid().ToString("N");
-        string reportJson = CombatBugReportMetadata.Serialize(reportId, playerDescription,
-            (_currentSession ?? _lastSession)?.ReportCombat,
-            SolverController.CaptureBugReportClassificationForExport(), SelectedWorldline);
-        string environmentJson = JsonSerializer.Serialize(new
-        {
-            schemaVersion = 2,
-            capturedAt = DateTimeOffset.Now,
-            modVersion = Assembly.GetExecutingAssembly().GetName().Version?.ToString(),
-            gameExecutable = Path.GetFileName(OS.GetExecutablePath()),
-            userDataDirectory = Path.GetFileName(OS.GetUserDataDir()),
-            os = System.Environment.OSVersion.ToString(),
-            processArchitecture = RuntimeInformation.ProcessArchitecture.ToString(),
-            framework = RuntimeInformation.FrameworkDescription,
-            loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies()
-                .Where(assembly => !assembly.IsDynamic)
-                .Select(assembly => new
-                {
-                    name = assembly.GetName().Name,
-                    version = assembly.GetName().Version?.ToString(),
-                })
-                .OrderBy(assembly => assembly.name, StringComparer.Ordinal)
-                .ToArray(),
-        }, JsonOptions);
+        DateTimeOffset capturedAt = DateTimeOffset.Now;
+        DateTimeOffset createdAtUtc = DateTimeOffset.UtcNow;
         ForensicSession? currentSession = _currentSession;
         ForensicSession? recentSession = _lastSession;
-        Task<RecordedCombatArchive>? recording = (currentSession ?? recentSession)?.Recording?.CaptureAsync();
+        ForensicSession? selectedSession = currentSession ?? recentSession;
+        CombatBugReportClassificationSnapshot classification = SolverController.CaptureBugReportClassificationForExport();
+        CombatExecutionStatsForBugReport executionStats = SolverController.CaptureCombatExecutionStatsForExport();
+        BugReportHostIdentity hostIdentity = CombatBugReportMetadata.CaptureHostIdentity();
+        WorldlineWitness? selectedWorldline = SelectedWorldline;
+        BugReportCombat? reportCombat = selectedSession?.ReportCombat;
+        if (reportCombat != null)
+        {
+            reportCombat = reportCombat with
+            {
+                ControlMode = executionStats.ControlMode,
+                EngineBackend = executionStats.EngineBackend ?? reportCombat.EngineBackend,
+            };
+        }
+        EnvironmentClassification initialEnvironment = CombatBugReportUploadPolicy.CaptureEnvironmentClassification(
+            executionStats.VanillaContentGatePassed,
+            forceRefresh: true);
+        bool includeDetailedSystemAssemblies = SolverSettings.Current.EnableDetailedDiagnosticLogs;
+        string? modAssemblyVersion = Assembly.GetExecutingAssembly().GetName().Version?.ToString();
+        string? gameExecutable = Path.GetFileName(OS.GetExecutablePath());
+        string? userDataDirName = Path.GetFileName(OS.GetUserDataDir());
+        string osVersion = System.Environment.OSVersion.ToString();
+        string frameworkDescription = RuntimeInformation.FrameworkDescription;
+        string? sessionSeed = state?.RunState.Rng.StringSeed ?? selectedSession?.Seed;
+        string? sessionId = reportCombat?.SessionId ?? selectedSession?.SessionId;
+        Task<RecordedCombatArchive>? recording = selectedSession?.Recording?.CaptureAsync();
         Task<CombatLogArchive> diagnosticLogs = Entry.Logger.Journal.CaptureAsync();
         Task<ForensicArchiveBundle> forensicsTask = QueueBackground(
             () => CaptureForensicBundle(currentSession, recentSession, recording?.GetAwaiter().GetResult()));
@@ -471,6 +478,105 @@ internal static class CombatBugReportExporter
         return Task.Run(async () =>
         {
             ForensicArchiveBundle forensics = await forensicsTask.ConfigureAwait(false);
+            CombatLogArchive logs = await diagnosticLogs.ConfigureAwait(false);
+            RecordedCombatArchive? selectedRecording = (forensics.Current ?? forensics.Recent)?.Recording;
+            EnvironmentClassification finalEnvironment = ReconcileEnvironmentWithRecording(
+                initialEnvironment,
+                selectedRecording?.Origin.ModelIdHash);
+
+            int solverActionCount = Math.Max(
+                executionStats.SolverActionCount,
+                selectedRecording?.InputOrigins.GetValueOrDefault("solver") ?? 0);
+            int playerActionCount = Math.Max(
+                executionStats.PlayerActionCount,
+                selectedRecording?.InputOrigins.GetValueOrDefault("player") ?? 0);
+            int systemActionCount = Math.Max(
+                executionStats.SystemActionCount,
+                selectedRecording?.InputOrigins.GetValueOrDefault("system") ?? 0);
+            bool? recordingComplete = selectedRecording == null
+                ? null
+                : selectedRecording.IncompleteReason == null && !forensics.DiagnosticOnly;
+
+            BugReportTriageBlock triageBlock = LoadedAssemblyClassifier.BuildReportTriageBlock(
+                finalEnvironment,
+                executionStats.SolverDeployCount,
+                solverActionCount,
+                playerActionCount,
+                recordingComplete);
+            string reportJson = CombatBugReportMetadata.SerializeWithIdentity(
+                reportId,
+                playerDescription,
+                reportCombat,
+                classification,
+                hostIdentity,
+                selectedWorldline,
+                triageBlock,
+                createdAtUtc);
+            string environmentJson = LoadedAssemblyClassifier.SerializeEnvironmentV3Json(
+                finalEnvironment,
+                capturedAt,
+                modAssemblyVersion,
+                gameExecutable,
+                userDataDirName,
+                osVersion,
+                frameworkDescription,
+                includeDetailedSystemAssemblies);
+
+            WorldlineWitness? matchedWorldline = selectedWorldline != null
+                && selectedWorldline.SessionId == reportCombat?.SessionId
+                    ? selectedWorldline
+                    : null;
+            long? worldlineDeltaCenti = matchedWorldline == null
+                ? null
+                : matchedWorldline.Candidate.NetValueCenti - matchedWorldline.Anchor.NetValueCenti;
+            string? worldlineVerdict = worldlineDeltaCenti == null
+                ? null
+                : worldlineDeltaCenti.Value > 0 ? "Improved" : "ResourceTrade";
+            TriageFirstError? firstError = LoadedAssemblyClassifier.ExtractFirstErrorFromJsonLines(
+                logs.Events.JsonLines,
+                forensics.FirstErrorRootId);
+            string triageSummaryJson = LoadedAssemblyClassifier.SerializeTriageSummaryJson(
+                new TriageSummaryInput(
+                    ReportId: reportId,
+                    CreatedAt: createdAtUtc,
+                    ModVersion: hostIdentity.ModVersion,
+                    GameVersion: selectedRecording?.Origin.GameVersion ?? hostIdentity.GameVersion,
+                    GameCommit: selectedRecording?.Origin.GameCommit ?? hostIdentity.GameCommit,
+                    SessionId: sessionId,
+                    CharacterId: reportCombat?.CharacterId,
+                    EncounterId: reportCombat?.EncounterId ?? selectedSession?.EncounterId,
+                    EncounterType: reportCombat?.EncounterType ?? selectedSession?.EncounterType,
+                    GameMode: reportCombat?.GameMode,
+                    Ascension: reportCombat?.Ascension,
+                    Act: reportCombat?.Act,
+                    Floor: reportCombat?.Floor,
+                    Seed: sessionSeed,
+                    ControlMode: reportCombat?.ControlMode ?? executionStats.ControlMode,
+                    Environment: finalEnvironment,
+                    EngineBackend: reportCombat?.EngineBackend ?? executionStats.EngineBackend,
+                    SearchesStarted: executionStats.SearchesStarted,
+                    ContinuationsReused: executionStats.ContinuationsReused,
+                    RoutesRestored: executionStats.RoutesRestored,
+                    SolverDeployCount: executionStats.SolverDeployCount,
+                    LastSolverDeployedTurn: executionStats.LastSolverDeployedTurn,
+                    PlayerActionCount: playerActionCount,
+                    SolverActionCount: solverActionCount,
+                    SystemActionCount: systemActionCount,
+                    RecordingComplete: recordingComplete,
+                    RecordingIncompleteReason: selectedRecording?.IncompleteReason,
+                    DefaultCheckpointId: forensics.DefaultCheckpointId,
+                    StateMismatchReplans: classification.StateMismatchReplans,
+                    DeploymentDriftReplans: classification.DeploymentDriftReplans,
+                    ContinuationMissingReplans: classification.ContinuationMissingReplans,
+                    PlanExhaustedReplans: classification.PlanExhaustedReplans,
+                    ManualDivergenceReplans: classification.ManualDivergenceReplans,
+                    IssueKinds: classification.Issues.Select(static issue => issue.Kind.ToString()).ToArray(),
+                    PrimaryIssueSummary: CombatBugReportDescription.BuildPrimaryIssueSummary(classification),
+                    WorldlineVerdict: worldlineVerdict,
+                    WorldlineDeltaCenti: worldlineDeltaCenti,
+                    FirstError: firstError,
+                    PlayerHasNote: !string.IsNullOrWhiteSpace(playerDescription)));
+
             return WriteArchive(
                 path,
                 userDataDirectory,
@@ -481,10 +587,33 @@ internal static class CombatBugReportExporter
                 settingsJson,
                 exportContextJson,
                 reportJson,
+                triageSummaryJson,
                 environmentJson,
                 forensics,
-                await diagnosticLogs.ConfigureAwait(false));
+                logs);
         });
+    }
+
+    private static EnvironmentClassification ReconcileEnvironmentWithRecording(
+        EnvironmentClassification environment,
+        uint? recordingModelIdHash)
+    {
+        if (recordingModelIdHash is not > 0u || recordingModelIdHash == environment.ModelIdHash)
+            return environment;
+        bool? matchesVanilla = environment.ExpectedVanillaModelIdHash is uint expected
+            ? recordingModelIdHash.Value == expected
+            : environment.ModelHashMatchesVanilla;
+        string[] flags = matchesVanilla == false
+            && !environment.SuspiciousEnvFlags.Contains(LoadedAssemblyClassifier.FlagModelHashMismatch, StringComparer.Ordinal)
+                ? [.. environment.SuspiciousEnvFlags.Append(LoadedAssemblyClassifier.FlagModelHashMismatch)
+                    .OrderBy(static item => item, StringComparer.Ordinal)]
+                : environment.SuspiciousEnvFlags;
+        return environment with
+        {
+            ModelIdHash = recordingModelIdHash,
+            ModelHashMatchesVanilla = matchesVanilla,
+            SuspiciousEnvFlags = flags,
+        };
     }
 
     private static string WriteArchive(
@@ -497,6 +626,7 @@ internal static class CombatBugReportExporter
         string settingsJson,
         string exportContextJson,
         string reportJson,
+        string triageSummaryJson,
         string environmentJson,
         ForensicArchiveBundle forensics,
         CombatLogArchive diagnosticLogs)
@@ -515,6 +645,7 @@ internal static class CombatBugReportExporter
         AddText(archive, "diagnostics/settings.json", settingsJson);
         AddText(archive, "diagnostics/export-context.json", exportContextJson);
         AddText(archive, CombatBugReportMetadata.EntryPath, reportJson);
+        AddText(archive, CombatBugReportMetadata.TriageSummaryEntryPath, triageSummaryJson);
         AddText(archive, "diagnostics/environment.json", environmentJson);
         AddText(archive, "replay/manifest.json", forensics.ManifestJson);
         AddText(archive, "replay/checkpoint.json", forensics.CheckpointJson);
@@ -524,7 +655,7 @@ internal static class CombatBugReportExporter
             archive,
             "README.txt",
             "此问题包由 CombatSolver 设置页导出。\n" +
-            "report.json 是问题包身份与筛选元数据；diagnostics 保存环境与文字诊断；replay 保存检查点索引、战斗录制与恢复材料。\n" +
+            "report.json 是问题包身份与筛选元数据；triage-summary.json 是单条目机器可读预筛摘要；diagnostics 保存环境与文字诊断；replay 保存检查点索引、战斗录制与恢复材料。\n" +
             "当前战斗保存详细记录；离开战斗后仍可提交最近一场，进入下一场后历史战斗只保留摘要。归档保留最近关键的 6 个检查点和完整已记录输入。\n" +
             "CombatSolver 独立日志位于 diagnostics/logs，按大小分片；index.json 标明记录范围、截断或写盘错误。包不包含 Godot 全局日志。提交时冻结日志前缀，后续战斗不会改变此包。\n" +
             "新包通过 recording 中的真实战前存档与原生动作、选择事件恢复；replay-state 和 native-state 用于独立对账。反射诊断字段存在显式截断时不能作为完整恢复材料。\n" +
@@ -1097,16 +1228,18 @@ internal static class CombatBugReportExporter
                 ? "recent"
                 : null;
         ForensicArchiveCheckpoint? selectedCheckpoint = selected?.Checkpoints.LastOrDefault(item => item.Searchable);
+        bool diagnosticOnly = backgroundErrors.Count > 0 || recording?.IncompleteReason != null;
+        string? defaultCheckpointId = selectedCheckpoint == null ? null : $"{selected!.SessionId}:{selectedCheckpoint.Sequence}";
         string checkpointJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 2,
             bundleId = Guid.NewGuid().ToString("N"),
-            diagnosticOnly = backgroundErrors.Count > 0 || recording?.IncompleteReason != null,
+            diagnosticOnly,
             captureErrors = backgroundErrors.Select(error => error.Message).ToArray(),
             sessionId = selected?.SessionId,
             available = selectedCheckpoint != null,
             slot = selectedSlot,
-            defaultCheckpointId = selectedCheckpoint == null ? null : $"{selected!.SessionId}:{selectedCheckpoint.Sequence}",
+            defaultCheckpointId,
             combatStartCheckpointId = CheckpointIdForLabel(selected, "combat_start"),
             combatEndCheckpointId = CheckpointIdForLabel(selected, "combat_end"),
             searchPolicies = selected?.SearchPolicies,
@@ -1159,7 +1292,14 @@ internal static class CombatBugReportExporter
                 runStatePath = $"replay/{selectedSlot}/run-state/{Path.GetFileNameWithoutExtension(item.Name)}.save",
             }).ToArray(),
         }, JsonOptions);
-        return new ForensicArchiveBundle(manifest, checkpointJson, current, recent);
+        return new ForensicArchiveBundle(
+            manifest,
+            checkpointJson,
+            current,
+            recent,
+            diagnosticOnly,
+            defaultCheckpointId,
+            selectedSession?.FirstErrorRootId);
     }
 
     private static ForensicArchiveSession? CaptureForensicSession(ForensicSession? session, RecordedCombatArchive? recording)

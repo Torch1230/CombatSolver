@@ -31,12 +31,34 @@ internal enum SearchReason
     PlanExhausted,
 }
 
+internal sealed record CombatExecutionStatsForBugReport(
+    int SearchesStarted,
+    int ContinuationsReused,
+    int RoutesRestored,
+    int SolverDeployCount,
+    int SolverActionCount,
+    int PlayerActionCount,
+    int SystemActionCount,
+    int? LastSolverDeployedTurn,
+    string ControlMode,
+    string? EngineBackend,
+    bool VanillaContentGatePassed);
+
 internal static partial class SolverController
 {
     private static SolverCombatSession _combat = new();
     private static SolverSearchSession? _search;
     private static SolverDeploymentSession? _deployment;
     private static CombatBugReportClassificationSnapshot? _lastBugReportClassification;
+    private static CombatExecutionStatsForBugReport? _lastCombatExecutionStats;
+    private static string? _lastReplanAudit;
+    private static int _combatSolverDeploysCompleted;
+    private static int _combatSolverActionCount;
+    private static int _combatPlayerActionCount;
+    private static int _combatSystemActionCount;
+    private static bool _combatSawRustSuccess;
+    private static bool _combatSawRustFallback;
+    private static bool _combatSawCSharpSearch;
     private static int _nextSearchGeneration;
     private static int _combatLifecycleGeneration;
     private static bool _solverDisabled;
@@ -167,13 +189,15 @@ internal static partial class SolverController
     internal static long ReviewedWorldlinesTotal => _combat.ReviewedWorldlinesTotal;
     internal static long CurrentCombatInputSequence => _combat.Divergence.CurrentInputSequence;
     internal static SolverResult? CurrentResultForBugReport => _combat.LatestResult ?? _combat.ContinuationSource;
-    internal static string ReplanAuditForBugReport => DescribeReplanAudit();
+    internal static string ReplanAuditForBugReport
+        => CombatManager.Instance.IsInProgress || string.IsNullOrEmpty(_lastReplanAudit)
+            ? DescribeReplanAudit()
+            : _lastReplanAudit;
     internal static string BuildBugReportDescription(string playerDescription)
         => CombatBugReportDescription.AppendAutomaticClassification(
             playerDescription,
-            CombatManager.Instance.IsInProgress || _lastBugReportClassification == null
-                ? CaptureBugReportClassification()
-                : _lastBugReportClassification);
+            CaptureBugReportClassificationForExport(),
+            CaptureEnvironmentForBugReport());
     internal static int UnexpectedReplanCount
         => _combat.ReplanCounts.GetValueOrDefault(ReplanCause.StateMismatch)
            + _combat.ReplanCounts.GetValueOrDefault(ReplanCause.DeploymentDrift);
@@ -182,6 +206,29 @@ internal static partial class SolverController
             ? "manual_plus_solver"
             : "solver_only";
     internal static int? LastSolverDeployedTurnForBugReport => _combat.LastSolverDeployedTurn;
+    internal static string? EngineBackendForBugReport
+    {
+        get
+        {
+            if (_combatSawRustFallback || InCombatSolverBackendState.LastFallbackCodeForTesting != null)
+                return "rust_fallback";
+            InCombatBackendKind active = InCombatSolverBackendState.ActiveBackendForTesting;
+            InCombatBackendKind last = InCombatSolverBackendState.LastUsedBackendForTesting;
+            if (_combatSawRustSuccess || active == InCombatBackendKind.RustKernel || last == InCombatBackendKind.RustKernel)
+                return "rust";
+            if (_combatSawCSharpSearch || active == InCombatBackendKind.HotKernel || last == InCombatBackendKind.HotKernel || _combat.SearchesStarted > 0)
+                return "csharp";
+            return null;
+        }
+    }
+    internal static CombatExecutionStatsForBugReport CaptureCombatExecutionStatsForExport()
+        => CombatManager.Instance.IsInProgress || _lastCombatExecutionStats == null
+            ? CaptureCombatExecutionStats()
+            : _lastCombatExecutionStats;
+    internal static EnvironmentClassification CaptureEnvironmentForBugReport(bool forceRefresh = false)
+        => CombatBugReportUploadPolicy.CaptureEnvironmentClassification(
+            CaptureCombatExecutionStatsForExport().VanillaContentGatePassed,
+            forceRefresh: forceRefresh);
     internal static SolverResult? LastCompletedResultForTesting { get; private set; }
     internal static bool HasActiveSearchSessionForTesting => _search != null;
     internal static SolverResult? LastTurnSetupResultForTesting { get; private set; }
@@ -199,10 +246,9 @@ internal static partial class SolverController
     internal static bool AllowsPlayerUploadGuidance
         => _combat.UploadPolicy.AllowsPlayerUploadGuidance;
     internal static bool BugReportUploadRecommended
-        => AllowsPlayerUploadGuidance && (UnexpectedReplanCount > 0
-           || _combat.ReplanCounts.GetValueOrDefault(ReplanCause.ContinuationMissing) > 0
-           || _combat.ReplanCounts.GetValueOrDefault(ReplanCause.PlanExhausted) > 0
-           || _combat.BugReportIssues.RequiresPlayerUpload);
+        => CombatBugReportDescription.ShouldRecommendAutoUpload(
+            AllowsPlayerUploadGuidance,
+            CaptureBugReportClassification());
     internal static long LastDeployedActionStartedAtMillisecondsForTesting { get; private set; }
     internal static Task LastCombatReferenceReleaseForTesting { get; private set; } = Task.CompletedTask;
     internal static int CombatLifecycleGeneration
@@ -1318,7 +1364,7 @@ internal static partial class SolverController
         if (exception.GetBaseException() is not IncompatibleGameplayModException incompatible)
         {
             return $"{title}\n[color={SolverUiTokens.Palette.DangerHex}]{EscapeRichText(exception.Message)}[/color]" +
-                   (AllowsPlayerUploadGuidance ? $"\n{SolverUiTokens.BugReportUploadInstructionRichText}" : string.Empty);
+                   FormatBugReportGuidanceSuffix();
         }
 
         return FormatIncompatibleModFailure(incompatible);
@@ -2180,6 +2226,8 @@ internal static partial class SolverController
         if (_combat.SearchesStarted > 0 || _combat.ContinuationsReused > 0)
             Entry.Logger.Info($"[CombatSolver/Test] REPLAN_SUMMARY reason={reason} {DescribeReplanCounts()}");
         _lastBugReportClassification = CaptureBugReportClassification();
+        _lastCombatExecutionStats = CaptureCombatExecutionStats();
+        _lastReplanAudit = DescribeReplanAudit();
         CancelSearch();
         Task searchReferenceRelease = DrainSearchReferenceReleases();
         if (searchCanceled)
@@ -2188,6 +2236,13 @@ internal static partial class SolverController
         Task deploymentReferenceRelease = DrainDeploymentReferenceReleases();
         _combat.Worldline.Dispose();
         _combat = new SolverCombatSession();
+        _combatSolverDeploysCompleted = 0;
+        _combatSolverActionCount = 0;
+        _combatPlayerActionCount = 0;
+        _combatSystemActionCount = 0;
+        _combatSawRustSuccess = false;
+        _combatSawRustFallback = false;
+        _combatSawCSharpSearch = false;
         _liveLastStopReason = null;
         ResetFullAutoDriftReplanState();
         LastFullAutoStoppedForWorseRecalculationForTesting = false;
@@ -2462,9 +2517,18 @@ internal static partial class SolverController
     {
         string counts = string.Join(' ', Enum.GetValues<ReplanCause>()
             .Select(cause => $"{CauseToken(cause)}={_combat.ReplanCounts.GetValueOrDefault(cause)}"));
-        return $"searches={_combat.SearchesStarted} reused={_combat.ContinuationsReused} restored={_combat.RoutesRestored} {counts} " +
-               $"control_mode={ControlModeForBugReport} " +
-               $"last_solver_deployed_turn={_combat.LastSolverDeployedTurn?.ToString() ?? "-"}";
+        return CombatBugReportDescription.FormatReplanAuditCounts(
+            _combat.SearchesStarted,
+            _combat.ContinuationsReused,
+            _combat.RoutesRestored,
+            _combatSolverDeploysCompleted,
+            _combatSolverActionCount,
+            _combatPlayerActionCount,
+            _combatSystemActionCount,
+            EngineBackendForBugReport,
+            counts,
+            ControlModeForBugReport,
+            _combat.LastSolverDeployedTurn);
     }
 
     private static void MarkManualControlObserved(string reason)
@@ -2477,6 +2541,12 @@ internal static partial class SolverController
 
     internal static void ObserveCombatInput(string origin)
     {
+        if (string.Equals(origin, "solver", StringComparison.Ordinal))
+            _combatSolverActionCount++;
+        else if (string.Equals(origin, "player", StringComparison.Ordinal))
+            _combatPlayerActionCount++;
+        else if (string.Equals(origin, "system", StringComparison.Ordinal))
+            _combatSystemActionCount++;
         _combat.Divergence.ObserveInput(origin);
         if (string.Equals(origin, "player", StringComparison.Ordinal))
             MarkManualControlObserved(_search != null ? "search_player_input" : "player_input");
@@ -2538,7 +2608,7 @@ internal static partial class SolverController
         => $"[b]{SolverText.Get("战斗路线求解器")}[/b]\n" + (playerInputObserved
             ? SolverText.Get("手动操作改变了战斗状态，已丢弃过期结果，请重新计算。")
             : SolverText.Get("战斗状态在计算期间发生变化，已丢弃过期结果。") +
-              (AllowsPlayerUploadGuidance ? "\n" + SolverUiTokens.BugReportUploadInstructionRichText : string.Empty));
+              FormatBugReportGuidanceSuffix());
 
     private static string CauseToken(ReplanCause cause)
         => cause switch
@@ -2578,6 +2648,7 @@ internal static partial class SolverController
         if (!ReferenceEquals(_search, search))
             return;
         _combat.UploadPolicy.Observe(search.State);
+        ObserveBackendTelemetryForBugReport();
         _search = null;
         search.PreliminaryResult = null;
         Volatile.Write(ref search.Interaction.Progress, null);
@@ -2858,7 +2929,7 @@ internal static partial class SolverController
             StatusTone = SolverOverlayTone.Danger,
             SummaryText =
                 $"[color={SolverUiTokens.Palette.DangerHex}]{SolverText.Get("求解器执行后的预测状态与实机不一致。")}[/color]" +
-                (AllowsPlayerUploadGuidance ? $"\n{SolverUiTokens.BugReportUploadInstructionRichText}" : string.Empty),
+                FormatBugReportGuidanceSuffix(),
         };
 
     internal static int SearchesStartedForShowcase => _combat.SearchesStarted;
@@ -3340,6 +3411,7 @@ internal static partial class SolverController
                 }
                 Entry.Logger.Info(deploymentEndMessage);
                 _combat.LastSolverDeployedTurn = turn;
+                _combatSolverDeploysCompleted++;
                 _combat.Divergence.RecordSolverTurnCompleted(turn);
                 ResetFullAutoDriftReplanState();
             }
@@ -3356,6 +3428,7 @@ internal static partial class SolverController
                 }
                 Entry.Logger.Info(deploymentEndMessage);
                 _combat.LastSolverDeployedTurn = turn;
+                _combatSolverDeploysCompleted++;
                 _combat.Divergence.RecordSolverTurnCompleted(turn);
                 ResetFullAutoDriftReplanState();
             }
@@ -3705,14 +3778,14 @@ internal static partial class SolverController
            ? FormatIncompatibleModFailure(incompatible)
            : $"[color={SolverUiTokens.Palette.DangerHex}][b]{SolverText.Get("计算失败")}[/b]\n" +
            $"{EscapeRichText(exception.Message)}[/color]" +
-           (AllowsPlayerUploadGuidance ? "\n" + SolverUiTokens.SearchFailureInstructionRichText(parallelSearchWasEnabled) : string.Empty);
+           FormatBugReportGuidanceSuffix(parallelSearchWasEnabled);
 
     internal static string FormatDeploymentFailure(Exception exception)
         => exception.GetBaseException() is IncompatibleGameplayModException incompatible
            ? FormatIncompatibleModFailure(incompatible)
            : $"[color={SolverUiTokens.Palette.DangerHex}][b]{SolverText.Get("自动执行中止")}[/b]\n" +
            $"{EscapeRichText(exception.Message)}[/color]" +
-           (AllowsPlayerUploadGuidance ? "\n" + SolverUiTokens.BugReportUploadInstructionRichText : string.Empty);
+           FormatBugReportGuidanceSuffix();
 
     internal static string FormatTurnSetupFailure(
         Exception exception,
@@ -3721,7 +3794,44 @@ internal static partial class SolverController
            ? FormatIncompatibleModFailure(incompatible)
            : $"[color={SolverUiTokens.Palette.DangerHex}][b]{SolverText.Get("回合准备选牌失败")}[/b]\n" +
            $"{EscapeRichText(exception.GetBaseException().Message)}[/color]" +
-           (AllowsPlayerUploadGuidance ? "\n" + SolverUiTokens.SearchFailureInstructionRichText(parallelSearchWasEnabled) : string.Empty);
+           FormatBugReportGuidanceSuffix(parallelSearchWasEnabled);
+
+    private static string FormatBugReportGuidanceSuffix(bool parallelSearchWasEnabled = false)
+    {
+        if (AllowsPlayerUploadGuidance)
+        {
+            return "\n" + (parallelSearchWasEnabled
+                ? SolverUiTokens.SearchFailureInstructionRichText(true)
+                : SolverUiTokens.BugReportUploadInstructionRichText);
+        }
+        string envNotice = _combat.UploadPolicy.FormatNonVanillaUploadNoticeRichText();
+        return string.IsNullOrEmpty(envNotice) ? string.Empty : "\n" + envNotice;
+    }
+
+    private static void ObserveBackendTelemetryForBugReport()
+    {
+        if (InCombatSolverBackendState.LastFallbackCodeForTesting != null)
+            _combatSawRustFallback = true;
+        InCombatBackendKind last = InCombatSolverBackendState.LastUsedBackendForTesting;
+        if (last == InCombatBackendKind.RustKernel)
+            _combatSawRustSuccess = true;
+        else if (last == InCombatBackendKind.HotKernel)
+            _combatSawCSharpSearch = true;
+    }
+
+    private static CombatExecutionStatsForBugReport CaptureCombatExecutionStats()
+        => new(
+            _combat.SearchesStarted,
+            _combat.ContinuationsReused,
+            _combat.RoutesRestored,
+            _combatSolverDeploysCompleted,
+            _combatSolverActionCount,
+            _combatPlayerActionCount,
+            _combatSystemActionCount,
+            _combat.LastSolverDeployedTurn,
+            ControlModeForBugReport,
+            EngineBackendForBugReport,
+            _combat.UploadPolicy.VanillaContentGatePassed);
 
     private static void CancelDeployment()
     {
