@@ -130,27 +130,8 @@ internal static partial class SolverController
     public static bool HasRetainedRoute => _combat.LatestResult != null || _combat.ContinuationSource != null;
     public static bool AutomaticSearchPaused => _combat.AutomaticSearchPaused;
     public static bool AutomaticCalculationEnabled => SolverSettings.Current.AutomaticCalculationEnabled;
-    public static bool ShowWorldlineVisualizer => SolverSettings.Current.ShowWorldlineVisualizer;
     internal static bool ShouldAutomaticallySearchNextTurn
         => FullAutoEnabled || AutomaticCalculationEnabled && !_combat.RouteFrozen;
-
-    public static void SetShowWorldlineVisualizer(bool visible, bool persist = true)
-    {
-        AssertMainThread();
-        if (persist && SolverSettings.Current.ShowWorldlineVisualizer != visible)
-        {
-            SolverSettings.Update(SolverSettings.Current with
-            {
-                ShowWorldlineVisualizer = visible,
-            });
-        }
-        Entry.Logger.Info(
-            $"[CombatSolver/Test] UI_ACTION action=worldline_visualizer visible={visible.ToString().ToLowerInvariant()}");
-        SolverOverlay.SyncWorldlineVisualizerPreference(visible);
-    }
-
-    public static void ToggleWorldlineVisualizer()
-        => SetShowWorldlineVisualizer(!ShowWorldlineVisualizer);
 
     public static void SetRouteFrozen(NGame host, CombatState state, bool frozen)
     {
@@ -4145,42 +4126,19 @@ internal static partial class SolverController
                 request,
                 p =>
                 {
-                    int rustCurrentTurn = Math.Max(rootSnapshot.StartTurnNumber, p.MaxTurnReached);
-                    int rustActiveDepth = Math.Max(1, rustCurrentTurn - rootSnapshot.StartTurnNumber + 1);
-                    long rustExpanded = p.TransitionCount ?? p.ExpandedNodes;
-                    double rustElapsedSec = Math.Max(0d, p.ElapsedMilliseconds / 1000d);
-                    double rustRate = rustElapsedSec > 0.001d ? rustExpanded / rustElapsedSec : 0d;
                     PublishSearchProgress(search, new SolverProgress(
                         StartTurnNumber: rootSnapshot.StartTurnNumber,
-                        CurrentTurnNumber: rustCurrentTurn,
+                        CurrentTurnNumber: Math.Max(rootSnapshot.StartTurnNumber, p.MaxTurnReached),
                         CompletedTurnLayers: Math.Max(0, p.MaxTurnReached - rootSnapshot.StartTurnNumber),
                         PlayDepth: 0,
                         ExpandedNodes: (int)Math.Clamp(p.ExpandedNodes, 0L, int.MaxValue),
-                        ReviewedWorldlines: rustExpanded,
+                        ReviewedWorldlines: p.TransitionCount ?? p.ExpandedNodes,
                         MaxNodes: prepared.Policy.MaxExpandedNodes,
                         FrontierNodes: 0,
                         EndedNodes: 0,
                         ElapsedMilliseconds: (long)Math.Max(0d, p.ElapsedMilliseconds),
                         Phase: p.ActivePhaseLabel ?? "RustKernel",
-                        RequestBudgetMilliseconds: prepared.SearchBudgetMilliseconds,
-                        VisualizerTelemetry: new SearchVisualizerTelemetry(
-                            NodesPerSecond: rustRate,
-                            TotalExpandedNodes: rustExpanded,
-                            ElapsedSeconds: rustElapsedSec,
-                            PhaseKind: SearchPhaseKind.DeepeningStrategy,
-                            PhaseFocusTurn: 0,
-                            ActiveFrontierTurn: rustActiveDepth,
-                            BestRouteTurns: 0,
-                            BestRouteGeneration: 0,
-                            HasCandidate: false,
-                            BestWon: false,
-                            BestSurvives: true,
-                            BestProjectedHpLost: 0,
-                            BestPlannedPotions: 0,
-                            BestRouteActionCount: 0,
-                            BestRouteTurnActionCounts: null,
-                            StartTurnNumber: rootSnapshot.StartTurnNumber,
-                            IsFinal: false)));
+                        RequestBudgetMilliseconds: prepared.SearchBudgetMilliseconds));
                 },
                 rustTimeoutCts.Token).GetAwaiter().GetResult();
         }

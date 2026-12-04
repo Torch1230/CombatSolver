@@ -356,5 +356,4 @@ internal sealed record SolverProgress(
     SolverRouteAdoptionSeed? RouteAdoptionSeed = null,
     int RequestBudgetMilliseconds = 0,
     SearchPhaseKind PhaseKind = SearchPhaseKind.None,
-    int PhaseFocusTurn = 0,
-    SearchVisualizerTelemetry? VisualizerTelemetry = null);
+    int PhaseFocusTurn = 0);

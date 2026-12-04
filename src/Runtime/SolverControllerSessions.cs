@@ -41,8 +41,7 @@ internal sealed class SearchProgressDisplayState(long startedAtTick)
             && progress.SpeculativeRoutePreview != null;
         bool isFirstVictory = RenderedProgress?.SpeculativeRoutePreview?.Won != true
             && progress.SpeculativeRoutePreview?.Won == true;
-        bool isFinalTelemetry = progress.VisualizerTelemetry?.IsFinal == true;
-        if (!isFirstProgress && !isFirstCandidate && !isFirstVictory && !isFinalTelemetry
+        if (!isFirstProgress && !isFirstCandidate && !isFirstVictory
             && nowTick - LastRenderAtTick < HotSearchConstants.ProgressUiIntervalMilliseconds)
         {
             displayProgress = null!;

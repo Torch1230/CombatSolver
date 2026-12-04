@@ -75,6 +75,7 @@ internal sealed record SolverOverlaySnapshot(
     string? SearchLimitWarningText)
 {
     public string? UnrecoveredLootText { get; init; }
+    public string? StatusContextText { get; init; }
     internal static (int ProjectedLoss, int TotalRecovered) BattleHpTotalsForDisplay(
         int lostSoFar, int recoveredSoFar,
         IReadOnlyDictionary<int, int> lossByTurn,
@@ -329,13 +330,18 @@ internal sealed record SolverOverlaySnapshot(
         long searchSpeed = searchElapsedSeconds > 0d
             ? (long)Math.Round(searchWorldlines / searchElapsedSeconds)
             : 0L;
+        string statusContextText = result.WasRestoredFromCache
+            ? SolverText.Format($"第 {startTurnNumber} 回合 · 路线已恢复")
+            : result.WasReused
+                ? SolverText.Format($"第 {startTurnNumber} 回合 · 路线已复用")
+                : SolverText.Format($"第 {startTurnNumber} 回合");
         string reviewSummaryText = result.WasRestoredFromCache
             ? SolverText.Get("已恢复本场战斗记录的路线")
             : result.WasReused
-            ? SolverText.Format($"路线已复用 · 已查阅 {reviewedWorldlinesTotal:N0} 条")
-            : searchSpeed > 0
-            ? SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条 ({searchSpeed:N0}/s) · 已用 {result.TotalSearchElapsed.TotalSeconds:F1} s")
-            : SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条 · 已用 {result.TotalSearchElapsed.TotalSeconds:F1} s");
+                ? SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条世界线")
+                : searchSpeed > 0
+                    ? SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条世界线（{searchSpeed:N0} 条/s）· 已用 {result.TotalSearchElapsed.TotalSeconds:F1} s")
+                    : SolverText.Format($"已查阅 {reviewedWorldlinesTotal:N0} 条世界线 · 已用 {result.TotalSearchElapsed.TotalSeconds:F1} s");
         bool projectedBattleHpLossKnown = result.CombatEndedTurn.HasValue;
         int alreadyLost = observedBattleDamage?.HpLostSoFar ?? result.BattleHpLostSoFar;
         int alreadyRecovered = observedBattleDamage?.HpRecoveredOrGainedSoFar
@@ -372,6 +378,7 @@ internal sealed record SolverOverlaySnapshot(
             hasRisk,
             BuildSearchLimitWarning(SearchBoundaryForDisplay(result)))
         {
+            StatusContextText = statusContextText,
             PendingTurnSetup = pendingTurnSetup,
             IsPreliminary = result.IsPreliminary,
             BackendDisplay = InCombatSolverBackendState.CaptureCachedDisplaySnapshot(SolverSettings.Current.UseRustCombatKernel),
