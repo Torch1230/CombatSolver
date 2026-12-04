@@ -51,9 +51,8 @@ Check(fresh.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
 
 SolverSettingsData liveDefaults = SolverSettings.CreateLiveDefaults();
 Check(liveDefaults.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && liveDefaults.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && !liveDefaults.UseRustCombatKernel,
-    $"CreateLiveDefaults unexpected: solve={liveDefaults.MaxCombatSolveSeconds}, ver={liveDefaults.PerformanceMigrationVersion}, rust={liveDefaults.UseRustCombatKernel}.");
+    && liveDefaults.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion,
+    $"CreateLiveDefaults unexpected: solve={liveDefaults.MaxCombatSolveSeconds}, ver={liveDefaults.PerformanceMigrationVersion}.");
 
 SolverSettings.ApplyForTesting(liveDefaults);
 SolverSettingsSnapshot capturedDefaults = SolverSettings.Capture();
@@ -98,54 +97,46 @@ Check(migratedV246.PerformanceMigrationVersion == SolverSettings.CurrentPerforma
     && migratedV246.MaxCombatSolveSeconds == ExpectedDefaultSeconds
     && migratedV246.PerformancePreset == null
     && migratedV246.SearchTimeLimitSeconds == null
-    && !migratedV246.UseRustCombatKernel
     && migratedV246.AcceptableBattleHpLoss == 11,
     $"v246 migration failed: solve={migratedV246.MaxCombatSolveSeconds}, ver={migratedV246.PerformanceMigrationVersion}.");
 
 SolverSettingsData migratedV247Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 4, UseRustCombatKernel = true });
-Check(migratedV247Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && !migratedV247Default.UseRustCombatKernel,
+    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 4 });
+Check(migratedV247Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
     $"v247 default 4s should migrate to {ExpectedDefaultSeconds}s, got {migratedV247Default.MaxCombatSolveSeconds}s.");
 
 SolverSettingsData migratedV247Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 9, UseRustCombatKernel = true });
-Check(migratedV247Custom.MaxCombatSolveSeconds == 9
-    && !migratedV247Custom.UseRustCombatKernel,
+    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 9 });
+Check(migratedV247Custom.MaxCombatSolveSeconds == 9,
     $"v247 custom 9s should be preserved, got {migratedV247Custom.MaxCombatSolveSeconds}s.");
 
 SolverSettingsData migratedV248Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 30, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 30 });
 Check(migratedV248Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV248Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && !migratedV248Default.UseRustCombatKernel,
-    $"v248 default 30s should migrate to {ExpectedDefaultSeconds}s and disable Rust, got solve={migratedV248Default.MaxCombatSolveSeconds}, rust={migratedV248Default.UseRustCombatKernel}.");
+    && migratedV248Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
+    $"v248 default 30s should migrate to {ExpectedDefaultSeconds}s, got solve={migratedV248Default.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV248Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 17, UseRustCombatKernel = true });
-Check(migratedV248Custom.MaxCombatSolveSeconds == 17
-    && !migratedV248Custom.UseRustCombatKernel,
-    $"v248 custom 17s should be preserved and disable Rust, got solve={migratedV248Custom.MaxCombatSolveSeconds}, rust={migratedV248Custom.UseRustCombatKernel}.");
+    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 17 });
+Check(migratedV248Custom.MaxCombatSolveSeconds == 17,
+    $"v248 custom 17s should be preserved, got solve={migratedV248Custom.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV249Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 30, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 30 });
 Check(migratedV249Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV249Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && migratedV249Default.UseRustCombatKernel,
-    $"v249 default 30s should migrate to {ExpectedDefaultSeconds}s while preserving Rust opt-in, got solve={migratedV249Default.MaxCombatSolveSeconds}, rust={migratedV249Default.UseRustCombatKernel}.");
+    && migratedV249Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
+    $"v249 default 30s should migrate to {ExpectedDefaultSeconds}s, got solve={migratedV249Default.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV249Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 60, UseRustCombatKernel = true });
-Check(migratedV249Custom.MaxCombatSolveSeconds == 60
-    && migratedV249Custom.UseRustCombatKernel,
-    $"v249 custom 60s should be preserved along with Rust opt-in, got solve={migratedV249Custom.MaxCombatSolveSeconds}, rust={migratedV249Custom.UseRustCombatKernel}.");
+    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 60 });
+Check(migratedV249Custom.MaxCombatSolveSeconds == 60,
+    $"v249 custom 60s should be preserved, got solve={migratedV249Custom.MaxCombatSolveSeconds}.");
 
-SolverSettingsData explicitCurrent30 = liveDefaults with { MaxCombatSolveSeconds = 30, UseRustCombatKernel = true };
+SolverSettingsData explicitCurrent30 = liveDefaults with { MaxCombatSolveSeconds = 30 };
 SolverSettingsData reMigratedExplicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(explicitCurrent30);
 Check(reMigratedExplicit30 == explicitCurrent30
-    && reMigratedExplicit30.MaxCombatSolveSeconds == 30
-    && reMigratedExplicit30.UseRustCombatKernel,
-    "Current migration version must preserve an explicit player choice of 30s and Rust opt-in.");
+    && reMigratedExplicit30.MaxCombatSolveSeconds == 30,
+    "Current migration version must preserve an explicit player choice of 30s.");
 
 // 4. Validation bounds & JSON round-trip.
 foreach (int validSeconds in new[] { 1, 30, 300, 600 })

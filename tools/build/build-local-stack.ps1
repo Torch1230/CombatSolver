@@ -2,7 +2,6 @@
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [switch]$ForPublication,
-    [switch]$SkipRustKernel,
     [switch]$SkipCopyMod,
     [string]$PrivateConfigDirectory = ""
 )
@@ -14,12 +13,6 @@ $solverProject = Join-Path $solverRoot "CombatSolver.csproj"
 $buildArguments = @('build', $solverProject, '-c', $Configuration, '--nologo')
 if ($SkipCopyMod) {
     $buildArguments += '-p:CopyModOnBuild=false'
-}
-if ($SkipRustKernel) {
-    $buildArguments += '-p:StageRustCombatKernelEnabled=false'
-}
-elseif ($ForPublication) {
-    $buildArguments += '-p:RequireRustCombatKernel=true'
 }
 if ($ForPublication) {
     $buildArguments += '-p:PublicationBuild=true'
