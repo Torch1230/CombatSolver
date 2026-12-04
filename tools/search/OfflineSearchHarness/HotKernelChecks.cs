@@ -170,6 +170,10 @@ internal static class HotKernelChecks
         VerifyLiveProgressInteractionState();
         Console.WriteLine("[PASS] 10. SearchInteractionState & SearchProgressDisplayState live preview/takeover state machine");
 
+        VerifyAllForOneFullHandDiscardOrder();
+        VerifyBlightStrikeTotalDamageAndNesting();
+        Console.WriteLine("[PASS] 11. AllForOne full-hand discard tail ordering (0 B alloc) & BlightStrike nested/block/buffer/multi-hit TotalDamage");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -1790,6 +1794,395 @@ internal static class HotKernelChecks
             "Overflow demotion after ExpireAfterPlay failed.");
         Check(HotCostModifiers.GetLocalEnergyCost(in card, cold) == 2,
             $"Unexpected cost after ExpireAfterPlay: {HotCostModifiers.GetLocalEnergyCost(in card, cold)}.");
+    }
+
+    private static HotCardDef MakeSyntheticCardDef(
+        ushort defId,
+        string entry,
+        CardType type,
+        TargetType target,
+        sbyte baseCost,
+        short baseDamage = 0,
+        short upgradedDamage = 0,
+        HotCustomCardId cardId = HotCustomCardId.None,
+        HotCardDomain domain = HotCardDomain.None)
+    {
+        return new HotCardDef
+        {
+            DefId = defId,
+            CanonicalDefId = defId,
+            CardId = cardId,
+            CustomCardId = cardId,
+            Domain = domain,
+            Entry = entry,
+            Type = type,
+            Target = target,
+            BaseCost = baseCost,
+            UpgradedCost = baseCost,
+            BaseStarCost = -1,
+            BaseKeywords = 0,
+            BaseDamage = baseDamage,
+            UpgradedDamage = upgradedDamage != 0 ? upgradedDamage : baseDamage,
+            BaseBlock = 0,
+            UpgradedBlock = 0,
+            BaseMagic = 0,
+            UpgradedMagic = 0,
+            BaseHits = 1,
+            UpgradedHits = 1,
+            HookMask = HotHookMask.None,
+            CanHealPlayer = false,
+            CanGenerateUnknown = false,
+            SetupWeight = 0,
+            OpStart = 0,
+            OpCount = 0,
+            CalcVarKind = 0,
+            CustomHandlerId = (ushort)cardId,
+            OrderedVarNames = [],
+            BaseVarValues = [],
+            UpgradedVarValues = [],
+            IsAllowedInBlitz = true,
+        };
+    }
+
+    private static HotPowerDef MakeSyntheticPowerDef(
+        ushort defId,
+        HotPowerId powerId,
+        HotPowerDomain domain,
+        string entry,
+        PowerType type,
+        HotHookMask hookMask)
+    {
+        return new HotPowerDef
+        {
+            DefId = defId,
+            PowerId = powerId,
+            Domain = domain,
+            Entry = entry,
+            Type = type,
+            HookMask = hookMask,
+            CanHealPlayer = false,
+            HasRelevantTurnStartAmount = false,
+            HasRelevantSkipDurationTick = false,
+            SetupWeight = 0,
+            OrderedVarNames = [],
+            DefaultVarValues = [],
+            StackType = PowerStackType.Counter,
+        };
+    }
+
+    private static HotRules BuildSyntheticCombatRules(HotCardDef[] cards, HotPowerDef[] powers, byte maxHandSize = 10)
+    {
+        int maxCardEnum = Enum.GetValues<HotCustomCardId>().Max(static x => (int)x);
+        ushort[] cardDefIdByCardId = new ushort[maxCardEnum + 1];
+        Dictionary<string, ushort> cardByEntry = new(StringComparer.Ordinal);
+        for (int i = 1; i < cards.Length; i++)
+        {
+            HotCardDef c = cards[i];
+            if (c.CardId != HotCustomCardId.None)
+                cardDefIdByCardId[(int)c.CardId] = c.DefId;
+            cardByEntry[c.Entry] = c.DefId;
+        }
+
+        int maxPowerEnum = Enum.GetValues<HotPowerId>().Max(static x => (int)x);
+        ushort[] powerDefIdByPowerId = new ushort[maxPowerEnum + 1];
+        Dictionary<string, ushort> powerByEntry = new(StringComparer.Ordinal);
+        for (int i = 1; i < powers.Length; i++)
+        {
+            HotPowerDef p = powers[i];
+            if (p.PowerId != HotPowerId.None)
+                powerDefIdByPowerId[(int)p.PowerId] = p.DefId;
+            powerByEntry[p.Entry] = p.DefId;
+        }
+
+        byte[][] relicHooksByBit = new byte[64][];
+        for (int b = 0; b < 64; b++)
+            relicHooksByBit[b] = [];
+
+        return new HotRules
+        {
+            Cards = cards,
+            Powers = powers,
+            Relics = [null!],
+            Potions = [null!],
+            Orbs = [null!],
+            Enchantments = [null!],
+            Afflictions = [null!],
+            Monsters = [null!],
+            EffectOps = [],
+            MonsterMachines = [],
+            CardDefIdByCardId = cardDefIdByCardId,
+            PowerDefIdByPowerId = powerDefIdByPowerId,
+            ActiveRelicDefIds = [],
+            ActiveRelics = [],
+            StatefulRelicOrder = [],
+            TrackedRelicOrder = [],
+            RelicHooksByBit = relicHooksByBit,
+            RelicDefIdToStateSlot = new Dictionary<ushort, byte>(),
+            StaticRelicHookMask = 0,
+            RulesSnapshot = new HotCombatRulesSnapshot(GameMode.Standard, 0, 0, null),
+            MaxHandSize = maxHandSize,
+            EncounterGoldForfeited = false,
+            BaseMaxEnergy = 3,
+            BaseHandDraw = 5,
+            EnemySlotNames = ["E0"],
+            EnemyMonsterEntries = ["SYNTHETIC_ENEMY"],
+            RootPets = [],
+            RootAllyOwnerSlots = [],
+            CoverageManifest = new HotCoverageManifest
+            {
+                SupportedCardDefs = new bool[cards.Length],
+                SupportedPowerDefs = new bool[powers.Length],
+                SupportedRelicDefs = [true],
+                SupportedMonsterDefs = [true],
+                IsRootFullySupported = true,
+                UnsupportedReasons = [],
+            },
+            CardDefIdByEntry = cardByEntry,
+            PowerDefIdByEntry = powerByEntry,
+            RelicDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
+            MonsterDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
+        };
+    }
+
+    private static CombatHotState CreateSyntheticPlayerTurnState(int enemyHp, int enemyBlock = 0, byte maxHandSize = 10)
+    {
+        CombatHotState s = default;
+        s.CombatFlags = HotCombatFlags.IsInProgress;
+        s.CurrentSide = HotCombatSide.Player;
+        s.PlayerPhase = (byte)PlayerTurnPhase.Play;
+        s.RoundNumber = 1;
+        s.Energy = 5;
+        s.Counters[(int)HotCounterSlot.BaseMaxEnergy] = 5;
+        s.MaxHandSize = maxHandSize;
+        s.NextCardUid = 100;
+        s.Player = new HotCreature
+        {
+            CurrentHp = 80,
+            MaxHp = 80,
+            Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+        };
+        s.EnemyCount = 1;
+        s.RosterCount = 1;
+        s.ActiveEnemyRoster[0] = 0;
+        s.Enemies[0] = new HotEnemy
+        {
+            Vital = new HotCreature
+            {
+                CurrentHp = enemyHp,
+                MaxHp = Math.Max(enemyHp, 100),
+                Block = enemyBlock,
+                Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+            },
+        };
+        return s;
+    }
+
+    private static void VerifyAllForOneFullHandDiscardOrder()
+    {
+        // Card defs:
+        // 1 = ALL_FOR_ONE (2-cost Attack, 10 dmg)
+        // 2 = FILLER_SKILL (1-cost Skill)
+        // 3 = ZERO_ATK (0-cost Attack)
+        // 4 = ZERO_SKILL (0-cost Skill)
+        // 5 = ONE_ATK (1-cost Attack, may be cost-modified to 0)
+        // 6 = ZERO_STATUS (0-cost Status - must be skipped by AllForOne filter)
+        // 7 = X_ATK (CostsX Attack - must be skipped by AllForOne filter)
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeSyntheticCardDef(1, "ALL_FOR_ONE", CardType.Attack, TargetType.AnyEnemy, 2, baseDamage: 10, upgradedDamage: 14, cardId: HotCustomCardId.AllForOne, domain: HotCardDomain.Defect),
+            MakeSyntheticCardDef(2, "FILLER_SKILL", CardType.Skill, TargetType.Self, 1),
+            MakeSyntheticCardDef(3, "ZERO_ATK", CardType.Attack, TargetType.AnyEnemy, 0),
+            MakeSyntheticCardDef(4, "ZERO_SKILL", CardType.Skill, TargetType.Self, 0),
+            MakeSyntheticCardDef(5, "ONE_ATK", CardType.Attack, TargetType.AnyEnemy, 1),
+            MakeSyntheticCardDef(6, "ZERO_STATUS", CardType.Status, TargetType.None, 0),
+            MakeSyntheticCardDef(7, "X_ATK", CardType.Attack, TargetType.AnyEnemy, 0),
+        ];
+        HotRules rules = BuildSyntheticCombatRules(cards, [null!], maxHandSize: 10);
+        HotExecScratch scratch = new();
+
+        // Case A: Hand starts at 10 (AllForOne + 9 fillers). Moving AllForOne to Play leaves 9 in Hand (1 slot free).
+        // Discard: [Z1(11), N1(12), Z2(13), S0(14), X0(15), Z3_mod0(16), N2(17)]
+        // Vanilla AllForOne snapshots [11, 13, 16]:
+        //   11 -> Hand (now 10/10)
+        //   13 -> Hand full -> moved to Discard bottom
+        //   16 -> Hand full -> moved to Discard bottom (after 13)
+        //   AllForOne(1) finishes play -> moved to Discard bottom (after 16)
+        // Expected Discard: [12, 14, 15, 17, 13, 16, 1]
+        CombatHotState BuildCaseA()
+        {
+            CombatHotState st = CreateSyntheticPlayerTurnState(enemyHp: 100, maxHandSize: 10);
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, st.HandCount);
+            for (ushort u = 2; u <= 10; u++)
+                HotPiles.AddCard(ref st, new HotCard { CardDefId = 2, CardUid = u, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, st.HandCount);
+
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 3, CardUid = 11, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Discard, st.DiscardCount);
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 5, CardUid = 12, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Discard, st.DiscardCount);
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 4, CardUid = 13, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Discard, st.DiscardCount);
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 6, CardUid = 14, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Discard, st.DiscardCount);
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 7, CardUid = 15, BaseEnergyCost = 0, BaseStarCost = -1, Flags = HotCardFlags.CostsX }, HotPileKind.Discard, st.DiscardCount);
+            HotCard modZero = new() { CardDefId = 5, CardUid = 16, BaseEnergyCost = 1, BaseStarCost = -1 };
+            HotColdSidecar? tmpCold = null;
+            HotCostModifiers.AddEnergyModifier(ref modZero, ref tmpCold, 0, isAbsolute: true, (int)LocalCostModifierExpiration.EndOfCombat, false);
+            HotPiles.AddCard(ref st, in modZero, HotPileKind.Discard, st.DiscardCount);
+            HotPiles.AddCard(ref st, new HotCard { CardDefId = 5, CardUid = 17, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Discard, st.DiscardCount);
+            return st;
+        }
+
+        // Warmup + zero-alloc check
+        CombatHotState warmA = BuildCaseA();
+        HotColdSidecar? warmCold = null;
+        _ = HotCombatEngine.Step(ref warmA, ref warmCold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+
+        CombatHotState sA = BuildCaseA();
+        HotColdSidecar? coldA = null;
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        HotStepResult resA = HotCombatEngine.Step(ref sA, ref coldA, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        Check(resA.Executed && !resA.NeedsChoice, "AllForOne Case A did not execute cleanly.");
+        Check(allocAfter - allocBefore == 0, $"AllForOne Case A allocated {allocAfter - allocBefore} bytes (expected 0).");
+        Check(sA.Enemies[0].Vital.CurrentHp == 90, $"AllForOne Case A enemy HP expected 90, got {sA.Enemies[0].Vital.CurrentHp}.");
+        Check(sA.HandCount == 10 && sA.Cards[9].CardUid == 11,
+            $"AllForOne Case A expected HandCount=10 with uid=11 at end, got HandCount={sA.HandCount}, lastUid={(sA.HandCount > 0 ? sA.Cards[sA.HandCount - 1].CardUid : 0)}.");
+
+        ushort[] expectedDiscardA = [12, 14, 15, 17, 13, 16, 1];
+        Check(sA.DiscardCount == expectedDiscardA.Length,
+            $"AllForOne Case A expected DiscardCount={expectedDiscardA.Length}, got {sA.DiscardCount}.");
+        for (int i = 0; i < expectedDiscardA.Length; i++)
+        {
+            ushort gotUid = sA.Cards[sA.DiscardStart + i].CardUid;
+            Check(gotUid == expectedDiscardA[i],
+                $"AllForOne Case A discard[{i}] mismatch: expected uid={expectedDiscardA[i]}, got uid={gotUid}.");
+        }
+
+        // Case B: Hand is already at MaxHandSize even after AllForOne moves to Play (3 cards in hand with MaxHandSize=2).
+        // Discard: [Z1(21), N1(22), N2(23), Z2(24)] -> Expected Discard: [22, 23, 21, 24, 1]
+        HotRules rulesB = BuildSyntheticCombatRules(cards, [null!], maxHandSize: 2);
+        CombatHotState sB = CreateSyntheticPlayerTurnState(enemyHp: 100, maxHandSize: 2);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, sB.HandCount);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, sB.HandCount);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 2, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, sB.HandCount);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 3, CardUid = 21, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Discard, sB.DiscardCount);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 5, CardUid = 22, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Discard, sB.DiscardCount);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 5, CardUid = 23, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Discard, sB.DiscardCount);
+        HotPiles.AddCard(ref sB, new HotCard { CardDefId = 4, CardUid = 24, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Discard, sB.DiscardCount);
+
+        HotColdSidecar? coldB = null;
+        HotStepResult resB = HotCombatEngine.Step(ref sB, ref coldB, rulesB, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+        Check(resB.Executed && !resB.NeedsChoice, "AllForOne Case B did not execute cleanly.");
+        Check(sB.HandCount == 2 && sB.Cards[0].CardUid == 2 && sB.Cards[1].CardUid == 3,
+            $"AllForOne Case B hand mutated unexpectedly (HandCount={sB.HandCount}).");
+        ushort[] expectedDiscardB = [22, 23, 21, 24, 1];
+        Check(sB.DiscardCount == expectedDiscardB.Length,
+            $"AllForOne Case B expected DiscardCount={expectedDiscardB.Length}, got {sB.DiscardCount}.");
+        for (int i = 0; i < expectedDiscardB.Length; i++)
+        {
+            ushort gotUid = sB.Cards[sB.DiscardStart + i].CardUid;
+            Check(gotUid == expectedDiscardB[i],
+                $"AllForOne Case B discard[{i}] mismatch: expected uid={expectedDiscardB[i]}, got uid={gotUid}.");
+        }
+    }
+
+    private static void VerifyBlightStrikeTotalDamageAndNesting()
+    {
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeSyntheticCardDef(1, "BLIGHT_STRIKE", CardType.Attack, TargetType.AnyEnemy, 1, baseDamage: 8, upgradedDamage: 10, cardId: HotCustomCardId.BlightStrike, domain: HotCardDomain.Necrobinder),
+        ];
+        HotPowerDef[] powers =
+        [
+            null!,
+            MakeSyntheticPowerDef(1, HotPowerId.DoomPower, HotPowerDomain.Necrobinder, "DOOM_POWER", PowerType.Debuff, HotHookMask.BeforeTurnEnd | HotHookMask.AfterTurnEnd),
+            MakeSyntheticPowerDef(2, HotPowerId.ReaperFormPower, HotPowerDomain.Necrobinder, "REAPER_FORM_POWER", PowerType.Buff, HotHookMask.AfterDamageGiven),
+            MakeSyntheticPowerDef(3, HotPowerId.SleightOfFleshPower, HotPowerDomain.Necrobinder, "SLEIGHT_OF_FLESH_POWER", PowerType.Buff, HotHookMask.AfterPowerAmountChanged),
+            MakeSyntheticPowerDef(4, HotPowerId.BufferPower, HotPowerDomain.Core, "BUFFER_POWER", PowerType.Buff, HotHookMask.ModifyDamageCap),
+        ];
+        HotRules rules = BuildSyntheticCombatRules(cards, powers);
+        HotExecScratch scratch = new();
+
+        // Case 1 (#34 exact repro): ReaperForm(1) + SleightOfFlesh(13), enemy HP=302, Block=0, Doom=37.
+        // Play BlightStrike+1 (10 dmg):
+        //   Attack deals 10 (HP 302->292) -> ReaperForm applies +10 Doom (37->47) -> SleightOfFlesh deals 13 (HP 292->279)
+        //   BlightStrike must read TotalDamage=10 (NOT 23) -> applies +10 Doom (47->57) -> SleightOfFlesh deals 13 (HP 279->266).
+        {
+            CombatHotState s = CreateSyntheticPlayerTurnState(enemyHp: 302, enemyBlock: 0);
+            HotColdSidecar? cold = null;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.ReaperFormPower, 1);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.SleightOfFleshPower, 13);
+            HotCombatEngine.SetPowerAmount(ref s, rules, 3, rules.GetPowerDefId(HotPowerId.DoomPower), 37);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = 1, UpgradeLevel = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+            HotStepResult res = HotCombatEngine.Step(ref s, ref cold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+            int doom = HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.DoomPower);
+            Check(res.Executed && !res.NeedsChoice, "BlightStrike Case 1 did not execute cleanly.");
+            Check(HotCombatEngine.t_lastAttackTotalDamage == 10,
+                $"BlightStrike Case 1 expected t_lastAttackTotalDamage=10, got {HotCombatEngine.t_lastAttackTotalDamage}.");
+            Check(doom == 57, $"BlightStrike Case 1 expected Doom=57 (not 70), got {doom}.");
+            Check(s.Enemies[0].Vital.CurrentHp == 266,
+                $"BlightStrike Case 1 expected enemy HP=266, got {s.Enemies[0].Vital.CurrentHp}.");
+        }
+
+        // Case 2a: Partial Block (Block=4, HP=100, BlightStrike+1 = 10 dmg) -> 4 blocked + 6 unblocked = 10 TotalDamage -> Doom=10.
+        {
+            CombatHotState s = CreateSyntheticPlayerTurnState(enemyHp: 100, enemyBlock: 4);
+            HotColdSidecar? cold = null;
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = 1, UpgradeLevel = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+            HotStepResult res = HotCombatEngine.Step(ref s, ref cold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+            int doom = HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.DoomPower);
+            Check(res.Executed && !res.NeedsChoice, "BlightStrike Case 2a failed.");
+            Check(HotCombatEngine.t_lastAttackTotalDamage == 10 && doom == 10 && s.Enemies[0].Vital.Block == 0 && s.Enemies[0].Vital.CurrentHp == 94,
+                $"BlightStrike Case 2a mismatch: total={HotCombatEngine.t_lastAttackTotalDamage}, doom={doom}, blk={s.Enemies[0].Vital.Block}, hp={s.Enemies[0].Vital.CurrentHp}.");
+        }
+
+        // Case 2b: Full Block (Block=15, HP=100, BlightStrike+1 = 10 dmg) -> 10 blocked + 0 unblocked = 10 TotalDamage -> Doom=10.
+        {
+            CombatHotState s = CreateSyntheticPlayerTurnState(enemyHp: 100, enemyBlock: 15);
+            HotColdSidecar? cold = null;
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = 1, UpgradeLevel = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+            HotStepResult res = HotCombatEngine.Step(ref s, ref cold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+            int doom = HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.DoomPower);
+            Check(res.Executed && !res.NeedsChoice, "BlightStrike Case 2b failed.");
+            Check(HotCombatEngine.t_lastAttackTotalDamage == 10 && doom == 10 && s.Enemies[0].Vital.Block == 5 && s.Enemies[0].Vital.CurrentHp == 100,
+                $"BlightStrike Case 2b mismatch: total={HotCombatEngine.t_lastAttackTotalDamage}, doom={doom}, blk={s.Enemies[0].Vital.Block}, hp={s.Enemies[0].Vital.CurrentHp}.");
+        }
+
+        // Case 3: Block=4 + BufferPower=1 (HP=100, BlightStrike+1 = 10 dmg) -> 4 blocked + 0 unblocked (Buffer blocks 6) = 4 TotalDamage -> Doom=4.
+        {
+            CombatHotState s = CreateSyntheticPlayerTurnState(enemyHp: 100, enemyBlock: 4);
+            HotColdSidecar? cold = null;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 3, 3, HotPowerId.BufferPower, 1);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = 1, UpgradeLevel = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+            HotStepResult res = HotCombatEngine.Step(ref s, ref cold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0));
+            int doom = HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.DoomPower);
+            int buffer = HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.BufferPower);
+            Check(res.Executed && !res.NeedsChoice, "BlightStrike Case 3 failed.");
+            Check(HotCombatEngine.t_lastAttackTotalDamage == 4 && doom == 4 && buffer == 0 && s.Enemies[0].Vital.Block == 0 && s.Enemies[0].Vital.CurrentHp == 100,
+                $"BlightStrike Case 3 mismatch: total={HotCombatEngine.t_lastAttackTotalDamage}, doom={doom}, buffer={buffer}, blk={s.Enemies[0].Vital.Block}, hp={s.Enemies[0].Vital.CurrentHp}.");
+        }
+
+        // Case 4: Multi-hit attack (2x10 dmg) against Block=6 + ReaperForm(1) + SleightOfFlesh(13) -> nested damage on each hit must not leak.
+        {
+            CombatHotState s = CreateSyntheticPlayerTurnState(enemyHp: 200, enemyBlock: 6);
+            HotColdSidecar? cold = null;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.ReaperFormPower, 1);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.SleightOfFleshPower, 13);
+
+            HotCombatEngine.ExecuteDealerSingleTargetAttack(
+                ref s, ref cold, rules, scratch,
+                dealerSlot: 0, cardIdx: -1, cardDefId: 1,
+                targetEnemySlot: 0, baseDamage: 10, hits: 2, powered: true);
+
+            int doom = HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.DoomPower);
+            Check(HotCombatEngine.t_lastAttackTotalDamage == 20 && HotCombatEngine.t_lastAttackUnblockedDamage == 14,
+                $"Multi-hit nested attack mismatch: total={HotCombatEngine.t_lastAttackTotalDamage}, unblocked={HotCombatEngine.t_lastAttackUnblockedDamage}.");
+            Check(doom == 20 && s.Enemies[0].Vital.CurrentHp == 160,
+                $"Multi-hit nested attack state mismatch: doom={doom}, hp={s.Enemies[0].Vital.CurrentHp}.");
+        }
     }
 
     public static int RunParityChecks(string[] args)

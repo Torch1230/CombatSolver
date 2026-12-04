@@ -239,11 +239,13 @@ internal static class HotFoolTarot
                         int playIdx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Play, cardUid);
 
                         HotCombatEngine.t_lastAttackUnblockedDamage = 0;
+                        HotCombatEngine.t_lastAttackTotalDamage = 0;
                         HotCombatEngine.t_lastAttackTotalPlusOverkill = 0;
                         HotCombatEngine.BeginAttackContext(ref s, ref cold, rules, scratch, dealerSlot: 0, playIdx, cardDefId, powered: true);
                         scratch.AttackActive = true;
 
                         int totalUnblocked = 0;
+                        int totalDamage = 0;
                         int totalPlusOverkill = 0;
                         bool primaryHitRan = false;
                         int spreadDmg = 0;
@@ -275,6 +277,7 @@ internal static class HotFoolTarot
                                     isUnblockable: false,
                                     cardIdx: playIdx,
                                     cardDefId: cardDefId);
+                                totalDamage += HotCombatEngine.LastHitTotalDamage;
                                 spreadDmg = HotCombatEngine.LastHitTotalPlusOverkill;
                                 totalPlusOverkill += spreadDmg;
                                 primaryHitRan = true;
@@ -340,6 +343,7 @@ internal static class HotFoolTarot
                                     cardDefId: cardDefId,
                                     deferKill: true,
                                     capOnlyModifiers: true);
+                                totalDamage += HotCombatEngine.LastHitTotalDamage;
                                 totalPlusOverkill += HotCombatEngine.LastHitTotalPlusOverkill;
                             }
                             for (int i = 0; i < otherCount && !scratch.NeedsChoice; i++)
@@ -359,6 +363,7 @@ internal static class HotFoolTarot
                             ImpaleArrow(ref s, ref cold, rules, scratch, targetEnemySlot, arrowIdx, cardDefId);
 
                         HotCombatEngine.t_lastAttackUnblockedDamage = totalUnblocked;
+                        HotCombatEngine.t_lastAttackTotalDamage = totalDamage;
                         HotCombatEngine.t_lastAttackTotalPlusOverkill = totalPlusOverkill;
                         if (!scratch.NeedsChoice)
                         {
@@ -367,6 +372,7 @@ internal static class HotFoolTarot
                                 playIdx = HotCombatEngine.FindCardIndexByUidAnyPile(in s, cardUid);
                             HotCombatEngine.EndAttackContext(ref s, ref cold, rules, scratch, dealerSlot: 0, playIdx, cardDefId, powered: true);
                             HotCombatEngine.t_lastAttackUnblockedDamage = totalUnblocked;
+                            HotCombatEngine.t_lastAttackTotalDamage = totalDamage;
                             HotCombatEngine.t_lastAttackTotalPlusOverkill = totalPlusOverkill;
                         }
                     }
@@ -1038,11 +1044,13 @@ internal static class HotFoolTarot
                     int playIdx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Play, cardUid);
 
                     HotCombatEngine.t_lastAttackUnblockedDamage = 0;
+                    HotCombatEngine.t_lastAttackTotalDamage = 0;
                     HotCombatEngine.t_lastAttackTotalPlusOverkill = 0;
                     HotCombatEngine.BeginAttackContext(ref s, ref cold, rules, scratch, dealerSlot: 0, playIdx, cardDefId, powered: true);
                     scratch.AttackActive = true;
 
                     int totalUnblocked = 0;
+                    int totalDamage = 0;
                     int totalPlusOverkill = 0;
                     bool killed = false;
 
@@ -1067,6 +1075,7 @@ internal static class HotFoolTarot
                             isUnblockable: false,
                             cardIdx: playIdx,
                             cardDefId: cardDefId);
+                        totalDamage += HotCombatEngine.LastHitTotalDamage;
                         totalPlusOverkill += HotCombatEngine.LastHitTotalPlusOverkill;
                         killed = aliveBefore && ((s.Enemies[targetEnemySlot].Vital.Flags & HotCreatureFlags.Alive) == 0
                             || s.Enemies[targetEnemySlot].Vital.CurrentHp <= 0);
@@ -1111,6 +1120,7 @@ internal static class HotFoolTarot
                                 cardIdx: playIdx,
                                 cardDefId: cardDefId,
                                 deferKill: true);
+                            totalDamage += HotCombatEngine.LastHitTotalDamage;
                             totalPlusOverkill += HotCombatEngine.LastHitTotalPlusOverkill;
                         }
                         for (int i = 0; i < targetCount && !scratch.NeedsChoice; i++)
@@ -1126,6 +1136,7 @@ internal static class HotFoolTarot
 
                     scratch.AttackActive = false;
                     HotCombatEngine.t_lastAttackUnblockedDamage = totalUnblocked;
+                    HotCombatEngine.t_lastAttackTotalDamage = totalDamage;
                     HotCombatEngine.t_lastAttackTotalPlusOverkill = totalPlusOverkill;
                     if (!scratch.NeedsChoice)
                     {
@@ -1134,6 +1145,7 @@ internal static class HotFoolTarot
                             playIdx = HotCombatEngine.FindCardIndexByUidAnyPile(in s, cardUid);
                         HotCombatEngine.EndAttackContext(ref s, ref cold, rules, scratch, dealerSlot: 0, playIdx, cardDefId, powered: true);
                         HotCombatEngine.t_lastAttackUnblockedDamage = totalUnblocked;
+                        HotCombatEngine.t_lastAttackTotalDamage = totalDamage;
                         HotCombatEngine.t_lastAttackTotalPlusOverkill = totalPlusOverkill;
                     }
                 }
@@ -2694,6 +2706,8 @@ internal static class HotFoolTarot
     {
         if (hits <= 0 || !HotCombatEngine.IsValidEnemyTarget(in s, targetEnemySlot))
         {
+            HotCombatEngine.t_lastAttackUnblockedDamage = 0;
+            HotCombatEngine.t_lastAttackTotalDamage = 0;
             HotCombatEngine.t_lastAttackTotalPlusOverkill = 0;
             return;
         }
