@@ -60,7 +60,7 @@ internal sealed class SolverCombatSession
     public SolverResult? LatestResult { get; set; }
     public LiveCombatStamp? LatestStamp { get; set; }
     public SolverResult? ContinuationSource { get; set; }
-    public long WorldlineRouteEventCursor { get; set; } = long.MaxValue;
+    public ReplanDivergenceTracker Divergence { get; } = new();
     public SearchInteractionState? StoppedSearch { get; set; }
     public bool FullAutoEnabled { get; set; }
     public bool RouteFrozen { get; set; }
@@ -114,6 +114,7 @@ internal sealed class SolverSearchSession(
     public int StartTurnNumber { get; init; }
     public PotionRewardOutlook PotionRewardOutlook { get; set; }
     public ReplanCause ReplanCause { get; init; }
+    public long RootCaptureInputSequence { get; init; }
     public WorldlineSearchInput? WorldlineInput { get; set; }
     public bool CompletedCSharpSearch { get; set; }
     public CombatState State { get; } = state;

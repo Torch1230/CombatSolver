@@ -12,6 +12,7 @@ CHECKS = (
     "LoopDisplayChecks",
     "PreCombatRequestChecks",
     "RunStatisticsTests",
+    "RuntimeReplanAndChoiceChecks",
     "StateFingerprintChecks",
     "WorldlineComparisonTests",
 )

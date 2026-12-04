@@ -38,8 +38,6 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
     private long? _divergence;
     private bool _invalid;
     public bool HasSettledPlayerDivergence => !_invalid && _divergence.HasValue;
-    public bool HasSettledPlayerDivergenceSince(long cursor)
-        => !_invalid && _divergence >= cursor;
     public string? AnchorCheckpointId => _anchor?.CheckpointId;
     public bool CanCaptureSetupRoot(CombatState combat) => _anchor == null && !_invalid && Eligible(combat);
 
