@@ -204,6 +204,9 @@ internal sealed partial class UnattendedTestRunner
         if (fresh.UseRustCombatKernel
             || SolverSettings.ApplyCurrentPerformanceMigrationForTesting(fresh).UseRustCombatKernel)
             throw new InvalidOperationException("新设置应默认关闭 Rust 内核。");
+        if (fresh.MaxCombatSolveSeconds != 300
+            || SolverSettings.ApplyCurrentPerformanceMigrationForTesting(fresh).MaxCombatSolveSeconds != 300)
+            throw new InvalidOperationException("新设置默认最大求解时长应为 300 秒。");
 
         SolverSettingsData legacy = SolverSettings.RoundTripForTesting(fresh with
         {
@@ -217,12 +220,36 @@ internal sealed partial class UnattendedTestRunner
             SearchMaxDegreeOfParallelism = 3,
         });
         SolverSettingsData migrated = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(legacy);
-        if (migrated != (legacy with { PerformanceMigrationVersion = 249, UseRustCombatKernel = false }))
-            throw new InvalidOperationException("248 应迁移到 249，关闭 Rust 并保留其他设置。");
+        if (migrated != (legacy with
+            {
+                PerformanceMigrationVersion = SolverSettings.CurrentPerformanceMigrationVersion,
+                UseRustCombatKernel = false,
+            }))
+            throw new InvalidOperationException("248 应迁移到当前版本，关闭 Rust 并保留自定义时长与其他设置。");
 
-        SolverSettingsData optedIn = SolverSettings.RoundTripForTesting(migrated with { UseRustCombatKernel = true });
-        if (!optedIn.UseRustCombatKernel || SolverSettings.ApplyCurrentPerformanceMigrationForTesting(optedIn) != optedIn)
-            throw new InvalidOperationException("249 应保留玩家重新启用 Rust 的设置。");
+        SolverSettingsData legacy249Default = SolverSettings.RoundTripForTesting(fresh with
+        {
+            PerformanceMigrationVersion = 249,
+            UseRustCombatKernel = true,
+            MaxCombatSolveSeconds = 30,
+        });
+        SolverSettingsData migrated249Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(legacy249Default);
+        if (migrated249Default != (legacy249Default with
+            {
+                PerformanceMigrationVersion = SolverSettings.CurrentPerformanceMigrationVersion,
+                MaxCombatSolveSeconds = 300,
+            }))
+            throw new InvalidOperationException("249 默认 30 秒应升级到 300 秒，并保留玩家重新启用的 Rust 设置。");
+
+        SolverSettingsData optedIn = SolverSettings.RoundTripForTesting(migrated with
+        {
+            UseRustCombatKernel = true,
+            MaxCombatSolveSeconds = 30,
+        });
+        if (!optedIn.UseRustCombatKernel
+            || optedIn.MaxCombatSolveSeconds != 30
+            || SolverSettings.ApplyCurrentPerformanceMigrationForTesting(optedIn) != optedIn)
+            throw new InvalidOperationException("当前迁移版本应保留玩家重新启用 Rust 与手动设置的 30 秒时长。");
     }
 
     private async Task VerifyRustFallbackBudgetAndCancellationAsync(

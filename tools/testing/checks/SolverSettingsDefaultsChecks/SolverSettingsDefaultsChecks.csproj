@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>13.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Runtime/SolverSettings.cs" Link="Production/SolverSettings.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Search/SearchPolicySnapshot.cs" Link="Production/SearchPolicySnapshot.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Search/SolverSearchProfile.cs" Link="Production/SolverSearchProfile.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Search/SolverWeights.cs" Link="Production/SolverWeights.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Search/RelicCounterPolicy.cs" Link="Production/RelicCounterPolicy.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Search/PotionStrategySnapshot.cs" Link="Production/PotionStrategySnapshot.cs" />
+  </ItemGroup>
+</Project>
