@@ -1,0 +1,20 @@
+{
+  "ssh_host": "root@<vast-ip>",
+  "ssh_port": "37590",
+  "remote_bench_root": "/workspace/cs-bench",
+  "remote_python": "/venv/main/bin/python",
+  "template_portables": [
+    "/workspace/cs-bench/portable_wave45_final_219",
+    "/workspace/cs-bench/portable_wave3b_clean_23109e6a",
+    "/workspace/cs-bench/portable"
+  ],
+  "template_mirrors": [
+    "/workspace/cs-bench/repo_mirror_wave45_final_219",
+    "/workspace/cs-bench/repo_mirror_wave3b_clean_23109e6a",
+    "/workspace/cs-bench/repo_mirror"
+  ],
+  "default_baseline_dir": ".local/baselines/wave6_e7f4b154",
+  "host_physical_cores": 192,
+  "numa_nodes": 2,
+  "num_bands": 3
+}

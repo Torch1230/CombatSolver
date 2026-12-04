@@ -49,12 +49,60 @@ namespace OfflineSearchHarness;
 /// </summary>
 internal static class PlayerBeatReplayRunner
 {
-    private const uint VanillaV01131ModelHash = 1748280997u;
+    private static string? _cachedRuntimeGameVersion;
 
     private static readonly JsonSerializerOptions ReadJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
     };
+
+    private static readonly JsonSerializerOptions CompactJsonOptions = new()
+    {
+        WriteIndented = false,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    private static string ResolveRuntimeGameVersion()
+    {
+        if (_cachedRuntimeGameVersion != null)
+            return _cachedRuntimeGameVersion;
+
+        // Avoid MegaCrit.Sts2.Core.Debug.ReleaseInfoManager.Instance in plain .NET because its constructor
+        // invokes Godot.OS.GetExecutablePath() which requires the native Godot runtime.
+        string sts2DataDir = AssemblyBootstrap.Sts2DataDir;
+        if (!string.IsNullOrWhiteSpace(sts2DataDir))
+        {
+            string trimmed = Path.TrimEndingDirectorySeparator(sts2DataDir);
+            string[] candidates =
+            [
+                Path.Combine(trimmed, "release_info.json"),
+                Path.Combine(Path.GetDirectoryName(trimmed) ?? trimmed, "release_info.json"),
+            ];
+            foreach (string candidate in candidates)
+            {
+                if (!File.Exists(candidate))
+                    continue;
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(candidate));
+                    if (doc.RootElement.TryGetProperty("version", out JsonElement verEl)
+                        && verEl.GetString() is { Length: > 0 } verStr)
+                    {
+                        _cachedRuntimeGameVersion = verStr;
+                        return _cachedRuntimeGameVersion;
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed release_info.json and fall back below.
+                }
+            }
+        }
+
+        _cachedRuntimeGameVersion = "sts2-runtime";
+        return _cachedRuntimeGameVersion;
+    }
 
     private enum PlayerVerdict
     {
@@ -338,6 +386,219 @@ internal static class PlayerBeatReplayRunner
         string FirstDiff,
         string[] Differences);
 
+    private sealed record BatchBundleTarget(
+        string BundleId,
+        string BundleName,
+        string Path,
+        long SizeBytes);
+
+    private sealed record BatchBundleItemResult
+    {
+        [JsonPropertyName("bundle_id")]
+        public required string BundleId { get; init; }
+
+        [JsonPropertyName("bundle_name")]
+        public required string BundleName { get; init; }
+
+        [JsonPropertyName("bundle_path")]
+        public required string BundlePath { get; init; }
+
+        [JsonPropertyName("size_bytes")]
+        public long SizeBytes { get; init; }
+
+        [JsonPropertyName("mode")]
+        public required string Mode { get; init; }
+
+        [JsonPropertyName("status")]
+        public required string Status { get; init; }
+
+        [JsonPropertyName("character_id")]
+        public string? CharacterId { get; init; }
+
+        [JsonPropertyName("encounter_id")]
+        public string? EncounterId { get; init; }
+
+        [JsonPropertyName("encounter_type")]
+        public string? EncounterType { get; init; }
+
+        [JsonPropertyName("game_mode")]
+        public string? GameMode { get; init; }
+
+        [JsonPropertyName("ascension")]
+        public int? Ascension { get; init; }
+
+        [JsonPropertyName("game_version")]
+        public string? GameVersion { get; init; }
+
+        [JsonPropertyName("old_solver_version")]
+        public string? OldSolverVersion { get; init; }
+
+        [JsonPropertyName("bundle_model_hash")]
+        public uint? BundleModelHash { get; init; }
+
+        [JsonPropertyName("runtime_model_hash")]
+        public uint RuntimeModelHash { get; init; }
+
+        [JsonPropertyName("model_hash_matches")]
+        public bool? ModelHashMatches { get; init; }
+
+        [JsonPropertyName("total_events")]
+        public int TotalEvents { get; init; }
+
+        [JsonPropertyName("actions_replayed")]
+        public int ActionsReplayed { get; init; }
+
+        [JsonPropertyName("hot_diffs")]
+        public int HotDiffs { get; init; }
+
+        [JsonPropertyName("checkpoint_mismatches")]
+        public int CheckpointMismatches { get; init; }
+
+        [JsonPropertyName("first_hot_diff")]
+        public string? FirstHotDiff { get; init; }
+
+        [JsonPropertyName("restore_start_stamp_matched")]
+        public bool? RestoreStartStampMatched { get; init; }
+
+        [JsonPropertyName("restore_ready_stamp_matched")]
+        public bool? RestoreReadyStampMatched { get; init; }
+
+        [JsonPropertyName("first_restore_diff")]
+        public string? FirstRestoreDiff { get; init; }
+
+        [JsonPropertyName("deploy_won")]
+        public bool? DeployWon { get; init; }
+
+        [JsonPropertyName("deploy_hp_loss")]
+        public int? DeployHpLoss { get; init; }
+
+        [JsonPropertyName("deploy_potions_used")]
+        public int? DeployPotionsUsed { get; init; }
+
+        [JsonPropertyName("deploy_economic_value_v")]
+        public double? DeployEconomicValueV { get; init; }
+
+        [JsonPropertyName("deploy_turns")]
+        public int? DeployTurns { get; init; }
+
+        [JsonPropertyName("deploy_replans")]
+        public int DeployReplans { get; init; }
+
+        [JsonPropertyName("deploy_choice_mismatches")]
+        public int DeployChoiceMismatches { get; init; }
+
+        [JsonPropertyName("deploy_hard_errors")]
+        public int DeployHardErrors { get; init; }
+
+        [JsonPropertyName("solver_canonical_v")]
+        public double? SolverCanonicalV { get; init; }
+
+        [JsonPropertyName("player_canonical_v")]
+        public double? PlayerCanonicalV { get; init; }
+
+        [JsonPropertyName("vs_player_canonical_v")]
+        public string? VsPlayerCanonicalV { get; init; }
+
+        [JsonPropertyName("elapsed_ms")]
+        public double ElapsedMs { get; init; }
+
+        [JsonPropertyName("diff_path")]
+        public string? DiffPath { get; init; }
+
+        [JsonPropertyName("error")]
+        public string? Error { get; init; }
+    }
+
+    private sealed record BatchBundlesSummary
+    {
+        [JsonPropertyName("schema_version")]
+        public int SchemaVersion { get; init; } = 1;
+
+        [JsonPropertyName("input_path")]
+        public required string InputPath { get; init; }
+
+        [JsonPropertyName("mode")]
+        public required string Mode { get; init; }
+
+        [JsonPropertyName("shard")]
+        public required string Shard { get; init; }
+
+        [JsonPropertyName("shard_index")]
+        public int ShardIndex { get; init; }
+
+        [JsonPropertyName("shard_total")]
+        public int ShardTotal { get; init; }
+
+        [JsonPropertyName("runtime_game_version")]
+        public required string RuntimeGameVersion { get; init; }
+
+        [JsonPropertyName("runtime_model_hash")]
+        public uint RuntimeModelHash { get; init; }
+
+        [JsonPropertyName("total_discovered")]
+        public int TotalDiscovered { get; init; }
+
+        [JsonPropertyName("total")]
+        public int Total { get; init; }
+
+        [JsonPropertyName("skipped_mod_mismatch")]
+        public int SkippedModMismatch { get; init; }
+
+        [JsonPropertyName("lockstep_clean")]
+        public int LockstepClean { get; init; }
+
+        [JsonPropertyName("hot_diff_cases")]
+        public int HotDiffCases { get; init; }
+
+        [JsonPropertyName("checkpoint_mismatch_cases")]
+        public int CheckpointMismatchCases { get; init; }
+
+        [JsonPropertyName("deploy_clean")]
+        public int DeployClean { get; init; }
+
+        [JsonPropertyName("deploy_replan_cases")]
+        public int DeployReplanCases { get; init; }
+
+        [JsonPropertyName("error_cases")]
+        public int ErrorCases { get; init; }
+
+        [JsonPropertyName("total_hot_diffs")]
+        public int TotalHotDiffs { get; init; }
+
+        [JsonPropertyName("total_checkpoint_mismatches")]
+        public int TotalCheckpointMismatches { get; init; }
+
+        [JsonPropertyName("total_deploy_replans")]
+        public int TotalDeployReplans { get; init; }
+
+        [JsonPropertyName("total_actions_replayed")]
+        public int TotalActionsReplayed { get; init; }
+
+        [JsonPropertyName("bootstrap_ms")]
+        public double BootstrapMs { get; init; }
+
+        [JsonPropertyName("elapsed_s")]
+        public double ElapsedSeconds { get; init; }
+
+        [JsonPropertyName("hot_diff_ids")]
+        public string[] HotDiffIds { get; init; } = [];
+
+        [JsonPropertyName("checkpoint_mismatch_ids")]
+        public string[] CheckpointMismatchIds { get; init; } = [];
+
+        [JsonPropertyName("deploy_replan_ids")]
+        public string[] DeployReplanIds { get; init; } = [];
+
+        [JsonPropertyName("skipped_mod_mismatch_ids")]
+        public string[] SkippedModMismatchIds { get; init; } = [];
+
+        [JsonPropertyName("error_ids")]
+        public string[] ErrorIds { get; init; } = [];
+
+        [JsonPropertyName("results")]
+        public BatchBundleItemResult[] Results { get; init; } = [];
+    }
+
     private sealed record PlayerCorpusCaseResult(
         CuratedCorpusCase Case,
         FightOutcomeRecord Outcome,
@@ -518,6 +779,7 @@ internal static class PlayerBeatReplayRunner
     {
         string? bundleInput = null;
         bool lockstepActions = false;
+        bool lockstepOnly = false;
         bool deploySolver = false;
         string? dumpDiffPath = null;
         string profile = "Medium";
@@ -538,6 +800,10 @@ internal static class PlayerBeatReplayRunner
                 : throw new ArgumentException($"--replay-bundle 选项 {key} 缺少参数。");
             switch (key)
             {
+                case "--lockstep-only":
+                    lockstepOnly = true;
+                    lockstepActions = true;
+                    break;
                 case "--lockstep-actions":
                     lockstepActions = true;
                     break;
@@ -587,8 +853,13 @@ internal static class PlayerBeatReplayRunner
         if (string.IsNullOrWhiteSpace(bundleInput))
         {
             Console.Error.WriteLine(
-                "用法：--replay-bundle <zip-or-dir-or-json> [--lockstep-actions] [--deploy] " +
+                "用法：--replay-bundle <zip-or-dir-or-json> [--lockstep-only] [--lockstep-actions] [--deploy] " +
                 "[--dump-diff <path>] [--profile Medium|High|...] [--dop 8] [--budget-ms 15000]");
+            return 2;
+        }
+        if (lockstepOnly && deploySolver)
+        {
+            Console.Error.WriteLine("--lockstep-only 与 --deploy 不能同时指定；如需同时运行锁步与部署请使用 --lockstep-actions --deploy。");
             return 2;
         }
         if (!File.Exists(bundleInput) && !Directory.Exists(bundleInput))
@@ -605,7 +876,7 @@ internal static class PlayerBeatReplayRunner
         if (File.Exists(bundleInput) && bundleInput.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
             return RunStandaloneJsonReplay(
-                bundleInput, lockstepActions, deploySolver, dumpDiffPath,
+                bundleInput, lockstepOnly, lockstepActions, deploySolver, dumpDiffPath,
                 profile, beamOverride, nodesOverride, dop, budgetMs, searchMode, parsedPotionPolicy, stopAtZeroLoss);
         }
 
@@ -624,17 +895,40 @@ internal static class PlayerBeatReplayRunner
             SoftTimeBudgetMilliseconds = budgetMs,
         };
 
-        using PreparedBundle bundle = LoadBundle(bundleInput);
+        string runtimeGameVersion = ResolveRuntimeGameVersion();
+        using PreparedBundle bundle = LoadBundle(bundleInput, includePlayerTelemetry: !lockstepOnly);
         BundleGroundTruth gt = bundle.GroundTruth;
         Console.WriteLine($"=== --replay-bundle {Path.GetFileName(bundleInput)} ===");
         Console.WriteLine(
             $"Case={gt.CaseId} | {gt.CharacterId} vs {gt.EncounterId} ({gt.EncounterType}) | " +
-            $"mode={gt.GameMode} A{gt.Ascension} | game={gt.GameVersion} old_solver={gt.OldSolverVersion} | " +
-            $"events={bundle.Events.Length} | modelHash={(bundle.ModelHashMatches ? "MATCH" : $"MISMATCH({bundle.Origin.ModelIdHash}!={ModelIdSerializationCache.Hash}, vanilla={VanillaV01131ModelHash})")}");
+            $"mode={gt.GameMode} A{gt.Ascension} | game={gt.GameVersion} (runtime={runtimeGameVersion}) old_solver={gt.OldSolverVersion} | " +
+            $"events={bundle.Events.Length} | modelHash={(bundle.ModelHashMatches ? $"MATCH({ModelIdSerializationCache.Hash})" : $"MISMATCH(bundle={bundle.Origin.ModelIdHash}!=runtime={ModelIdSerializationCache.Hash})")}");
 
         int exitCode = 0;
         try
         {
+            if (lockstepOnly && !bundle.ModelHashMatches)
+            {
+                LockstepAuditReport skippedAudit = new(
+                    BundlePath: bundle.SourcePath,
+                    CharacterId: gt.CharacterId,
+                    EncounterId: gt.EncounterId,
+                    ModelHashMatches: false,
+                    TotalRecordedEvents: bundle.Events.Length,
+                    ActionsReplayed: 0,
+                    HotDiffCount: 0,
+                    CheckpointMismatchCount: 0,
+                    Error: $"skipped_mod_mismatch: bundle={bundle.Origin.ModelIdHash}, runtime={ModelIdSerializationCache.Hash} ({runtimeGameVersion})",
+                    Steps: []);
+                PrintLockstepSummary(skippedAudit);
+                if (dumpDiffPath != null)
+                {
+                    WriteJsonFile(dumpDiffPath, skippedAudit);
+                    Console.WriteLine($"diff_json={dumpDiffPath}");
+                }
+                return 3;
+            }
+
             if (lockstepActions)
             {
                 LockstepAuditReport audit = RunLockstepAudit(loop, bundle);
@@ -646,6 +940,8 @@ internal static class PlayerBeatReplayRunner
                 }
                 if (audit.HotDiffCount > 0 || audit.CheckpointMismatchCount > 0 || !string.IsNullOrEmpty(audit.Error))
                     exitCode = 1;
+                if (lockstepOnly)
+                    return exitCode;
             }
 
             // Always also restore Turn-1 root and solve (or deploy) so user sees Solver vs Player & Old Solver
@@ -741,6 +1037,817 @@ internal static class PlayerBeatReplayRunner
         }
 
         return exitCode;
+    }
+
+    /// <summary>
+    /// Entry point for <c>--batch-bundles &lt;dir|manifest.json&gt; [options]</c>.
+    /// Bootstraps <c>sts2.dll</c> once per process and evaluates all bundles in the shard sequentially.
+    /// </summary>
+    public static int RunBatchBundles(string[] args)
+    {
+        string? inputPath = null;
+        bool lockstepOnly = false;
+        bool lockstepActions = false;
+        bool deploySolver = false;
+        bool solveRootOnly = false;
+        bool skipModMismatch = false;
+        bool failOnDiff = false;
+        string? shardSpec = null;
+        string profile = "Medium";
+        int? beamOverride = null;
+        int? nodesOverride = null;
+        int dop = 4;
+        int budgetMs = 15_000;
+        string searchMode = "Coordinator";
+        string potionPolicy = "Smart";
+        bool stopAtZeroLoss = false;
+        bool disableRollout = false;
+        string? outSummaryPath = null;
+        string? outJsonlPath = null;
+        string? dumpDiffDir = null;
+        string? filter = null;
+        int? limit = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string key = args[i];
+            string NextVal() => i + 1 < args.Length
+                ? args[++i]
+                : throw new ArgumentException($"--batch-bundles 选项 {key} 缺少参数。");
+            switch (key)
+            {
+                case "--lockstep-only":
+                    lockstepOnly = true;
+                    lockstepActions = true;
+                    break;
+                case "--lockstep-actions":
+                    lockstepActions = true;
+                    break;
+                case "--deploy":
+                    deploySolver = true;
+                    break;
+                case "--solve":
+                    solveRootOnly = true;
+                    break;
+                case "--skip-mod-mismatch":
+                    skipModMismatch = true;
+                    break;
+                case "--fail-on-diff":
+                case "--strict":
+                    failOnDiff = true;
+                    break;
+                case "--shard":
+                    shardSpec = NextVal();
+                    break;
+                case "--profile":
+                    profile = NextVal();
+                    break;
+                case "--beam":
+                    beamOverride = int.Parse(NextVal(), CultureInfo.InvariantCulture);
+                    break;
+                case "--nodes":
+                    nodesOverride = int.Parse(NextVal(), CultureInfo.InvariantCulture);
+                    break;
+                case "--dop":
+                    dop = Math.Max(1, int.Parse(NextVal(), CultureInfo.InvariantCulture));
+                    break;
+                case "--budget-ms":
+                    budgetMs = Math.Max(500, int.Parse(NextVal(), CultureInfo.InvariantCulture));
+                    break;
+                case "--search-mode":
+                    searchMode = NextVal();
+                    break;
+                case "--potion-policy":
+                    potionPolicy = NextVal();
+                    break;
+                case "--stop-at-zero-loss":
+                    stopAtZeroLoss = true;
+                    break;
+                case "--no-rollout":
+                    disableRollout = true;
+                    break;
+                case "--out":
+                case "--summary-json":
+                    outSummaryPath = Path.GetFullPath(NextVal());
+                    break;
+                case "--out-jsonl":
+                    outJsonlPath = Path.GetFullPath(NextVal());
+                    break;
+                case "--dump-diff-dir":
+                    dumpDiffDir = Path.GetFullPath(NextVal());
+                    break;
+                case "--filter":
+                    filter = NextVal();
+                    break;
+                case "--limit":
+                    limit = Math.Max(1, int.Parse(NextVal(), CultureInfo.InvariantCulture));
+                    break;
+                default:
+                    if (key.StartsWith("--", StringComparison.Ordinal))
+                        throw new ArgumentException($"--batch-bundles 未知选项：{key}");
+                    if (inputPath != null)
+                        throw new ArgumentException($"--batch-bundles 仅接受一个输入路径，多余参数：{key}");
+                    inputPath = Path.GetFullPath(key);
+                    break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(inputPath))
+        {
+            Console.Error.WriteLine(
+                "用法：--batch-bundles <dir|manifest.json> [--lockstep-only|--deploy|--solve] [--lockstep-actions] " +
+                "[--skip-mod-mismatch] [--shard <idx>/<total>] [--profile Medium] [--dop 4] [--budget-ms 15000] " +
+                "[--out <summary.json> | --summary-json <summary.json>] [--out-jsonl <items.jsonl>] [--dump-diff-dir <dir>]");
+            return 2;
+        }
+        if (!File.Exists(inputPath) && !Directory.Exists(inputPath))
+        {
+            Console.Error.WriteLine($"找不到批量回放输入路径：{inputPath}");
+            return 2;
+        }
+        if (lockstepOnly && (deploySolver || solveRootOnly))
+        {
+            Console.Error.WriteLine("--lockstep-only 与 --deploy/--solve 不能同时指定；如需同时执行锁步与部署请用 --lockstep-actions --deploy。");
+            return 2;
+        }
+        if (!lockstepOnly && !deploySolver && !solveRootOnly)
+        {
+            lockstepOnly = true;
+            lockstepActions = true;
+        }
+
+        int shardIndex = 0;
+        int shardTotal = 1;
+        if (!string.IsNullOrWhiteSpace(shardSpec))
+            ParseShardSpec(shardSpec, out shardIndex, out shardTotal);
+
+        ValidateSearchArgs(profile, searchMode, potionPolicy, out SolverPotionPolicy parsedPotionPolicy);
+        if (disableRollout)
+            ModRuntime.DisableTurnBoundaryRolloutsOverride = true;
+
+        string modeName = lockstepOnly
+            ? "lockstep_only"
+            : deploySolver
+                ? (lockstepActions ? "lockstep_and_deploy" : "deploy")
+                : (lockstepActions ? "lockstep_and_solve" : "solve");
+
+        List<BatchBundleTarget> discovered = DiscoverBatchTargets(inputPath);
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            discovered = discovered
+                .Where(t => t.BundleId.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                    || t.BundleName.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                    || t.Path.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        int totalDiscovered = discovered.Count;
+        if (totalDiscovered == 0)
+        {
+            Console.Error.WriteLine($"在输入路径中未发现任何问题包：{inputPath}");
+            return 2;
+        }
+
+        // LPT descending sort by byte size with deterministic tie-breaker to prevent long-tail stragglers.
+        discovered.Sort(static (a, b) =>
+        {
+            int cmp = b.SizeBytes.CompareTo(a.SizeBytes);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.BundleName, b.BundleName);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path);
+        });
+
+        List<BatchBundleTarget> shardTargets = SelectLptShard(discovered, shardIndex, shardTotal);
+        if (limit.HasValue && shardTargets.Count > limit.Value)
+            shardTargets = shardTargets.Take(limit.Value).ToList();
+
+        if (dumpDiffDir != null)
+            Directory.CreateDirectory(dumpDiffDir);
+
+        Stopwatch totalSw = Stopwatch.StartNew();
+        if (shardTargets.Count == 0)
+        {
+            BatchBundlesSummary emptySummary = new()
+            {
+                InputPath = inputPath,
+                Mode = modeName,
+                Shard = $"{shardIndex}/{shardTotal}",
+                ShardIndex = shardIndex,
+                ShardTotal = shardTotal,
+                RuntimeGameVersion = ResolveRuntimeGameVersion(),
+                RuntimeModelHash = 0u,
+                TotalDiscovered = totalDiscovered,
+                Total = 0,
+                BootstrapMs = 0.0,
+                ElapsedSeconds = Math.Round(totalSw.Elapsed.TotalSeconds, 3),
+            };
+            if (outJsonlPath != null)
+            {
+                string? jDir = Path.GetDirectoryName(outJsonlPath);
+                if (!string.IsNullOrEmpty(jDir))
+                    Directory.CreateDirectory(jDir);
+                File.WriteAllText(outJsonlPath, string.Empty);
+            }
+            if (outSummaryPath != null)
+                WriteJsonFile(outSummaryPath, emptySummary);
+            Console.WriteLine($"=== --batch-bundles DONE (shard={shardIndex}/{shardTotal}, empty shard, total_discovered={totalDiscovered}) ===");
+            return 0;
+        }
+
+        string repoRoot = ResolveRepoRoot();
+        HarnessLog.TraceInit = false;
+        HarnessLog.VerboseGameLog = false;
+        HarnessLog.Language = "eng";
+
+        MainLoopContext loop = new();
+        HarnessOptions modOptions = BuildModOptions(
+            repoRoot, profile, beamOverride, nodesOverride, dop, budgetMs,
+            parsedPotionPolicy, searchMode, stopAtZeroLoss, $"batch-bundles-s{shardIndex}");
+
+        Stopwatch bootSw = Stopwatch.StartNew();
+        GameBootstrap.EnsureBootstrapped(loop, modOptions);
+        bootSw.Stop();
+        double bootstrapMs = Math.Round(bootSw.Elapsed.TotalMilliseconds, 1);
+
+        SolverSearchProfile resolvedProfile = ModRuntime.ResolveProfile(modOptions) with
+        {
+            SoftTimeBudgetMilliseconds = budgetMs,
+        };
+        string runtimeGameVersion = ResolveRuntimeGameVersion();
+        uint runtimeModelHash = ModelIdSerializationCache.Hash;
+
+        Console.WriteLine(
+            $"=== --batch-bundles mode={modeName} shard={shardIndex}/{shardTotal} " +
+            $"items={shardTargets.Count}/{totalDiscovered} dop={dop} budgetMs={budgetMs} " +
+            $"runtime={runtimeGameVersion} modelHash={runtimeModelHash} bootstrap={bootstrapMs:F0}ms ===");
+
+        StreamWriter? jsonlWriter = null;
+        if (outJsonlPath != null)
+        {
+            string? jDir = Path.GetDirectoryName(outJsonlPath);
+            if (!string.IsNullOrEmpty(jDir))
+                Directory.CreateDirectory(jDir);
+            jsonlWriter = new StreamWriter(outJsonlPath, append: false, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        }
+
+        List<BatchBundleItemResult> results = new(shardTargets.Count);
+        try
+        {
+            for (int idx = 0; idx < shardTargets.Count; idx++)
+            {
+                BatchBundleTarget target = shardTargets[idx];
+                BatchBundleItemResult item = RunSingleBatchBundle(
+                    loop, target, modeName, lockstepOnly, lockstepActions, deploySolver, skipModMismatch,
+                    resolvedProfile, searchMode, parsedPotionPolicy, dop, budgetMs,
+                    runtimeModelHash, dumpDiffDir);
+                results.Add(item);
+
+                if (jsonlWriter != null)
+                {
+                    jsonlWriter.WriteLine(JsonSerializer.Serialize(item, CompactJsonOptions));
+                    jsonlWriter.Flush();
+                }
+
+                string shortId = item.BundleId.Length > 12 ? item.BundleId[..12] : item.BundleId;
+                string charEnc = !string.IsNullOrEmpty(item.CharacterId)
+                    ? $"{item.CharacterId,-11} {item.EncounterId,-24}"
+                    : "unknown";
+                string extra = item.Status switch
+                {
+                    "skipped_mod_mismatch" => $"bundleHash={item.BundleModelHash}",
+                    "hot_diff" => $"hot_diffs={item.HotDiffs} cp_mm={item.CheckpointMismatches} act={item.ActionsReplayed} {TruncateOneLine(item.FirstHotDiff, 72)}",
+                    "checkpoint_mismatch" => $"hot_diffs={item.HotDiffs} cp_mm={item.CheckpointMismatches} act={item.ActionsReplayed}",
+                    "deploy_replan" => $"replans={item.DeployReplans} choice_mm={item.DeployChoiceMismatches} won={item.DeployWon} hp={item.DeployHpLoss}",
+                    "error" => TruncateOneLine(item.Error, 90),
+                    _ => lockstepOnly
+                        ? $"act={item.ActionsReplayed}/{item.TotalEvents}"
+                        : $"won={item.DeployWon} hp={item.DeployHpLoss} pot={item.DeployPotionsUsed} replans={item.DeployReplans}",
+                };
+                Console.WriteLine(
+                    $"[{idx + 1,3}/{shardTargets.Count,-3}] [{item.Status,-20}] {shortId,-12} | {charEnc} | {item.ElapsedMs,6:F0}ms | {extra}");
+            }
+        }
+        finally
+        {
+            jsonlWriter?.Dispose();
+            RealCombatDriver.CleanupActiveRun();
+            BattleDamageTracker.Reset();
+            ModRuntime.Session?.Dispose();
+            ModRuntime.FlushDiagnostics();
+        }
+
+        totalSw.Stop();
+
+        int skippedModMismatch = results.Count(static r => r.Status == "skipped_mod_mismatch");
+        int hotDiffCases = results.Count(static r => r.HotDiffs > 0);
+        int cpMismatchCases = results.Count(static r => r.CheckpointMismatches > 0);
+        int deployReplanCases = results.Count(static r => r.DeployReplans > 0 || r.DeployChoiceMismatches > 0);
+        int errorCases = results.Count(static r => r.Status == "error");
+        int lockstepClean = lockstepOnly
+            ? results.Count(static r => r.Status == "clean")
+            : results.Count(static r => r.ModelHashMatches == true && r.HotDiffs == 0 && r.CheckpointMismatches == 0 && r.Error == null);
+        int deployClean = deploySolver
+            ? results.Count(static r => r.Status == "clean")
+            : 0;
+
+        BatchBundlesSummary summary = new()
+        {
+            InputPath = inputPath,
+            Mode = modeName,
+            Shard = $"{shardIndex}/{shardTotal}",
+            ShardIndex = shardIndex,
+            ShardTotal = shardTotal,
+            RuntimeGameVersion = runtimeGameVersion,
+            RuntimeModelHash = runtimeModelHash,
+            TotalDiscovered = totalDiscovered,
+            Total = results.Count,
+            SkippedModMismatch = skippedModMismatch,
+            LockstepClean = lockstepClean,
+            HotDiffCases = hotDiffCases,
+            CheckpointMismatchCases = cpMismatchCases,
+            DeployClean = deployClean,
+            DeployReplanCases = deployReplanCases,
+            ErrorCases = errorCases,
+            TotalHotDiffs = results.Sum(static r => r.HotDiffs),
+            TotalCheckpointMismatches = results.Sum(static r => r.CheckpointMismatches),
+            TotalDeployReplans = results.Sum(static r => r.DeployReplans),
+            TotalActionsReplayed = results.Sum(static r => r.ActionsReplayed),
+            BootstrapMs = bootstrapMs,
+            ElapsedSeconds = Math.Round(totalSw.Elapsed.TotalSeconds, 3),
+            HotDiffIds = results.Where(static r => r.HotDiffs > 0).Select(static r => r.BundleId).ToArray(),
+            CheckpointMismatchIds = results.Where(static r => r.CheckpointMismatches > 0).Select(static r => r.BundleId).ToArray(),
+            DeployReplanIds = results.Where(static r => r.DeployReplans > 0 || r.DeployChoiceMismatches > 0).Select(static r => r.BundleId).ToArray(),
+            SkippedModMismatchIds = results.Where(static r => r.Status == "skipped_mod_mismatch").Select(static r => r.BundleId).ToArray(),
+            ErrorIds = results.Where(static r => r.Status == "error").Select(static r => r.BundleId).ToArray(),
+            Results = results.ToArray(),
+        };
+
+        if (outSummaryPath != null)
+        {
+            WriteJsonFile(outSummaryPath, summary);
+            Console.WriteLine($"summary_json={outSummaryPath}");
+        }
+        if (outJsonlPath != null)
+            Console.WriteLine($"out_jsonl={outJsonlPath}");
+
+        Console.WriteLine(
+            $"=== --batch-bundles DONE: total={summary.Total} clean={(lockstepOnly ? summary.LockstepClean : summary.DeployClean)} " +
+            $"skipped_mod_mismatch={summary.SkippedModMismatch} hot_diff_cases={summary.HotDiffCases} " +
+            $"cp_mismatch_cases={summary.CheckpointMismatchCases} deploy_replan_cases={summary.DeployReplanCases} " +
+            $"error_cases={summary.ErrorCases} actions={summary.TotalActionsReplayed} " +
+            $"bootstrap={summary.BootstrapMs:F0}ms elapsed={summary.ElapsedSeconds:F2}s ===");
+
+        if (failOnDiff && (hotDiffCases > 0 || cpMismatchCases > 0 || deployReplanCases > 0 || errorCases > 0))
+            return 1;
+        return 0;
+    }
+
+    private static BatchBundleItemResult RunSingleBatchBundle(
+        MainLoopContext loop,
+        BatchBundleTarget target,
+        string modeName,
+        bool lockstepOnly,
+        bool lockstepActions,
+        bool deploySolver,
+        bool skipModMismatch,
+        SolverSearchProfile resolvedProfile,
+        string searchMode,
+        SolverPotionPolicy potionPolicy,
+        int dop,
+        int budgetMs,
+        uint runtimeModelHash,
+        string? dumpDiffDir)
+    {
+        Stopwatch itemSw = Stopwatch.StartNew();
+        try
+        {
+            using PreparedBundle bundle = LoadBundle(target.Path, includePlayerTelemetry: !lockstepOnly);
+            BundleGroundTruth gt = bundle.GroundTruth;
+            string bundleId = !string.IsNullOrWhiteSpace(gt.CaseId) ? gt.CaseId : target.BundleId;
+
+            if (!bundle.ModelHashMatches && (lockstepOnly || skipModMismatch))
+            {
+                itemSw.Stop();
+                return new BatchBundleItemResult
+                {
+                    BundleId = bundleId,
+                    BundleName = target.BundleName,
+                    BundlePath = target.Path,
+                    SizeBytes = target.SizeBytes,
+                    Mode = modeName,
+                    Status = "skipped_mod_mismatch",
+                    CharacterId = gt.CharacterId,
+                    EncounterId = gt.EncounterId,
+                    EncounterType = gt.EncounterType,
+                    GameMode = gt.GameMode,
+                    Ascension = gt.Ascension,
+                    GameVersion = gt.GameVersion,
+                    OldSolverVersion = gt.OldSolverVersion,
+                    BundleModelHash = bundle.Origin.ModelIdHash,
+                    RuntimeModelHash = runtimeModelHash,
+                    ModelHashMatches = false,
+                    TotalEvents = bundle.Events.Length,
+                    ElapsedMs = Math.Round(itemSw.Elapsed.TotalMilliseconds, 1),
+                };
+            }
+
+            LockstepAuditReport? audit = null;
+            if (lockstepActions && (lockstepOnly || bundle.ModelHashMatches))
+                audit = RunLockstepAudit(loop, bundle);
+
+            if (lockstepOnly)
+            {
+                itemSw.Stop();
+                LockstepAuditReport a = audit!;
+                string status = !string.IsNullOrEmpty(a.Error)
+                    ? "error"
+                    : a.HotDiffCount > 0
+                        ? "hot_diff"
+                        : a.CheckpointMismatchCount > 0
+                            ? "checkpoint_mismatch"
+                            : "clean";
+                string? firstHotDiff = ExtractFirstLockstepDiff(a);
+                string? diffPath = null;
+                if (dumpDiffDir != null && status != "clean")
+                {
+                    diffPath = Path.Combine(dumpDiffDir, SanitizeFileToken(bundleId) + ".diff.json");
+                    WriteJsonFile(diffPath, a);
+                }
+                return new BatchBundleItemResult
+                {
+                    BundleId = bundleId,
+                    BundleName = target.BundleName,
+                    BundlePath = target.Path,
+                    SizeBytes = target.SizeBytes,
+                    Mode = modeName,
+                    Status = status,
+                    CharacterId = gt.CharacterId,
+                    EncounterId = gt.EncounterId,
+                    EncounterType = gt.EncounterType,
+                    GameMode = gt.GameMode,
+                    Ascension = gt.Ascension,
+                    GameVersion = gt.GameVersion,
+                    OldSolverVersion = gt.OldSolverVersion,
+                    BundleModelHash = bundle.Origin.ModelIdHash,
+                    RuntimeModelHash = runtimeModelHash,
+                    ModelHashMatches = bundle.ModelHashMatches,
+                    TotalEvents = a.TotalRecordedEvents,
+                    ActionsReplayed = a.ActionsReplayed,
+                    HotDiffs = a.HotDiffCount,
+                    CheckpointMismatches = a.CheckpointMismatchCount,
+                    FirstHotDiff = firstHotDiff,
+                    ElapsedMs = Math.Round(itemSw.Elapsed.TotalMilliseconds, 1),
+                    DiffPath = diffPath,
+                    Error = a.Error,
+                };
+            }
+
+            CombatState combat = RestoreBundleToTurn1Playable(loop, bundle, out RestoreVerification verify);
+            List<DeployReplanDiff> deployDiffs = [];
+            RootCanonicalContext rootContext;
+            FightOutcomeRecord outcome = deploySolver
+                ? SolveAndDeployBundleCombat(
+                    loop, combat, bundleId, "batch",
+                    $"{gt.CharacterId.ToLowerInvariant()}_{gt.EncounterType.ToLowerInvariant()}",
+                    gt.CharacterId, gt.EncounterId, resolvedProfile, potionPolicy, dop, budgetMs,
+                    out rootContext, deployDiffs)
+                : SolveRestoredRoot(
+                    combat, bundleId, "batch",
+                    $"{gt.CharacterId.ToLowerInvariant()}_{gt.EncounterType.ToLowerInvariant()}",
+                    gt.CharacterId, gt.EncounterId, resolvedProfile, searchMode, potionPolicy, dop, budgetMs,
+                    out rootContext);
+
+            double? solverCanonicalV = null;
+            double? playerCanonicalV = null;
+            PlayerVerdict? canonicalVerdict = gt.HasPlayerOutcome
+                ? EvaluateCanonicalVAgainstPlayer(
+                    outcome, gt.PlayerWon, gt.PlayerHpLoss, gt.PlayerPotionsUsed,
+                    in rootContext, bundle.PlayerTelemetry,
+                    out solverCanonicalV, out playerCanonicalV)
+                : null;
+
+            itemSw.Stop();
+            int hotDiffs = audit?.HotDiffCount ?? 0;
+            int cpMismatches = audit?.CheckpointMismatchCount ?? 0;
+            string? combinedErr = audit?.Error ?? outcome.HardError;
+            string deployStatus = !string.IsNullOrEmpty(combinedErr) || outcome.HardErrors > 0
+                ? "error"
+                : hotDiffs > 0
+                    ? "hot_diff"
+                    : cpMismatches > 0
+                        ? "checkpoint_mismatch"
+                        : outcome.UnplannedReplans > 0 || outcome.ChoiceMismatches > 0
+                            ? "deploy_replan"
+                            : "clean";
+
+            string? writtenDiffPath = null;
+            if (dumpDiffDir != null && deployStatus != "clean")
+            {
+                writtenDiffPath = Path.Combine(dumpDiffDir, SanitizeFileToken(bundleId) + ".diff.json");
+                WriteJsonFile(writtenDiffPath, new
+                {
+                    bundle_id = bundleId,
+                    bundle_path = target.Path,
+                    mode = modeName,
+                    lockstep_audit = audit,
+                    restore = verify,
+                    solver_outcome = outcome,
+                    ground_truth = gt,
+                    solver_canonical_v = solverCanonicalV,
+                    player_canonical_v = playerCanonicalV,
+                    vs_player_canonical_v = canonicalVerdict?.ToString(),
+                    deploy_replans = deployDiffs,
+                });
+            }
+
+            return new BatchBundleItemResult
+            {
+                BundleId = bundleId,
+                BundleName = target.BundleName,
+                BundlePath = target.Path,
+                SizeBytes = target.SizeBytes,
+                Mode = modeName,
+                Status = deployStatus,
+                CharacterId = gt.CharacterId,
+                EncounterId = gt.EncounterId,
+                EncounterType = gt.EncounterType,
+                GameMode = gt.GameMode,
+                Ascension = gt.Ascension,
+                GameVersion = gt.GameVersion,
+                OldSolverVersion = gt.OldSolverVersion,
+                BundleModelHash = bundle.Origin.ModelIdHash,
+                RuntimeModelHash = runtimeModelHash,
+                ModelHashMatches = bundle.ModelHashMatches,
+                TotalEvents = audit?.TotalRecordedEvents ?? bundle.Events.Length,
+                ActionsReplayed = audit?.ActionsReplayed ?? 0,
+                HotDiffs = hotDiffs,
+                CheckpointMismatches = cpMismatches,
+                FirstHotDiff = audit != null ? ExtractFirstLockstepDiff(audit) : null,
+                RestoreStartStampMatched = verify.CombatStartStampMatched,
+                RestoreReadyStampMatched = verify.ReadyStampMatched,
+                FirstRestoreDiff = verify.FirstRestoreDiff,
+                DeployWon = outcome.Won,
+                DeployHpLoss = outcome.HpLoss,
+                DeployPotionsUsed = outcome.PotionsUsed,
+                DeployEconomicValueV = Math.Round(outcome.EconomicValueV, 2),
+                DeployTurns = outcome.Turns,
+                DeployReplans = outcome.UnplannedReplans,
+                DeployChoiceMismatches = outcome.ChoiceMismatches,
+                DeployHardErrors = outcome.HardErrors,
+                SolverCanonicalV = solverCanonicalV,
+                PlayerCanonicalV = playerCanonicalV,
+                VsPlayerCanonicalV = canonicalVerdict?.ToString(),
+                ElapsedMs = Math.Round(itemSw.Elapsed.TotalMilliseconds, 1),
+                DiffPath = writtenDiffPath,
+                Error = combinedErr,
+            };
+        }
+        catch (Exception ex)
+        {
+            itemSw.Stop();
+            Exception root = Unwrap(ex);
+            string errText = $"{root.GetType().Name}: {root.Message}";
+            string? diffPath = null;
+            if (dumpDiffDir != null)
+            {
+                diffPath = Path.Combine(dumpDiffDir, SanitizeFileToken(target.BundleId) + ".diff.json");
+                WriteJsonFile(diffPath, new
+                {
+                    bundle_id = target.BundleId,
+                    bundle_path = target.Path,
+                    mode = modeName,
+                    error = errText,
+                    stack = root.StackTrace,
+                });
+            }
+            return new BatchBundleItemResult
+            {
+                BundleId = target.BundleId,
+                BundleName = target.BundleName,
+                BundlePath = target.Path,
+                SizeBytes = target.SizeBytes,
+                Mode = modeName,
+                Status = "error",
+                RuntimeModelHash = runtimeModelHash,
+                ElapsedMs = Math.Round(itemSw.Elapsed.TotalMilliseconds, 1),
+                DiffPath = diffPath,
+                Error = errText,
+            };
+        }
+        finally
+        {
+            RealCombatDriver.CleanupActiveRun();
+            BattleDamageTracker.Reset();
+        }
+    }
+
+    private static void ParseShardSpec(string spec, out int shardIndex, out int shardTotal)
+    {
+        string[] parts = spec.Split('/', StringSplitOptions.TrimEntries);
+        if (parts.Length != 2
+            || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out shardIndex)
+            || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out shardTotal)
+            || shardTotal <= 0
+            || shardIndex < 0
+            || shardIndex >= shardTotal)
+        {
+            throw new ArgumentException($"无效 --shard '{spec}'；期望 <idx>/<total> 且 0 <= idx < total（例如 0/16）。");
+        }
+    }
+
+    private static List<BatchBundleTarget> DiscoverBatchTargets(string inputPath)
+    {
+        List<BatchBundleTarget> targets = [];
+        if (Directory.Exists(inputPath))
+        {
+            if (IsSingleBundleDirectory(inputPath))
+            {
+                targets.Add(CreateBatchTarget(inputPath, idHint: null));
+                return targets;
+            }
+
+            foreach (string zipFile in Directory.EnumerateFiles(inputPath, "*.zip", SearchOption.TopDirectoryOnly))
+                targets.Add(CreateBatchTarget(zipFile, idHint: null));
+
+            foreach (string subDir in Directory.EnumerateDirectories(inputPath, "*", SearchOption.TopDirectoryOnly))
+            {
+                if (IsSingleBundleDirectory(subDir))
+                    targets.Add(CreateBatchTarget(subDir, idHint: null));
+            }
+            return targets;
+        }
+
+        if (inputPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            targets.Add(CreateBatchTarget(inputPath, idHint: null));
+            return targets;
+        }
+
+        if (inputPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            string manifestDir = Path.GetDirectoryName(inputPath) ?? ".";
+            JsonNode? root = JsonNode.Parse(File.ReadAllText(inputPath));
+            JsonArray? arr = root as JsonArray;
+            if (arr == null && root is JsonObject obj)
+            {
+                foreach (string prop in new[] { "bundles", "cases", "items", "reports", "entries", "targets" })
+                {
+                    if (obj[prop] is JsonArray found)
+                    {
+                        arr = found;
+                        break;
+                    }
+                }
+            }
+            if (arr == null)
+                throw new InvalidDataException($"无法从清单 JSON 解析问题包数组：{inputPath}");
+
+            foreach (JsonNode? entry in arr)
+            {
+                if (entry == null)
+                    continue;
+                if (entry is JsonValue val && val.TryGetValue(out string? rawStr) && !string.IsNullOrWhiteSpace(rawStr))
+                {
+                    string resolved = ResolveManifestTargetPath(rawStr, manifestDir);
+                    targets.Add(CreateBatchTarget(resolved, idHint: null));
+                    continue;
+                }
+                if (entry is JsonObject rec)
+                {
+                    string? rawPath = FirstNonEmptyJsonString(
+                        rec, "bundle_path", "bundlePath", "path", "zip_path", "zipPath",
+                        "extracted_path", "extractedPath", "bundle_rel_path", "bundleRelPath");
+                    if (string.IsNullOrWhiteSpace(rawPath))
+                        continue;
+                    string? idHint = FirstNonEmptyJsonString(rec, "bundle_id", "bundleId", "report_id", "reportId", "case_id", "caseId", "id");
+                    string resolved = ResolveManifestTargetPath(rawPath, manifestDir);
+                    targets.Add(CreateBatchTarget(resolved, idHint));
+                }
+            }
+            return targets;
+        }
+
+        throw new InvalidDataException($"--batch-bundles 仅支持目录、.zip 文件或 .json 清单：{inputPath}");
+    }
+
+    private static bool IsSingleBundleDirectory(string dir)
+        => File.Exists(Path.Combine(dir, CheckpointArchive.IndexPath))
+            || File.Exists(Path.Combine(dir, CheckpointArchive.LegacyIndexPath))
+            || File.Exists(Path.Combine(dir, "report.json"))
+            || File.Exists(Path.Combine(dir, "triage-summary.json"))
+            || Directory.Exists(Path.Combine(dir, "replay"));
+
+    private static string ResolveManifestTargetPath(string rawPath, string manifestDir)
+        => Path.IsPathRooted(rawPath)
+            ? Path.GetFullPath(rawPath)
+            : Path.GetFullPath(Path.Combine(manifestDir, rawPath));
+
+    private static string? FirstNonEmptyJsonString(JsonObject obj, params string[] keys)
+    {
+        foreach (string key in keys)
+        {
+            if (obj[key] is JsonValue val && val.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+                return s;
+        }
+        return null;
+    }
+
+    private static BatchBundleTarget CreateBatchTarget(string fullPath, string? idHint)
+    {
+        string trimmed = Path.TrimEndingDirectorySeparator(fullPath);
+        string name = Path.GetFileName(trimmed);
+        string defaultId = name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFileNameWithoutExtension(name)
+            : name;
+        string bundleId = !string.IsNullOrWhiteSpace(idHint) ? idHint : defaultId;
+        long sizeBytes = ComputeTargetSizeBytes(fullPath);
+        return new BatchBundleTarget(bundleId, name, fullPath, sizeBytes);
+    }
+
+    private static long ComputeTargetSizeBytes(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                return new FileInfo(path).Length;
+            if (Directory.Exists(path))
+            {
+                long total = 0;
+                foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                    total += new FileInfo(file).Length;
+                return total;
+            }
+        }
+        catch
+        {
+            // Best-effort sizing for LPT ordering.
+        }
+        return 0L;
+    }
+
+    private static List<BatchBundleTarget> SelectLptShard(
+        List<BatchBundleTarget> sortedDescending,
+        int shardIndex,
+        int shardTotal)
+    {
+        if (shardTotal <= 1)
+            return new List<BatchBundleTarget>(sortedDescending);
+
+        long[] shardLoads = new long[shardTotal];
+        List<BatchBundleTarget> selected = [];
+        foreach (BatchBundleTarget target in sortedDescending)
+        {
+            int bestShard = 0;
+            long bestLoad = shardLoads[0];
+            for (int s = 1; s < shardTotal; s++)
+            {
+                if (shardLoads[s] < bestLoad)
+                {
+                    bestLoad = shardLoads[s];
+                    bestShard = s;
+                }
+            }
+            shardLoads[bestShard] += Math.Max(1L, target.SizeBytes);
+            if (bestShard == shardIndex)
+                selected.Add(target);
+        }
+        return selected;
+    }
+
+    private static string? ExtractFirstLockstepDiff(LockstepAuditReport audit)
+    {
+        foreach (LockstepStepDiff step in audit.Steps)
+        {
+            if (!step.HotMatchedLive)
+            {
+                string detail = step.Differences.Length > 0 ? step.Differences[0] : $"{step.ExpectedOutcome}!={step.ActualOutcome}";
+                return $"step#{step.StepIndex} ev#{step.EventSequence} T{step.TurnNumber} {step.ActionDescription}: {detail}";
+            }
+            if (step.CheckpointStampMatched == false)
+                return $"step#{step.StepIndex} ev#{step.EventSequence} T{step.TurnNumber} cp_diff: {step.CheckpointFirstDiff}";
+        }
+        return null;
+    }
+
+    private static string SanitizeFileToken(string raw)
+    {
+        char[] buf = new char[Math.Min(raw.Length, 80)];
+        int n = 0;
+        for (int i = 0; i < raw.Length && n < buf.Length; i++)
+        {
+            char c = raw[i];
+            buf[n++] = (char.IsLetterOrDigit(c) || c is '-' or '_' or '.') ? c : '_';
+        }
+        string cleaned = new string(buf, 0, n).Trim('.');
+        return string.IsNullOrEmpty(cleaned) ? "bundle" : cleaned;
+    }
+
+    private static string TruncateOneLine(string? text, int maxLen)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+        string single = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return single.Length <= maxLen ? single : single[..maxLen] + "...";
     }
 
     /// <summary>
@@ -972,6 +2079,7 @@ internal static class PlayerBeatReplayRunner
 
     private static int RunStandaloneJsonReplay(
         string jsonPath,
+        bool lockstepOnly,
         bool lockstepActions,
         bool deploySolver,
         string? dumpDiffPath,
@@ -999,7 +2107,8 @@ internal static class PlayerBeatReplayRunner
                 "--potion-policy", parsedPotionPolicy.ToString()];
             if (beamOverride.HasValue) { forwarded.Add("--beam"); forwarded.Add(beamOverride.Value.ToString(CultureInfo.InvariantCulture)); }
             if (nodesOverride.HasValue) { forwarded.Add("--nodes"); forwarded.Add(nodesOverride.Value.ToString(CultureInfo.InvariantCulture)); }
-            if (lockstepActions) forwarded.Add("--lockstep-actions");
+            if (lockstepOnly) forwarded.Add("--lockstep-only");
+            else if (lockstepActions) forwarded.Add("--lockstep-actions");
             if (deploySolver) forwarded.Add("--deploy");
             if (stopAtZeroLoss) forwarded.Add("--stop-at-zero-loss");
             if (dumpDiffPath != null) { forwarded.Add("--dump-diff"); forwarded.Add(dumpDiffPath); }
@@ -1178,7 +2287,10 @@ internal static class PlayerBeatReplayRunner
         }
     }
 
-    private static PreparedBundle LoadBundle(string inputPath, CuratedCorpusCase? manifestOverride = null)
+    private static PreparedBundle LoadBundle(
+        string inputPath,
+        CuratedCorpusCase? manifestOverride = null,
+        bool includePlayerTelemetry = true)
     {
         string rootDir;
         string? tempDir = null;
@@ -1251,8 +2363,10 @@ internal static class PlayerBeatReplayRunner
                     throw new InvalidDataException($"recording_sequence_gap:{i}!=actual({events[i].Sequence})");
             }
 
+            bool modelHashMatches = origin.ModelIdHash == ModelIdSerializationCache.Hash;
             JsonArray rawCheckpoints = index["checkpoints"] as JsonArray
                 ?? throw new InvalidDataException("checkpoint.json 缺少 checkpoints 数组。");
+            string? startId = index["combatStartCheckpointId"]?.GetValue<string>();
             List<BundleCheckpointSummary> summaries = new(rawCheckpoints.Count);
             foreach (JsonObject cpNode in rawCheckpoints.OfType<JsonObject>())
             {
@@ -1265,7 +2379,8 @@ internal static class PlayerBeatReplayRunner
                 string? nativePath = TryResolveBundleRelative(rootDir, cpNode["nativeStatePath"]?.GetValue<string>());
                 string? runPath = TryResolveBundleRelative(rootDir, cpNode["runStatePath"]?.GetValue<string>());
                 string? expectedStamp = null;
-                if (metaPath != null && File.Exists(metaPath))
+                bool needStamp = includePlayerTelemetry || (modelHashMatches && (canSearch || cid == startId || label == "combat_start"));
+                if (needStamp && metaPath != null && File.Exists(metaPath))
                 {
                     using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(metaPath));
                     if (doc.RootElement.TryGetProperty("exactContinuationState", out JsonElement stEl))
@@ -1275,7 +2390,6 @@ internal static class PlayerBeatReplayRunner
                     cid, label, evCursor, canSearch, metaPath, rsPath, nativePath, runPath, expectedStamp));
             }
 
-            string? startId = index["combatStartCheckpointId"]?.GetValue<string>();
             BundleCheckpointSummary startCp = summaries.FirstOrDefault(c => c.CheckpointId == startId)
                 ?? summaries.FirstOrDefault(static c => c.Label == "combat_start")
                 ?? throw new InvalidDataException("回放包缺少 combat_start 检查点。");
@@ -1292,9 +2406,10 @@ internal static class PlayerBeatReplayRunner
 
             BundleGroundTruth groundTruth = ExtractGroundTruth(
                 inputPath, index, reportJson, originSavePath, startCp, manifestOverride);
-            bool modelHashMatches = origin.ModelIdHash == ModelIdSerializationCache.Hash;
-            PlayerBundleTelemetry playerTelemetry = ExtractPlayerBundleTelemetry(
-                rootDir, index, originSavePath, startCp, summaries, events, modelHashMatches, groundTruth);
+            PlayerBundleTelemetry playerTelemetry = includePlayerTelemetry
+                ? ExtractPlayerBundleTelemetry(
+                    rootDir, index, originSavePath, startCp, summaries, events, modelHashMatches, groundTruth)
+                : PlayerBundleTelemetry.Empty;
             groundTruth = groundTruth with { PlayerDeathSaveUseCount = playerTelemetry.DeathSaveUseCount };
 
             return new PreparedBundle(tempDir)
@@ -1450,7 +2565,7 @@ internal static class PlayerBeatReplayRunner
             if (!bundle.ModelHashMatches)
             {
                 throw new InvalidDataException(
-                    $"modelIdHash 不一致（bundle={bundle.Origin.ModelIdHash}, current={ModelIdSerializationCache.Hash}），" +
+                    $"modelIdHash 不一致（bundle={bundle.Origin.ModelIdHash}, runtime={ModelIdSerializationCache.Hash}, game={ResolveRuntimeGameVersion()}），" +
                     "无法用原版 sts2.dll 解码 events.jsonl 原生事件。");
             }
 
