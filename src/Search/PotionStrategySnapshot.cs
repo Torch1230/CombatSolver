@@ -37,6 +37,8 @@ internal readonly struct PotionHpThresholds : IEquatable<PotionHpThresholds>
     public IReadOnlyList<KeyValuePair<string, int>> Overrides
         => (IReadOnlyList<KeyValuePair<string, int>>?)_overrides ?? Array.Empty<KeyValuePair<string, int>>();
 
+    internal ReadOnlySpan<KeyValuePair<string, int>> Entries => _overrides;
+
     public bool TryGetOverride(string? potionId, out int thresholdHp)
     {
         if (string.IsNullOrEmpty(potionId) || _overrides is null)

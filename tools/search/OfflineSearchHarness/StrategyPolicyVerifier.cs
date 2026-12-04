@@ -35,7 +35,8 @@ internal static class StrategyPolicyVerifier
     private const string SuiteCName = "Suite C: HotSearch Relic Counter End-to-End";
     private const string SuiteDName = "Suite D: BrightestFlameMaxHpLossLimit End-to-End";
     private const string SuiteEName = "Suite E: Theft Encounter Preservation End-to-End";
-    private static readonly string[] AllSuiteNames = [SuiteAName, SuiteBName, SuiteCName, SuiteDName, SuiteEName];
+    private const string SuiteFName = "Suite F: EntropicBrew & Generated Potion Policy End-to-End";
+    private static readonly string[] AllSuiteNames = [SuiteAName, SuiteBName, SuiteCName, SuiteDName, SuiteEName, SuiteFName];
 
     internal sealed record CheckOutcome(string Suite, string Name, bool Passed, long ElapsedMs, string? Error);
 
@@ -133,6 +134,7 @@ internal static class StrategyPolicyVerifier
         RunSuite(outcomes, SuiteCName, () => RunSuiteC_HotSearchRelicCountersEndToEnd(loop, outcomes));
         RunSuite(outcomes, SuiteDName, () => RunSuiteD_BrightestFlameLimitEndToEnd(loop, outcomes));
         RunSuite(outcomes, SuiteEName, () => RunSuiteE_TheftEncounterPreservationEndToEnd(loop, outcomes));
+        RunSuite(outcomes, SuiteFName, () => RunSuiteF_EntropicAndGeneratedPotionPolicyEndToEnd(loop, outcomes));
 
         return outcomes;
     }
@@ -1540,6 +1542,201 @@ internal static class StrategyPolicyVerifier
     }
 
     // =========================================================================
+    // Suite F: EntropicBrew & Generated Potion Policy End-to-End (1.0.7 Bug #6)
+    // =========================================================================
+
+    private static void RunSuiteF_EntropicAndGeneratedPotionPolicyEndToEnd(MainLoopContext loop, List<CheckOutcome> outcomes)
+    {
+        static List<string> InspectEntropicGeneratedEntries(CombatState combat, int entropicSlot, bool requirePureReptileTrinketBenefit = false)
+        {
+            HotRootBundle root = HotRootBuilder.BuildFromLive(combat);
+            CombatHotState s = root.RootState;
+            HotColdSidecar? cold = root.RootCold;
+            HotExecScratch scratch = new();
+            HotStepResult step = HotCombatEngine.Step(ref s, ref cold, root.Rules, scratch, HotAction.UsePotion(entropicSlot, -1));
+            Check(step.Executed && !step.NeedsChoice,
+                $"EntropicBrew probe step failed: Executed={step.Executed}, NeedsChoice={step.NeedsChoice}.");
+            List<string> entries = [];
+            for (int i = 0; i < s.PotionSlotCount; i++)
+            {
+                if ((s.CombatGeneratedPotionMask & (1 << i)) == 0)
+                    continue;
+                ushort defId = s.Potions[i];
+                if (defId == 0 || defId >= root.Rules.Potions.Length)
+                    continue;
+                HotPotionDef def = root.Rules.Potions[defId];
+                HotCustomPotionId pid = HotPotionPolicy.ResolvePotionId(def);
+                if (!HotPotionPolicy.IsDefCombatUsable(def)
+                    || PotionValuationRegistry.HasZeroCarryValue(pid, def.Rarity)
+                    || def.CanHealPlayer
+                    || pid is HotCustomPotionId.EntropicBrew or HotCustomPotionId.FruitJuice
+                        or HotCustomPotionId.BloodPotion or HotCustomPotionId.RegenPotion or HotCustomPotionId.Ambergris)
+                {
+                    continue;
+                }
+                if (requirePureReptileTrinketBenefit)
+                {
+                    if (def.CanGenerateUnknown)
+                        continue;
+                    CombatHotState sCheck = s;
+                    HotColdSidecar? cCheck = cold;
+                    int target = def.Target == TargetType.AnyEnemy ? 0 : -1;
+                    HotStepResult step2 = HotCombatEngine.Step(
+                        ref sCheck, ref cCheck, root.Rules, scratch, HotAction.UsePotion(i, target));
+                    if (!step2.Executed
+                        || step2.NeedsChoice
+                        || sCheck.TerminalOutcome != HotCombatOutcome.Ongoing
+                        || sCheck.Player.CurrentHp != s.Player.CurrentHp
+                        || sCheck.Player.MaxHp != s.Player.MaxHp
+                        || sCheck.Player.Block != s.Player.Block
+                        || sCheck.Enemies[0].Vital.CurrentHp != s.Enemies[0].Vital.CurrentHp
+                        || HotCombatEngine.GetPowerAmountById(in sCheck, root.Rules, 0, HotPowerId.StrengthPower) != 6)
+                    {
+                        continue;
+                    }
+                }
+                entries.Add(def.Entry);
+            }
+            return entries;
+        }
+
+        // F1: Forced EntropicBrew as the sole root potion (PaidOptionalPotionCount == 0) with ReptileTrinket:
+        //     drinking EntropicBrew alone gives +3 Strength (Strike deals 9 < 12 -> eats 20 HP), whereas also
+        //     drinking a generated output gives +6 Strength -> Turn-1 lethal with 0 HP lost (saves 20 > 9 carry).
+        RunCheck(outcomes, SuiteFName, "F1/ForcedEntropicBrew-DrinksGeneratedPotion", () =>
+        {
+            CombatState? combat = null;
+            List<string> generated = [];
+            for (int attempt = 0; attempt < 16; attempt++)
+            {
+                CombatState candidate = StartConfiguredCombat(
+                    loop,
+                    new CombatSetupSpec
+                    {
+                        CharacterId = "IRONCLAD",
+                        EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                        Seed = $"STRATF1_{attempt}",
+                        ClearStarterDeck = true,
+                        ClearStarterRelics = true,
+                        Relics = ["REPTILE_TRINKET"],
+                        PlayerMaxHp = 80,
+                        PlayerHp = 60,
+                        PotionSlotCount = 3,
+                        Potions = ["ENTROPIC_BREW", "BLOCK_POTION", "BLOCK_POTION"],
+                        // AcidGoop base 4 + 16 Strength = 20 damage on Turn 1; Strike deals 6 (+3 per potion drunk).
+                        InitialPowers = [new PowerInjectionSpec("STRENGTH_POWER", 16, OnPlayer: false, EnemyIndex: 0)],
+                        Cards =
+                        [
+                            new CardInjectionSpec("STRIKE_IRONCLAD"),
+                            new CardInjectionSpec("DEFEND_IRONCLAD"),
+                        ],
+                    },
+                    enemyHpBySlot: [12]);
+                generated = InspectEntropicGeneratedEntries(candidate, entropicSlot: 0);
+                if (generated.Count == 1)
+                {
+                    combat = candidate;
+                    break;
+                }
+                RealCombatDriver.CleanupActiveRun();
+            }
+
+            Check(combat != null && generated.Count == 1,
+                "F1: failed to find a deterministic seed where Forced EntropicBrew rolls a combat-usable paid generated potion.");
+
+            PersistedPotionDirective[] directives =
+            [
+                new(0, "ENTROPIC_BREW", SolverPotionDirective.Force),
+                new(1, "BLOCK_POTION", SolverPotionDirective.Disabled),
+                new(2, "BLOCK_POTION", SolverPotionDirective.Disabled),
+            ];
+            SolverResult result = SolveWithPolicy(
+                combat!,
+                stopAtZeroLoss: true,
+                potionDirectives: directives);
+            AssertVictory(result, "F1/ForcedEntropicBrew-DrinksGeneratedPotion");
+            Check(result.ExplicitPotionCount >= 2
+                && result.Snapshot.CumulativePlayerHpLost == 0
+                && result.CombatEndedTurn == 1,
+                $"F1: Forced EntropicBrew must allow drinking generated output ({generated[0]}) for Turn-1 0-HP lethal; got explicitPotions={result.ExplicitPotionCount}, hpLost={result.Snapshot.CumulativePlayerHpLost}, turn={result.CombatEndedTurn}, actions=[{FormatActions(result)}].");
+        });
+
+        // F2: Custom PotionThresholds override on combat-generated potions:
+        //     AcidGoop deals 4 + 2 Strength = 6 HP on Turn 1; Strike deals 6 (+3 per potion via ReptileTrinket).
+        //     Drinking only Forced EntropicBrew leaves enemy at 3 HP -> takes 6 HP on Turn 1 and kills Turn 2.
+        //     Also drinking the generated potion deals 12 -> Turn-1 lethal saving exact 6 HP.
+        //     - Override = 25 (> 6): MUST keep generated potion (ExplicitPotionCount == 1, HpLost == 6).
+        //     - Override = 2  (< 6): MUST drink generated potion (ExplicitPotionCount == 2, HpLost == 0, Turn == 1).
+        RunCheck(outcomes, SuiteFName, "F2/GeneratedPotion-RespectsCustomThreshold", () =>
+        {
+            CombatState? combat = null;
+            List<string> generated = [];
+            for (int attempt = 0; attempt < 32; attempt++)
+            {
+                CombatState candidate = StartConfiguredCombat(
+                    loop,
+                    new CombatSetupSpec
+                    {
+                        CharacterId = "IRONCLAD",
+                        EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                        Seed = $"STRATF2_{attempt}",
+                        ClearStarterDeck = true,
+                        ClearStarterRelics = true,
+                        Relics = ["REPTILE_TRINKET"],
+                        PlayerMaxHp = 80,
+                        PlayerHp = 60,
+                        PotionSlotCount = 3,
+                        Potions = ["ENTROPIC_BREW", "BLOCK_POTION", "BLOCK_POTION"],
+                        // AcidGoop base 4 + 2 Strength = 6 damage on Turn 1; Turn 2 is Inhale (0 dmg).
+                        InitialPowers = [new PowerInjectionSpec("STRENGTH_POWER", 2, OnPlayer: false, EnemyIndex: 0)],
+                        Cards = [new CardInjectionSpec("STRIKE_IRONCLAD")],
+                    },
+                    enemyHpBySlot: [12]);
+                generated = InspectEntropicGeneratedEntries(candidate, entropicSlot: 0, requirePureReptileTrinketBenefit: true);
+                if (generated.Count == 1)
+                {
+                    combat = candidate;
+                    break;
+                }
+                RealCombatDriver.CleanupActiveRun();
+            }
+
+            Check(combat != null && generated.Count == 1,
+                "F2: failed to find a deterministic seed where Forced EntropicBrew rolls a pure non-heal generated potion.");
+
+            PersistedPotionDirective[] directives =
+            [
+                new(0, "ENTROPIC_BREW", SolverPotionDirective.Force),
+                new(1, "BLOCK_POTION", SolverPotionDirective.Disabled),
+                new(2, "BLOCK_POTION", SolverPotionDirective.Disabled),
+            ];
+            Dictionary<string, int> highOverrides = new(StringComparer.Ordinal) { [generated[0]] = 25 };
+            Dictionary<string, int> lowOverrides = new(StringComparer.Ordinal) { [generated[0]] = 2 };
+
+            SolverResult highRes = SolveWithPolicy(
+                combat!,
+                stopAtZeroLoss: false,
+                potionDirectives: directives,
+                potionThresholdOverrides: highOverrides);
+            AssertVictory(highRes, "F2/HighThreshold");
+            Check(highRes.ExplicitPotionCount == 1
+                && highRes.Snapshot.CumulativePlayerHpLost == 6,
+                $"F2/HighThreshold: generated potion {generated[0]} with override=25 must be kept (6 HP saved < 25); got explicitPotions={highRes.ExplicitPotionCount}, hpLost={highRes.Snapshot.CumulativePlayerHpLost}, actions=[{FormatActions(highRes)}].");
+
+            SolverResult lowRes = SolveWithPolicy(
+                combat!,
+                stopAtZeroLoss: false,
+                potionDirectives: directives,
+                potionThresholdOverrides: lowOverrides);
+            AssertVictory(lowRes, "F2/LowThreshold");
+            Check(lowRes.ExplicitPotionCount == 2
+                && lowRes.Snapshot.CumulativePlayerHpLost == 0
+                && lowRes.CombatEndedTurn == 1,
+                $"F2/LowThreshold: generated potion {generated[0]} with override=2 must be drunk (6 HP saved > 2); got explicitPotions={lowRes.ExplicitPotionCount}, hpLost={lowRes.Snapshot.CumulativePlayerHpLost}, turn={lowRes.CombatEndedTurn}, actions=[{FormatActions(lowRes)}].");
+        });
+    }
+
+    // =========================================================================
     // Helpers
     // =========================================================================
 
@@ -1663,7 +1860,9 @@ internal static class StrategyPolicyVerifier
         bool stopAtZeroLoss = true,
         SolverTheftPolicy? theftPolicyOverride = null,
         bool verifyRustPolicyExcluded = false,
-        int maxDegreeOfParallelism = 1)
+        int maxDegreeOfParallelism = 1,
+        PersistedPotionDirective[]? potionDirectives = null,
+        Dictionary<string, int>? potionThresholdOverrides = null)
     {
         SolverSearchProfile profile = SolverSearchProfile.Default;
         SolverSettings.ApplyForTesting(new SolverSettingsData
@@ -1682,6 +1881,8 @@ internal static class StrategyPolicyVerifier
             OnlineStatisticsEnabled = false,
             SearchCompletionNotificationsEnabled = false,
             PotionPolicy = SolverPotionPolicy.Smart,
+            PotionDirectives = potionDirectives ?? [],
+            PotionHpThresholdOverrides = potionThresholdOverrides,
             GrowthBudgets = growthBudgets,
             RelicStrategyEnabled = relicStrategyEnabled,
             RelicCounterRules = relicCounterRules ?? [],

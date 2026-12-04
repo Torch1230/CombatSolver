@@ -633,7 +633,7 @@ internal static class HotSearchCoordinator
                 maxPotionUses: -1,
                 disableTt: disableTt,
                 evalMode: HotEvalMode.Balanced,
-                preferPotionBuckets: allowPaidOptional && hotPolicy.PaidOptionalPotionCount > 0,
+                preferPotionBuckets: allowPaidOptional && (hotPolicy.PaidOptionalPotionCount > 0 || (hotPolicy.HasForcedEntropicBrew && !hotPolicy.HasSozu)),
                 ref incumbent,
                 progressCallback: null,
                 phaseLabel: "正在搜索路线",
@@ -810,7 +810,7 @@ internal static class HotSearchCoordinator
             bool forced = hotPolicy.HasForcedDirectives;
             bool paidPotions = smart && (hotPolicy.PaidOptionalPotionCount > 0
                 || hotPolicy.ZeroCostOptionalPotionCount > 0 || hotPolicy.CanGenerateRockAtTurnSetup
-                || (hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu));
+                || ((hotPolicy.HasAlchemizeInDeck || hotPolicy.HasForcedEntropicBrew) && !hotPolicy.HasSozu));
             bool sharedZeroPrefix = !hotPolicy.HasHardPotionConstraint && (smart || !optional);
             bool eliteOrBoss = hotPolicy.IsEliteEncounter || hotPolicy.IsBossEncounter;
             bool rootHasWaterfallGiant = false;
@@ -869,7 +869,7 @@ internal static class HotSearchCoordinator
             bool zeroPotProvenDead = false, zeroPotLosslesslyExhausted = false, zeroPaidProvenDead = false;
             bool hasZeroCostOptionalPotions = hotPolicy.ZeroCostOptionalPotionCount > 0
                 || hotPolicy.CanGenerateRockAtTurnSetup
-                || (hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu);
+                || ((hotPolicy.HasAlchemizeInDeck || hotPolicy.HasForcedEntropicBrew) && !hotPolicy.HasSozu);
             SearchStopReason lastStop = SearchStopReason.None;
             int retiredPortfolioModes = 0;
 
@@ -1000,7 +1000,10 @@ internal static class HotSearchCoordinator
                     memberCosts = defaultPotionCosts ??= HotPotionPolicy.BuildRootSlotCosts(root, in rootState, rootBundle.Rules);
                     SearchPolicySnapshot zeroPolicy = policy with
                     {
-                        PotionStrategy = new PotionStrategySnapshot(SolverPotionPolicy.Disabled, []),
+                        PotionStrategy = new PotionStrategySnapshot(SolverPotionPolicy.Disabled, [])
+                        {
+                            Thresholds = policy.PotionStrategy.Thresholds,
+                        },
                     };
                     memberPolicy = new(root, battleDamage, zeroPolicy, rootBundle.Rules, in rootState, memberCosts);
                 }
@@ -1009,7 +1012,9 @@ internal static class HotSearchCoordinator
                 HotPassOutcome pass = RunBeamPass(rootBundle, in memberPolicy, in evalLookup, memberCosts,
                     profile, fullBudget, nodeArena, ref mainStateArena, ref compactStateArena, tt, retention, expander,
                     rolloutEvaluator, profile.BeamWidth, profile.MaxExpandedNodes, allowPaid, allowFree, allowForced,
-                    maxPotionUses, disableTt, mode, allowPaid && hotPolicy.PaidOptionalPotionCount > 0, ref bound,
+                    maxPotionUses, disableTt, mode,
+                    allowPaid && (hotPolicy.PaidOptionalPotionCount > 0 || (hotPolicy.HasForcedEntropicBrew && !hotPolicy.HasSozu)),
+                    ref bound,
                     progressCallback, phaseLabel, totalExpanded, useTurnBoundaryRollouts, rolloutHorizon,
                     rescue, lockedEndTurn, previewPublished ? null : previewCallback,
                     enableChoiceLookahead: mode != HotEvalMode.BaseScoreOnly,
@@ -1423,7 +1428,7 @@ internal static class HotSearchCoordinator
                 && bestKey.StrategicHpDeficit == 0
                 && bestKey.AllStrategyTargetsSatisfied
                 && !hotPolicy.HasPureGrowthTargets
-                && !(hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu)
+                && !((hotPolicy.HasAlchemizeInDeck || hotPolicy.HasForcedEntropicBrew) && !hotPolicy.HasSozu)
                 && bestKey.GrowthRewardCount == 0;
 
             List<HotSuffixJobKey> suffixExecutedJobs = new(24);
@@ -1486,7 +1491,7 @@ internal static class HotSearchCoordinator
 
                     bool hasRemainingPaidPotion = (hotPolicy.PaidOptionalSlotMask & ~seed.PotionMask) != 0
                         || seed.State.CombatGeneratedPotionMask != 0
-                        || (hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu);
+                        || ((hotPolicy.HasAlchemizeInDeck || hotPolicy.HasForcedEntropicBrew) && !hotPolicy.HasSozu);
                     bool suffixAllowPaid = allowAdditionalPaidPotions
                         && optional
                         && (!smart || SmartNeedsPaid(in baselineKey))
@@ -6003,7 +6008,7 @@ internal static class HotSearchCoordinator
         bool canHealOrGrow = hotPolicy.HasAnyHealOrUnknownGeneration
             || unsatisfiedStrategyTargets
             || (allowPaidOptionalPotions
-                && (hotPolicy.HasPaidHealPotion || hotPolicy.HasPaidFruitJuice || hotPolicy.HasPaidEntropicBrew))
+                && (hotPolicy.HasPaidHealPotion || hotPolicy.HasPaidFruitJuice || hotPolicy.HasPaidEntropicBrew || hotPolicy.HasForcedEntropicBrew))
             || bestVictoryKey.DeathSaveUseCount > 0
             || (hotPolicy.TheftPolicy == SolverTheftPolicy.PreserveResources
                 && (bestVictoryKey.OutstandingStolen > 0 || bestVictoryKey.ForfeitsGold));
@@ -6098,7 +6103,9 @@ internal static class HotSearchCoordinator
                 rootBundle, in hotPolicy, in evalLookup, rootPotionCosts, policy.Profile, budget,
                 nodeArena, ref mainStateArena, ref compactStateArena, tt, retention, expander, rolloutEvaluator,
                 beamWidth, maxNodes, allowPaidOptional, allowZeroCostOptional, allowForced, -1, disableTt,
-                HotEvalMode.Balanced, allowPaidOptional && hotPolicy.PaidOptionalPotionCount > 0, ref incumbent,
+                HotEvalMode.Balanced,
+                allowPaidOptional && (hotPolicy.PaidOptionalPotionCount > 0 || (hotPolicy.HasForcedEntropicBrew && !hotPolicy.HasSozu)),
+                ref incumbent,
                 progressCallback: null, phaseLabel: "test", reviewedOffset: 0,
                 enableTurnBoundaryRollouts: policy.EnableTurnBoundaryRollouts, rolloutHorizonTurns: Stage1RolloutHorizon);
 
@@ -6178,7 +6185,7 @@ internal static class HotSearchCoordinator
             bool forced = hotPolicy.HasForcedDirectives;
             bool hasRemainingPaid = (hotPolicy.PaidOptionalSlotMask & ~seed.PotionMask) != 0
                 || seed.State.CombatGeneratedPotionMask != 0
-                || (hotPolicy.HasAlchemizeInDeck && !hotPolicy.HasSozu);
+                || ((hotPolicy.HasAlchemizeInDeck || hotPolicy.HasForcedEntropicBrew) && !hotPolicy.HasSozu);
             bool allowPaid = allowAdditionalPaidPotions && optional && hasRemainingPaid;
             int beamWidth = ResolveInitialBeamWidth(policy.Profile.BeamWidth, in hotPolicy);
             bool disableTt = (policy.TranspositionPruningDisabledMask & 1) != 0;

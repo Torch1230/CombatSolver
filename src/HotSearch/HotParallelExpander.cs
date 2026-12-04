@@ -1350,7 +1350,10 @@ internal sealed class HotParallelExpander : IDisposable
 
         bool allowPaidNow = config.AllowPaidOptionalPotions
             && (config.MinPaidPotionTurn <= 0 || ws.ParentState.PlayerTurnNumber >= config.MinPaidPotionTurn)
-            && (config.MaxOptionalPaidPotions < 0 || parent.OptionalPaidPotionCount < config.MaxOptionalPaidPotions);
+            && (config.MaxOptionalPaidPotions < 0
+                || parent.OptionalPaidPotionCount < config.MaxOptionalPaidPotions
+                || HotPotionPolicy.CanUseEntropicGeneratedBeyondPaidCap(
+                    in ws.ParentState, parent.PotionMask, in policy, config.MaxOptionalPaidPotions));
         bool allowPotions = (allowPaidNow || config.AllowZeroCostOptionalPotions || config.AllowForcedPotions)
             && (config.MaxPotionUses < 0 || parent.ExplicitPotionCount < config.MaxPotionUses);
         bool canPlayMoreThisTurn = parent.ActionsThisTurn < HotBeamRetention.MaxActionsPerTurn;
@@ -1398,7 +1401,8 @@ internal sealed class HotParallelExpander : IDisposable
                 allowPaidNow,
                 parent.ExplicitPotionCount,
                 parent.OptionalPaidPotionCount,
-                parent.PotionStrategicCost)
+                parent.PotionStrategicCost,
+                parent.PotionMask)
             : (ushort)0;
 
         // Distinct-card-first capping with smart target & card priority ordering when branch count exceeds cap:
@@ -1565,7 +1569,8 @@ internal sealed class HotParallelExpander : IDisposable
                         parent.OptionalPaidPotionCount,
                         config.MaxOptionalPaidPotions,
                         parent.PotionStrategicCost,
-                        config.MaxOptionalPotionStrategicCost))
+                        config.MaxOptionalPotionStrategicCost,
+                        parent.PotionMask))
                 {
                     continue;
                 }
@@ -1959,7 +1964,8 @@ internal sealed class HotParallelExpander : IDisposable
         bool allowPaidNow,
         int currentExplicitPotionCount,
         int currentOptionalPaidPotionCount = 0,
-        int currentPotionStrategicCost = 0)
+        int currentPotionStrategicCost = 0,
+        ushort currentPotionMask = 0)
     {
         int slotCount = Math.Min((int)s.PotionSlotCount, HotLimits.MaxPotions);
         if (slotCount <= 1)
@@ -1997,7 +2003,8 @@ internal sealed class HotParallelExpander : IDisposable
                     currentOptionalPaidPotionCount,
                     config.MaxOptionalPaidPotions,
                     currentPotionStrategicCost,
-                    config.MaxOptionalPotionStrategicCost))
+                    config.MaxOptionalPotionStrategicCost,
+                    currentPotionMask))
             {
                 continue;
             }
