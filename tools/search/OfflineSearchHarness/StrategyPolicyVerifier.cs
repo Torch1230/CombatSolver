@@ -1202,8 +1202,8 @@ internal static class StrategyPolicyVerifier
 
         // E0: ThievingHopper (PreserveResources) — passive blocking takes 0 HP and lets Hopper escape with
         // a stolen card, while attacking aggressively takes non-lethal HP loss and kills Hopper before escape.
-        // Solver MUST kill Hopper (OutstandingStolen == 0, !ForfeitsGold), route theft encounters away from
-        // Rust kernel, and produce identical action sequence & outcome under DOP=1 and DOP=4!
+        // Solver MUST kill Hopper (OutstandingStolen == 0, !ForfeitsGold) and produce identical action
+        // sequence & outcome under DOP=1 and DOP=4!
         RunCheck(outcomes, SuiteEName, "E0/ThievingHopper-PreserveResources-Kills", () =>
         {
             CombatState combat = CreateHopperTradeoffCombat(loop, playerHp: 60, hopperHp: 79, seed: "STRATE00");
@@ -1214,7 +1214,6 @@ internal static class StrategyPolicyVerifier
                 combat,
                 theftPolicyOverride: SolverTheftPolicy.PreserveResources,
                 stopAtZeroLoss: true,
-                verifyRustPolicyExcluded: true,
                 maxDegreeOfParallelism: 1);
             AssertVictory(resultDop1, "E0/ThievingHopper-PreserveResources-Kills(DOP=1)");
             Check(resultDop1.OutstandingStolenResource == 0
@@ -1313,8 +1312,7 @@ internal static class StrategyPolicyVerifier
             SolverResult preserveRes = SolveWithPolicy(
                 combat,
                 theftPolicyOverride: SolverTheftPolicy.PreserveResources,
-                stopAtZeroLoss: true,
-                verifyRustPolicyExcluded: true);
+                stopAtZeroLoss: true);
             AssertVictory(preserveRes, "E3/GremlinMerc-PreserveResources");
 
             SolverResult letEscapeRes = SolveWithPolicy(
@@ -1859,7 +1857,6 @@ internal static class StrategyPolicyVerifier
         bool ignoreLongTermRewards = false,
         bool stopAtZeroLoss = true,
         SolverTheftPolicy? theftPolicyOverride = null,
-        bool verifyRustPolicyExcluded = false,
         int maxDegreeOfParallelism = 1,
         PersistedPotionDirective[]? potionDirectives = null,
         Dictionary<string, int>? potionThresholdOverrides = null)
@@ -1898,15 +1895,6 @@ internal static class StrategyPolicyVerifier
         SolverTheftPolicy? theftPolicy = theftPolicyOverride ?? SolverController.ResolveTheftPolicy(combat);
         SearchPolicySnapshot policy = SolverController.CaptureSearchPolicy(
             settings, combat, includeTurnSetup: false, theftPolicy: theftPolicy);
-
-        if (verifyRustPolicyExcluded)
-        {
-            RustKernelEligibilityResult rustPolicy = InCombatRustKernelEligibility.AssessSearchPolicy(policy);
-            Check(!rustPolicy.IsEligible
-                && string.Equals(rustPolicy.FailureCode, "policy_unsupported", StringComparison.Ordinal)
-                && (rustPolicy.Detail?.Contains("TheftPolicy", StringComparison.Ordinal) ?? false),
-                $"Expected TheftPolicy={policy.TheftPolicy} to be excluded from Rust combat kernel by TheftPolicy gate, got IsEligible={rustPolicy.IsEligible}, FailureCode='{rustPolicy.FailureCode}', Detail='{rustPolicy.Detail}'.");
-        }
 
         return HotSearchCoordinator.Solve(root, names, damage, policy, CancellationToken.None, null);
     }

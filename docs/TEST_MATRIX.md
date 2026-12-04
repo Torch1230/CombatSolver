@@ -16,14 +16,9 @@ Vast.ai 219 场全量黄金集（`Medium / 15s / DOP=4`）总胜场 `207/219 (94
 
 `--verify-strategy-policies`（5/5 suites、31/31 checks，含 Suite E `E0`–`E5` 偷窃遭遇端到端合同）、`--verify-hot-parity --dop 8`（Gate A 19/19、Gate B1 6 角色 246 步、Gate B2 DOP1==DOP8、Gate C `1,233,764 trans/s`, `0.0 B/step`）、`--check-hot-layout`、`--audit-hot-coverage`（0 gaps, 185/185）、发布安全门禁与 6/6 独立检查全绿记录见[历史卷 38](archive/testing/volume-38.md)。
 
-## 1.0.4 原生 Rust 并行战斗内核集成与审计加固
+## 1.0.4 原生 Rust 并行战斗内核集成与审计加固（历史）
 
-Rust 工作区 Release 测试（`sts2-kernel` 14/14、`sts2-ffi` 10/10、`sts2-search` 29+35 全通过）、带 `sts2_combat_rs.dll` 的发布安全门禁、无 Cargo 托管回退构建、6/6 独立检查与 `--verify-hot-parity` / `--verify-strategy-policies`（25/25）全绿记录见[历史卷 37](archive/testing/volume-37.md)。
-
-```text
-./tools/testing/run-unattended-test.sh --verify-in-combat-rust-kernel-contract --cleanup-instance-on-exit
-pwsh -NoProfile -File tools\testing\run-unattended-test.ps1 -VerifyInCombatRustKernelContract -CleanupInstanceOnExit
-```
+1.0.4 阶段的验证记录见[历史卷 37](archive/testing/volume-37.md)（该原生 Rust 内核现已从主干移除）。
 
 ## 1.0.3 STS2 v0.114.0 适配与安全加固
 

@@ -78,10 +78,7 @@ internal sealed class SolvedRouteCache
         bool FixedBudget,
         int? BudgetOverrideMilliseconds,
         bool AdaptiveEscalationEnabled,
-        double MaxCombatSolveSeconds)
-    {
-        public InCombatBackendKind Backend => InCombatBackendKind.HotKernel;
-    }
+        double MaxCombatSolveSeconds);
 
     internal static void WarmUpSerializer()
     {
