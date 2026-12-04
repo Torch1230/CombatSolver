@@ -11,11 +11,6 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 REPO_PATH_PREFIXES = ('tools/', 'src/', 'coverage/', 'docs/')
-# 待 Wave A-2 合入后移除
-PLANNED_WAVE_A2_PATHS = {
-    'tools/search/vast_runner.py',
-    'tools/search/bundle_triage.py',
-}
 RETIRED_GHOST_PATHS = {
     'mod_manifest.json',
     'CHANGELOG.md',
@@ -87,8 +82,6 @@ def check_repo_paths(root, name, text, errors):
                     errors.append(f'{name}:{line_no}: retired ghost path {tok}')
                     continue
                 if not tok.startswith(REPO_PATH_PREFIXES) or tok.startswith('docs/archive/'):
-                    continue
-                if tok in PLANNED_WAVE_A2_PATHS:
                     continue
                 checked += 1
                 if not (root / tok.rstrip('/')).exists():
