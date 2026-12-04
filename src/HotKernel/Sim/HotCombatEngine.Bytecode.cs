@@ -424,6 +424,7 @@ internal static partial class HotCombatEngine
         bool powered)
     {
         t_lastAttackUnblockedDamage = 0;
+        t_lastAttackTotalDamage = 0;
         t_lastAttackTotalPlusOverkill = 0;
         if (IsOverOrEnding(in s) || (s.Player.Flags & HotCreatureFlags.Alive) == 0 || (uint)targetEnemySlot >= (uint)s.EnemyCount)
             return;
@@ -436,6 +437,7 @@ internal static partial class HotCombatEngine
         byte targetCreatureSlot = (byte)(3 + targetEnemySlot);
 
         int totalUnblocked = 0;
+        int totalDamage = 0;
         int totalPlusOverkill = 0;
         HotAttackCommandScope scope = EnterAttackCommand(scratch, dealerSlot: 0);
         try
@@ -452,12 +454,14 @@ internal static partial class HotCombatEngine
                 }
                 cardIdx = RefreshCardIdxByUid(in s, cardIdx, cardUid);
                 totalUnblocked += DealDamageInternal(ref s, ref cold, rules, scratch, dealerSlot: 0, targetSlot: targetCreatureSlot, baseDamage: baseDamage, isPoweredAttack: powered, isUnblockable: false, cardIdx: cardIdx, cardDefId: cardDefId);
+                totalDamage += t_lastHitTotalDamage;
                 totalPlusOverkill += t_lastHitTotalPlusOverkill;
                 if (IsOverOrEnding(in s))
                     break;
             }
             scratch.AttackActive = false;
             t_lastAttackUnblockedDamage = totalUnblocked;
+            t_lastAttackTotalDamage = totalDamage;
             t_lastAttackTotalPlusOverkill = totalPlusOverkill;
             if (!scratch.NeedsChoice)
             {
@@ -470,6 +474,7 @@ internal static partial class HotCombatEngine
             ExitAttackCommand(ref s, rules, scratch, in scope);
         }
         t_lastAttackUnblockedDamage = totalUnblocked;
+        t_lastAttackTotalDamage = totalDamage;
         t_lastAttackTotalPlusOverkill = totalPlusOverkill;
     }
 

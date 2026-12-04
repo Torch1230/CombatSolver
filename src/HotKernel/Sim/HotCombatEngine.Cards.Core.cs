@@ -1644,10 +1644,14 @@ internal static partial class HotCombatEngine
                 ExecuteSingleTargetAttack(ref s, ref cold, rules, scratch, livePlayIdx, targetEnemySlot, baseDmg, 1, powered: true);
                 if (!scratch.NeedsChoice && !IsOverOrEnding(in s))
                 {
-                    int maxHand = s.MaxHandSize > 0 ? s.MaxHandSize : 10;
-                    int idx = s.DiscardStart;
-                    int end = idx + s.DiscardCount;
-                    while (idx < end && s.HandCount < maxHand)
+                    // STS2 0.114.0 AllForOne.cs:29-33 + CardPileCmd.cs:483-505:
+                    // snapshot all matching 0-cost Discard cards first, then unconditionally add each to Hand;
+                    // when Hand is full, CardPileCmd redirects to Discard bottom (removing and appending).
+                    Span<ushort> zeroCostUids = stackalloc ushort[HotLimits.MaxCards];
+                    int zeroCostCount = 0;
+                    int discStart = s.DiscardStart;
+                    int discEnd = discStart + s.DiscardCount;
+                    for (int idx = discStart; idx < discEnd; idx++)
                     {
                         ref readonly HotCard dc = ref s.Cards[idx];
                         CardType t = rules.Cards[dc.CardDefId].Type;
@@ -1655,14 +1659,15 @@ internal static partial class HotCombatEngine
                             && t is CardType.Attack or CardType.Skill or CardType.Power
                             && GetEffectiveEnergyCost(in s, in dc, cold, rules, isInPlayablePile: false) == 0)
                         {
-                            HotPiles.MoveCard(ref s, idx, HotPileKind.Hand, s.HandCount);
-                            // DiscardStart shifted right by 1, so idx now points to next card in Discard!
-                            idx++;
+                            zeroCostUids[zeroCostCount++] = dc.CardUid;
                         }
-                        else
-                        {
-                            idx++;
-                        }
+                    }
+
+                    for (int i = 0; i < zeroCostCount && !IsOverOrEnding(in s); i++)
+                    {
+                        int curIdx = FindCardIndexByUid(in s, HotPileKind.Discard, zeroCostUids[i]);
+                        if (curIdx >= 0)
+                            MoveCardToHandOrDiscard(ref s, curIdx);
                     }
                 }
                 break;
@@ -2767,8 +2772,10 @@ internal static partial class HotCombatEngine
                     ushort cardDefId = playedCard.CardDefId;
                     int curPlayIdx = livePlayIdx;
                     t_lastAttackUnblockedDamage = 0;
+                    t_lastAttackTotalDamage = 0;
                     t_lastAttackTotalPlusOverkill = 0;
                     int totalUnblocked = 0;
+                    int totalDamage = 0;
                     int totalPlusOverkill = 0;
                     HotAttackCommandScope scope = EnterAttackCommand(scratch, dealerSlot: 0, setIsAttacking: false);
                     try
@@ -2784,6 +2791,7 @@ internal static partial class HotCombatEngine
                         {
                             curPlayIdx = RefreshCardIdxByUid(in s, curPlayIdx, cardUid);
                             totalUnblocked += DealDamageInternal(ref s, ref cold, rules, scratch, dealerSlot: 0, targetSlot: (byte)(3 + targetEnemySlot), baseDamage: baseDmg, isPoweredAttack: true, isUnblockable: false, cardIdx: curPlayIdx, cardDefId: cardDefId);
+                            totalDamage += t_lastHitTotalDamage;
                             dealt = t_lastHitTotalPlusOverkill;
                             totalPlusOverkill += dealt;
                             primaryHitRan = true;
@@ -2804,6 +2812,7 @@ internal static partial class HotCombatEngine
                                     continue;
                                 curPlayIdx = RefreshCardIdxByUid(in s, curPlayIdx, cardUid);
                                 totalUnblocked += DealDamageInternal(ref s, ref cold, rules, scratch, dealerSlot: 0, targetSlot: (byte)(3 + otherSlot), baseDamage: dealt, isPoweredAttack: true, isUnblockable: false, cardIdx: curPlayIdx, cardDefId: cardDefId, deferKill: true, capOnlyModifiers: true);
+                                totalDamage += t_lastHitTotalDamage;
                                 totalPlusOverkill += t_lastHitTotalPlusOverkill;
                             }
                             for (int t = 0; t < cnt; t++)
@@ -2822,6 +2831,7 @@ internal static partial class HotCombatEngine
                         }
                         scratch.AttackActive = false;
                         t_lastAttackUnblockedDamage = totalUnblocked;
+                        t_lastAttackTotalDamage = totalDamage;
                         t_lastAttackTotalPlusOverkill = totalPlusOverkill;
                         if (!scratch.NeedsChoice)
                         {
@@ -2834,6 +2844,7 @@ internal static partial class HotCombatEngine
                         ExitAttackCommand(ref s, rules, scratch, in scope);
                     }
                     t_lastAttackUnblockedDamage = totalUnblocked;
+                    t_lastAttackTotalDamage = totalDamage;
                     t_lastAttackTotalPlusOverkill = totalPlusOverkill;
                 }
                 break;

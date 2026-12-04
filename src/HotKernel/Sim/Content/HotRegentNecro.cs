@@ -831,18 +831,15 @@ internal static class HotRegentNecro
             {
                 if ((uint)targetEnemySlot < (uint)s.EnemyCount)
                 {
+                    // STS2 0.114.0 BlightStrike.cs:36: Doom equals the attack command's own TotalDamage
+                    // (Blocked + Unblocked), excluding secondary HP loss from hooks like ReaperForm -> SleightOfFlesh.
                     byte targetSlot = (byte)(3 + targetEnemySlot);
-                    int hpBefore = s.Enemies[targetEnemySlot].Vital.CurrentHp;
-                    int blkBefore = s.Enemies[targetEnemySlot].Vital.Block;
                     int dmg = def.GetDamage(card.UpgradeLevel, card.Var0Delta);
                     ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
-                    int unblocked = HotCombatEngine.t_lastAttackUnblockedDamage;
                     if (scratch.NeedsChoice)
                         return PauseForChoice(in s, out result);
 
-                    int blockedUsed = Math.Max(0, blkBefore - s.Enemies[targetEnemySlot].Vital.Block);
-                    int hpLost = Math.Max(0, hpBefore - s.Enemies[targetEnemySlot].Vital.CurrentHp);
-                    int totalDealt = Math.Max(unblocked, hpLost) + blockedUsed;
+                    int totalDealt = HotCombatEngine.t_lastAttackTotalDamage;
                     if (totalDealt > 0 && (s.Enemies[targetEnemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0)
                         HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, targetSlot, 0, HotPowerId.DoomPower, totalDealt, isCardSource: true);
                 }

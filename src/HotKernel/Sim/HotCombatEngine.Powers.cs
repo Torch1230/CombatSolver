@@ -2150,6 +2150,7 @@ internal static partial class HotCombatEngine
         }
     }
 
+    internal static int LastHitTotalDamage => t_lastHitTotalDamage;
     internal static int LastHitTotalPlusOverkill => t_lastHitTotalPlusOverkill;
 
     [ThreadStatic]
