@@ -3160,7 +3160,12 @@ internal static class HotKernelChecks
                 bool disablePostVictoryTurnCap = false,
                 bool allowExportZeroPaidUpperBound = true,
                 bool allowExportPaidUpperBound = true,
-                HotIncumbentBound? seedIncumbent = null)
+                HotIncumbentBound? seedIncumbent = null,
+                int beamWidth = 256,
+                int maxCardBranchesPerNode = 64,
+                int maxHandChoiceBranches = 64,
+                int maxPileChoiceBranches = 64,
+                bool warmupSameExpander = false)
             {
                 HotEvalLookup lookup = new(bundle.Rules);
                 using HotNodeArena nodes = new();
@@ -3170,13 +3175,54 @@ internal static class HotKernelChecks
                 using HotTranspositionTable tt = new();
                 using HotBeamRetention retention = new();
                 using HotParallelExpander expander = new(dop);
-                HotIncumbentBound inc = seedIncumbent ?? HotIncumbentBound.None;
                 HotSearchBudget budget = new(Stopwatch.StartNew(), 10_000, CancellationToken.None);
-                SolverSearchProfile profile = SolverSearchProfile.Wide(256, 50_000);
+                SolverSearchProfile profile = SolverSearchProfile.Wide(beamWidth, 50_000) with
+                {
+                    MaxCardBranchesPerNode = maxCardBranchesPerNode,
+                    MaxHandChoiceBranchesPerAction = maxHandChoiceBranches,
+                    MaxPileChoiceBranchesPerAction = maxPileChoiceBranches,
+                };
+                if (warmupSameExpander)
+                {
+                    for (int warm = 0; warm < 8; warm++)
+                    {
+                        HotIncumbentBound warmInc = seedIncumbent ?? HotIncumbentBound.None;
+                        _ = HotSearchCoordinator.RunBeamPass(
+                            bundle, in pol, in lookup, rootPotionCosts, profile, budget,
+                            nodes, ref main, ref compact, tt, retention, expander, null,
+                            beamWidth: beamWidth, maxNodesForPass: 50_000,
+                            allowPaidOptionalPotions: allowPaid,
+                            allowZeroCostOptionalPotions: allowFree,
+                            allowForcedPotions: allowForced,
+                            maxPotionUses: maxPotionUses,
+                            disableTt: disableTt,
+                            evalMode: HotEvalMode.Balanced,
+                            preferPotionBuckets: allowPaid,
+                            ref warmInc,
+                            progressCallback: null,
+                            phaseLabel: "SoundnessCheckWarmup",
+                            reviewedOffset: 0,
+                            enableTurnBoundaryRollouts: false,
+                            rolloutHorizonTurns: 0,
+                            allowExportZeroPaidUpperBound: allowExportZeroPaidUpperBound,
+                            allowExportPaidUpperBound: allowExportPaidUpperBound,
+                            disableDuplicateHandPruning: disableDuplicateHandPruning,
+                            disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
+                            disableUpperBoundEarlyStop: disableUpperBoundEarlyStop,
+                            disableNoOpPotionPruning: disableNoOpPotionPruning,
+                            disablePostVictoryTurnCap: disablePostVictoryTurnCap);
+                        nodes.Reset(retainChunks: true);
+                        main.Reset();
+                        compact.Reset();
+                        tt.ResetForNextPass();
+                        expander.ClearStandPatCache();
+                    }
+                }
+                HotIncumbentBound inc = seedIncumbent ?? HotIncumbentBound.None;
                 return HotSearchCoordinator.RunBeamPass(
                     bundle, in pol, in lookup, rootPotionCosts, profile, budget,
                     nodes, ref main, ref compact, tt, retention, expander, null,
-                    beamWidth: 256, maxNodesForPass: 50_000,
+                    beamWidth: beamWidth, maxNodesForPass: 50_000,
                     allowPaidOptionalPotions: allowPaid,
                     allowZeroCostOptionalPotions: allowFree,
                     allowForcedPotions: allowForced,
@@ -4160,6 +4206,250 @@ internal static class HotKernelChecks
                     $"Suite 7 (R2-5): extreme paid node bound MUST be Unbounded or >= saturated terminal ({termSatV},{termSatH}), got bounded={boundedExtremeNode} ({extV},{extH}).");
             }
 
+            // ---- Wave A Opt #2 (1/5): Narrow Beam truncation with dominated dropped nodes STILL certifies CertifiedCompletion ----
+            // Also verifies No-Victory safety guard: dropped unproven-win node MUST block IsNoVictoryExhausted!
+            HotRootBundle opt2NarrowBeamBundle;
+            HotSearchPolicy opt2NarrowBeamPol;
+            HotRootBundle opt2BranchTruncBundle;
+            HotSearchPolicy opt2BranchTruncPol;
+            {
+                HotCardEffectOp[] ops =
+                [
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.LoseHp, HotCardOpFlags.UseCardMagic),
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                ];
+                HotCardDef cleanBlk8 = MakeTestCard(1, "CLEAN_BLK8", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, block: 8, opStart: 0, opCount: 2);
+                HotCardDef hurt6 = MakeTestCard(2, "HURT_PING6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 12, magic: 6, opStart: 2, opCount: 2);
+                HotCardDef hurt7 = MakeTestCard(3, "HURT_PING7", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 11, magic: 7, opStart: 2, opCount: 2);
+                HotCardDef hurt8 = MakeTestCard(4, "HURT_PING8", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, magic: 8, opStart: 2, opCount: 2);
+                HotCardDef hurt9 = MakeTestCard(5, "HURT_PING9", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 9, magic: 9, opStart: 2, opCount: 2);
+                HotCardDef hurt10 = MakeTestCard(6, "HURT_PING10", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 8, magic: 10, opStart: 2, opCount: 2);
+                HotCardDef finish15 = MakeTestCard(7, "FINISH_15", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 15, opStart: 4, opCount: 1);
+                HotCardDef stallBlk = MakeTestCard(8, "STALL_BLK", CardType.Skill, TargetType.Self, cost: 1, block: 10, opStart: 5, opCount: 1);
+                HotRules rOpt2a = BuildRichSyntheticRules(
+                    [null!, cleanBlk8, hurt6, hurt7, hurt8, hurt9, hurt10, finish15, stallBlk],
+                    ops, [null!], [null!], enemyDamage: 10, baseMaxEnergy: 1, baseHandDraw: 2);
+                CombatHotState sOpt2a = MakeBaseState(90, 90, enemyHp: 25, energy: 1);
+                sOpt2a.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                for (ushort i = 1; i <= 6; i++)
+                    HotPiles.AddCard(ref sOpt2a, new HotCard { CardDefId = i, CardUid = i, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, i - 1);
+                HotPiles.AddCard(ref sOpt2a, new HotCard { CardDefId = 7, CardUid = 7, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref sOpt2a, new HotCard { CardDefId = 8, CardUid = 8, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+
+                opt2NarrowBeamBundle = new HotRootBundle(rOpt2a, sOpt2a, null);
+                opt2NarrowBeamPol = new HotSearchPolicy(90, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled, ignoreLongTermRewards: true);
+
+                HotPassOutcome narrowCert = RunPassCustom(
+                    opt2NarrowBeamBundle, in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 2);
+                Check(narrowCert.HasVictory
+                    && narrowCert.BestKey.ProjectedBattleHpLost == 2
+                    && narrowCert.BestKey.CombatEndedTurn == 2
+                    && narrowCert.Stats.HitBeamLimit
+                    && !narrowCert.WasLosslesslyExhausted
+                    && narrowCert.DroppedZeroPaidUpperBound.IsBounded
+                    && narrowCert.DroppedZeroPaidUpperBound.MaxValueCenti <= -600L
+                    && narrowCert.StopReason == SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-1a): narrow beamWidth=2 truncation with strictly dominated dropped nodes MUST still certify CertifiedCompletion (got won={narrowCert.HasVictory}, hpLost={narrowCert.BestKey.ProjectedBattleHpLost}, turn={narrowCert.BestKey.CombatEndedTurn}, hitBeam={narrowCert.Stats.HitBeamLimit}, exh={narrowCert.WasLosslesslyExhausted}, dropV={narrowCert.DroppedZeroPaidUpperBound.MaxValueCenti}, stop={narrowCert.StopReason}).");
+
+                // No-Victory safety guard: when kept branches all die while dropped nodes remain unproven,
+                // DroppedAnyUnprovenWin MUST block IsNoVictoryExhausted!
+                HotRules rNoWinGuard = BuildRichSyntheticRules(
+                    [null!, cleanBlk8, hurt6, hurt7, hurt8, hurt9, hurt10, stallBlk],
+                    ops, [null!], [null!], enemyDamage: 100, baseMaxEnergy: 1, baseHandDraw: 1);
+                CombatHotState sNoWin = MakeBaseState(90, 90, enemyHp: 500, energy: 1);
+                sNoWin.Counters[(int)HotCounterSlot.BaseHandDraw] = 1;
+                for (ushort i = 1; i <= 6; i++)
+                    HotPiles.AddCard(ref sNoWin, new HotCard { CardDefId = i, CardUid = i, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, i - 1);
+                HotPiles.AddCard(ref sNoWin, new HotCard { CardDefId = 7, CardUid = 7, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPassOutcome noWinDropped = RunPassCustom(
+                    new HotRootBundle(rNoWinGuard, sNoWin, null), in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 2);
+                Check(!noWinDropped.HasVictory
+                    && noWinDropped.Stats.HitBeamLimit
+                    && noWinDropped.DroppedAnyUnprovenWin
+                    && !noWinDropped.IsNoVictoryExhausted
+                    && noWinDropped.StopReason != SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-1b): dropped unproven-win node MUST block No-Victory certification (got won={noWinDropped.HasVictory}, hitBeam={noWinDropped.Stats.HitBeamLimit}, dropUnproven={noWinDropped.DroppedAnyUnprovenWin}, noWinExh={noWinDropped.IsNoVictoryExhausted}, stop={noWinDropped.StopReason}).");
+
+                // ---- Wave A Opt #2 (2/5): Counterexample guard — dropped node upper bound >= incumbent MUST NOT certify ----
+                HotCardDef reckless20 = MakeTestCard(1, "RECKLESS_20", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 20, block: 10, magic: 4, opStart: 0, opCount: 3);
+                HotCardDef reckless19 = MakeTestCard(2, "RECKLESS_19", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 19, block: 10, magic: 4, opStart: 0, opCount: 3);
+                HotCardDef reckless18 = MakeTestCard(3, "RECKLESS_18", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 18, block: 10, magic: 4, opStart: 0, opCount: 3);
+                HotCardDef safeBlkA = MakeTestCard(4, "SAFE_BLK_A", CardType.Skill, TargetType.Self, cost: 1, block: 10, opStart: 5, opCount: 1);
+                HotCardDef safeBlkB = MakeTestCard(5, "SAFE_BLK_B", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 1, block: 10, opStart: 0, opCount: 2);
+                HotCardDef safeBlkC = MakeTestCard(6, "SAFE_BLK_C", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 2, block: 10, opStart: 0, opCount: 2);
+                HotRules rOpt2b = BuildRichSyntheticRules(
+                    [null!, reckless20, reckless19, reckless18, safeBlkA, safeBlkB, safeBlkC, finish15, stallBlk],
+                    ops, [null!], [null!], enemyDamage: 10, baseMaxEnergy: 1, baseHandDraw: 2);
+                CombatHotState sOpt2b = MakeBaseState(90, 90, enemyHp: 30, energy: 1);
+                sOpt2b.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                for (ushort i = 1; i <= 6; i++)
+                    HotPiles.AddCard(ref sOpt2b, new HotCard { CardDefId = i, CardUid = i, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, i - 1);
+                HotPiles.AddCard(ref sOpt2b, new HotCard { CardDefId = 7, CardUid = 7, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref sOpt2b, new HotCard { CardDefId = 8, CardUid = 8, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotPassOutcome counterGuard = RunPassCustom(
+                    new HotRootBundle(rOpt2b, sOpt2b, null), in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 2);
+                Check(counterGuard.HasVictory
+                    && counterGuard.BestKey.ProjectedBattleHpLost == 4
+                    && counterGuard.Stats.HitBeamLimit
+                    && counterGuard.DroppedZeroPaidUpperBound.IsBounded
+                    && counterGuard.DroppedZeroPaidUpperBound.MaxValueCenti == 0L
+                    && counterGuard.StopReason != SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-2): dropped full-HP node (V=0) MUST prevent false CertifiedCompletion on 4-dmg win (got won={counterGuard.HasVictory}, hpLost={counterGuard.BestKey.ProjectedBattleHpLost}, hitBeam={counterGuard.Stats.HitBeamLimit}, dropV={counterGuard.DroppedZeroPaidUpperBound.MaxValueCenti}, stop={counterGuard.StopReason}).");
+
+                // ---- Wave A Opt #2 (3/5): Unmaterialized branch truncation falls back to parent admissible upper bound ----
+                HotCardEffectOp[] brOps =
+                [
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.LoseHp, HotCardOpFlags.LiteralAmount, arg0: 10),
+                    new HotCardEffectOp(HotCardOpKind.GainEnergy, HotCardOpFlags.LiteralAmount, arg0: 1),
+                    new HotCardEffectOp(HotCardOpKind.Draw, HotCardOpFlags.LiteralAmount, arg0: 4),
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                ];
+                HotCardDef brClean = MakeTestCard(1, "BR_CLEAN", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, block: 8, opStart: 0, opCount: 2);
+                HotCardDef brHurtSurge = MakeTestCard(2, "BR_HURT_SURGE", CardType.Skill, TargetType.Self, cost: 1, opStart: 2, opCount: 3);
+                HotCardDef brFinish = MakeTestCard(3, "BR_FINISH", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 15, opStart: 5, opCount: 1);
+                HotCardDef brWait = MakeTestCard(4, "BR_WAIT", CardType.Skill, TargetType.Self, cost: 1, block: 5, opStart: 6, opCount: 1);
+                HotCardDef brExtra1 = MakeTestCard(5, "BR_EXTRA1", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 3, opStart: 5, opCount: 1);
+                HotCardDef brExtra2 = MakeTestCard(6, "BR_EXTRA2", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 4, opStart: 5, opCount: 1);
+                HotRules rOpt2c = BuildRichSyntheticRules(
+                    [null!, brClean, brHurtSurge, brFinish, brWait, brExtra1, brExtra2],
+                    brOps, [null!], [null!], enemyDamage: 10, baseMaxEnergy: 1, baseHandDraw: 2);
+                CombatHotState sOpt2c = MakeBaseState(90, 90, enemyHp: 25, energy: 1);
+                sOpt2c.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                HotPiles.AddCard(ref sOpt2c, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref sOpt2c, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref sOpt2c, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref sOpt2c, new HotCard { CardDefId = 4, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotPiles.AddCard(ref sOpt2c, new HotCard { CardDefId = 5, CardUid = 5, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 2);
+                HotPiles.AddCard(ref sOpt2c, new HotCard { CardDefId = 6, CardUid = 6, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 3);
+                opt2BranchTruncBundle = new HotRootBundle(rOpt2c, sOpt2c, null);
+                opt2BranchTruncPol = opt2NarrowBeamPol;
+                HotPassOutcome parentFallbackCert = RunPassCustom(
+                    opt2BranchTruncBundle, in opt2BranchTruncPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 64, maxCardBranchesPerNode: 2);
+                Check(parentFallbackCert.HasVictory
+                    && parentFallbackCert.BestKey.ProjectedBattleHpLost == 2
+                    && parentFallbackCert.Stats.BranchTruncations > 0
+                    && !parentFallbackCert.Stats.HitBeamLimit
+                    && parentFallbackCert.DroppedZeroPaidUpperBound.IsBounded
+                    && parentFallbackCert.DroppedZeroPaidUpperBound.MaxValueCenti <= -1000L
+                    && parentFallbackCert.StopReason == SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-3a): unmaterialized branch truncation on hurt parent (V<=-1000) MUST fall back to parent bound and certify CertifiedCompletion (got won={parentFallbackCert.HasVictory}, hpLost={parentFallbackCert.BestKey.ProjectedBattleHpLost}, brTrunc={parentFallbackCert.Stats.BranchTruncations}, hitBeam={parentFallbackCert.Stats.HitBeamLimit}, dropV={parentFallbackCert.DroppedZeroPaidUpperBound.MaxValueCenti}, stop={parentFallbackCert.StopReason}).");
+
+                // Unmaterialized branch truncation directly on clean 90/90 root (V=0) MUST block false certification of 4-dmg win!
+                HotPassOutcome rootBranchTruncGuard = RunPassCustom(
+                    new HotRootBundle(rOpt2b, sOpt2b, null), in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 64, maxCardBranchesPerNode: 2);
+                Check(rootBranchTruncGuard.HasVictory
+                    && rootBranchTruncGuard.Stats.BranchTruncations > 0
+                    && rootBranchTruncGuard.DroppedZeroPaidUpperBound.IsBounded
+                    && rootBranchTruncGuard.DroppedZeroPaidUpperBound.MaxValueCenti == 0L
+                    && rootBranchTruncGuard.StopReason != SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-3b): unmaterialized branch truncation on 90/90 root (V=0) MUST NOT certify 4-dmg win (got won={rootBranchTruncGuard.HasVictory}, brTrunc={rootBranchTruncGuard.Stats.BranchTruncations}, dropV={rootBranchTruncGuard.DroppedZeroPaidUpperBound.MaxValueCenti}, stop={rootBranchTruncGuard.StopReason}).");
+
+                // ---- Wave A Opt #2 (4/5): DuplicateCardsPruned & Unbounded dropped node poison dropped bounds ----
+                // 4a: DuplicateCardsPruned poisons dropped upper bound to Unbounded and prevents CertifiedCompletion!
+                CombatHotState sDupPoison = MakeBaseState(90, 90, enemyHp: 25, energy: 1);
+                sDupPoison.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 2, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 2); // duplicate HURT_PING6!
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 4, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 3);
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 5, CardUid = 5, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 4);
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 6, CardUid = 6, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 5);
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 7, CardUid = 7, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref sDupPoison, new HotCard { CardDefId = 8, CardUid = 8, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotPassOutcome dupPoisoned = RunPassCustom(
+                    new HotRootBundle(rOpt2a, sDupPoison, null), in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    disableDuplicateHandPruning: false, beamWidth: 2);
+                Check(dupPoisoned.Stats.DuplicateCardsPruned > 0
+                    && !dupPoisoned.DroppedZeroPaidUpperBound.IsBounded
+                    && dupPoisoned.StopReason != SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-4a): DuplicateCardsPruned={dupPoisoned.Stats.DuplicateCardsPruned} MUST poison dropped bound to Unbounded and block CertifiedCompletion (got bounded={dupPoisoned.DroppedZeroPaidUpperBound.IsBounded}, stop={dupPoisoned.StopReason}).");
+
+                // 4b: Dropping an Unbounded node (active RegenPotion stacks on Paid track) poisons DroppedPaidBound!
+                HotPowerDef regenPow4b = MakeSyntheticPowerDef(1, HotPowerId.RegenPower, HotPowerDomain.Core, "REGEN_POWER", PowerType.Buff, HotHookMask.BeforeTurnEnd);
+                HotPotionDef regenPot4b = MakeTestPotion(1, HotCustomPotionId.RegenPotion, "REGEN_POTION", PotionRarity.Uncommon, TargetType.Self, primaryValue: 5, canHeal: true);
+                HotRules rUnbDrop = BuildRichSyntheticRules(
+                    [null!, cleanBlk8, hurt6, hurt7, hurt8, hurt9, hurt10, finish15, stallBlk],
+                    ops, [null!, regenPow4b], [null!, regenPot4b], enemyDamage: 10, baseMaxEnergy: 1, baseHandDraw: 2);
+                CombatHotState sUnbDrop = MakeBaseState(60, 90, enemyHp: 25, energy: 1, potionSlots: 1);
+                sUnbDrop.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                sUnbDrop.Potions[0] = 1;
+                for (ushort i = 1; i <= 6; i++)
+                    HotPiles.AddCard(ref sUnbDrop, new HotCard { CardDefId = i, CardUid = i, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, i - 1);
+                HotPiles.AddCard(ref sUnbDrop, new HotCard { CardDefId = 7, CardUid = 7, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref sUnbDrop, new HotCard { CardDefId = 8, CardUid = 8, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+                HotSearchPolicy polUnbDrop = new(
+                    60, 90, effectivePotionPolicy: SolverPotionPolicy.Smart, ignoreLongTermRewards: true,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 0,
+                    paidOptionalSlotMask: 0b0001, paidHealPotionSlotMask: 0b0001,
+                    paidSlotMinSpendCenti: [900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindRegenPotion],
+                    paidSlotHealParam: [5],
+                    regenPowerDefId: 1,
+                    potionCarryHp: [0, 9]);
+                HotPassOutcome unbDropPass = RunPassCustom(
+                    new HotRootBundle(rUnbDrop, sUnbDrop, null), in polUnbDrop, [9],
+                    allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                    beamWidth: 2);
+                Check(unbDropPass.Stats.HitBeamLimit
+                    && !unbDropPass.DroppedPaidUpperBound.IsBounded
+                    && unbDropPass.StopReason != SearchStopReason.CertifiedCompletion,
+                    $"Suite 7 (Opt2-4b): dropping active-Regen Unbounded Paid node MUST poison DroppedPaidUpperBound and block CertifiedCompletion (got hitBeam={unbDropPass.Stats.HitBeamLimit}, paidDropBounded={unbDropPass.DroppedPaidUpperBound.IsBounded}, stop={unbDropPass.StopReason}).");
+
+                // ---- Wave A Opt #2 (5/5): DOP=1 == DOP=8 bit-exact parity + 0 B worker hot-path allocation ----
+                // Warm up the same expander instance once, then verify exact DOP=1 == DOP=8 parity and 0 B worker allocation!
+                HotPassOutcome detBeam1 = RunPassCustom(opt2NarrowBeamBundle, in opt2NarrowBeamPol, [], false, false, false, 0, dop: 1, beamWidth: 2, warmupSameExpander: true);
+                HotPassOutcome detBeam8 = RunPassCustom(opt2NarrowBeamBundle, in opt2NarrowBeamPol, [], false, false, false, 0, dop: 8, beamWidth: 2, warmupSameExpander: true);
+                HotTrackUpperBound detBeam1Prov = detBeam1.ProvableZeroPaidUpperBound;
+                HotTrackUpperBound detBeam8Prov = detBeam8.ProvableZeroPaidUpperBound;
+                HotTrackUpperBound detBeam1Drop = detBeam1.DroppedZeroPaidUpperBound;
+                HotTrackUpperBound detBeam8Drop = detBeam8.DroppedZeroPaidUpperBound;
+                Check(detBeam1.BestKey == detBeam8.BestKey
+                    && detBeam1.StopReason == SearchStopReason.CertifiedCompletion
+                    && detBeam8.StopReason == SearchStopReason.CertifiedCompletion
+                    && HotTrackUpperBound.CompareLex(in detBeam1Prov, in detBeam8Prov) == 0
+                    && HotTrackUpperBound.CompareLex(in detBeam1Drop, in detBeam8Drop) == 0
+                    && detBeam1.Stats.ExpandedParents == detBeam8.Stats.ExpandedParents
+                    && detBeam1.Stats.Transitions == detBeam8.Stats.Transitions
+                    && detBeam1.Stats.WorkerAllocatedBytes == 0
+                    && detBeam8.Stats.WorkerAllocatedBytes == 0,
+                    $"Suite 7 (Opt2-5a): Narrow-beam certification MUST have DOP=1 == DOP=8 bit-exact parity and 0 B worker alloc (nodes={detBeam1.Stats.ExpandedParents}/{detBeam8.Stats.ExpandedParents}, alloc={detBeam1.Stats.WorkerAllocatedBytes}/{detBeam8.Stats.WorkerAllocatedBytes}, stop={detBeam1.StopReason}/{detBeam8.StopReason}).");
+
+                HotPassOutcome detBr1 = RunPassCustom(opt2BranchTruncBundle, in opt2BranchTruncPol, [], false, false, false, 0, dop: 1, beamWidth: 64, maxCardBranchesPerNode: 2, warmupSameExpander: true);
+                HotPassOutcome detBr8 = RunPassCustom(opt2BranchTruncBundle, in opt2BranchTruncPol, [], false, false, false, 0, dop: 8, beamWidth: 64, maxCardBranchesPerNode: 2, warmupSameExpander: true);
+                HotTrackUpperBound detBr1Prov = detBr1.ProvableZeroPaidUpperBound;
+                HotTrackUpperBound detBr8Prov = detBr8.ProvableZeroPaidUpperBound;
+                HotTrackUpperBound detBr1Drop = detBr1.DroppedZeroPaidUpperBound;
+                HotTrackUpperBound detBr8Drop = detBr8.DroppedZeroPaidUpperBound;
+                Check(detBr1.BestKey == detBr8.BestKey
+                    && detBr1.StopReason == SearchStopReason.CertifiedCompletion
+                    && detBr8.StopReason == SearchStopReason.CertifiedCompletion
+                    && HotTrackUpperBound.CompareLex(in detBr1Prov, in detBr8Prov) == 0
+                    && HotTrackUpperBound.CompareLex(in detBr1Drop, in detBr8Drop) == 0
+                    && detBr1.Stats.ExpandedParents == detBr8.Stats.ExpandedParents
+                    && detBr1.Stats.Transitions == detBr8.Stats.Transitions
+                    && detBr1.Stats.WorkerAllocatedBytes == 0
+                    && detBr8.Stats.WorkerAllocatedBytes == 0,
+                    $"Suite 7 (Opt2-5b): Parent-fallback branch-truncation certification MUST have DOP=1 == DOP=8 bit-exact parity and 0 B worker alloc (nodes={detBr1.Stats.ExpandedParents}/{detBr8.Stats.ExpandedParents}, alloc={detBr1.Stats.WorkerAllocatedBytes}/{detBr8.Stats.WorkerAllocatedBytes}, stop={detBr1.StopReason}/{detBr8.StopReason}).");
+            }
+
             // =========================================================================
             // Suite 8: Small-tree truly unpruned exhaustive oracle vs L0–L3 + policy-pruned exact full-comparator parity
             // =========================================================================
@@ -4323,6 +4613,63 @@ internal static class HotKernelChecks
                     && s1Key.EnemyHp == oKey.EnemyHp
                     && s4Key.EnemyHp == oKey.EnemyHp,
                     $"Suite 8 [Coordinator-RockOnly]: Solve diverged from true unpruned oracle! oracle=(hp={oKey.ProjectedBattleHpLost},pot={oKey.ProjectedBattlePotionCount},t={oKey.CombatEndedTurn}), dop1=(hp={s1Key.ProjectedBattleHpLost},pot={s1Key.ProjectedBattlePotionCount},t={s1Key.CombatEndedTurn},stop={coordDop1.StopReason}), dop4=(hp={s4Key.ProjectedBattleHpLost},pot={s4Key.ProjectedBattlePotionCount},t={s4Key.CombatEndedTurn},stop={coordDop4.StopReason}).");
+            }
+
+            // 8i: Narrow-beam truncated CertifiedCompletion vs true unpruned exhaustive oracle (DOP=1 & DOP=8)
+            {
+                HotPassOutcome oracleBeam = RunPassCustom(
+                    opt2NarrowBeamBundle, in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    disableTt: true, disableDuplicateHandPruning: true,
+                    disableCertifiedIncumbentPruning: true, disableUpperBoundEarlyStop: true,
+                    disableNoOpPotionPruning: true, disablePostVictoryTurnCap: true,
+                    beamWidth: 256);
+                HotPassOutcome narrow1 = RunPassCustom(
+                    opt2NarrowBeamBundle, in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 2);
+                HotPassOutcome narrow8 = RunPassCustom(
+                    opt2NarrowBeamBundle, in opt2NarrowBeamPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 8,
+                    beamWidth: 2);
+                HotRouteKey oKey = oracleBeam.BestKey;
+                HotRouteKey n1Key = narrow1.BestKey;
+                HotRouteKey n8Key = narrow8.BestKey;
+                int cmp1 = HotRouteQuality.Compare(in n1Key, in oKey, in opt2NarrowBeamPol, includeOptionalPotionCost: true);
+                int cmp8 = HotRouteQuality.Compare(in n8Key, in oKey, in opt2NarrowBeamPol, includeOptionalPotionCost: true);
+                Check(oracleBeam.HasVictory && narrow1.HasVictory && narrow8.HasVictory
+                    && narrow1.Stats.HitBeamLimit && narrow8.Stats.HitBeamLimit
+                    && narrow1.StopReason == SearchStopReason.CertifiedCompletion
+                    && narrow8.StopReason == SearchStopReason.CertifiedCompletion
+                    && cmp1 == 0 && cmp8 == 0 && n1Key == n8Key,
+                    $"Suite 8 [NarrowBeam-DroppedBound-Cert]: narrow-beam CertifiedCompletion diverged from true unpruned oracle! cmp1={cmp1}, cmp8={cmp8}, stop1={narrow1.StopReason}, stop8={narrow8.StopReason}, hitBeam={narrow1.Stats.HitBeamLimit}/{narrow8.Stats.HitBeamLimit}.");
+
+                HotPassOutcome oracleBr = RunPassCustom(
+                    opt2BranchTruncBundle, in opt2BranchTruncPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    disableTt: true, disableDuplicateHandPruning: true,
+                    disableCertifiedIncumbentPruning: true, disableUpperBoundEarlyStop: true,
+                    disableNoOpPotionPruning: true, disablePostVictoryTurnCap: true,
+                    beamWidth: 256, maxCardBranchesPerNode: 64);
+                HotPassOutcome br1 = RunPassCustom(
+                    opt2BranchTruncBundle, in opt2BranchTruncPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    beamWidth: 64, maxCardBranchesPerNode: 2);
+                HotPassOutcome br8 = RunPassCustom(
+                    opt2BranchTruncBundle, in opt2BranchTruncPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 8,
+                    beamWidth: 64, maxCardBranchesPerNode: 2);
+                HotRouteKey obKey = oracleBr.BestKey;
+                HotRouteKey b1Key = br1.BestKey;
+                HotRouteKey b8Key = br8.BestKey;
+                int cmpB1 = HotRouteQuality.Compare(in b1Key, in obKey, in opt2BranchTruncPol, includeOptionalPotionCost: true);
+                int cmpB8 = HotRouteQuality.Compare(in b8Key, in obKey, in opt2BranchTruncPol, includeOptionalPotionCost: true);
+                Check(oracleBr.HasVictory && br1.HasVictory && br8.HasVictory
+                    && br1.Stats.BranchTruncations > 0 && br8.Stats.BranchTruncations > 0
+                    && br1.StopReason == SearchStopReason.CertifiedCompletion
+                    && br8.StopReason == SearchStopReason.CertifiedCompletion
+                    && cmpB1 == 0 && cmpB8 == 0 && b1Key == b8Key,
+                    $"Suite 8 [BranchTrunc-ParentBound-Cert]: branch-truncated CertifiedCompletion diverged from true unpruned oracle! cmp1={cmpB1}, cmp8={cmpB8}, stop1={br1.StopReason}, stop8={br8.StopReason}, brTrunc={br1.Stats.BranchTruncations}/{br8.Stats.BranchTruncations}.");
             }
         }
     }

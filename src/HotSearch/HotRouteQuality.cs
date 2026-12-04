@@ -2789,4 +2789,226 @@ internal static class HotEconomicUpperBounds
         HotTrackUpperBound zeroCeiling = ComputeStaticZeroPaidCeiling(in policy);
         return zeroCeiling.IsBounded && CannotBeat(in zeroCeiling, in key, in policy, allowScoreTie: true);
     }
+
+    /// <summary>
+    /// Computes a sound full-comparator <see cref="HotTrackUpperBound"/> on the <c>ZeroPaid</c> track
+    /// (<c>OptionalPaidPotionCount == 0</c>) for an ongoing, victory, or defeat node/choice state.
+    /// Returns <see cref="HotTrackUpperBound.Dead"/> for provably infeasible clean <c>ZeroPaid</c> routes
+    /// and <see cref="HotTrackUpperBound.Unbounded"/> whenever no finite bound can be guaranteed.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static HotTrackUpperBound ComputeZeroPaidTrackNodeBound(
+        int playerHp,
+        int playerMaxHp,
+        byte deathSaveUseCount,
+        int potionInventoryCreditHp,
+        byte emptyPotionSlots,
+        ushort potionMask,
+        byte optionalPaidPotionCount,
+        int hpLost,
+        int potionCount,
+        int turn,
+        bool forfeitsGold,
+        int outstandingStolen,
+        bool isVictory,
+        bool isDefeatOrEventDefeat,
+        int enemyHp,
+        long score,
+        in HotSearchPolicy policy,
+        int activeRegenStacks = -1,
+        ushort combatGeneratedPotionMask = 0,
+        bool playerMaxHpOverflowed = false)
+    {
+        if (isDefeatOrEventDefeat || deathSaveUseCount > 0 || optionalPaidPotionCount > 0)
+            return HotTrackUpperBound.Dead;
+        if (isVictory && playerHp <= 0)
+            return HotTrackUpperBound.Dead;
+        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources
+            && (forfeitsGold || (isVictory && outstandingStolen > 0)))
+        {
+            return HotTrackUpperBound.Dead;
+        }
+        if (playerMaxHpOverflowed)
+            return HotTrackUpperBound.Unbounded;
+
+        if (!TryComputeNodeTerminalUpperBound(
+                playerHp: playerHp,
+                playerMaxHp: playerMaxHp,
+                deathSaveUseCount: deathSaveUseCount,
+                potionInventoryCreditHp: potionInventoryCreditHp,
+                emptyPotionSlots: emptyPotionSlots,
+                potionMask: potionMask,
+                currentNetPotionCostCenti: 0,
+                allowPaidOptionalPotions: false,
+                in policy,
+                out long nodeMaxV,
+                out int nodeMaxHpDelta,
+                activeRegenStacks: activeRegenStacks,
+                combatGeneratedPotionMask: combatGeneratedPotionMask,
+                isVictory: isVictory))
+        {
+            return HotTrackUpperBound.Unbounded;
+        }
+
+        if (nodeMaxV == long.MinValue)
+            return HotTrackUpperBound.Dead;
+
+        int minHpLost = (int)Math.Min(int.MaxValue, (long)policy.BattleHpLostSoFar + hpLost);
+        int minZeroPotions = (int)Math.Min(
+            int.MaxValue,
+            (long)policy.BattlePotionsUsedSoFar + Math.Max(potionCount, policy.MinimumRequiredPotionUses));
+        return new HotTrackUpperBound(
+            isBounded: true,
+            maxValueCenti: nodeMaxV,
+            maxNetHpDeltaCenti: nodeMaxHpDelta,
+            requiresAllTargets: policy.HasAnyStrategyTargets,
+            hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+            minProjectedBattleHpLost: minHpLost,
+            minProjectedBattlePotions: minZeroPotions,
+            minCombatEndedTurn: turn,
+            minEnemyHp: isVictory ? enemyHp : 0,
+            maxVictoryScore: isVictory ? score : long.MaxValue);
+    }
+
+    /// <summary>
+    /// Computes a sound full-comparator <see cref="HotTrackUpperBound"/> on the <c>Paid</c> track
+    /// (<c>OptionalPaidPotionCount &gt;= 1</c>) for an ongoing, victory, or defeat node/choice state.
+    /// Returns <see cref="HotTrackUpperBound.Dead"/> for provably infeasible clean <c>Paid</c> routes
+    /// and <see cref="HotTrackUpperBound.Unbounded"/> whenever no finite bound can be guaranteed.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static HotTrackUpperBound ComputePaidTrackNodeBound(
+        int playerHp,
+        int playerMaxHp,
+        byte deathSaveUseCount,
+        int potionInventoryCreditHp,
+        byte emptyPotionSlots,
+        ushort potionMask,
+        byte optionalPaidPotionCount,
+        int potionStrategicCost,
+        int hpLost,
+        int potionCount,
+        int turn,
+        bool forfeitsGold,
+        int outstandingStolen,
+        bool isVictory,
+        bool isDefeatOrEventDefeat,
+        int enemyHp,
+        long score,
+        in HotSearchPolicy policy,
+        int activeRegenStacks = -1,
+        ushort combatGeneratedPotionMask = 0,
+        bool playerMaxHpOverflowed = false)
+    {
+        if (isDefeatOrEventDefeat || deathSaveUseCount > 0)
+            return HotTrackUpperBound.Dead;
+        if (isVictory && (playerHp <= 0 || optionalPaidPotionCount == 0))
+            return HotTrackUpperBound.Dead;
+        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources
+            && (forfeitsGold || (isVictory && outstandingStolen > 0)))
+        {
+            return HotTrackUpperBound.Dead;
+        }
+        if (playerMaxHpOverflowed)
+            return HotTrackUpperBound.Unbounded;
+
+        int nodeNetPotionCost = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
+            potionStrategicCost, optionalPaidPotionCount, in policy);
+        if (!TryComputeNodePaidTrackUpperBound(
+                playerHp: playerHp,
+                playerMaxHp: playerMaxHp,
+                deathSaveUseCount: deathSaveUseCount,
+                potionInventoryCreditHp: potionInventoryCreditHp,
+                emptyPotionSlots: emptyPotionSlots,
+                potionMask: potionMask,
+                optionalPaidPotionCount: optionalPaidPotionCount,
+                currentNetPotionCostCenti: nodeNetPotionCost,
+                in policy,
+                out long nodeMaxV,
+                out int nodeMaxHpDelta,
+                activeRegenStacks: activeRegenStacks,
+                combatGeneratedPotionMask: combatGeneratedPotionMask,
+                isVictory: isVictory))
+        {
+            return HotTrackUpperBound.Unbounded;
+        }
+
+        if (nodeMaxV == long.MinValue)
+            return HotTrackUpperBound.Dead;
+
+        int trackFloorPotions = Math.Max(
+            policy.MinimumRequiredPotionUses,
+            policy.ForcedDirectiveCount + 1);
+        int minNodePaidPots = optionalPaidPotionCount > 0
+            ? Math.Max(potionCount, trackFloorPotions)
+            : Math.Max(potionCount + 1, trackFloorPotions);
+        int minHpLost = (int)Math.Min(int.MaxValue, (long)policy.BattleHpLostSoFar + hpLost);
+        int minPaidPotions = (int)Math.Min(
+            int.MaxValue,
+            (long)policy.BattlePotionsUsedSoFar + minNodePaidPots);
+        return new HotTrackUpperBound(
+            isBounded: true,
+            maxValueCenti: nodeMaxV,
+            maxNetHpDeltaCenti: nodeMaxHpDelta,
+            requiresAllTargets: policy.HasAnyStrategyTargets,
+            hasUnboundedGrowthUpside: policy.HasPotentialGrowthUpside,
+            minProjectedBattleHpLost: minHpLost,
+            minProjectedBattlePotions: minPaidPotions,
+            minCombatEndedTurn: turn,
+            minEnemyHp: isVictory ? enemyHp : 0,
+            maxVictoryScore: isVictory ? score : long.MaxValue);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static HotTrackUpperBound ComputeZeroPaidTrackNodeBound(
+        in HotSearchNode node,
+        in HotSearchPolicy policy)
+        => ComputeZeroPaidTrackNodeBound(
+            playerHp: node.PlayerHp,
+            playerMaxHp: Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta),
+            deathSaveUseCount: node.DeathSaveUseCount,
+            potionInventoryCreditHp: node.PotionInventoryCreditHp,
+            emptyPotionSlots: node.EmptyPotionSlots,
+            potionMask: node.PotionMask,
+            optionalPaidPotionCount: node.OptionalPaidPotionCount,
+            hpLost: node.HpLost,
+            potionCount: node.PotionCount,
+            turn: node.Turn,
+            forfeitsGold: (node.Flags & HotNodeFlags.ForfeitsGold) != 0,
+            outstandingStolen: node.OutstandingStolen,
+            isVictory: node.IsVictory,
+            isDefeatOrEventDefeat: node.IsDefeat || node.IsEventDefeat,
+            enemyHp: node.EnemyHp,
+            score: node.Score,
+            in policy,
+            activeRegenStacks: -1,
+            combatGeneratedPotionMask: 0,
+            playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static HotTrackUpperBound ComputePaidTrackNodeBound(
+        in HotSearchNode node,
+        in HotSearchPolicy policy)
+        => ComputePaidTrackNodeBound(
+            playerHp: node.PlayerHp,
+            playerMaxHp: Math.Max(1, policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta),
+            deathSaveUseCount: node.DeathSaveUseCount,
+            potionInventoryCreditHp: node.PotionInventoryCreditHp,
+            emptyPotionSlots: node.EmptyPotionSlots,
+            potionMask: node.PotionMask,
+            optionalPaidPotionCount: node.OptionalPaidPotionCount,
+            potionStrategicCost: node.PotionStrategicCost,
+            hpLost: node.HpLost,
+            potionCount: node.PotionCount,
+            turn: node.Turn,
+            forfeitsGold: (node.Flags & HotNodeFlags.ForfeitsGold) != 0,
+            outstandingStolen: node.OutstandingStolen,
+            isVictory: node.IsVictory,
+            isDefeatOrEventDefeat: node.IsDefeat || node.IsEventDefeat,
+            enemyHp: node.EnemyHp,
+            score: node.Score,
+            in policy,
+            activeRegenStacks: -1,
+            combatGeneratedPotionMask: 0,
+            playerMaxHpOverflowed: node.PlayerMaxHpDelta == short.MinValue);
 }
