@@ -30,6 +30,9 @@ use sts2_types::{
     PlayerRngSet, PlayerTurnPhase, PotionId, RelicId, Rng, RoomType, RunRngSet,
 };
 
+#[path = "cases/choice_pruning.rs"]
+mod choice_pruning;
+
 fn build_combat(
     character: CharacterId,
     deck_ids: &[CardId],
