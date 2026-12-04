@@ -173,6 +173,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public bool HasRetainHand;
         public bool PreservesExcessBlock;
         public bool HasStratagemPower;
+        public bool HasHighCostOrXCardInLiveDeck;
         public ushort LiveThiefMask;
         public ushort LiveHopperFlutterMask;
         public ushort SteamPhase1NeedsWeakMask;
@@ -908,6 +909,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
             && (cleanWinA
                 || (!policy.HasAnyStrategyTargets
                     && !preserveTheft
+                    && !evalLookup.HasPaelsTears
+                    && !evalLookup.HasIceCream
                     && !HasSetupFirstRelevantCards(in ws.BaseState, rules, in evalLookup)));
 
         bool okB = false;
@@ -3240,6 +3243,27 @@ internal sealed class HotRolloutEvaluator : IDisposable
             ? Math.Max(0, steamPhase1Damage - nextTurnSteamDefense)
             : 0;
 
+        bool hasHighCostOrXCard = false;
+        if (lookup.HasIceCream)
+        {
+            int liveLimit = Math.Min(s.DiscardStart + s.DiscardCount, s.TotalCardCount);
+            for (int idx = 0; idx < liveLimit; idx++)
+            {
+                ref readonly HotCard c = ref s.Cards[idx];
+                if (c.CardDefId == 0 || c.CardDefId >= rules.Cards.Length)
+                    continue;
+                HotCardDef d = rules.Cards[c.CardDefId];
+                if (d.Type is CardType.Status or CardType.Curse)
+                    continue;
+                if ((c.Flags & HotCardFlags.CostsX) != 0
+                    || (c.UpgradeLevel > 0 ? d.UpgradedCost : d.BaseCost) >= 2)
+                {
+                    hasHighCostOrXCard = true;
+                    break;
+                }
+            }
+        }
+
         ctx = new FastTurnContext
         {
             UnblockedIncoming = Math.Max(0, totalIncoming - defense),
@@ -3257,6 +3281,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             HasRetainHand = hasRetainHand,
             PreservesExcessBlock = preservesExcessBlock,
             HasStratagemPower = hasStratagemPower,
+            HasHighCostOrXCardInLiveDeck = hasHighCostOrXCard,
             LiveThiefMask = liveThiefMask,
             LiveHopperFlutterMask = liveHopperFlutterMask,
             SteamPhase1NeedsWeakMask = steamPhase1NeedsWeakMask,
@@ -3282,7 +3307,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public int AllEnemiesKills;
         public int AllEnemiesKilledIncoming;
         public int EarlyReturnScore;
+        public int EffectiveX;
         public bool HasEarlyReturn;
+        public bool IsCostsX;
         public bool IsRetained;
         public bool IsPureBlockCard;
         public bool IsFatalFinisher;
@@ -3938,6 +3965,20 @@ internal sealed class HotRolloutEvaluator : IDisposable
         info.EnergyCost = energyCost;
         info.StarCost = starCost;
 
+        bool isCostsX = (card.Flags & HotCardFlags.CostsX) != 0;
+        info.IsCostsX = isCostsX;
+        int effectiveX = 0;
+        if (isCostsX)
+        {
+            effectiveX = HotCombatEngine.ResolveCoreEnergyX(rules, (short)Math.Max(0, s.Energy));
+            if (card.UpgradeLevel > 0
+                && def.CardId is HotCustomCardId.Cascade or HotCustomCardId.Malaise or HotCustomCardId.MultiCast or HotCustomCardId.Tempest)
+            {
+                effectiveX += 1;
+            }
+            info.EffectiveX = effectiveX;
+        }
+
         bool exhausts = (card.LocalKeywordsMask & HotCardKeywordMask.Exhaust) != 0
             || (card.Flags & HotCardFlags.ExhaustOnNextPlay) != 0;
         bool isRetained = HotCombatEngine.HasEffectiveRetainKeyword(in s, in card, rules)
@@ -4091,6 +4132,15 @@ internal sealed class HotRolloutEvaluator : IDisposable
         info.CardGrowthBudget = cardGrowthBudget;
         info.AdvancesRelic = advancesRelic;
 
+        if (isCostsX && effectiveX <= 0
+            && (exhausts || ctx.HasRetainHand || isRetained || evalLookup.HasIceCream || evalLookup.HasPaelsTears || ctx.SlothPlaysRemaining <= 3)
+            && !isPlayableGrowth && !advancesRelic)
+        {
+            info.HasEarlyReturn = true;
+            info.EarlyReturnScore = -80;
+            return;
+        }
+
         bool isPureBlockCard = hasBlockOp
             && !hasAttackOp
             && !hasDraw
@@ -4102,13 +4152,15 @@ internal sealed class HotRolloutEvaluator : IDisposable
             && !upgradesHand
             && def.Type != CardType.Power;
         info.IsPureBlockCard = isPureBlockCard;
-        if ((ctx.HasRetainHand || isRetained)
+        bool holdZeroIncomingPureBlock = (ctx.HasRetainHand || isRetained) && s.HandCount <= 7;
+        bool conserveEnergyPureBlock = energyCost > 0
+            && (evalLookup.HasIceCream || (evalLookup.HasPaelsTears && s.Energy <= energyCost));
+        if ((holdZeroIncomingPureBlock || conserveEnergyPureBlock)
             && ctx.UnblockedIncoming == 0
             && !ctx.PreservesExcessBlock
             && isPureBlockCard
             && !isPlayableGrowth
-            && !advancesRelic
-            && s.HandCount <= 7)
+            && !advancesRelic)
         {
             info.HasEarlyReturn = true;
             info.EarlyReturnScore = -60;
@@ -4131,6 +4183,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
             {
                 estBlock = 5;
             }
+            if (isCostsX && effectiveX > 0)
+                estBlock *= effectiveX;
         }
         info.EstBlock = estBlock;
 
@@ -4142,6 +4196,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
         {
             int baseDmg = def.GetDamage(card.UpgradeLevel, card.Var0Delta);
             int hits = def.GetHits(card.UpgradeLevel);
+            if (isCostsX && effectiveX > 0)
+            {
+                int hitScale = def.CardId == HotCustomCardId.HeavenlyDrill && effectiveX >= 4
+                    ? effectiveX * 2
+                    : effectiveX;
+                hits = Math.Max(1, hits) * hitScale;
+            }
             info.BaseDmg = baseDmg;
             info.EstHits = hits;
             if (baseDmg > 0)
@@ -4363,7 +4424,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         // Free resource / draw accelerators run early so the pilot sees the full hand & energy pool,
         // unless card plays are tightly capped by SlothPower.
         bool slothCapped = ctx.SlothPlaysRemaining <= 3;
-        if (energyCost == 0 && starCost == 0)
+        if (energyCost == 0 && starCost == 0 && !(info.IsCostsX && s.Energy == 0))
         {
             if (hasEnergyOrStarGain)
                 prio += (slothCapped && s.Energy >= 2) ? 150 : 2_400;
@@ -4520,8 +4581,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     prio += 180;
             }
 
-            if (estTotalDmg > 0)
-                prio += estTotalDmg * (thiefRaceOffense ? 135 : steamRaceOffense ? (aggressiveSteamRace ? 145 : 115) : 45);
+            // Non-lethal CostsX attacks drain all remaining energy; score them by per-energy damage
+            // so they do not jump ahead of Defends, Powers, Draw, or Setup cards and strand the hand.
+            int prioDmgA = (info.IsCostsX && info.EffectiveX > 1)
+                ? estTotalDmg / info.EffectiveX
+                : estTotalDmg;
+            if (prioDmgA > 0)
+                prio += prioDmgA * (thiefRaceOffense ? 135 : steamRaceOffense ? (aggressiveSteamRace ? 145 : 115) : 45);
 
             if (thiefRaceOffense && hasAttackOp && targetsLiveThief)
             {
@@ -4550,9 +4616,14 @@ internal sealed class HotRolloutEvaluator : IDisposable
             if (hasSelfBuff)
                 prio += 280;
 
-            // Spend available energy productively when threat is covered.
-            if (ctx.UnblockedIncoming == 0 && energyCost > 0)
+            // Spend available energy productively when threat is covered (never inflate energy-draining CostsX).
+            if (ctx.UnblockedIncoming == 0 && energyCost > 0
+                && !info.IsCostsX
+                && !policy.HasIceCream
+                && !(policy.HasPaelsTears && s.Energy <= energyCost))
+            {
                 prio += energyCost * 90;
+            }
 
             // Target tie-breaker for AnyEnemy attacks: focus escaping thieves first under PreserveResources
             // (strictly gated off under lethalThreat so survival always dominates), then lowest HP & attackers.
@@ -4589,10 +4660,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
             if (ctx.UnblockedIncoming > 0 && usefulBlock > 0 && !lethalThreat)
                 prio += usefulBlock * 70 + 220;
 
-            if (estTotalDmg > 0)
+            int prioDmgB = (info.IsCostsX && info.EffectiveX > 1)
+                ? estTotalDmg / info.EffectiveX
+                : estTotalDmg;
+            if (prioDmgB > 0)
             {
                 bool thiefOffenseB = preserveLiveThief && !lethalThreat;
-                prio += estTotalDmg * (thiefOffenseB ? 55 : 32);
+                prio += prioDmgB * (thiefOffenseB ? 55 : 32);
                 if (thiefOffenseB && hasAttackOp && targetsLiveThief)
                 {
                     prio += 350;
@@ -4616,6 +4690,55 @@ internal sealed class HotRolloutEvaluator : IDisposable
                         prio += 300;
                     prio += Math.Max(0, 200 - Math.Min(enemyHp[targetSlot], 200));
                 }
+            }
+
+            // PaelsTears energy-preservation pilot: avoid spending down to 0 energy (losing +2 next turn)
+            // on non-lethal, non-defensive, non-engine plays; Pilot A still explores full spend.
+            if (policy.HasPaelsTears
+                && energyCost > 0
+                && s.Energy - energyCost == 0
+                && !lethalThreat
+                && killsCount == 0
+                && usefulBlock == 0
+                && !(ctx.PreservesExcessBlock && estBlock > 0)
+                && def.Type != CardType.Power
+                && !hasEngineOp
+                && !hasSelfBuff
+                && !(ctx.UnblockedIncoming > 0 && appliesWeak)
+                && !hasDraw
+                && !hasEnergyOrStarGain
+                && !hasHeal
+                && !upgradesHand
+                && !isPlayableGrowth
+                && !advancesRelic)
+            {
+                prio -= 650;
+            }
+
+            // IceCream energy-banking pilot: on safe turns when live deck holds high-cost or X-cost payoffs,
+            // conserve energy instead of burning it on low-efficiency basic attacks.
+            if (policy.HasIceCream
+                && ctx.UnblockedIncoming == 0
+                && !lethalThreat
+                && s.Energy < 8
+                && ctx.HasHighCostOrXCardInLiveDeck
+                && energyCost > 0
+                && !info.IsCostsX
+                && killsCount == 0
+                && !(ctx.PreservesExcessBlock && estBlock > 0)
+                && def.Type != CardType.Power
+                && !hasEngineOp
+                && !hasSelfBuff
+                && !hasEnemyDebuff
+                && !hasDraw
+                && !hasEnergyOrStarGain
+                && !hasHeal
+                && !upgradesHand
+                && !isPlayableGrowth
+                && !advancesRelic
+                && estTotalDmg < energyCost * 8)
+            {
+                prio -= 550 * energyCost;
             }
         }
 

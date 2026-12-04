@@ -621,6 +621,7 @@ internal sealed class HotBeamRetention : IDisposable
         bool hasRelic = policy.HasRelicTargets;
         bool hasAnyStrategy = policy.HasAnyStrategyTargets;
         bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
+        bool preserveEnergy = policy.HasEnergyCarryoverRelic;
         ushort forcedPotionSlotMask = policy.ForcedPotionSlotMask;
         bool requireExplicitPotion = policy.InitialPlayerMaxHp > 0
             && policy.EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne;
@@ -1162,7 +1163,7 @@ internal sealed class HotBeamRetention : IDisposable
                 selectedLocalIdx[selectedCount..],
                 nichePareto.Slice(4 * PerNicheParetoTopK, PerNicheParetoTopK),
                 out nicheParetoCounts[4],
-                new OptionalityComparer(useRolloutScores, isTurnBoundary, preserveTheft, hpCtx));
+                new OptionalityComparer(useRolloutScores, isTurnBoundary, preserveTheft, preserveEnergy, hpCtx));
         }
 
         // Niche 5b — True Full-Pool Pareto scanning top-32 from EACH niche (round-robin interleaved so
@@ -1228,6 +1229,7 @@ internal sealed class HotBeamRetention : IDisposable
                         useRolloutScores,
                         allowDeathSaveRescue,
                         preserveTheft,
+                        preserveEnergy,
                         forcedPotionSlotMask,
                         requireExplicitPotion,
                         hasPureGrowth,
@@ -1500,13 +1502,14 @@ internal sealed class HotBeamRetention : IDisposable
         bool useRolloutScores,
         bool isTurnBoundary,
         bool preserveTheft,
+        bool preserveEnergy,
         HpEvalContext hpCtx) : INodeRankComparer
     {
         private readonly HpEvalContext _hpCtx = hpCtx;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(in HotSearchNode a, in HotSearchNode b)
-            => CompareOptionality(in a, in b, useRolloutScores, isTurnBoundary, preserveTheft, in _hpCtx);
+            => CompareOptionality(in a, in b, useRolloutScores, isTurnBoundary, preserveTheft, preserveEnergy, in _hpCtx);
     }
 
     private readonly struct PureRolloutComparer(bool useRolloutScores, bool preserveTheft) : INodeRankComparer
@@ -2148,6 +2151,7 @@ internal sealed class HotBeamRetention : IDisposable
         bool useRolloutScores,
         bool isTurnBoundary,
         bool preserveTheft,
+        bool preserveEnergy,
         in HpEvalContext hpCtx)
     {
         int cmp = a.DeathSaveUseCount.CompareTo(b.DeathSaveUseCount);
@@ -2161,10 +2165,18 @@ internal sealed class HotBeamRetention : IDisposable
         }
         if (!isTurnBoundary)
         {
-            int aCombo = a.OptionalityScore + a.PlayableHandCount + Math.Min((int)a.Energy, 6);
-            int bCombo = b.OptionalityScore + b.PlayableHandCount + Math.Min((int)b.Energy, 6);
+            int energyCap = preserveEnergy ? 12 : 6;
+            int aCombo = a.OptionalityScore + a.PlayableHandCount + Math.Min((int)a.Energy, energyCap);
+            int bCombo = b.OptionalityScore + b.PlayableHandCount + Math.Min((int)b.Energy, energyCap);
             int comboCmp = bCombo.CompareTo(aCombo);
             if (comboCmp != 0) return comboCmp;
+        }
+        else if (preserveEnergy)
+        {
+            int aCarry = a.OptionalityScore + Math.Min((int)a.Energy, 12) * 2;
+            int bCarry = b.OptionalityScore + Math.Min((int)b.Energy, 12) * 2;
+            int carryCmp = bCarry.CompareTo(aCarry);
+            if (carryCmp != 0) return carryCmp;
         }
         cmp = b.OptionalityScore.CompareTo(a.OptionalityScore);
         if (cmp != 0) return cmp;
@@ -2255,6 +2267,7 @@ internal sealed class HotBeamRetention : IDisposable
         bool useRolloutScores,
         bool allowDeathSaveRescue,
         bool preserveTheft,
+        bool preserveEnergy,
         ushort forcedPotionSlotMask,
         bool requireExplicitPotion,
         bool hasPureGrowthTargets,
@@ -2270,7 +2283,7 @@ internal sealed class HotBeamRetention : IDisposable
             ref readonly HotSearchNode other = ref localNodes[selectedLocalIndices[s]];
             if (DominatesCandidate(
                 in other, in candidate, candNetLoss, candRem, candPrimary,
-                useRolloutScores, allowDeathSaveRescue, preserveTheft, forcedPotionSlotMask, requireExplicitPotion,
+                useRolloutScores, allowDeathSaveRescue, preserveTheft, preserveEnergy, forcedPotionSlotMask, requireExplicitPotion,
                 hasPureGrowthTargets, hasRelicTargets, in hpCtx))
             {
                 return true;
@@ -2290,7 +2303,7 @@ internal sealed class HotBeamRetention : IDisposable
             ref readonly HotSearchNode other = ref localNodes[otherIdx];
             if (DominatesCandidate(
                 in other, in candidate, candNetLoss, candRem, candPrimary,
-                useRolloutScores, allowDeathSaveRescue, preserveTheft, forcedPotionSlotMask, requireExplicitPotion,
+                useRolloutScores, allowDeathSaveRescue, preserveTheft, preserveEnergy, forcedPotionSlotMask, requireExplicitPotion,
                 hasPureGrowthTargets, hasRelicTargets, in hpCtx))
             {
                 return true;
@@ -2310,6 +2323,7 @@ internal sealed class HotBeamRetention : IDisposable
         bool useRolloutScores,
         bool allowDeathSaveRescue,
         bool preserveTheft,
+        bool preserveEnergy,
         ushort forcedPotionSlotMask,
         bool requireExplicitPotion,
         bool hasPureGrowthTargets,
@@ -2369,6 +2383,14 @@ internal sealed class HotBeamRetention : IDisposable
             if (candidate.ExplicitPotionCount > 0 && other.ExplicitPotionCount == 0)
                 return false;
             if (other.ExplicitPotionCount > 0 && candidate.ExplicitPotionCount == 0)
+                strictlyBetterSpecial = true;
+        }
+
+        if (preserveEnergy)
+        {
+            if (other.Energy < candidate.Energy)
+                return false;
+            if (other.Energy > candidate.Energy)
                 strictlyBetterSpecial = true;
         }
 

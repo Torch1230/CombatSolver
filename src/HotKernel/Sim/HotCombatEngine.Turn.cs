@@ -863,7 +863,7 @@ internal static partial class HotCombatEngine
                 baseMaxEnergy = Math.Max(0, maxEArgs.MaxEnergy);
             }
 
-            if (!rules.HasRelic(HotRelicId.IceCream))
+            if (!rules.HasRelic(HotRelicId.IceCream) || s.PlayerTurnNumber <= 1)
                 s.Energy = 0;
             s.Energy += Math.Max(0, baseMaxEnergy);
 

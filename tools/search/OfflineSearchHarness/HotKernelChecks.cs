@@ -219,6 +219,9 @@ internal static class HotKernelChecks
         VerifyCurseStatusEvalAndChoiceIntent();
         Console.WriteLine("[PASS] 17. Curse/Status/Ethereal evaluator, choice intent, rollout selection & anti-hard-ban reachability (0 B alloc)");
 
+        VerifyEnergyCarryoverRelics();
+        Console.WriteLine("[PASS] 18. PaelsTears (2->4->4->5) & IceCream (0->0->9 Whirlwind) energy carryover planning, beam protection & CostsX rollout (0 B alloc)");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -6360,6 +6363,885 @@ internal static class HotKernelChecks
         Check(pw == 0, $"Expected PiercingWailPower retired (0) on 0-HP reviving Illusion enemy, got {pw}.");
         Check(str == -6, $"Expected StrengthPower to remain -6 (blocked while reviving), got {str}.");
         Check(ill == 1, $"Expected IllusionPower to remain 1, got {ill}.");
+    }
+
+    private static void VerifyEnergyCarryoverRelics()
+    {
+        VerifyPaelsTearsCycle2445();
+        VerifyIceCreamBank009Whirlwind();
+        VerifyEnergyRelicKernelAndZeroAlloc();
+    }
+
+    private static HotMonsterNode MakeLinearMoveNode(short nodeId, string moveId, int damage, int repeats, short nextNode)
+        => new()
+        {
+            NodeId = nodeId,
+            MoveId = moveId,
+            NodeKind = HotMonsterNodeKind.Move,
+            BaseDamage = damage,
+            Repeats = repeats,
+            Attacks = damage > 0 && repeats > 0 ? [new HotMonsterAttack((short)damage, (byte)repeats)] : [],
+            NextNode = nextNode,
+            BranchTargets = [],
+            BranchWeights = [],
+            BranchRepeatTypes = [],
+            BranchMaxTimes = [],
+            BranchCooldowns = [],
+            Cooldown = 0,
+            MustPerformOnceBeforeRepeat = false,
+            CannotRepeat = false,
+            ConditionalKind = HotMonsterConditionalKind.None,
+            MoveEffects = [],
+        };
+
+    private static HotRules BuildSyntheticEnergyRelicRules(
+        HotCardDef[] cards,
+        HotPowerDef[] powers,
+        HotRelicId[] activeRelicIds,
+        HotMonsterMachine[] machines,
+        int enemyCount,
+        int baseMaxEnergy = 3,
+        int baseHandDraw = 5)
+    {
+        int maxCardEnum = Enum.GetValues<HotCustomCardId>().Max(static x => (int)x);
+        ushort[] cardDefIdByCardId = new ushort[maxCardEnum + 1];
+        Dictionary<string, ushort> cardByEntry = new(StringComparer.Ordinal);
+        for (int i = 1; i < cards.Length; i++)
+        {
+            HotCardDef c = cards[i];
+            if (c.CardId != HotCustomCardId.None)
+                cardDefIdByCardId[(int)c.CardId] = c.DefId;
+            cardByEntry[c.Entry] = c.DefId;
+        }
+
+        int maxPowerEnum = Enum.GetValues<HotPowerId>().Max(static x => (int)x);
+        ushort[] powerDefIdByPowerId = new ushort[maxPowerEnum + 1];
+        Dictionary<string, ushort> powerByEntry = new(StringComparer.Ordinal);
+        for (int i = 1; i < powers.Length; i++)
+        {
+            HotPowerDef p = powers[i];
+            if (p.PowerId != HotPowerId.None)
+                powerDefIdByPowerId[(int)p.PowerId] = p.DefId;
+            powerByEntry[p.Entry] = p.DefId;
+        }
+
+        HotRelicDef[] relics = new HotRelicDef[activeRelicIds.Length + 1];
+        ushort[] activeRelicDefIds = new ushort[activeRelicIds.Length];
+        HotActiveRelic[] activeRelics = new HotActiveRelic[activeRelicIds.Length];
+        Dictionary<ushort, byte> relicDefIdToStateSlot = new();
+        Dictionary<string, ushort> relicByEntry = new(StringComparer.Ordinal);
+        int maxRelicEnum = (int)HotRelicId.Count;
+        ushort[] relicDefIdByRelicId = new ushort[maxRelicEnum];
+        byte[] relicStateSlotByRelicId = new byte[maxRelicEnum];
+        Array.Fill(relicStateSlotByRelicId, (byte)0xFF);
+        bool[] hasActiveRelicByRelicId = new bool[maxRelicEnum];
+        List<byte> statefulOrder = [];
+        List<byte> trackedOrder = [];
+        byte nextStateSlot = 0;
+
+        for (int i = 0; i < activeRelicIds.Length; i++)
+        {
+            HotRelicId rid = activeRelicIds[i];
+            HotRelicCatalogEntry cat = HotRelicCatalog.Get(rid);
+            ushort defId = (ushort)(i + 1);
+            byte stateSlot = (cat.IsStateful || cat.IsTracked) ? nextStateSlot++ : (byte)0xFF;
+            HotRelicSpecialKind special = rid switch
+            {
+                HotRelicId.PaelsTears => HotRelicSpecialKind.PaelsTears,
+                HotRelicId.PaelsEye => HotRelicSpecialKind.PaelsEye,
+                _ => HotRelicSpecialKind.None,
+            };
+            relics[defId] = new HotRelicDef
+            {
+                DefId = defId,
+                RelicId = rid,
+                Entry = cat.Entry,
+                HookMask = cat.HookMask,
+                IsStateful = cat.IsStateful,
+                IsTracked = cat.IsTracked,
+                CanHealPlayer = cat.CanHealPlayer,
+                CanGenerateUnknown = cat.CanGenerateUnknown,
+                SpecialKind = special,
+            };
+            activeRelicDefIds[i] = defId;
+            activeRelics[i] = new HotActiveRelic(defId, stateSlot);
+            if (stateSlot != 0xFF)
+                relicDefIdToStateSlot[defId] = stateSlot;
+            relicByEntry[cat.Entry] = defId;
+            relicDefIdByRelicId[(int)rid] = defId;
+            relicStateSlotByRelicId[(int)rid] = stateSlot;
+            hasActiveRelicByRelicId[(int)rid] = true;
+            if (cat.IsStateful)
+                statefulOrder.Add((byte)i);
+            if (cat.IsTracked)
+                trackedOrder.Add((byte)i);
+        }
+
+        byte[][] relicHooksByBit = new byte[64][];
+        ulong staticRelicHookMask = 0UL;
+        for (int b = 0; b < 64; b++)
+        {
+            ulong bit = 1UL << b;
+            List<byte> subs = [];
+            for (int i = 0; i < activeRelicDefIds.Length; i++)
+            {
+                if (((ulong)relics[activeRelicDefIds[i]].HookMask & bit) != 0)
+                {
+                    subs.Add((byte)i);
+                    staticRelicHookMask |= bit;
+                }
+            }
+            relicHooksByBit[b] = subs.ToArray();
+        }
+
+        HotMonsterDef[] monsters = new HotMonsterDef[machines.Length + 1];
+        Dictionary<string, ushort> monsterByEntry = new(StringComparer.Ordinal);
+        for (int i = 0; i < machines.Length; i++)
+        {
+            ushort defId = (ushort)(i + 1);
+            monsters[defId] = new HotMonsterDef
+            {
+                DefId = defId,
+                MonsterId = HotMonsterId.None,
+                Entry = machines[i].MonsterEntry,
+                TypeName = machines[i].MonsterEntry,
+                StateKind = HotMonsterStateKind.None,
+                MachineIndex = i,
+            };
+            monsterByEntry[machines[i].MonsterEntry] = defId;
+        }
+
+        string[] slotNames = new string[enemyCount];
+        string[] monsterEntries = new string[enemyCount];
+        for (int e = 0; e < enemyCount; e++)
+        {
+            slotNames[e] = $"E{e}";
+            monsterEntries[e] = machines.Length > 0 ? machines[0].MonsterEntry : "SYNTHETIC_ENEMY";
+        }
+
+        bool[] supCards = new bool[cards.Length];
+        Array.Fill(supCards, true);
+        bool[] supPowers = new bool[powers.Length];
+        Array.Fill(supPowers, true);
+        bool[] supRelics = new bool[relics.Length];
+        Array.Fill(supRelics, true);
+        bool[] supMonsters = new bool[monsters.Length];
+        Array.Fill(supMonsters, true);
+
+        HotCardEffectOp[] effectOps =
+        [
+            new(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage | HotCardOpFlags.UseCardHits),
+            new(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+        ];
+
+        return new HotRules
+        {
+            Cards = cards,
+            Powers = powers,
+            Relics = relics,
+            Potions = [null!],
+            Orbs = [null!],
+            Enchantments = [null!],
+            Afflictions = [null!],
+            Monsters = monsters,
+            EffectOps = effectOps,
+            MonsterMachines = machines,
+            CardDefIdByCardId = cardDefIdByCardId,
+            PowerDefIdByPowerId = powerDefIdByPowerId,
+            RelicDefIdByRelicId = relicDefIdByRelicId,
+            RelicStateSlotByRelicId = relicStateSlotByRelicId,
+            HasActiveRelicByRelicId = hasActiveRelicByRelicId,
+            ActiveRelicDefIds = activeRelicDefIds,
+            ActiveRelics = activeRelics,
+            StatefulRelicOrder = statefulOrder.ToArray(),
+            TrackedRelicOrder = trackedOrder.ToArray(),
+            RelicHooksByBit = relicHooksByBit,
+            RelicDefIdToStateSlot = relicDefIdToStateSlot,
+            StaticRelicHookMask = staticRelicHookMask,
+            RulesSnapshot = new HotCombatRulesSnapshot(GameMode.Standard, 0, 0, null),
+            MaxHandSize = 10,
+            EncounterGoldForfeited = false,
+            BaseMaxEnergy = baseMaxEnergy,
+            BaseHandDraw = baseHandDraw,
+            EnemySlotNames = slotNames,
+            EnemyMonsterEntries = monsterEntries,
+            RootPets = [],
+            RootAllyOwnerSlots = [],
+            CoverageManifest = new HotCoverageManifest
+            {
+                SupportedCardDefs = supCards,
+                SupportedPowerDefs = supPowers,
+                SupportedRelicDefs = supRelics,
+                SupportedMonsterDefs = supMonsters,
+                IsRootFullySupported = true,
+                UnsupportedReasons = [],
+            },
+            CardDefIdByEntry = cardByEntry,
+            PowerDefIdByEntry = powerByEntry,
+            RelicDefIdByEntry = relicByEntry,
+            MonsterDefIdByEntry = monsterByEntry,
+        };
+    }
+
+    private static HotCardDef MakeEnergyTestCardDef(
+        ushort defId,
+        string entry,
+        CardType type,
+        TargetType target,
+        sbyte baseCost,
+        short baseDamage = 0,
+        short baseBlock = 0,
+        HotCustomCardId cardId = HotCustomCardId.None)
+        => new()
+        {
+            DefId = defId,
+            CanonicalDefId = defId,
+            CardId = cardId,
+            CustomCardId = cardId,
+            Domain = HotCardDomain.Ironclad,
+            Entry = entry,
+            Type = type,
+            Rarity = CardRarity.Common,
+            Target = target,
+            BaseCost = baseCost,
+            UpgradedCost = baseCost,
+            BaseStarCost = -1,
+            BaseKeywords = 0,
+            BaseDamage = baseDamage,
+            UpgradedDamage = baseDamage,
+            BaseBlock = baseBlock,
+            UpgradedBlock = baseBlock,
+            BaseMagic = 0,
+            UpgradedMagic = 0,
+            BaseHits = 1,
+            UpgradedHits = 1,
+            HookMask = HotHookMask.None,
+            CanHealPlayer = false,
+            CanGenerateUnknown = false,
+            SetupWeight = 0,
+            OpStart = cardId != HotCustomCardId.None ? 0 : (baseBlock > 0 ? 1 : 0),
+            OpCount = cardId != HotCustomCardId.None ? (byte)0 : (byte)(baseBlock > 0 || baseDamage > 0 ? 1 : 0),
+            CalcVarKind = 0,
+            CustomHandlerId = (ushort)cardId,
+            OrderedVarNames = [],
+            BaseVarValues = [],
+            UpgradedVarValues = [],
+            IsAllowedInBlitz = true,
+            GainsBlock = baseBlock > 0,
+            IsStrikeTag = entry.StartsWith("STRIKE", StringComparison.Ordinal),
+            IsDefendTag = entry.StartsWith("DEFEND", StringComparison.Ordinal),
+        };
+
+    private static void VerifyPaelsTearsCycle2445()
+    {
+        // Synthetic Test A (Report 5.4.1):
+        // Player 10/70 HP, 3 BaseMaxEnergy, PaelsTears.
+        // Deterministic T1..T4 hands are each [Defend(1,5), Defend(1,5), Heavy(2,16), Strike(1,6), Strike(1,6)].
+        // Single 58 HP enemy: T1-T3 hits 10, T4 hits 99 (lethal).
+        // Without PaelsTears (3,3,3,3), max damage while surviving T1-T3 is <=50 < 58 -> unwinnable.
+        // With PaelsTears (2,4,4,5): T1 2 Defend + keep 1E -> T2 (5E) 2 Defend + Heavy(16) + keep 1E ->
+        //   T3 (5E) 2 Defend + Heavy(16) + keep 1E -> T4 (5E) Heavy(16)+Strike(6)+Strike(6)=28 >= 26 -> 0 HP loss T4 win!
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeEnergyTestCardDef(1, "DEFEND_IRONCLAD", CardType.Skill, TargetType.Self, baseCost: 1, baseBlock: 5),
+            MakeEnergyTestCardDef(2, "STRIKE_IRONCLAD", CardType.Attack, TargetType.AnyEnemy, baseCost: 1, baseDamage: 6),
+            MakeEnergyTestCardDef(3, "HEAVY_ATTACK", CardType.Attack, TargetType.AnyEnemy, baseCost: 2, baseDamage: 16),
+        ];
+        HotMonsterMachine machine = new()
+        {
+            MonsterDefId = 1,
+            MonsterEntry = "PAELS_TEARS_DUMMY",
+            InitialNode = 0,
+            Nodes =
+            [
+                MakeLinearMoveNode(0, "T1_HIT", 10, 1, 1),
+                MakeLinearMoveNode(1, "T2_HIT", 10, 1, 2),
+                MakeLinearMoveNode(2, "T3_HIT", 10, 1, 3),
+                MakeLinearMoveNode(3, "T4_NUKE", 99, 1, 3),
+            ],
+            NodeById = new Dictionary<string, short>(StringComparer.Ordinal)
+            {
+                ["T1_HIT"] = 0, ["T2_HIT"] = 1, ["T3_HIT"] = 2, ["T4_NUKE"] = 3,
+            },
+        };
+
+        HotRootBundle BuildBundle(bool withPaelsTears)
+        {
+            HotRelicId[] relics = withPaelsTears ? [HotRelicId.PaelsTears] : [];
+            HotRules rules = BuildSyntheticEnergyRelicRules(cards, [null!], relics, [machine], enemyCount: 1);
+            CombatHotState s = default;
+            s.ActiveHookMask = rules.StaticRelicHookMask;
+            s.CombatFlags = HotCombatFlags.IsInProgress;
+            s.CurrentSide = HotCombatSide.Player;
+            s.PlayerPhase = (byte)PlayerTurnPhase.Play;
+            s.RoundNumber = 1;
+            s.PlayerTurnNumber = 1;
+            s.Energy = 3;
+            s.Counters[(int)HotCounterSlot.BaseMaxEnergy] = 3;
+            s.Counters[(int)HotCounterSlot.BaseHandDraw] = 5;
+            s.MaxHandSize = 10;
+            s.NextCardUid = 200;
+            s.RelicStateCount = (byte)(withPaelsTears ? 1 : 0);
+            s.Player = new HotCreature
+            {
+                CombatId = 1,
+                CurrentHp = 10,
+                MaxHp = 70,
+                Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                SlotIdx = 0,
+            };
+            s.EnemyCount = 1;
+            s.RosterCount = 1;
+            s.ActiveEnemyRoster[0] = 0;
+            s.Enemies[0] = new HotEnemy
+            {
+                Vital = new HotCreature
+                {
+                    CombatId = 10,
+                    CurrentHp = 58,
+                    MaxHp = 58,
+                    Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                    SlotIdx = 3,
+                },
+                MonsterDefId = 1,
+                CurrentMoveNode = 0,
+                Flags = HotEnemyFlags.Awake,
+            };
+            ushort uid = 1;
+            void AddHandBatch(HotPileKind pile)
+            {
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, pile, HotPiles.ZoneCount(in s, pile));
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, pile, HotPiles.ZoneCount(in s, pile));
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 3, CardUid = uid++, BaseEnergyCost = 2, BaseStarCost = -1 }, pile, HotPiles.ZoneCount(in s, pile));
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, pile, HotPiles.ZoneCount(in s, pile));
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, pile, HotPiles.ZoneCount(in s, pile));
+            }
+            AddHandBatch(HotPileKind.Hand);
+            AddHandBatch(HotPileKind.Draw);
+            AddHandBatch(HotPileKind.Draw);
+            AddHandBatch(HotPileKind.Draw);
+            return new HotRootBundle(rules, s, null);
+        }
+
+        // Control: spend-all without PaelsTears MUST be unwinnable.
+        HotRootBundle noRelicBundle = BuildBundle(withPaelsTears: false);
+        HotSearchPolicy noRelicPolicy = new(
+            null, default, null, default,
+            startTurnNumber: 1, initialPlayerHp: 10, initialPlayerMaxHp: 70, initialEnemyCount: 1, initialLiveDeckCount: 20,
+            hasPaelsTears: false, hasIceCream: false, maxDegreeOfParallelism: 1);
+        HotPassOutcome noRelicOutcome = HotSearchCoordinator.RunSyntheticBeamPassForTest(
+            noRelicBundle, in noRelicPolicy, beamWidth: 64, maxNodes: 20_000, dop: 1, enableTurnBoundaryRollouts: true, out _);
+        Check(!noRelicOutcome.HasVictory,
+            $"PaelsTears control without relic unexpectedly found a victory (hpLost={noRelicOutcome.BestKey.ProjectedBattleHpLost}).");
+
+        // With PaelsTears: MUST find 0-HP-loss T4 victory at DOP=1 and bit-identical at DOP=8.
+        HotRootBundle tearsBundle = BuildBundle(withPaelsTears: true);
+        HotSearchPolicy policy1 = new(
+            null, default, null, default,
+            startTurnNumber: 1, initialPlayerHp: 10, initialPlayerMaxHp: 70, initialEnemyCount: 1, initialLiveDeckCount: 20,
+            hasPaelsTears: true, hasIceCream: false, maxDegreeOfParallelism: 1);
+        HotSearchPolicy policy8 = new(
+            null, default, null, default,
+            startTurnNumber: 1, initialPlayerHp: 10, initialPlayerMaxHp: 70, initialEnemyCount: 1, initialLiveDeckCount: 20,
+            hasPaelsTears: true, hasIceCream: false, maxDegreeOfParallelism: 8);
+
+        HotPassOutcome out1 = HotSearchCoordinator.RunSyntheticBeamPassForTest(
+            tearsBundle, in policy1, beamWidth: 64, maxNodes: 20_000, dop: 1, enableTurnBoundaryRollouts: true, out HotStepTrace trace1);
+        HotPassOutcome out8 = HotSearchCoordinator.RunSyntheticBeamPassForTest(
+            tearsBundle, in policy8, beamWidth: 64, maxNodes: 20_000, dop: 8, enableTurnBoundaryRollouts: true, out HotStepTrace trace8);
+
+        Check(out1.HasVictory && out1.BestKey.Won && out1.BestKey.ProjectedBattleHpLost == 0 && out1.BestKey.CombatEndedTurn == 4,
+            $"PaelsTears 2,4,4,5 failed to find 0-loss T4 win: hasWin={out1.HasVictory}, hpLost={out1.BestKey.ProjectedBattleHpLost}, turn={out1.BestKey.CombatEndedTurn}.");
+        Check(out8.HasVictory
+            && out1.BestKey == out8.BestKey
+            && out1.Stats.ExpandedParents == out8.Stats.ExpandedParents
+            && out1.Stats.Transitions == out8.Stats.Transitions
+            && trace1.Actions.AsSpan().SequenceEqual(trace8.Actions),
+            $"PaelsTears DOP=1 vs DOP=8 diverged: key1={out1.BestKey}, key8={out8.BestKey}, exp=({out1.Stats.ExpandedParents},{out8.Stats.ExpandedParents}).");
+
+        // Replay winning trace to verify T1 ends with 1E -> T2 starts with 5E (PaelsTears 2,4,4,5 verified!).
+        CombatHotState replay = tearsBundle.RootState;
+        HotColdSidecar? replayCold = null;
+        HotExecScratch scratch = new();
+        bool saw5EnergyAtT2 = false;
+        for (int i = 0; i < trace1.Length; i++)
+        {
+            HotStepResult stepRes = HotCombatEngine.Step(ref replay, ref replayCold, tearsBundle.Rules, scratch, trace1.Actions[i]);
+            Check(stepRes.Executed && !stepRes.NeedsChoice, $"PaelsTears replay failed at step {i}.");
+            if (trace1.Actions[i].Kind == HotActionKind.EndTurn && replay.PlayerTurnNumber == 2)
+                saw5EnergyAtT2 = replay.Energy == 5;
+        }
+        Check(saw5EnergyAtT2 && replay.TerminalOutcome == HotCombatOutcome.Victory && replay.Player.CurrentHp == 10,
+            $"PaelsTears replay did not trigger 5E at T2 or failed clean win: saw5E={saw5EnergyAtT2}, outcome={replay.TerminalOutcome}, hp={replay.Player.CurrentHp}.");
+
+        // Verify P0 DominatesCandidate & CompareOptionality protection under PaelsTears (turn boundary: 5E vs 3E).
+        // All 31 lower-energy nodes have strictly better Score, EnemyHp, PlayableHandCount, and equal OptionalityScore
+        // than holdNode, so without preserveEnergy holdNode is dominated and pruned, while with PaelsTears it is retained!
+        using HotNodeArena domArena = new();
+        using HotBeamRetention domRetention = new();
+        Span<int> domCands = stackalloc int[32];
+        for (int i = 0; i < 31; i++)
+        {
+            domCands[i] = domArena.AddNode(new HotSearchNode
+            {
+                Score = 900_000L - i * 1_000L, Turn = 2, Energy = 3, PlayerHp = 10 + (i / 16), EnemyHp = 52 - (i % 16), AliveEnemyCount = 1,
+                OptionalityScore = 6, PlayableHandCount = 4, BoardInvestment = 2,
+                Hash = new HotHash128((ulong)(200 + i), 1), StructuralHash = (ulong)(0x2000 + i),
+            });
+        }
+        int holdNode = domArena.AddNode(new HotSearchNode
+        {
+            Score = 800_000L, Turn = 2, Energy = 5, PlayerHp = 10, EnemyHp = 58, AliveEnemyCount = 1,
+            OptionalityScore = 6, PlayableHandCount = 3, BoardInvestment = 2,
+            Hash = new HotHash128(102, 1), StructuralHash = 0x1002UL,
+        });
+        domCands[31] = holdNode;
+        Span<int> domOut = stackalloc int[20];
+        int domKeptNoRelic = domRetention.PruneLayer(domCands, domArena, 20, domOut, in noRelicPolicy, isTurnBoundary: true, preferPotionBuckets: false, useRolloutScores: false);
+        bool keptNoRelic = false;
+        for (int i = 0; i < domKeptNoRelic; i++)
+            if (domOut[i] == holdNode) keptNoRelic = true;
+        int domKeptWithRelic = domRetention.PruneLayer(domCands, domArena, 20, domOut, in policy1, isTurnBoundary: true, preferPotionBuckets: false, useRolloutScores: false);
+        bool keptWithRelic = false;
+        for (int i = 0; i < domKeptWithRelic; i++)
+            if (domOut[i] == holdNode) keptWithRelic = true;
+        Check(!keptNoRelic && keptWithRelic,
+            $"HotBeamRetention energy protection mismatch: keptNoRelic={keptNoRelic}, keptWithRelic={keptWithRelic}.");
+    }
+
+    private static void VerifyIceCreamBank009Whirlwind()
+    {
+        // Synthetic Test B (Report 5.4.2):
+        // Player 40/50 HP, 3 BaseMaxEnergy, IceCream.
+        // 2 enemies, 44 HP each: T1-T2 charge (0 incoming), T3 nuke 50 each (100 lethal).
+        // T1 hand: [Defend x4, Strike(6)]; T2 draw: [Defend x4, Strike(6)]; T3 draw: [Whirlwind(X,5 AoE), Strike x2, Defend x2].
+        // Unique mathematically possible win: bank 0,0,9 energy -> T3 Whirlwind(9) deals 45 AoE double kill -> 0 HP loss!
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeEnergyTestCardDef(1, "DEFEND_IRONCLAD", CardType.Skill, TargetType.Self, baseCost: 1, baseBlock: 5),
+            MakeEnergyTestCardDef(2, "STRIKE_IRONCLAD", CardType.Attack, TargetType.AnyEnemy, baseCost: 1, baseDamage: 6),
+            MakeEnergyTestCardDef(3, "WHIRLWIND", CardType.Attack, TargetType.AllEnemies, baseCost: 0, baseDamage: 5, cardId: HotCustomCardId.Whirlwind),
+        ];
+        HotMonsterMachine machine = new()
+        {
+            MonsterDefId = 1,
+            MonsterEntry = "ICE_CREAM_CHARGER",
+            InitialNode = 0,
+            Nodes =
+            [
+                MakeLinearMoveNode(0, "T1_CHARGE", 0, 0, 1),
+                MakeLinearMoveNode(1, "T2_CHARGE", 0, 0, 2),
+                MakeLinearMoveNode(2, "T3_NUKE", 50, 1, 2),
+            ],
+            NodeById = new Dictionary<string, short>(StringComparer.Ordinal)
+            {
+                ["T1_CHARGE"] = 0, ["T2_CHARGE"] = 1, ["T3_NUKE"] = 2,
+            },
+        };
+
+        HotRootBundle BuildBundle(bool withIceCream)
+        {
+            HotRelicId[] relics = withIceCream ? [HotRelicId.IceCream] : [];
+            HotRules rules = BuildSyntheticEnergyRelicRules(cards, [null!], relics, [machine], enemyCount: 2);
+            CombatHotState s = default;
+            s.ActiveHookMask = rules.StaticRelicHookMask;
+            s.CombatFlags = HotCombatFlags.IsInProgress;
+            s.CurrentSide = HotCombatSide.Player;
+            s.PlayerPhase = (byte)PlayerTurnPhase.Play;
+            s.RoundNumber = 1;
+            s.PlayerTurnNumber = 1;
+            s.Energy = 3;
+            s.Counters[(int)HotCounterSlot.BaseMaxEnergy] = 3;
+            s.Counters[(int)HotCounterSlot.BaseHandDraw] = 5;
+            s.MaxHandSize = 10;
+            s.NextCardUid = 200;
+            s.Player = new HotCreature
+            {
+                CombatId = 1,
+                CurrentHp = 40,
+                MaxHp = 50,
+                Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                SlotIdx = 0,
+            };
+            s.EnemyCount = 2;
+            s.RosterCount = 2;
+            for (byte e = 0; e < 2; e++)
+            {
+                s.ActiveEnemyRoster[e] = e;
+                s.Enemies[e] = new HotEnemy
+                {
+                    Vital = new HotCreature
+                    {
+                        CombatId = (uint)(10 + e),
+                        CurrentHp = 44,
+                        MaxHp = 44,
+                        Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                        SlotIdx = (byte)(3 + e),
+                    },
+                    MonsterDefId = 1,
+                    CurrentMoveNode = 0,
+                    Flags = HotEnemyFlags.Awake,
+                };
+            }
+            ushort uid = 1;
+            // T1 Hand: [Defend x4, Strike]
+            for (int i = 0; i < 4; i++)
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, s.HandCount);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, s.HandCount);
+            // T2 Draw (top 5): [Defend x4, Strike]
+            for (int i = 0; i < 4; i++)
+                HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, s.DrawCount);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, s.DrawCount);
+            // T3 Draw (next 5): [Whirlwind(CostsX), Strike x2, Defend x2]
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 3, CardUid = uid++, BaseEnergyCost = 0, BaseStarCost = -1, Flags = HotCardFlags.CostsX }, HotPileKind.Draw, s.DrawCount);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, s.DrawCount);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, s.DrawCount);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, s.DrawCount);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = uid++, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, s.DrawCount);
+            return new HotRootBundle(rules, s, null);
+        }
+
+        // Control: without IceCream, T3 has only 3E -> Whirlwind(3)=15 AoE -> unwinnable.
+        HotRootBundle noRelicBundle = BuildBundle(withIceCream: false);
+        HotSearchPolicy noRelicPolicy = new(
+            null, default, null, default,
+            startTurnNumber: 1, initialPlayerHp: 40, initialPlayerMaxHp: 50, initialEnemyCount: 2, initialLiveDeckCount: 15,
+            hasPaelsTears: false, hasIceCream: false, maxDegreeOfParallelism: 1);
+        HotPassOutcome noRelicOutcome = HotSearchCoordinator.RunSyntheticBeamPassForTest(
+            noRelicBundle, in noRelicPolicy, beamWidth: 64, maxNodes: 20_000, dop: 1, enableTurnBoundaryRollouts: true, out _);
+        Check(!noRelicOutcome.HasVictory,
+            $"IceCream control without relic unexpectedly found a victory (hpLost={noRelicOutcome.BestKey.ProjectedBattleHpLost}).");
+
+        // With IceCream: MUST find 0-HP-loss T3 9E Whirlwind double kill at DOP=1 and bit-identical at DOP=8.
+        HotRootBundle iceBundle = BuildBundle(withIceCream: true);
+        HotSearchPolicy policy1 = new(
+            null, default, null, default,
+            startTurnNumber: 1, initialPlayerHp: 40, initialPlayerMaxHp: 50, initialEnemyCount: 2, initialLiveDeckCount: 15,
+            hasPaelsTears: false, hasIceCream: true, maxDegreeOfParallelism: 1);
+        HotSearchPolicy policy8 = new(
+            null, default, null, default,
+            startTurnNumber: 1, initialPlayerHp: 40, initialPlayerMaxHp: 50, initialEnemyCount: 2, initialLiveDeckCount: 15,
+            hasPaelsTears: false, hasIceCream: true, maxDegreeOfParallelism: 8);
+
+        HotPassOutcome out1 = HotSearchCoordinator.RunSyntheticBeamPassForTest(
+            iceBundle, in policy1, beamWidth: 64, maxNodes: 20_000, dop: 1, enableTurnBoundaryRollouts: true, out HotStepTrace trace1);
+        HotPassOutcome out8 = HotSearchCoordinator.RunSyntheticBeamPassForTest(
+            iceBundle, in policy8, beamWidth: 64, maxNodes: 20_000, dop: 8, enableTurnBoundaryRollouts: true, out HotStepTrace trace8);
+
+        Check(out1.HasVictory && out1.BestKey.Won && out1.BestKey.ProjectedBattleHpLost == 0 && out1.BestKey.CombatEndedTurn == 3,
+            $"IceCream 0,0,9 Whirlwind failed to find 0-loss T3 win: hasWin={out1.HasVictory}, hpLost={out1.BestKey.ProjectedBattleHpLost}, turn={out1.BestKey.CombatEndedTurn}.");
+        Check(out8.HasVictory
+            && out1.BestKey == out8.BestKey
+            && out1.Stats.ExpandedParents == out8.Stats.ExpandedParents
+            && out1.Stats.Transitions == out8.Stats.Transitions
+            && trace1.Actions.AsSpan().SequenceEqual(trace8.Actions),
+            $"IceCream DOP=1 vs DOP=8 diverged: key1={out1.BestKey}, key8={out8.BestKey}, exp=({out1.Stats.ExpandedParents},{out8.Stats.ExpandedParents}).");
+
+        // Replay winning trace to confirm 0,0,9 energy curve and 9E Whirlwind double kill!
+        CombatHotState replay = iceBundle.RootState;
+        HotColdSidecar? replayCold = null;
+        HotExecScratch scratch = new();
+        bool saw6AtT2 = false;
+        bool saw9AtT3 = false;
+        for (int i = 0; i < trace1.Length; i++)
+        {
+            HotStepResult stepRes = HotCombatEngine.Step(ref replay, ref replayCold, iceBundle.Rules, scratch, trace1.Actions[i]);
+            Check(stepRes.Executed && !stepRes.NeedsChoice, $"IceCream replay failed at step {i}.");
+            if (trace1.Actions[i].Kind == HotActionKind.EndTurn)
+            {
+                if (replay.PlayerTurnNumber == 2) saw6AtT2 = replay.Energy == 6;
+                if (replay.PlayerTurnNumber == 3) saw9AtT3 = replay.Energy == 9;
+            }
+        }
+        Check(saw6AtT2 && saw9AtT3 && replay.TerminalOutcome == HotCombatOutcome.Victory && replay.Player.CurrentHp == 40,
+            $"IceCream replay did not bank 0,0,9 or failed clean win: saw6={saw6AtT2}, saw9={saw9AtT3}, outcome={replay.TerminalOutcome}, hp={replay.Player.CurrentHp}.");
+
+        // Direct Rollout Pilot B check at T1 boundary (after T1 EndTurn -> T2 with 6E): Pilot B MUST directly promote 0-loss T3 win!
+        CombatHotState t2State = iceBundle.RootState;
+        HotColdSidecar? t2Cold = null;
+        _ = HotCombatEngine.Step(ref t2State, ref t2Cold, iceBundle.Rules, scratch, HotAction.EndTurn());
+        Check(t2State.PlayerTurnNumber == 2 && t2State.Energy == 6,
+            $"Expected T2 start with 6E, got turn={t2State.PlayerTurnNumber}, E={t2State.Energy}.");
+        HotEvalLookup iceLookup = new(iceBundle.Rules);
+        using HotNodeArena roArena = new();
+        using PackedStateArena roStates = new();
+        using HotRolloutEvaluator rollout = new(1);
+        int packedLen = HotStatePacker.ComputePackedSize(in t2State);
+        int written = HotStatePacker.Pack(ref t2State, ref t2Cold, roStates.Reserve(packedLen), canonicalize: true);
+        HotStateHandle hT2 = roStates.CommitReserved(written);
+        HotFastSummary t2Sum = HotEvaluator.ExtractStage1(in t2State, in policy1);
+        HotEvaluator.EvaluateState(in t2State, t2Cold, iceBundle.Rules, in policy1, in iceLookup, in t2Sum, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures t2Feat);
+        int t2NodeId = roArena.AddNode(new HotSearchNode
+        {
+            ParentId = -1,
+            StateHandle = hT2,
+            Hash = HotHash.ComputeHash(roStates.GetSpan(hT2), t2Cold),
+            Turn = 2,
+            ActionCount = 1,
+            Score = t2Feat.Score,
+            PlayerHp = t2Sum.PlayerHp,
+            EnemyHp = t2Sum.EnemyHpSum,
+            AliveEnemyCount = t2Sum.AliveEnemyCount,
+            Energy = (byte)t2State.Energy,
+        });
+        Span<int> shortlist = stackalloc int[1] { t2NodeId };
+        List<int> roVictories = [];
+        HotRolloutStats roStats = default;
+        rollout.EvaluateTurnBoundary(shortlist, roArena, roStates, iceBundle.Rules, in policy1, in iceLookup, HotEvalMode.Balanced, horizonTurns: 4, roVictories, ref roStats, CancellationToken.None);
+        Check(roVictories.Count > 0 && roStats.RolloutVictoriesFound > 0 && roStats.RolloutVictoriesPromoted > 0,
+            $"IceCream Pilot B failed to promote T3 9E Whirlwind victory directly from T2(6E) boundary (victories={roVictories.Count}, found={roStats.RolloutVictoriesFound}, promoted={roStats.RolloutVictoriesPromoted}).");
+    }
+
+    private static void VerifyEnergyRelicKernelAndZeroAlloc()
+    {
+        // Synthetic Test C (Report 5.4.3):
+        // 1) IceCream Turn 1 reset (IceCream.cs:16-19) & Turn 2+ carryover + IceCream HookMask == None.
+        // 2) PaelsTears + IceCream stacked carryover: E + MaxEnergy + 2.
+        // 3) 0-cost card preserves leftover energy (triggers PaelsTears); CostsX drains to 0 (no PaelsTears).
+        // 4) ExtraTurnPower triggers PaelsTears +2 energy.
+        // 5) HotHash / ComputeStructuralHash / HotTranspositionTable distinguish Energy & PaelsTears state.
+        // 6) Zero managed heap allocation (0 B) in HotEvaluator, HotRolloutEvaluator, HotBeamRetention.
+        Check(HotRelicCatalog.Get(HotRelicId.IceCream).HookMask == HotHookMask.None,
+            $"Expected IceCream HookMask.None, got {HotRelicCatalog.Get(HotRelicId.IceCream).HookMask}.");
+
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeEnergyTestCardDef(1, "STRIKE_IRONCLAD", CardType.Attack, TargetType.AnyEnemy, baseCost: 1, baseDamage: 6),
+            MakeEnergyTestCardDef(2, "HEAVY_ATTACK", CardType.Attack, TargetType.AnyEnemy, baseCost: 2, baseDamage: 12),
+            MakeEnergyTestCardDef(3, "ZERO_STRIKE", CardType.Attack, TargetType.AnyEnemy, baseCost: 0, baseDamage: 3),
+            MakeEnergyTestCardDef(4, "WHIRLWIND", CardType.Attack, TargetType.AllEnemies, baseCost: 0, baseDamage: 5, cardId: HotCustomCardId.Whirlwind),
+            MakeEnergyTestCardDef(5, "DEFEND_IRONCLAD", CardType.Skill, TargetType.Self, baseCost: 1, baseBlock: 5),
+        ];
+        HotPowerDef[] powers =
+        [
+            null!,
+            MakeSyntheticPowerDef(1, HotPowerId.ExtraTurnPower, HotPowerDomain.Core, "EXTRA_TURN_POWER", PowerType.Buff, HotHookMask.ShouldTakeExtraTurn | HotHookMask.AfterTurnEnd),
+        ];
+        HotMonsterMachine idleMachine = new()
+        {
+            MonsterDefId = 1,
+            MonsterEntry = "IDLE_DUMMY",
+            InitialNode = 0,
+            Nodes = [MakeLinearMoveNode(0, "IDLE", 0, 0, 0)],
+            NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["IDLE"] = 0 },
+        };
+
+        CombatHotState MakeBaseState(HotRules rules, int startEnergy, bool pendingTurnSetup = false)
+        {
+            CombatHotState s = default;
+            s.ActiveHookMask = rules.StaticRelicHookMask;
+            s.CombatFlags = HotCombatFlags.IsInProgress | (pendingTurnSetup ? HotCombatFlags.PendingTurnSetup : HotCombatFlags.None);
+            s.CurrentSide = HotCombatSide.Player;
+            s.PlayerPhase = (byte)(pendingTurnSetup ? PlayerTurnPhase.Start : PlayerTurnPhase.Play);
+            s.RoundNumber = 1;
+            s.PlayerTurnNumber = 1;
+            s.Energy = startEnergy;
+            s.Counters[(int)HotCounterSlot.BaseMaxEnergy] = 3;
+            s.Counters[(int)HotCounterSlot.BaseHandDraw] = 5;
+            s.MaxHandSize = 10;
+            s.NextCardUid = 200;
+            s.RelicStateCount = (byte)rules.StatefulRelicOrder.Length;
+            s.Player = new HotCreature
+            {
+                CombatId = 1,
+                CurrentHp = 70,
+                MaxHp = 70,
+                Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                SlotIdx = 0,
+            };
+            s.EnemyCount = 1;
+            s.RosterCount = 1;
+            s.ActiveEnemyRoster[0] = 0;
+            s.Enemies[0] = new HotEnemy
+            {
+                Vital = new HotCreature
+                {
+                    CombatId = 10,
+                    CurrentHp = 200,
+                    MaxHp = 200,
+                    Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                    SlotIdx = 3,
+                },
+                MonsterDefId = 1,
+                CurrentMoveNode = 0,
+                Flags = HotEnemyFlags.Awake,
+            };
+            return s;
+        }
+
+        HotExecScratch scratch = new();
+
+        // (1) IceCream Turn 1 reset (2 pre-existing -> reset to 3, NOT 5), then Turn 2+ carryover (leave 2 -> 5).
+        {
+            HotRules iceRules = BuildSyntheticEnergyRelicRules(cards, powers, [HotRelicId.IceCream], [idleMachine], enemyCount: 1);
+            CombatHotState s = MakeBaseState(iceRules, startEnergy: 2, pendingTurnSetup: true);
+            HotColdSidecar? cold = null;
+            HotStepResult setupRes = HotCombatEngine.Step(ref s, ref cold, iceRules, scratch, HotAction.TurnSetup());
+            Check(setupRes.Executed && s.PlayerTurnNumber == 1 && s.Energy == 3,
+                $"IceCream Turn 1 must reset Energy to 3 (not accumulate), got turn={s.PlayerTurnNumber}, E={s.Energy}.");
+            s.Energy = 2;
+            HotStepResult endRes = HotCombatEngine.Step(ref s, ref cold, iceRules, scratch, HotAction.EndTurn());
+            Check(endRes.Executed && s.PlayerTurnNumber == 2 && s.Energy == 5,
+                $"IceCream Turn 2 carryover expected E=5 (2+3), got turn={s.PlayerTurnNumber}, E={s.Energy}.");
+        }
+
+        // (2) PaelsTears + IceCream stacked carryover: E(2) + MaxEnergy(3) + PaelsTears(2) = 7.
+        HotRules bothRules = BuildSyntheticEnergyRelicRules(cards, powers, [HotRelicId.PaelsTears, HotRelicId.IceCream], [idleMachine], enemyCount: 1);
+        byte paelsSlot = bothRules.GetRelicStateSlot(HotRelicId.PaelsTears);
+        {
+            CombatHotState s = MakeBaseState(bothRules, startEnergy: 2);
+            HotColdSidecar? cold = null;
+            HotStepResult res = HotCombatEngine.Step(ref s, ref cold, bothRules, scratch, HotAction.EndTurn());
+            Check(res.Executed && s.PlayerTurnNumber == 2 && s.Energy == 7 && s.RelicStates[paelsSlot].Current == 1,
+                $"PaelsTears + IceCream stacked carryover expected E=7 (2+3+2), got turn={s.PlayerTurnNumber}, E={s.Energy}, flag={s.RelicStates[paelsSlot].Current}.");
+        }
+
+        // (3) 0-cost card preserves leftover energy (triggers PaelsTears -> 5E); CostsX drains to 0 (no PaelsTears -> 3E).
+        HotRules tearsRules = BuildSyntheticEnergyRelicRules(cards, powers, [HotRelicId.PaelsTears], [idleMachine], enemyCount: 1);
+        byte tearsOnlySlot = tearsRules.GetRelicStateSlot(HotRelicId.PaelsTears);
+        {
+            CombatHotState s = MakeBaseState(tearsRules, startEnergy: 3);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = 1, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 3, CardUid = 2, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+            HotColdSidecar? cold = null;
+            _ = HotCombatEngine.Step(ref s, ref cold, tearsRules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0)); // 3->1
+            _ = HotCombatEngine.Step(ref s, ref cold, tearsRules, scratch, new HotAction(HotActionKind.PlayCard, 0, 0)); // 0-cost, stays 1
+            Check(s.Energy == 1, $"Expected 1E after 2-cost + 0-cost, got {s.Energy}.");
+            _ = HotCombatEngine.Step(ref s, ref cold, tearsRules, scratch, HotAction.EndTurn());
+            Check(s.PlayerTurnNumber == 2 && s.Energy == 5 && s.RelicStates[tearsOnlySlot].Current == 1,
+                $"0-cost card should preserve PaelsTears (+2 -> 5E), got E={s.Energy}, flag={s.RelicStates[tearsOnlySlot].Current}.");
+        }
+        {
+            CombatHotState s = MakeBaseState(tearsRules, startEnergy: 3);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 4, CardUid = 1, BaseEnergyCost = 0, BaseStarCost = -1, Flags = HotCardFlags.CostsX }, HotPileKind.Hand, 0);
+            HotColdSidecar? cold = null;
+            _ = HotCombatEngine.Step(ref s, ref cold, tearsRules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1)); // Whirlwind(3) -> 0E
+            Check(s.Energy == 0 && s.Enemies[0].Vital.CurrentHp == 185,
+                $"Whirlwind(3) expected E=0 & enemy HP=185, got E={s.Energy}, hp={s.Enemies[0].Vital.CurrentHp}.");
+            _ = HotCombatEngine.Step(ref s, ref cold, tearsRules, scratch, HotAction.EndTurn());
+            Check(s.PlayerTurnNumber == 2 && s.Energy == 3 && s.RelicStates[tearsOnlySlot].Current == 0,
+                $"CostsX drain to 0E must NOT trigger PaelsTears, got E={s.Energy}, flag={s.RelicStates[tearsOnlySlot].Current}.");
+        }
+
+        // (4) ExtraTurnPower triggers PaelsTears +2 energy without advancing RoundNumber.
+        {
+            CombatHotState s = MakeBaseState(tearsRules, startEnergy: 1);
+            HotColdSidecar? cold = null;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, tearsRules, scratch, 0, 0, HotPowerId.ExtraTurnPower, 1);
+            _ = HotCombatEngine.Step(ref s, ref cold, tearsRules, scratch, HotAction.EndTurn());
+            Check(s.PlayerTurnNumber == 2 && s.RoundNumber == 1 && s.Energy == 5,
+                $"ExtraTurnPower + PaelsTears expected turn=2, round=1, E=5, got turn={s.PlayerTurnNumber}, round={s.RoundNumber}, E={s.Energy}.");
+        }
+
+        // (5) HotHash / ComputeStructuralHash / HotTranspositionTable distinguish Energy and PaelsTears slot.
+        {
+            using PackedStateArena hashStates = new();
+            using HotTranspositionTable hashTt = new();
+            CombatHotState sA = MakeBaseState(bothRules, startEnergy: 1);
+            CombatHotState sB = MakeBaseState(bothRules, startEnergy: 0);
+            CombatHotState sC = MakeBaseState(bothRules, startEnergy: 1);
+            sC.RelicStates[paelsSlot].Current = 1;
+
+            HotColdSidecar? cA = null, cB = null, cC = null;
+            int lA = HotStatePacker.Pack(ref sA, ref cA, hashStates.Reserve(HotStatePacker.ComputePackedSize(in sA)), canonicalize: true);
+            HotStateHandle hA = hashStates.CommitReserved(lA);
+            int lB = HotStatePacker.Pack(ref sB, ref cB, hashStates.Reserve(HotStatePacker.ComputePackedSize(in sB)), canonicalize: true);
+            HotStateHandle hB = hashStates.CommitReserved(lB);
+            int lC = HotStatePacker.Pack(ref sC, ref cC, hashStates.Reserve(HotStatePacker.ComputePackedSize(in sC)), canonicalize: true);
+            HotStateHandle hC = hashStates.CommitReserved(lC);
+
+            HotHash128 hhA = HotHash.ComputeHash(hashStates.GetSpan(hA), cA);
+            HotHash128 hhB = HotHash.ComputeHash(hashStates.GetSpan(hB), cB);
+            HotHash128 hhC = HotHash.ComputeHash(hashStates.GetSpan(hC), cC);
+            ulong shA = HotHash.ComputeStructuralHash(hashStates.GetSpan(hA), cA);
+            ulong shB = HotHash.ComputeStructuralHash(hashStates.GetSpan(hB), cB);
+            ulong shC = HotHash.ComputeStructuralHash(hashStates.GetSpan(hC), cC);
+            Check(hhA != hhB && hhA != hhC && shA != shB && shA != shC,
+                "HotHash / StructuralHash failed to distinguish Energy or PaelsTears state.");
+
+            HotTtQuality q = new(100, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 10);
+            HotTtProbeData pA = new(hhA, q);
+            HotTtProbeData pB = new(hhB, q);
+            HotTtProbeData pC = new(hhC, q);
+            hashTt.InsertAdmitted(in pA, hA, cA, hashStates, -1);
+            Check(hashTt.CheckDominance(in pB, hashStates.GetSpan(hB), cB, hashStates, out _) == HotTtResult.Admitted
+                && hashTt.CheckDominance(in pC, hashStates.GetSpan(hC), cC, hashStates, out _) == HotTtResult.Admitted,
+                "HotTranspositionTable falsely collapsed states with distinct Energy or PaelsTears state.");
+        }
+
+        // (6) Zero managed heap allocation (0 B) for Evaluator, Rollout, and BeamRetention under PaelsTears + IceCream.
+        {
+            HotSearchPolicy bothPolicy = new(
+                null, default, null, default,
+                startTurnNumber: 1, initialPlayerHp: 70, initialPlayerMaxHp: 70, initialEnemyCount: 1, initialLiveDeckCount: 5,
+                hasPaelsTears: true, hasIceCream: true, maxDegreeOfParallelism: 1);
+            HotEvalLookup bothLookup = new(bothRules);
+            CombatHotState s = MakeBaseState(bothRules, startEnergy: 4);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 4, CardUid = 2, BaseEnergyCost = 0, BaseStarCost = -1, Flags = HotCardFlags.CostsX }, HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 5, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 2);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 2, CardUid = 4, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+            HotPiles.AddCard(ref s, new HotCard { CardDefId = 5, CardUid = 5, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 1);
+
+            // Warmup & measure HotEvaluator.EvaluateState (0 B)
+            HotFastSummary sum = HotEvaluator.ExtractStage1(in s, in bothPolicy);
+            HotEvaluator.EvaluateState(in s, null, bothRules, in bothPolicy, in bothLookup, in sum, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures featWarm, computeStructSigs: true);
+            long evalBefore = GC.GetAllocatedBytesForCurrentThread();
+            HotEvaluator.EvaluateState(in s, null, bothRules, in bothPolicy, in bothLookup, in sum, 0, 1, HotEvalMode.Balanced, out HotEvalFeatures featCheck, computeStructSigs: true);
+            long evalAlloc = GC.GetAllocatedBytesForCurrentThread() - evalBefore;
+            Check(evalAlloc == 0 && featCheck.Score == featWarm.Score && featCheck.BoardInvestment == featWarm.BoardInvestment && featCheck.OptionalityScore == featWarm.OptionalityScore,
+                $"HotEvaluator allocated {evalAlloc} B or diverged under PaelsTears+IceCream.");
+
+            // Warmup & measure HotRolloutEvaluator.EvaluateTurnBoundary (0 B)
+            using HotNodeArena roArena = new();
+            using PackedStateArena roStates = new();
+            using HotRolloutEvaluator rollout = new(1);
+            HotColdSidecar? sCold = null;
+            int plen = HotStatePacker.Pack(ref s, ref sCold, roStates.Reserve(HotStatePacker.ComputePackedSize(in s)), canonicalize: true);
+            HotStateHandle sh = roStates.CommitReserved(plen);
+            int nid1 = roArena.AddNode(new HotSearchNode { ParentId = -1, StateHandle = sh, Hash = HotHash.ComputeHash(roStates.GetSpan(sh), null), Turn = 1, PlayerHp = 70, EnemyHp = 200, AliveEnemyCount = 1, Energy = 4 });
+            int nid2 = roArena.AddNode(new HotSearchNode { ParentId = -1, StateHandle = sh, Hash = new HotHash128(9999, 1), Turn = 1, PlayerHp = 70, EnemyHp = 200, AliveEnemyCount = 1, Energy = 4 });
+            List<int> roWins = new(4);
+            HotRolloutStats roStats = default;
+            Span<int> warmIds = stackalloc int[1] { nid1 };
+            rollout.EvaluateTurnBoundary(warmIds, roArena, roStates, bothRules, in bothPolicy, in bothLookup, HotEvalMode.Balanced, horizonTurns: 2, roWins, ref roStats, CancellationToken.None);
+            roWins.Clear();
+            Span<int> measIds = stackalloc int[1] { nid2 };
+            long roBefore = GC.GetAllocatedBytesForCurrentThread();
+            rollout.EvaluateTurnBoundary(measIds, roArena, roStates, bothRules, in bothPolicy, in bothLookup, HotEvalMode.Balanced, horizonTurns: 2, roWins, ref roStats, CancellationToken.None);
+            long roAlloc = GC.GetAllocatedBytesForCurrentThread() - roBefore;
+            Check(roAlloc == 0, $"HotRolloutEvaluator allocated {roAlloc} managed bytes under PaelsTears+IceCream.");
+
+            // Warmup & measure HotBeamRetention.PruneLayer with preserveEnergy=true (0 B)
+            using HotNodeArena retArena = new();
+            using HotBeamRetention retention = new(64);
+            Span<int> retIn = stackalloc int[16];
+            for (int i = 0; i < 16; i++)
+            {
+                retIn[i] = retArena.AddNode(new HotSearchNode
+                {
+                    Hash = new HotHash128((ulong)(500 + i), 1),
+                    Score = 500_000L - i * 1_000L,
+                    Turn = 2,
+                    PlayerHp = 70,
+                    EnemyHp = 180 + i,
+                    AliveEnemyCount = 1,
+                    Energy = (byte)(i % 10),
+                    OptionalityScore = (byte)(3 + (i % 6)),
+                    BoardInvestment = (byte)(2 + (i % 4)),
+                });
+            }
+            Span<int> retOut = stackalloc int[8];
+            retention.PrepareMember(16, 8);
+            _ = retention.PruneLayer(retIn, retArena, 8, retOut, in bothPolicy, isTurnBoundary: true, preferPotionBuckets: false, useRolloutScores: false);
+            long retBefore = GC.GetAllocatedBytesForCurrentThread();
+            int retKept = retention.PruneLayer(retIn, retArena, 8, retOut, in bothPolicy, isTurnBoundary: true, preferPotionBuckets: false, useRolloutScores: false);
+            long retAlloc = GC.GetAllocatedBytesForCurrentThread() - retBefore;
+            Check(retAlloc == 0 && retKept == 8, $"HotBeamRetention allocated {retAlloc} B (kept={retKept}) under PaelsTears+IceCream.");
+        }
     }
 
     public static int RunParityChecks(string[] args)

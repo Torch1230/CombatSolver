@@ -6059,21 +6059,32 @@ internal static class HotSearchCoordinator
             return cap;
         }
 
+        bool preserveEnergy = policy.HasEnergyCarryoverRelic && cap >= 4 && cap < n;
+
         Span<int> counts = stackalloc int[HotBeamRetention.MaxPotionBuckets];
         counts.Clear();
+        Span<int> energyCounts = stackalloc int[HotBeamRetention.MaxPotionBuckets];
+        energyCounts.Clear();
         for (int i = 0; i < n; i++)
         {
-            int b = HotBeamRetention.ComputePotionBucketIndex(in arena.GetRef(activeFrontier[i]));
+            ref readonly HotSearchNode node = ref arena.GetRef(activeFrontier[i]);
+            int b = HotBeamRetention.ComputePotionBucketIndex(in node);
             counts[b]++;
+            if (preserveEnergy && node.Energy > 0)
+                energyCounts[b]++;
         }
 
         int activeBuckets = 0;
+        int onlyBucket = 0;
         for (int b = 0; b < HotBeamRetention.MaxPotionBuckets; b++)
         {
             if (counts[b] > 0)
+            {
                 activeBuckets++;
+                onlyBucket = b;
+            }
         }
-        if (activeBuckets <= 1)
+        if (activeBuckets <= 1 && !preserveEnergy)
         {
             activeFrontier[..cap].CopyTo(output);
             return cap;
@@ -6082,35 +6093,70 @@ internal static class HotSearchCoordinator
         // Compute per-bucket quotas (round-robin starting from bucket 1 when preferring potions).
         Span<int> quotas = stackalloc int[HotBeamRetention.MaxPotionBuckets];
         quotas.Clear();
-        int remaining = cap;
-        int startBucket = preferPotionBuckets ? 1 : 0;
-        while (remaining > 0)
+        if (activeBuckets <= 1)
         {
-            bool progressed = false;
-            for (int step = 0; step < HotBeamRetention.MaxPotionBuckets && remaining > 0; step++)
+            quotas[onlyBucket] = cap;
+        }
+        else
+        {
+            int remaining = cap;
+            int startBucket = preferPotionBuckets ? 1 : 0;
+            while (remaining > 0)
             {
-                int b = (startBucket + step) % HotBeamRetention.MaxPotionBuckets;
-                if (quotas[b] < counts[b])
+                bool progressed = false;
+                for (int step = 0; step < HotBeamRetention.MaxPotionBuckets && remaining > 0; step++)
                 {
-                    quotas[b]++;
-                    remaining--;
-                    progressed = true;
+                    int b = (startBucket + step) % HotBeamRetention.MaxPotionBuckets;
+                    if (quotas[b] < counts[b])
+                    {
+                        quotas[b]++;
+                        remaining--;
+                        progressed = true;
+                    }
                 }
+                if (!progressed)
+                    break;
             }
-            if (!progressed)
-                break;
         }
 
-        // Single pass over Score-sorted activeFrontier collecting the top quotas[b] from each bucket.
+        Span<int> energyReserve = stackalloc int[HotBeamRetention.MaxPotionBuckets];
+        energyReserve.Clear();
+        if (preserveEnergy)
+        {
+            for (int b = 0; b < HotBeamRetention.MaxPotionBuckets; b++)
+            {
+                if (quotas[b] >= 4 && energyCounts[b] > 0)
+                    energyReserve[b] = Math.Min(Math.Min(2, quotas[b] / 4), energyCounts[b]);
+            }
+        }
+
+        // Single pass over Score-sorted activeFrontier collecting the top quotas[b] from each bucket,
+        // reserving up to min(2, quota/4) seats per active bucket for Energy > 0 lines under carryover energy relics.
         Span<int> taken = stackalloc int[HotBeamRetention.MaxPotionBuckets];
         taken.Clear();
+        Span<int> takenEnergy = stackalloc int[HotBeamRetention.MaxPotionBuckets];
+        takenEnergy.Clear();
         int written = 0;
         for (int i = 0; i < n && written < cap; i++)
         {
             int nid = activeFrontier[i];
-            int b = HotBeamRetention.ComputePotionBucketIndex(in arena.GetRef(nid));
+            ref readonly HotSearchNode node = ref arena.GetRef(nid);
+            int b = HotBeamRetention.ComputePotionBucketIndex(in node);
             if (taken[b] >= quotas[b])
                 continue;
+            if (preserveEnergy)
+            {
+                if (node.Energy == 0)
+                {
+                    int stillNeedEnergy = energyReserve[b] - takenEnergy[b];
+                    if (stillNeedEnergy > 0 && (quotas[b] - taken[b]) <= stillNeedEnergy)
+                        continue;
+                }
+                else
+                {
+                    takenEnergy[b]++;
+                }
+            }
             taken[b]++;
             output[written++] = nid;
         }
@@ -7120,6 +7166,81 @@ internal static class HotSearchCoordinator
                 root, displayNames, battleDamage, policy, rootBundle, in hotPolicy, rootPotionCosts,
                 nodeArena, in pass, tt, pass.Stats.ExpandedParents, pass.Stats.Transitions,
                 pass.Stats.ChoiceBranches, pass.Stats.WorkerAllocatedBytes, requestClock.Elapsed, 0, 0);
+        }
+        finally
+        {
+            mainStateArena.Dispose();
+            compactStateArena.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Internal test helper for zero-RNG synthetic <see cref="HotRootBundle"/> verification without live game runtime:
+    /// executes a full beam + turn-boundary rollout pass and extracts the winning/best <see cref="HotStepTrace"/>.
+    /// </summary>
+    internal static HotPassOutcome RunSyntheticBeamPassForTest(
+        HotRootBundle rootBundle,
+        in HotSearchPolicy hotPolicy,
+        int beamWidth,
+        int maxNodes,
+        int dop,
+        bool enableTurnBoundaryRollouts,
+        out HotStepTrace trace)
+    {
+        Stopwatch requestClock = Stopwatch.StartNew();
+        HotEvalLookup evalLookup = new(rootBundle.Rules);
+        short[] rootPotionCosts = [];
+        SolverSearchProfile profile = SolverSearchProfile.Wide(beamWidth, maxNodes);
+        HotSearchBudget budget = new(requestClock, 30_000L, CancellationToken.None);
+        int effectiveDop = Math.Clamp(dop, 1, HotSearchConstants.MaximumSearchMaxDegreeOfParallelism);
+
+        using HotNodeArena nodeArena = new();
+        using HotTranspositionTable tt = new(Math.Max(4096, hotPolicy.TranspositionEntryLimit));
+        using HotBeamRetention retention = new();
+        using HotParallelExpander expander = new(effectiveDop);
+        using HotRolloutEvaluator? rolloutEvaluator = enableTurnBoundaryRollouts
+            ? new HotRolloutEvaluator(effectiveDop, expander.Workers)
+            : null;
+        PackedStateArena mainStateArena = new(MainStateArenaPayloadBytes);
+        PackedStateArena compactStateArena = new(MainStateArenaPayloadBytes);
+        try
+        {
+            HotIncumbentBound incumbent = HotIncumbentBound.None;
+            HotPassOutcome pass = RunBeamPass(
+                rootBundle,
+                in hotPolicy,
+                in evalLookup,
+                rootPotionCosts,
+                profile,
+                budget,
+                nodeArena,
+                ref mainStateArena,
+                ref compactStateArena,
+                tt,
+                retention,
+                expander,
+                rolloutEvaluator,
+                beamWidth: beamWidth,
+                maxNodesForPass: maxNodes,
+                allowPaidOptionalPotions: false,
+                allowZeroCostOptionalPotions: false,
+                allowForcedPotions: false,
+                maxPotionUses: 0,
+                disableTt: false,
+                evalMode: HotEvalMode.Balanced,
+                preferPotionBuckets: false,
+                ref incumbent,
+                progressCallback: null,
+                phaseLabel: "synthetic-test",
+                reviewedOffset: 0,
+                enableTurnBoundaryRollouts: enableTurnBoundaryRollouts,
+                rolloutHorizonTurns: Stage1RolloutHorizon,
+                enableEnhancedRetention: true);
+
+            trace = pass.HasBest && pass.BestNodeId >= 0
+                ? HotStepTrace.ExtractFromArena(nodeArena, pass.BestNodeId, hotPolicy.StartTurnNumber)
+                : default;
+            return pass;
         }
         finally
         {

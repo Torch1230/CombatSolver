@@ -168,7 +168,7 @@ internal static class HotRelicCatalog
         arr[(int)HotRelicId.HelicalDart] = new(HotRelicId.HelicalDart, "HELICAL_DART", HotHookMask.AfterCardPlayed, false, false, false, false);
         arr[(int)HotRelicId.HistoryCourse] = new(HotRelicId.HistoryCourse, "HISTORY_COURSE", HotHookMask.AfterSideTurnStart, false, false, false, false);
         arr[(int)HotRelicId.HornCleat] = new(HotRelicId.HornCleat, "HORN_CLEAT", HotHookMask.ShouldClearBlock, false, false, false, false);
-        arr[(int)HotRelicId.IceCream] = new(HotRelicId.IceCream, "ICE_CREAM", HotHookMask.BeforeSideTurnStart, false, false, false, false);
+        arr[(int)HotRelicId.IceCream] = new(HotRelicId.IceCream, "ICE_CREAM", HotHookMask.None, false, false, false, false);
         arr[(int)HotRelicId.InfusedCore] = new(HotRelicId.InfusedCore, "INFUSED_CORE", HotHookMask.AfterSideTurnStart | HotHookMask.AfterOrbChanneled, false, false, false, false);
         arr[(int)HotRelicId.IntimidatingHelmet] = new(HotRelicId.IntimidatingHelmet, "INTIMIDATING_HELMET", HotHookMask.BeforeCardPlayed, false, false, false, false);
         arr[(int)HotRelicId.IronClub] = new(HotRelicId.IronClub, "IRON_CLUB", HotHookMask.AfterCardPlayed, false, true, false, false);

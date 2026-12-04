@@ -434,6 +434,8 @@ internal readonly struct HotEvalLookup
     public readonly bool HasPaperPhrog;
     public readonly bool HasGoldPlatedCables;
     public readonly bool HasRunicPyramid;
+    public readonly bool HasPaelsTears;
+    public readonly bool HasIceCream;
     public readonly ushort WaterfallGiantDefId;
     public readonly ushort StratagemDefId;
     public readonly byte HexedAfflId;
@@ -579,6 +581,8 @@ internal readonly struct HotEvalLookup
         HasPaperPhrog = rules.HasPaperPhrog;
         HasGoldPlatedCables = rules.HasRelic(HotRelicId.GoldPlatedCables);
         HasRunicPyramid = rules.HasRelic(HotRelicId.RunicPyramid);
+        HasPaelsTears = rules.HasRelic(HotRelicId.PaelsTears);
+        HasIceCream = rules.HasRelic(HotRelicId.IceCream);
         WaterfallGiantDefId = rules.GetMonsterDefId(HotMonsterId.WaterfallGiant);
         StratagemDefId = rules.GetPowerDefId(HotPowerId.StratagemPower);
         HexedAfflId = HexDefId != 0 ? rules.GetAfflictionDefId(HotAfflictionId.Hexed) : (byte)0;
@@ -2597,6 +2601,13 @@ internal static class HotEvaluator
             {
                 nextTurnDraw += 3;
             }
+
+            // PaelsTears (PaelsTears.cs:38-55): checks live s.Energy > 0 at BeforeSideTurnEnd
+            // (never inspect RelicStates.Current mid-turn because AfterSideTurnStart does not clear it).
+            if (lookup.HasPaelsTears && s.Energy > 0)
+            {
+                nextTurnEnergy += 2;
+            }
         }
 
         // Next-turn defensive/resource carryovers
@@ -3068,7 +3079,19 @@ internal static class HotEvaluator
 
         byte playableHandCount = (byte)Math.Clamp(playableCards, 0, byte.MaxValue);
 
-        runningScore += (long)Math.Min(summary.Energy, 6) * EnergyWeight;
+        if (lookup.HasIceCream || lookup.HasPaelsTears)
+        {
+            int e = Math.Max(0, summary.Energy);
+            int firstSix = Math.Min(e, 6);
+            int nextSix = Math.Clamp(e - 6, 0, 6);
+            long primaryEnergyW = lookup.HasIceCream ? 72_000L : EnergyWeight;
+            long tailEnergyW = lookup.HasIceCream ? 32_000L : 30_000L;
+            runningScore += (long)firstSix * primaryEnergyW + (long)nextSix * tailEnergyW;
+        }
+        else
+        {
+            runningScore += (long)Math.Min(summary.Energy, 6) * EnergyWeight;
+        }
         int stars = Math.Max(0, summary.Stars);
         if (stars > 0)
         {
@@ -3203,6 +3226,11 @@ internal static class HotEvaluator
         int upgradeCredit = Math.Min(combatUpgradeGain, 16);
         if (upgradeCredit > 0)
             runningScore += (long)upgradeCredit * 8_000L;
+        int persistentEnergyInvestment = 0;
+        if (lookup.HasIceCream)
+            persistentEnergyInvestment += Math.Min(Math.Max(0, summary.Energy) / 2, 5);
+        if (lookup.HasPaelsTears && summary.Energy > 0)
+            persistentEnergyInvestment += 2;
         int boardInvestment = playerBuffStacks
             + enemyDebuffStacks
             + orbCount
@@ -3215,11 +3243,14 @@ internal static class HotEvaluator
             + s.Fool.MelodyCardsFinished
             + sandpitBoardInvestment
             + Math.Min(totalForgedDelta / 3, 20)
-            + Math.Min(stars / 2, 5);
+            + Math.Min(stars / 2, 5)
+            + persistentEnergyInvestment;
 
-        // Niche 5 (Optionality): Energy + Stars + PlayableHandCount + DrawNextTurn
+        // Niche 5 (Optionality): Energy + Stars + PlayableHandCount + DrawNextTurn (+ nextTurnEnergy for energy carryover relics)
         int drawNextTurnTotal = Math.Max(0, s.DrawNextTurn) + nextTurnDraw;
         int rawOptionality = Math.Max(0, summary.Energy) + Math.Max(0, summary.Stars) + playableCards + drawNextTurnTotal;
+        if (lookup.HasPaelsTears || lookup.HasIceCream)
+            rawOptionality += Math.Min(nextTurnEnergy, 6);
 
         uint enemyDistSig = 0;
         uint deckStructSig = 0;

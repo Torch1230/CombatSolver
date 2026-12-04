@@ -153,6 +153,9 @@ internal readonly struct HotSearchPolicy
     public readonly bool HasSozu;
     public readonly bool HasWhiteBeastStatue;
     public readonly bool HasOnPotionUsedRelic;
+    public readonly bool HasPaelsTears;
+    public readonly bool HasIceCream;
+    public bool HasEnergyCarryoverRelic => HasPaelsTears || HasIceCream;
     public readonly bool HasAlchemizeInDeck;
     public readonly bool HasPaidHealPotion;
     public readonly bool HasPaidFruitJuice;
@@ -421,6 +424,8 @@ internal readonly struct HotSearchPolicy
         HasSozu = rules.HasRelic(HotRelicId.Sozu);
         HasWhiteBeastStatue = rules.HasRelic(HotRelicId.WhiteBeastStatue);
         HasOnPotionUsedRelic = rules.HasRelic(HotRelicId.ReptileTrinket) || rules.HasRelic(HotRelicId.BeltBuckle);
+        HasPaelsTears = rules.HasRelic(HotRelicId.PaelsTears);
+        HasIceCream = rules.HasRelic(HotRelicId.IceCream);
         HasAlchemizeInDeck = rules.HasAlchemizeSource || root.PlayerCardIds.Contains("ALCHEMIZE");
         HasPotentialGrowthUpside = !IgnoreLongTermRewards
             && (HasPureGrowthTargets || rules.HasGrowthSource || HasAlchemizeInDeck);
@@ -680,7 +685,16 @@ internal readonly struct HotSearchPolicy
         PotionHpThresholds potionThresholds = default,
         ushort entropicBrewSlotMask = 0,
         SolverPotionPolicy effectivePotionPolicy = SolverPotionPolicy.Smart,
-        bool hasSozu = false)
+        bool hasSozu = false,
+        int startTurnNumber = 1,
+        int initialPlayerHp = 0,
+        int initialPlayerMaxHp = 0,
+        int initialEnemyCount = 0,
+        int initialLiveDeckCount = 0,
+        bool hasPaelsTears = false,
+        bool hasIceCream = false,
+        int maxDegreeOfParallelism = 1,
+        int transpositionEntryLimit = 65_536)
     {
         this = default;
         EffectivePotionPolicy = effectivePotionPolicy;
@@ -736,6 +750,15 @@ internal readonly struct HotSearchPolicy
         ForcedDirectiveCount = (byte)System.Numerics.BitOperations.PopCount(forcedPotionSlotMask);
         EntropicBrewSlotMask = entropicBrewSlotMask;
         HasSozu = hasSozu;
+        StartTurnNumber = startTurnNumber;
+        InitialPlayerHp = initialPlayerHp;
+        InitialPlayerMaxHp = initialPlayerMaxHp;
+        InitialEnemyCount = initialEnemyCount;
+        InitialLiveDeckCount = initialLiveDeckCount;
+        HasPaelsTears = hasPaelsTears;
+        HasIceCream = hasIceCream;
+        MaxDegreeOfParallelism = Math.Clamp(maxDegreeOfParallelism, 1, HotSearchConstants.MaximumSearchMaxDegreeOfParallelism);
+        TranspositionEntryLimit = transpositionEntryLimit;
     }
 
     internal HotSearchPolicy(
@@ -1378,7 +1401,9 @@ internal readonly struct HotSearchPolicy
                 | ((ulong)EmptyRootPotionSlots << 48))) * 0x94D049BB133111EBUL;
             h = (h ^ ((ulong)(uint)PostCombatRelicHeal.UnconditionalHeal
                 | ((ulong)(uint)PostCombatRelicHeal.WoundedHeal << 16)
-                | ((ulong)(uint)PostCombatRelicHeal.WoundedHpPercent << 32))) * 0xBF58476D1CE4E5B9UL;
+                | ((ulong)(uint)PostCombatRelicHeal.WoundedHpPercent << 32)
+                | ((ulong)(HasPaelsTears ? 1 : 0) << 48)
+                | ((ulong)(HasIceCream ? 1 : 0) << 49))) * 0xBF58476D1CE4E5B9UL;
 
             if (ForcedPotionSlotMask != 0 && ForcedRootPotionDefs != null)
             {
