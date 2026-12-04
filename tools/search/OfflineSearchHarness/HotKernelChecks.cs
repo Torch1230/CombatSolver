@@ -17,7 +17,32 @@ namespace OfflineSearchHarness;
 internal static class HotKernelChecks
 {
     private static string ResolveRepoRoot()
-        => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../.."));
+    {
+        static bool HasCorpora(string dir)
+            => Directory.Exists(Path.Combine(dir, "coverage", "corpora", "novelty"));
+
+        string fallback = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../.."));
+        if (HasCorpora(fallback))
+            return fallback;
+
+        // Portable harness layout (e.g. Vast.ai slot: <slot>/portable/harness/ beside <slot>/repo_mirror/).
+        for (DirectoryInfo? cur = new DirectoryInfo(AppContext.BaseDirectory); cur != null; cur = cur.Parent)
+        {
+            if (HasCorpora(cur.FullName))
+                return cur.FullName;
+            string siblingMirror = Path.Combine(cur.FullName, "repo_mirror");
+            if (HasCorpora(siblingMirror))
+                return siblingMirror;
+        }
+
+        for (DirectoryInfo? cur = new DirectoryInfo(Environment.CurrentDirectory); cur != null; cur = cur.Parent)
+        {
+            if (HasCorpora(cur.FullName))
+                return cur.FullName;
+        }
+
+        return fallback;
+    }
 
     public static int RunLayoutChecks()
     {
@@ -175,7 +200,12 @@ internal static class HotKernelChecks
         Console.WriteLine("[PASS] 11. AllForOne full-hand discard tail ordering (0 B alloc) & BlightStrike nested/block/buffer/multi-hit TotalDamage");
 
         VerifyLowerBoundAndEarlyStopArchitecture();
-        Console.WriteLine("[PASS] 12. L0-L3 lower-bound & early-stop architecture (screenshot-like, L2 prefix proof, soundness redlines, death-save, LocalChoiceTt, 0 B alloc)");
+        Console.WriteLine("[PASS] 12. L0-L3 lower-bound & early-stop architecture (screenshot-like, L2 prefix proof, soundness redlines, death-save, LocalChoiceTt, Opt2/Opt3/Opt4, 0 B alloc)");
+
+        VerifyMeltedWaxPaperRelics();
+        VerifyHiddenDaggersDampenRemovalUpgradesShivs();
+        VerifyIllusionRevivingEnemyRetiresPiercingWailWithoutRestoringStrength();
+        Console.WriteLine("[PASS] 13. 1.0.8 P0 HotKernel regressions: melted PaperPhrog/PaperKrane, HiddenDaggers+Sly Dampen removal -> SHIV+1 (0 B alloc), IllusionPower 0-HP PiercingWail retirement without Strength restore (0 B alloc)");
 
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
@@ -1994,7 +2024,14 @@ internal static class HotKernelChecks
         };
     }
 
-    private static HotRules BuildSyntheticCombatRules(HotCardDef[] cards, HotPowerDef[] powers, byte maxHandSize = 10)
+    private static HotRules BuildSyntheticCombatRules(
+        HotCardDef[] cards,
+        HotPowerDef[] powers,
+        byte maxHandSize = 10,
+        bool hasPaperFrog = false,
+        bool hasPaperKraneRelic = false,
+        HotMonsterDef[]? monsters = null,
+        HotMonsterMachine[]? machines = null)
     {
         int maxCardEnum = Enum.GetValues<HotCustomCardId>().Max(static x => (int)x);
         ushort[] cardDefIdByCardId = new ushort[maxCardEnum + 1];
@@ -2018,6 +2055,16 @@ internal static class HotKernelChecks
             powerByEntry[p.Entry] = p.DefId;
         }
 
+        HotMonsterDef[] resolvedMonsters = monsters ?? [null!];
+        Dictionary<string, ushort> monsterByEntry = new(StringComparer.Ordinal);
+        bool[] supportedMonsters = new bool[resolvedMonsters.Length];
+        supportedMonsters[0] = true;
+        for (int i = 1; i < resolvedMonsters.Length; i++)
+        {
+            monsterByEntry[resolvedMonsters[i].Entry] = resolvedMonsters[i].DefId;
+            supportedMonsters[i] = true;
+        }
+
         byte[][] relicHooksByBit = new byte[64][];
         for (int b = 0; b < 64; b++)
             relicHooksByBit[b] = [];
@@ -2031,9 +2078,9 @@ internal static class HotKernelChecks
             Orbs = [null!],
             Enchantments = [null!],
             Afflictions = [null!],
-            Monsters = [null!],
+            Monsters = resolvedMonsters,
             EffectOps = [],
-            MonsterMachines = [],
+            MonsterMachines = machines ?? [],
             CardDefIdByCardId = cardDefIdByCardId,
             PowerDefIdByPowerId = powerDefIdByPowerId,
             ActiveRelicDefIds = [],
@@ -2057,14 +2104,20 @@ internal static class HotKernelChecks
                 SupportedCardDefs = new bool[cards.Length],
                 SupportedPowerDefs = new bool[powers.Length],
                 SupportedRelicDefs = [true],
-                SupportedMonsterDefs = [true],
+                SupportedMonsterDefs = supportedMonsters,
                 IsRootFullySupported = true,
                 UnsupportedReasons = [],
             },
             CardDefIdByEntry = cardByEntry,
             PowerDefIdByEntry = powerByEntry,
             RelicDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
-            MonsterDefIdByEntry = new Dictionary<string, ushort>(StringComparer.Ordinal),
+            MonsterDefIdByEntry = monsterByEntry,
+            VulnerablePowerDefId = powerDefIdByPowerId[(int)HotPowerId.VulnerablePower],
+            WeakPowerDefId = powerDefIdByPowerId[(int)HotPowerId.WeakPower],
+            StrengthPowerDefId = powerDefIdByPowerId[(int)HotPowerId.StrengthPower],
+            ThornsPowerDefId = powerDefIdByPowerId[(int)HotPowerId.ThornsPower],
+            HasPaperFrog = hasPaperFrog,
+            HasPaperKraneRelic = hasPaperKraneRelic,
         };
     }
 
@@ -5630,6 +5683,407 @@ internal static class HotKernelChecks
             AssertExactOracleParity("Opt4-ForcedHighDamageTurn-ZeroPaid", forcedHighDmgBundle, in forcedHighDmgPol, [], allowPaid: false, allowFree: false);
             AssertExactOracleParity("Opt4-PaidBlockPotion-Counterexample", paidBlockPotBundle, in paidBlockPotPol, [9], allowPaid: true, allowFree: true);
         }
+    }
+
+    private static void VerifyMeltedWaxPaperRelics()
+    {
+        HotCardDef[] cards =
+        [
+            null!,
+            MakeSyntheticCardDef(1, "STRIKE", CardType.Attack, TargetType.AnyEnemy, 1, baseDamage: 8, upgradedDamage: 10),
+        ];
+        HotPowerDef[] powers =
+        [
+            null!,
+            MakeSyntheticPowerDef(1, HotPowerId.VulnerablePower, HotPowerDomain.Core, "VULNERABLE_POWER", PowerType.Debuff, HotHookMask.ModifyDamageMultiplicative),
+            MakeSyntheticPowerDef(2, HotPowerId.WeakPower, HotPowerDomain.Core, "WEAK_POWER", PowerType.Debuff, HotHookMask.ModifyDamageMultiplicative),
+        ];
+        HotExecScratch scratch = new();
+
+        // Melted wax relics are excluded from ActiveRelics/HasActiveRelicByRelicId,
+        // yet STS2 VulnerablePower/WeakPower read Player.GetRelic<PaperPhrog/PaperKrane>() ignoring IsMelted.
+        HotRules baseRules = BuildSyntheticCombatRules(cards, powers);
+        HotRules phrogRules = BuildSyntheticCombatRules(cards, powers, hasPaperFrog: true);
+        HotRules kraneRules = BuildSyntheticCombatRules(cards, powers, hasPaperKraneRelic: true);
+
+        Check(!baseRules.HasPaperPhrog && !baseRules.HasPaperKrane, "Baseline rules unexpectedly reported Paper relics.");
+        Check(phrogRules.HasPaperPhrog && !phrogRules.HasRelic(HotRelicId.PaperPhrog),
+            "Melted PaperPhrog must enable HasPaperPhrog even when absent from ActiveRelics.");
+        Check(kraneRules.HasPaperKrane && !kraneRules.HasRelic(HotRelicId.PaperKrane),
+            "Melted PaperKrane must enable HasPaperKrane even when absent from ActiveRelics.");
+
+        // 1. PaperPhrog: 8 base dmg into Vulnerable enemy -> 14 (1.75x) vs baseline 12 (1.5x).
+        CombatHotState sBaseVuln = CreateSyntheticPlayerTurnState(enemyHp: 100);
+        HotColdSidecar? cBaseVuln = null;
+        HotCombatEngine.ApplyPowerById(ref sBaseVuln, ref cBaseVuln, baseRules, scratch, 3, 0, HotPowerId.VulnerablePower, 2);
+        HotCombatEngine.ExecuteDealerSingleTargetAttack(ref sBaseVuln, ref cBaseVuln, baseRules, scratch, dealerSlot: 0, cardIdx: -1, cardDefId: 1, targetEnemySlot: 0, baseDamage: 8, hits: 1, powered: true);
+        Check(sBaseVuln.Enemies[0].Vital.CurrentHp == 88,
+            $"Baseline Vulnerable attack expected HP=88 (12 dmg), got {sBaseVuln.Enemies[0].Vital.CurrentHp}.");
+
+        CombatHotState sPhrog = CreateSyntheticPlayerTurnState(enemyHp: 100);
+        HotColdSidecar? cPhrog = null;
+        HotCombatEngine.ApplyPowerById(ref sPhrog, ref cPhrog, phrogRules, scratch, 3, 0, HotPowerId.VulnerablePower, 2);
+        HotCombatEngine.ExecuteDealerSingleTargetAttack(ref sPhrog, ref cPhrog, phrogRules, scratch, dealerSlot: 0, cardIdx: -1, cardDefId: 1, targetEnemySlot: 0, baseDamage: 8, hits: 1, powered: true);
+        Check(sPhrog.Enemies[0].Vital.CurrentHp == 86,
+            $"Melted PaperPhrog Vulnerable attack expected HP=86 (14 dmg), got {sPhrog.Enemies[0].Vital.CurrentHp}.");
+
+        // 2. PaperKrane: Weak enemy 10 base dmg into Player -> 6 (0.60x) vs baseline 7 (0.75x).
+        CombatHotState sBaseWeak = CreateSyntheticPlayerTurnState(enemyHp: 100);
+        HotColdSidecar? cBaseWeak = null;
+        HotCombatEngine.ApplyPowerById(ref sBaseWeak, ref cBaseWeak, baseRules, scratch, 3, 0, HotPowerId.WeakPower, 2);
+        HotCombatEngine.DealDamage(ref sBaseWeak, ref cBaseWeak, baseRules, scratch, dealerSlot: 3, targetSlot: 0, baseDamage: 10, isPoweredAttack: true);
+        Check(sBaseWeak.Player.CurrentHp == 73,
+            $"Baseline Weak enemy attack expected Player HP=73 (7 dmg), got {sBaseWeak.Player.CurrentHp}.");
+
+        CombatHotState sKrane = CreateSyntheticPlayerTurnState(enemyHp: 100);
+        HotColdSidecar? cKrane = null;
+        HotCombatEngine.ApplyPowerById(ref sKrane, ref cKrane, kraneRules, scratch, 3, 0, HotPowerId.WeakPower, 2);
+        HotCombatEngine.DealDamage(ref sKrane, ref cKrane, kraneRules, scratch, dealerSlot: 3, targetSlot: 0, baseDamage: 10, isPoweredAttack: true);
+        Check(sKrane.Player.CurrentHp == 74,
+            $"Melted PaperKrane Weak enemy attack expected Player HP=74 (6 dmg), got {sKrane.Player.CurrentHp}.");
+    }
+
+    private static void VerifyHiddenDaggersDampenRemovalUpgradesShivs()
+    {
+        HotCardDef hiddenDaggersDef = new()
+        {
+            DefId = 1,
+            CanonicalDefId = 1,
+            CardId = HotCustomCardId.HiddenDaggers,
+            CustomCardId = HotCustomCardId.HiddenDaggers,
+            Domain = HotCardDomain.Silent,
+            Entry = "HIDDEN_DAGGERS",
+            Type = CardType.Skill,
+            Target = TargetType.Self,
+            BaseCost = 0,
+            UpgradedCost = 0,
+            BaseStarCost = -1,
+            BaseKeywords = 0,
+            BaseDamage = 0,
+            UpgradedDamage = 0,
+            BaseBlock = 0,
+            UpgradedBlock = 0,
+            BaseMagic = 2,
+            UpgradedMagic = 2,
+            BaseHits = 1,
+            UpgradedHits = 1,
+            HookMask = HotHookMask.None,
+            CanHealPlayer = false,
+            CanGenerateUnknown = false,
+            SetupWeight = 0,
+            OpStart = 0,
+            OpCount = 0,
+            CalcVarKind = 0,
+            CustomHandlerId = (ushort)HotCustomCardId.HiddenDaggers,
+            OrderedVarNames = ["Cards", "Shivs"],
+            BaseVarValues = [2m, 2m],
+            UpgradedVarValues = [2m, 2m],
+            IsAllowedInBlitz = true,
+            MaxUpgradeLevel = 1,
+        };
+        HotCardDef mementoMoriDef = MakeSyntheticCardDef(
+            2, "MEMENTO_MORI", CardType.Attack, TargetType.RandomEnemy, 1,
+            baseDamage: 8, upgradedDamage: 10,
+            cardId: HotCustomCardId.MementoMori, domain: HotCardDomain.Silent);
+        HotCardDef shivDef = new()
+        {
+            DefId = 3,
+            CanonicalDefId = 3,
+            CardId = HotCustomCardId.Shiv,
+            CustomCardId = HotCustomCardId.Shiv,
+            Domain = HotCardDomain.Silent,
+            Entry = "SHIV",
+            Type = CardType.Attack,
+            Target = TargetType.AnyEnemy,
+            BaseCost = 0,
+            UpgradedCost = 0,
+            BaseStarCost = -1,
+            BaseKeywords = (byte)HotCardKeywordMask.Exhaust,
+            BaseDamage = 4,
+            UpgradedDamage = 6,
+            BaseBlock = 0,
+            UpgradedBlock = 0,
+            BaseMagic = 0,
+            UpgradedMagic = 0,
+            BaseHits = 1,
+            UpgradedHits = 1,
+            HookMask = HotHookMask.None,
+            CanHealPlayer = false,
+            CanGenerateUnknown = false,
+            SetupWeight = 0,
+            OpStart = 0,
+            OpCount = 0,
+            CalcVarKind = 0,
+            CustomHandlerId = (ushort)HotCustomCardId.Shiv,
+            OrderedVarNames = [],
+            BaseVarValues = [],
+            UpgradedVarValues = [],
+            IsAllowedInBlitz = true,
+            MaxUpgradeLevel = 1,
+            IsShivTag = true,
+        };
+
+        HotPowerDef[] powers =
+        [
+            null!,
+            MakeSyntheticPowerDef(1, HotPowerId.DampenPower, HotPowerDomain.Enemy, "DAMPEN_POWER", PowerType.Debuff, HotHookMask.AfterDeath),
+        ];
+        HotRules rules = BuildSyntheticCombatRules([null!, hiddenDaggersDef, mementoMoriDef, shivDef], powers);
+        HotExecScratch scratch = new();
+
+        CombatHotState BuildState(bool useColdEntries, out HotColdSidecar? cold)
+        {
+            CombatHotState st = CreateSyntheticPlayerTurnState(enemyHp: 5);
+            // Add surviving E1 so killing E0 (MagiKnight) keeps combat ongoing while HiddenDaggers generates Shivs.
+            st.EnemyCount = 2;
+            st.RosterCount = 2;
+            st.ActiveEnemyRoster[0] = 0;
+            st.ActiveEnemyRoster[1] = 1;
+            st.Enemies[1] = new HotEnemy
+            {
+                Vital = new HotCreature
+                {
+                    CurrentHp = 50,
+                    MaxHp = 50,
+                    Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                    SlotIdx = 4,
+                },
+            };
+            st.Powers[0] = new HotPower
+            {
+                PowerDefId = 1,
+                OwnerSlot = 0,
+                ApplierSlot = 3,
+                Amount = 1,
+                Aux0 = 1 << 0, // E0 = MagiKnight Dampen caster
+            };
+            st.PowerCount = 1;
+            st.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in st, rules);
+
+            HotPiles.AddCard(ref st, new HotCard
+            {
+                CardDefId = 1,
+                CardUid = 1,
+                UpgradeLevel = 0,
+                DampenOrigUpg = 1,
+                BaseEnergyCost = 0,
+                BaseStarCost = -1,
+            }, HotPileKind.Hand, st.HandCount);
+            HotPiles.AddCard(ref st, new HotCard
+            {
+                CardDefId = 2,
+                CardUid = 2,
+                UpgradeLevel = 0,
+                DampenOrigUpg = 1,
+                BaseEnergyCost = 1,
+                BaseStarCost = -1,
+                LocalKeywordsMask = HotCardKeywordMask.Sly,
+                Flags = HotCardFlags.IsSlyThisTurn,
+            }, HotPileKind.Hand, st.HandCount);
+
+            cold = useColdEntries
+                ? new HotColdSidecar(DampenEntries: [new HotDampenEntry(1, 1, 0), new HotDampenEntry(2, 1, 0)])
+                : null;
+            return st;
+        }
+
+        // Warmup + 0-alloc check on inline DampenOrigUpg path
+        CombatHotState warm = BuildState(useColdEntries: false, out HotColdSidecar? warmCold);
+        _ = HotCombatEngine.Step(ref warm, ref warmCold, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1));
+
+        CombatHotState sInline = BuildState(useColdEntries: false, out HotColdSidecar? coldInline);
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        HotStepResult resInline = HotCombatEngine.Step(ref sInline, ref coldInline, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1));
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        void AssertResult(in CombatHotState st, HotStepResult res, string tag)
+        {
+            Check(res.Executed && !res.NeedsChoice, $"HiddenDaggers ({tag}) did not execute cleanly.");
+            Check((st.Enemies[0].Vital.Flags & HotCreatureFlags.Alive) == 0,
+                $"HiddenDaggers ({tag}) expected MagiKnight (E0) to die to Sly MementoMori.");
+            Check((st.Enemies[1].Vital.Flags & HotCreatureFlags.Alive) != 0 && st.Enemies[1].Vital.CurrentHp == 50,
+                $"HiddenDaggers ({tag}) expected surviving E1 at 50 HP.");
+            Check(HotCombatEngine.GetPowerAmountById(in st, rules, 0, HotPowerId.DampenPower) == 0,
+                $"HiddenDaggers ({tag}) expected DampenPower removed.");
+            Check(st.HandCount == 2, $"HiddenDaggers ({tag}) expected 2 generated Shivs in Hand, got {st.HandCount}.");
+            for (int h = 0; h < 2; h++)
+            {
+                Check(st.Cards[h].CardDefId == 3 && st.Cards[h].UpgradeLevel == 1,
+                    $"HiddenDaggers ({tag}) expected Hand[{h}] to be SHIV+1, got defId={st.Cards[h].CardDefId} upg={st.Cards[h].UpgradeLevel}.");
+            }
+            int hdIdx = HotCombatEngine.FindCardIndexByUid(in st, HotPileKind.Discard, 1);
+            Check(hdIdx >= 0 && st.Cards[hdIdx].UpgradeLevel == 1,
+                $"HiddenDaggers ({tag}) expected played HiddenDaggers restored to +1 in Discard.");
+        }
+
+        Check(allocAfter - allocBefore == 0,
+            $"HiddenDaggers+Sly Dampen removal allocated {allocAfter - allocBefore} bytes (expected 0).");
+        AssertResult(in sInline, resInline, "inline");
+
+        // Exact live HotColdSidecar.DampenEntries path (matches 80ff3aac)
+        CombatHotState sCold = BuildState(useColdEntries: true, out HotColdSidecar? coldSidecar);
+        HotStepResult resCold = HotCombatEngine.Step(ref sCold, ref coldSidecar, rules, scratch, new HotAction(HotActionKind.PlayCard, 0, -1));
+        AssertResult(in sCold, resCold, "coldSidecar");
+        Check(coldSidecar == null, "Expected DampenEntries sidecar to be cleared after DampenPower removal.");
+    }
+
+    private static void VerifyIllusionRevivingEnemyRetiresPiercingWailWithoutRestoringStrength()
+    {
+        HotPowerDef[] powers =
+        [
+            null!,
+            MakeSyntheticPowerDef(1, HotPowerId.IllusionPower, HotPowerDomain.Core, "ILLUSION_POWER", PowerType.Buff, HotHookMask.AfterDeath | HotHookMask.BeforeDamageReceived | HotHookMask.AfterCombatEnd),
+            MakeSyntheticPowerDef(2, HotPowerId.MinionPower, HotPowerDomain.Enemy, "MINION_POWER", PowerType.Buff, HotHookMask.None),
+            MakeSyntheticPowerDef(3, HotPowerId.StrengthPower, HotPowerDomain.Core, "STRENGTH_POWER", PowerType.Buff, HotHookMask.ModifyDamageAdditive),
+            MakeSyntheticPowerDef(4, HotPowerId.PiercingWailPower, HotPowerDomain.Core, "PIERCING_WAIL_POWER", PowerType.Debuff, HotHookMask.AfterTurnEnd),
+            MakeSyntheticPowerDef(5, HotPowerId.ThornsPower, HotPowerDomain.Core, "THORNS_POWER", PowerType.Buff, HotHookMask.BeforeDamageReceived),
+        ];
+
+        HotMonsterDef idleEnemyDef = new()
+        {
+            DefId = 1,
+            MonsterId = HotMonsterId.None,
+            Entry = "THE_OBSCURA",
+            TypeName = "TheObscura",
+            StateKind = HotMonsterStateKind.None,
+            MachineIndex = 0,
+        };
+        HotMonsterDef paraFrightDef = new()
+        {
+            DefId = 2,
+            MonsterId = HotMonsterId.Parafright,
+            Entry = "PARAFRIGHT",
+            TypeName = "Parafright",
+            StateKind = HotMonsterStateKind.None,
+            MachineIndex = 1,
+        };
+
+        HotMonsterNode idleNode = new()
+        {
+            NodeId = 0,
+            MoveId = "IDLE_MOVE",
+            NodeKind = HotMonsterNodeKind.Move,
+            BaseDamage = 0,
+            Repeats = 0,
+            NextNode = 0,
+            BranchTargets = [],
+            BranchWeights = [],
+            BranchRepeatTypes = [],
+            BranchMaxTimes = [],
+            BranchCooldowns = [],
+            Cooldown = 0,
+            MustPerformOnceBeforeRepeat = false,
+            CannotRepeat = false,
+            ConditionalKind = HotMonsterConditionalKind.None,
+            MoveEffects = [],
+        };
+        HotMonsterNode attackNode = new()
+        {
+            NodeId = 0,
+            MoveId = "SLASH_MOVE",
+            NodeKind = HotMonsterNodeKind.Move,
+            BaseDamage = 8,
+            Repeats = 1,
+            Attacks = [new HotMonsterAttack(8, 1)],
+            NextNode = 0,
+            BranchTargets = [],
+            BranchWeights = [],
+            BranchRepeatTypes = [],
+            BranchMaxTimes = [],
+            BranchCooldowns = [],
+            Cooldown = 0,
+            MustPerformOnceBeforeRepeat = false,
+            CannotRepeat = false,
+            ConditionalKind = HotMonsterConditionalKind.None,
+            MoveEffects = [],
+        };
+
+        HotMonsterMachine[] machines =
+        [
+            new HotMonsterMachine
+            {
+                MonsterDefId = 1,
+                MonsterEntry = "THE_OBSCURA",
+                InitialNode = 0,
+                Nodes = [idleNode],
+                NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["IDLE_MOVE"] = 0 },
+            },
+            new HotMonsterMachine
+            {
+                MonsterDefId = 2,
+                MonsterEntry = "PARAFRIGHT",
+                InitialNode = 0,
+                Nodes = [attackNode],
+                NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["SLASH_MOVE"] = 0 },
+            },
+        ];
+
+        HotRules rules = BuildSyntheticCombatRules(
+            [null!],
+            powers,
+            monsters: [null!, idleEnemyDef, paraFrightDef],
+            machines: machines);
+        HotExecScratch scratch = new();
+
+        CombatHotState BuildState()
+        {
+            CombatHotState st = CreateSyntheticPlayerTurnState(enemyHp: 50);
+            st.Player.CurrentHp = 60;
+            st.Player.MaxHp = 60;
+            st.Player.Block = 10;
+
+            st.EnemyCount = 2;
+            st.RosterCount = 2;
+            st.ActiveEnemyRoster[0] = 0;
+            st.ActiveEnemyRoster[1] = 1;
+            st.Enemies[0].MonsterDefId = 1;
+            st.Enemies[0].CurrentMoveNode = 0;
+            st.Enemies[1] = new HotEnemy
+            {
+                Vital = new HotCreature
+                {
+                    CurrentHp = 4,
+                    MaxHp = 40,
+                    Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                    SlotIdx = 4,
+                },
+                MonsterDefId = 2,
+                CurrentMoveNode = 0,
+            };
+
+            HotColdSidecar? initCold = null;
+            HotCombatEngine.ApplyPowerById(ref st, ref initCold, rules, scratch, 0, 0, HotPowerId.ThornsPower, 6);
+            HotCombatEngine.ApplyPowerById(ref st, ref initCold, rules, scratch, 4, 4, HotPowerId.IllusionPower, 1);
+            HotCombatEngine.ApplyPowerById(ref st, ref initCold, rules, scratch, 4, 0, HotPowerId.PiercingWailPower, 6);
+            st.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in st, rules);
+            return st;
+        }
+
+        // Warmup + 0-alloc check on EndTurn (Thorns kills Parafright -> IllusionPower Reviving -> AfterSideTurnEnd retires PiercingWail without restoring Strength)
+        CombatHotState warm = BuildState();
+        HotColdSidecar? warmCold = null;
+        _ = HotCombatEngine.Step(ref warm, ref warmCold, rules, scratch, new HotAction(HotActionKind.EndTurn, 0, -1));
+
+        CombatHotState s = BuildState();
+        HotColdSidecar? cold = null;
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        HotStepResult res = HotCombatEngine.Step(ref s, ref cold, rules, scratch, new HotAction(HotActionKind.EndTurn, 0, -1));
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        Check(res.Executed && !res.NeedsChoice, "IllusionPower EndTurn did not execute cleanly.");
+        Check(allocAfter - allocBefore == 0,
+            $"IllusionPower 0-HP PiercingWail retirement allocated {allocAfter - allocBefore} bytes (expected 0).");
+        Check(s.Enemies[1].Vital.CurrentHp == 0
+            && (s.Enemies[1].Vital.Flags & HotCreatureFlags.Alive) == 0
+            && (s.Enemies[1].Vital.Flags & HotCreatureFlags.ActiveInRoster) != 0
+            && s.Enemies[1].DeathPhase == HotDeathPhase.Reviving,
+            $"Expected Parafright to be 0-HP ActiveInRoster Reviving, got hp={s.Enemies[1].Vital.CurrentHp}, flags={s.Enemies[1].Vital.Flags}, phase={s.Enemies[1].DeathPhase}.");
+        int pw = HotCombatEngine.GetPowerAmountById(in s, rules, 4, HotPowerId.PiercingWailPower);
+        int str = HotCombatEngine.GetPowerAmountById(in s, rules, 4, HotPowerId.StrengthPower);
+        int ill = HotCombatEngine.GetPowerAmountById(in s, rules, 4, HotPowerId.IllusionPower);
+        Check(pw == 0, $"Expected PiercingWailPower retired (0) on 0-HP reviving Illusion enemy, got {pw}.");
+        Check(str == -6, $"Expected StrengthPower to remain -6 (blocked while reviving), got {str}.");
+        Check(ill == 1, $"Expected IllusionPower to remain 1, got {ill}.");
     }
 
     public static int RunParityChecks(string[] args)

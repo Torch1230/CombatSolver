@@ -549,14 +549,17 @@ internal static partial class HotCombatEngine
             }
         }
 
-        // STS2 0.114.0 CombatManager.EndEnemyTurnInternal snapshots CreaturesOnCurrentSide BEFORE
-        // Hook.BeforeSideTurnEnd, so enemies spawned during BeforeSideTurnEnd (e.g. Wrigglers from
-        // DoomPower -> InfestedPower) are excluded from that turn's AfterSideTurnEnd/Late participants.
+        // STS2 0.114.0 CombatManager.EndEnemyTurnInternal (line 1808) snapshots
+        // CombatState.CreaturesOnCurrentSide (= CombatState.Enemies / ActiveEnemyRoster) BEFORE
+        // Hook.BeforeSideTurnEnd: enemies spawned during BeforeSideTurnEnd (e.g. Wrigglers from
+        // DoomPower -> InfestedPower) are excluded, while 0-HP reviving enemies still in the roster
+        // (e.g. IllusionPower / ReattachPower / AdaptablePower) remain participants so
+        // TemporaryStrengthPower retires while ApplyPowerRaw blocks Strength restoration on 0-HP targets.
         uint enemyEndParticipantMask = 0x8000_0000u;
         for (int i = 0; i < s.RosterCount; i++)
         {
             byte enemySlot = s.ActiveEnemyRoster[i];
-            if ((s.Enemies[enemySlot].Vital.Flags & HotCreatureFlags.Alive) != 0)
+            if ((s.Enemies[enemySlot].Vital.Flags & (HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster)) != 0)
                 enemyEndParticipantMask |= 1u << enemySlot;
         }
 

@@ -165,8 +165,9 @@ internal sealed class HotRules
     public bool HasBurningBlood { get; init; }
     public bool HasOddMushroom { get; init; }
     public bool HasPaperFrog { get; init; }
+    public bool HasPaperKraneRelic { get; init; }
     public bool HasPaperPhrog => HasPaperFrog || HasRelic(HotRelicId.PaperPhrog);
-    public bool HasPaperKrane => HasRelic(HotRelicId.PaperKrane);
+    public bool HasPaperKrane => HasPaperKraneRelic || HasRelic(HotRelicId.PaperKrane);
 
     private int _canOmitMonsterLogOverflowState;
 

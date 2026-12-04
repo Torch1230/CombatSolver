@@ -603,6 +603,11 @@ internal static partial class HotRootBuilder
         byte baseOrbSlotCount = (byte)Math.Clamp(player.Character.BaseOrbSlotCount, 0, byte.MaxValue);
         rootCold = ctx.MergeColdSidecar(rootCold);
 
+        // STS2 0.114.0 VulnerablePower.cs:41 & WeakPower.cs:36 call Player.GetRelic<PaperPhrog/PaperKrane>(),
+        // which scans Player.Relics without filtering !IsMelted (Player.cs:539-542).
+        bool hasPaperPhrogAny = player.Relics.Any(static r => r is PaperPhrog);
+        bool hasPaperKraneAny = player.Relics.Any(static r => r is PaperKrane);
+
         HotRules rules = FinalizeRules(
             ctx,
             ref hot,
@@ -622,6 +627,8 @@ internal static partial class HotRootBuilder
             pools,
             hasRenewablePotionShapedRock,
             isFurCoatActiveInCurrentRoom,
+            hasPaperPhrogAny,
+            hasPaperKraneAny,
             isBoss,
             isElite,
             isWeak,
@@ -662,6 +669,8 @@ internal static partial class HotRootBuilder
         FrozenGenerationPools pools,
         bool hasRenewablePotionShapedRock,
         bool isFurCoatActiveInCurrentRoom,
+        bool hasPaperPhrogAny,
+        bool hasPaperKraneAny,
         bool isBoss,
         bool isElite,
         bool isWeak,
@@ -904,7 +913,8 @@ internal static partial class HotRootBuilder
             PaperFrogRelicDefId = paperPhrogId,
             HasBurningBlood = hasActiveRelicByRelicId[(int)HotRelicId.BurningBlood],
             HasOddMushroom = oddMushroomId != 0 && activeRelicDefIds.Contains(oddMushroomId),
-            HasPaperFrog = hasActiveRelicByRelicId[(int)HotRelicId.PaperPhrog],
+            HasPaperFrog = hasPaperPhrogAny,
+            HasPaperKraneRelic = hasPaperKraneAny,
         };
     }
 

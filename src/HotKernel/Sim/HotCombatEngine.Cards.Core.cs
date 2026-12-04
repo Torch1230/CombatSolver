@@ -513,7 +513,7 @@ internal static partial class HotCombatEngine
             // ===================== IRONCLAD =====================
             case HotCustomCardId.Armaments:
                 GainPlayedCardBlock(ref s, ref cold, rules, scratch, playOffsetInPlay, playedCard.CardDefId, baseBlk);
-                if (upgrade > 0)
+                if (GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0)
                 {
                     for (int i = 0; i < s.HandCount; i++)
                         UpgradeCard(ref s, rules, i, ref cold);
@@ -849,7 +849,14 @@ internal static partial class HotCombatEngine
                             idx = FindCardIndexByUidAnyPile(in s, atkUids[k]);
                         if (idx < 0)
                             continue;
-                        TransformCardInPlace(ref s, ref cold, rules, scratch, idx, rockId, upgrade > 0);
+                        TransformCardInPlace(
+                            ref s,
+                            ref cold,
+                            rules,
+                            scratch,
+                            idx,
+                            rockId,
+                            GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0);
                         if (scratch.NeedsChoice)
                             return;
                     }
@@ -934,7 +941,7 @@ internal static partial class HotCombatEngine
                         scratch,
                         rules.UnlockedCharacterCardPool,
                         handCount,
-                        upgraded: upgrade > 0,
+                        upgraded: GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0,
                         zeroCostOnly: false);
                 }
                 break;
@@ -1012,7 +1019,7 @@ internal static partial class HotCombatEngine
                 GainPlayedCardBlock(ref s, ref cold, rules, scratch, playOffsetInPlay, playedCard.CardDefId, baseBlk);
                 if (!scratch.NeedsChoice && !IsOverOrEnding(in s) && s.HandCount > 0)
                 {
-                    if (upgrade > 0)
+                    if (GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0)
                     {
                         if (!TrySelectMandatorySingleCard(ref s, rules, scratch, HotPileKind.Hand, HotChoiceKind.HandCard, playedCard.CardDefId, HotCustomCardId.None, out int idx))
                             return;
@@ -1351,7 +1358,13 @@ internal static partial class HotCombatEngine
                         DiscardCardsAndDraw(ref s, ref cold, rules, scratch, pickedUids[..pickedCount], drawCount: 0);
                 }
                 if (!scratch.NeedsChoice && !IsOverOrEnding(in s))
-                    GenerateShivsToHand(ref s, ref cold, rules, scratch, GetNamedVarInt(in playedCard, def, "Shivs", 2), upgraded: upgrade > 0, inky: false);
+                {
+                    // STS2 0.114.0 HiddenDaggers.cs:33 checks base.IsUpgraded AFTER CardCmd.Discard completes
+                    // (e.g. discarding a Sly attack that kills MagiKnight clears DampenPower and restores +1).
+                    bool liveUpgraded = GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0;
+                    int shivCount = GetLiveNamedVarInt(in s, s.PlayStart + playOffsetInPlay, in playedCard, def, "Shivs", 2);
+                    GenerateShivsToHand(ref s, ref cold, rules, scratch, shivCount, upgraded: liveUpgraded, inky: false);
+                }
                 break;
             }
 
@@ -1373,7 +1386,7 @@ internal static partial class HotCombatEngine
                             idx = FindCardIndexByUidAnyPile(in s, shivUids[k]);
                         if (idx < 0)
                             continue;
-                        if (upgrade > 0)
+                        if (GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0)
                             UpgradeCard(ref s, rules, idx, ref cold);
                         AutoPlayCard(ref s, ref cold, rules, scratch, idx, targetEnemySlot);
                         if (scratch.NeedsChoice)
@@ -1568,7 +1581,10 @@ internal static partial class HotCombatEngine
                     if (scratch.NeedsChoice)
                         return;
                     if (!IsOverOrEnding(in s))
-                        GenerateShivsToHand(ref s, ref cold, rules, scratch, cap, upgraded: upgrade > 0, inky: false);
+                    {
+                        bool liveUpgraded = GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0;
+                        GenerateShivsToHand(ref s, ref cold, rules, scratch, cap, upgraded: liveUpgraded, inky: false);
+                    }
                 }
                 break;
             }
@@ -1749,7 +1765,8 @@ internal static partial class HotCombatEngine
                     }
                     if (statusCount > 0)
                     {
-                        TransformCardsBatch(ref s, ref cold, rules, scratch, statusIndices[..statusCount], fuelId, upgrade > 0);
+                        bool liveUpgraded = GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0;
+                        TransformCardsBatch(ref s, ref cold, rules, scratch, statusIndices[..statusCount], fuelId, liveUpgraded);
                         if (scratch.NeedsChoice)
                             return;
                     }
@@ -1781,7 +1798,7 @@ internal static partial class HotCombatEngine
                 ChannelOrb(ref s, ref cold, rules, scratch, HotOrbId.Dark);
                 if (!scratch.NeedsChoice)
                 {
-                    int triggers = upgrade > 0 ? 2 : 1;
+                    int triggers = GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0 ? 2 : 1;
                     int orbCount = s.OrbCount;
                     for (int o = 0; o < orbCount && o < s.OrbCount; o++)
                     {
@@ -2092,14 +2109,18 @@ internal static partial class HotCombatEngine
                 ExecuteSingleTargetAttack(ref s, ref cold, rules, scratch, livePlayIdx, targetEnemySlot, baseDmg, 1, powered: true);
                 if (!scratch.NeedsChoice && !IsOverOrEnding(in s))
                 {
-                    int triggers = upgrade > 0 ? 2 : 1;
                     int orbCount = s.OrbCount;
-                    for (int o = 0; o < orbCount && o < s.OrbCount; o++)
+                    for (int o = 0; o < orbCount && o < s.OrbCount && !scratch.NeedsChoice && !IsOverOrEnding(in s); o++)
                     {
                         if (GetOrbId(rules, s.Orbs[o].OrbTypeId) == HotOrbId.Lightning)
                         {
-                            for (int t = 0; t < triggers; t++)
+                            TriggerOrbPassive(ref s, ref cold, rules, scratch, o, targetEnemySlot, applyTriggerCountMods: false);
+                            if (!scratch.NeedsChoice && !IsOverOrEnding(in s)
+                                && o < s.OrbCount
+                                && GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0)
+                            {
                                 TriggerOrbPassive(ref s, ref cold, rules, scratch, o, targetEnemySlot, applyTriggerCountMods: false);
+                            }
                         }
                     }
                 }
@@ -2536,9 +2557,10 @@ internal static partial class HotCombatEngine
                 ExecuteSingleTargetAttack(ref s, ref cold, rules, scratch, livePlayIdx, targetEnemySlot, baseDmg, 1, powered: true);
                 if (!scratch.NeedsChoice && !IsOverOrEnding(in s))
                 {
-                    int genCount = GetNamedVarInt(in playedCard, def, "Cards", magic > 0 ? magic : 3);
+                    int genCount = GetLiveNamedVarInt(in s, s.PlayStart + playOffsetInPlay, in playedCard, def, "Cards", magic > 0 ? magic : 3);
                     if (genCount > 0)
                     {
+                        bool liveUpgraded = GetLiveUpgradeLevel(in s, s.PlayStart + playOffsetInPlay, in playedCard) > 0;
                         GenerateRandomFromPoolWithReplacement(
                             ref s,
                             ref cold,
@@ -2546,7 +2568,7 @@ internal static partial class HotCombatEngine
                             scratch,
                             rules.UnlockedCharacterCardPool,
                             genCount,
-                            upgraded: upgrade > 0,
+                            upgraded: liveUpgraded,
                             zeroCostOnly: true);
                     }
                 }
@@ -3805,6 +3827,16 @@ internal static partial class HotCombatEngine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int GetNamedVarInt(in HotCard card, HotCardDef def, string name, int fallback)
         => (int)Math.Clamp(Math.Truncate(GetNamedVarDecimal(in card, def, name, fallback)), int.MinValue, int.MaxValue);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static byte GetLiveUpgradeLevel(
+        in CombatHotState s,
+        int hintIdx,
+        in HotCard fallbackCard)
+    {
+        int idx = RefreshCardIdxByUid(in s, hintIdx, fallbackCard.CardUid);
+        return idx >= 0 ? s.Cards[idx].UpgradeLevel : fallbackCard.UpgradeLevel;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int GetLiveNamedVarInt(

@@ -578,6 +578,7 @@ internal static class HotRegentNecro
                 GainPlayedCardBlock(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, block);
                 if (!scratch.NeedsChoice)
                 {
+                    bool liveUpgraded = HotCombatEngine.GetLiveUpgradeLevel(in s, s.PlayStart, in card) > 0;
                     GenerateDistinctCardsFromPool(
                         ref s,
                         ref cold,
@@ -586,7 +587,7 @@ internal static class HotRegentNecro
                         GetColorlessPool(rules),
                         1,
                         HotPileKind.Hand,
-                        upgraded: card.UpgradeLevel > 0,
+                        upgraded: liveUpgraded,
                         excludeCardId: HotCustomCardId.None);
                 }
                 return Complete(in s, scratch, out result);
@@ -1365,7 +1366,8 @@ internal static class HotRegentNecro
                         return PauseForChoice(in s, out result);
                 }
                 int souls = GetVarInt(in card, def, "Cards", 1);
-                AddSoulsToPile(ref s, ref cold, rules, scratch, souls, HotPileKind.Draw, dstOffset: -2, upgraded: card.UpgradeLevel > 0);
+                bool liveUpgraded = HotCombatEngine.GetLiveUpgradeLevel(in s, s.PlayStart, in card) > 0;
+                AddSoulsToPile(ref s, ref cold, rules, scratch, souls, HotPileKind.Draw, dstOffset: -2, upgraded: liveUpgraded);
                 return Complete(in s, scratch, out result);
             }
 
