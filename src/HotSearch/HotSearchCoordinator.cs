@@ -67,7 +67,8 @@ internal static class HotSearchCoordinator
     private const int BossLateSearchStartLayer = DefaultMaxSearchTurns - BossExtensionStallWindow;
     private const int StandPatTopK = 16;
     private const int ParentBatchSize = 32;
-    private const int RolloutBatchSize = 16;
+    private const int MaxDeferredWaveParents = 1024;
+    private const int RolloutBatchSize = 128;
     private const long PackedStateCompactionThreshold = 192L * 1024 * 1024;
 
     // Exact 1 MiB power-of-2 ArrayPool slab (blockPayloadBytes + MaxPackedStateBytes == 1,048,576)
@@ -591,6 +592,7 @@ internal static class HotSearchCoordinator
         using HotTranspositionTable tt = new(hotPolicy.TranspositionEntryLimit);
         using HotBeamRetention retention = new();
         using HotParallelExpander expander = new(dop) { MeasurePhasePerformance = policy.MeasurePhasePerformance };
+        retention.AttachWorkers(expander.Workers, dop);
         using HotRolloutEvaluator? rolloutEvaluator = policy.EnableTurnBoundaryRollouts
             ? new HotRolloutEvaluator(dop, expander.Workers)
             : null;
@@ -797,6 +799,7 @@ internal static class HotSearchCoordinator
         using HotTranspositionTable tt = new(hotPolicy.TranspositionEntryLimit);
         using HotBeamRetention retention = new();
         using HotParallelExpander expander = new(dop) { MeasurePhasePerformance = policy.MeasurePhasePerformance };
+        retention.AttachWorkers(expander.Workers, dop);
         using HotRolloutEvaluator? rolloutEvaluator = policy.EnableTurnBoundaryRollouts
             ? new HotRolloutEvaluator(dop, expander.Workers)
             : null;
@@ -4018,7 +4021,7 @@ internal static class HotSearchCoordinator
 
                 var setupBatch = expander.StageWave(rootSlice, nodeArena, mainStateArena, rootBundle.Rules,
                     in hotPolicy, in evalLookup, rootPotionCosts, in setupConfig, in frozenIncumbent,
-                    ref stats, budget.CancellationToken);
+                    ref stats, budget.CancellationToken, tt, disableTt);
                 expander.CommitWave(setupBatch, mainStateArena, tt, disableTt, nextStepCandidates,
                     turnSetupEndedTurnNodes, victories, ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats);
                 stats.PeakNextTurnCandidates = turnSetupEndedTurnNodes.Count;
@@ -4256,8 +4259,8 @@ internal static class HotSearchCoordinator
 
                     HotIncumbentBound frozenIncumbent = incumbent;
 
-                    bool canCompactBetweenBatches = true;
-                    for (int offset = 0; offset < waveCount; offset += ParentBatchSize)
+                    bool usedDeferredMidTurnPack = false;
+                    if (waveCount <= MaxDeferredWaveParents)
                     {
                         if (budget.IsTakeoverRequested)
                             break;
@@ -4267,13 +4270,15 @@ internal static class HotSearchCoordinator
                             break;
                         }
 
-                        int count = Math.Min(ParentBatchSize, waveCount - offset);
                         long tStg = Stopwatch.GetTimestamp();
-                        var batch = expander.StageWave(parents.Slice(offset, count), nodeArena, mainStateArena, rootBundle.Rules,
+                        var batch = expander.StageWave(parents[..waveCount], nodeArena, mainStateArena, rootBundle.Rules,
                             in hotPolicy, in evalLookup, rootPotionCosts, in waveConfig, in frozenIncumbent,
-                            ref stats, budget.CancellationToken);
+                            ref stats, budget.CancellationToken, tt, disableTt, budget.Interaction);
                         stats.StageWallTicks += Stopwatch.GetTimestamp() - tStg;
-                        if (canCompactBetweenBatches && ExceedsPackedBudget(mainStateArena, batch.Bytes))
+                        if (budget.IsTakeoverRequested)
+                            break;
+
+                        if (ExceedsPackedBudget(mainStateArena, batch.Bytes))
                         {
                             PruneNextTurnCandidatesMidTurn(
                                 nextTurnCandidates, nodeArena, retention, nextTurnPruneBuf!,
@@ -4284,32 +4289,85 @@ internal static class HotSearchCoordinator
                             ReadOnlySpan<int> bossTurnRoots = hotPolicy.IsBossEncounter
                                 ? CollectionsMarshal.AsSpan(currentTurnFrontier) : default;
                             int bossSetupRoot = hotPolicy.IsBossEncounter && turnLayer == 0 ? rootNodeId : -1;
-                            long bytesBefore = mainStateArena.TotalCommittedBytes;
                             long tCmp = Stopwatch.GetTimestamp();
                             if (CompactPackedStates(nodeArena, ref mainStateArena, ref compactStateArena, tt, expander,
                                 ref stats, ref peakTranspositionCount, ref peakStandPatCacheCount,
-                                parents[offset..waveCount], CollectionsMarshal.AsSpan(nextTurnCandidates), unexpandedParents[..unexpandedParentCount],
-                                bossTurnRoots, bossSetupRoot, CollectionsMarshal.AsSpan(nextStepCandidates),
+                                parents[..waveCount], CollectionsMarshal.AsSpan(nextTurnCandidates), unexpandedParents[..unexpandedParentCount],
+                                bossTurnRoots, bossSetupRoot,
                                 skipWithoutReclaim: true, preserveTt: true))
                             {
                                 stats.BetweenBatchCompactions++;
-                                long reclaimed = bytesBefore - mainStateArena.TotalCommittedBytes;
-                                if (reclaimed < Math.Max(MainStateArenaPayloadBytes, bytesBefore / 8))
-                                    canCompactBetweenBatches = false;
-                            }
-                            else
-                            {
-                                canCompactBetweenBatches = false;
                             }
                             stats.CompactWallTicks += Stopwatch.GetTimestamp() - tCmp;
                         }
+
                         long tCmt = Stopwatch.GetTimestamp();
                         expander.CommitWave(batch, mainStateArena, tt, disableTt, nextStepCandidates,
-                            nextTurnCandidates, victories, ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats);
+                            nextTurnCandidates, victories, ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats,
+                            deferMidTurnMainPack: true);
                         stats.CommitWallTicks += Stopwatch.GetTimestamp() - tCmt;
-                        expandedThisTurn += count;
-                        if (stats.HardCapacityLimitReached)
-                            break;
+                        usedDeferredMidTurnPack = true;
+                        expandedThisTurn += waveCount;
+                    }
+                    else
+                    {
+                        bool canCompactBetweenBatches = true;
+                        for (int offset = 0; offset < waveCount; offset += ParentBatchSize)
+                        {
+                            if (budget.IsTakeoverRequested)
+                                break;
+                            if (budget.IsTimeExpired)
+                            {
+                                boundaryReason = SearchBoundaryReason.TimeLimit;
+                                break;
+                            }
+
+                            int count = Math.Min(ParentBatchSize, waveCount - offset);
+                            long tStg = Stopwatch.GetTimestamp();
+                            var batch = expander.StageWave(parents.Slice(offset, count), nodeArena, mainStateArena, rootBundle.Rules,
+                                in hotPolicy, in evalLookup, rootPotionCosts, in waveConfig, in frozenIncumbent,
+                                ref stats, budget.CancellationToken, tt, disableTt, budget.Interaction);
+                            stats.StageWallTicks += Stopwatch.GetTimestamp() - tStg;
+                            if (budget.IsTakeoverRequested)
+                                break;
+                            if (canCompactBetweenBatches && ExceedsPackedBudget(mainStateArena, batch.Bytes))
+                            {
+                                PruneNextTurnCandidatesMidTurn(
+                                    nextTurnCandidates, nodeArena, retention, nextTurnPruneBuf!,
+                                    in hotPolicy, hasVictory, in bestVictoryKey,
+                                    beamWidth, earlyTurnBoundaryWidth, turnLayer, turnOffset, turnsWithoutProgress,
+                                    preferPotionBuckets, allowDeathSaveRescue, waterfallGiant,
+                                    triggerMultiplier: 4, minTrigger: 2048, ref anyLossyTruncation, ref stats);
+                                ReadOnlySpan<int> bossTurnRoots = hotPolicy.IsBossEncounter
+                                    ? CollectionsMarshal.AsSpan(currentTurnFrontier) : default;
+                                int bossSetupRoot = hotPolicy.IsBossEncounter && turnLayer == 0 ? rootNodeId : -1;
+                                long bytesBefore = mainStateArena.TotalCommittedBytes;
+                                long tCmp = Stopwatch.GetTimestamp();
+                                if (CompactPackedStates(nodeArena, ref mainStateArena, ref compactStateArena, tt, expander,
+                                    ref stats, ref peakTranspositionCount, ref peakStandPatCacheCount,
+                                    parents[offset..waveCount], CollectionsMarshal.AsSpan(nextTurnCandidates), unexpandedParents[..unexpandedParentCount],
+                                    bossTurnRoots, bossSetupRoot, CollectionsMarshal.AsSpan(nextStepCandidates),
+                                    skipWithoutReclaim: true, preserveTt: true))
+                                {
+                                    stats.BetweenBatchCompactions++;
+                                    long reclaimed = bytesBefore - mainStateArena.TotalCommittedBytes;
+                                    if (reclaimed < Math.Max(MainStateArenaPayloadBytes, bytesBefore / 8))
+                                        canCompactBetweenBatches = false;
+                                }
+                                else
+                                {
+                                    canCompactBetweenBatches = false;
+                                }
+                                stats.CompactWallTicks += Stopwatch.GetTimestamp() - tCmp;
+                            }
+                            long tCmt = Stopwatch.GetTimestamp();
+                            expander.CommitWave(batch, mainStateArena, tt, disableTt, nextStepCandidates,
+                                nextTurnCandidates, victories, ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats);
+                            stats.CommitWallTicks += Stopwatch.GetTimestamp() - tCmt;
+                            expandedThisTurn += count;
+                            if (stats.HardCapacityLimitReached)
+                                break;
+                        }
                     }
 
                     stats.PeakNextTurnCandidates = Math.Max(stats.PeakNextTurnCandidates, nextTurnCandidates.Count);
@@ -4328,7 +4386,11 @@ internal static class HotSearchCoordinator
                         ref stopTargetReached, allowPaidOptionalPotions, ref firstRoute, in stats);
 
                     if (stopTargetReached || budget.IsTakeoverRequested)
+                    {
+                        if (usedDeferredMidTurnPack)
+                            expander.FinalizeDeferredMidTurn(ReadOnlySpan<int>.Empty, nodeArena, mainStateArena, tt, ref stats);
                         break;
+                    }
 
                     if (livePreview != null && !checkpointSeed.HasValue && hasVictory)
                     {
@@ -4383,10 +4445,16 @@ internal static class HotSearchCoordinator
 
                     UpdateBestOngoing(nextStepCandidates, nodeArena, in hotPolicy, ref bestMidTurnOngoingId, ref bestMidTurnOngoingKey, ref hasMidTurnOngoing);
                     if (stats.HardCapacityLimitReached || boundaryReason == SearchBoundaryReason.TimeLimit)
+                    {
+                        if (usedDeferredMidTurnPack)
+                            expander.FinalizeDeferredMidTurn(ReadOnlySpan<int>.Empty, nodeArena, mainStateArena, tt, ref stats);
                         break;
+                    }
 
                     if (nextStepCandidates.Count == 0)
                     {
+                        if (usedDeferredMidTurnPack)
+                            expander.FinalizeDeferredMidTurn(ReadOnlySpan<int>.Empty, nodeArena, mainStateArena, tt, ref stats);
                         activeFrontier.Clear();
                         break;
                     }
@@ -4413,6 +4481,15 @@ internal static class HotSearchCoordinator
                     if (kept < nextStepCandidates.Count || nextStepCandidates.Count > effectiveMidTurnWidth)
                         anyLossyTruncation = true;
                     stats.HitBeamLimit |= kept == effectiveMidTurnWidth && nextStepCandidates.Count > kept;
+
+                    if (usedDeferredMidTurnPack)
+                    {
+                        long tFin = Stopwatch.GetTimestamp();
+                        expander.FinalizeDeferredMidTurn(pruneOutBuf.AsSpan(0, kept), nodeArena, mainStateArena, tt, ref stats);
+                        stats.CommitWallTicks += Stopwatch.GetTimestamp() - tFin;
+                        if (stats.HardCapacityLimitReached)
+                            break;
+                    }
 
                     activeFrontier.Clear();
                     for (int i = 0; i < kept; i++)
@@ -4585,7 +4662,7 @@ internal static class HotSearchCoordinator
                             nextStepCandidates.Clear();
                             var batch = expander.StageWave(standPatCandidates[..standPatCount], nodeArena, mainStateArena,
                                 rootBundle.Rules, in hotPolicy, in evalLookup, rootPotionCosts, in standPatConfig, in incumbent,
-                                ref stats, budget.CancellationToken);
+                                ref stats, budget.CancellationToken, tt, disableTt);
                             expander.CommitWave(batch, mainStateArena, tt, disableTt, nextStepCandidates,
                                 nextTurnCandidates, victories, ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats);
                         }
@@ -5270,7 +5347,9 @@ internal static class HotSearchCoordinator
             evaluator.EvaluateTurnBoundary(roots.Slice(offset, Math.Min(RolloutBatchSize, roots.Length - offset)),
                 arena, states, rules, in policy, in lookup, mode, horizon, victories,
                 ref runningHasBest, ref runningBestKey, ref stats, budget.CancellationToken,
-                relaxRunEndingOngoingHp);
+                relaxRunEndingOngoingHp, budget.Interaction);
+            if (budget.IsTakeoverRequested)
+                return false;
             if (stats.NodeArenaLimitReached)
                 return false;
         }
@@ -6081,6 +6160,7 @@ internal static class HotSearchCoordinator
         using HotTranspositionTable tt = new(hotPolicy.TranspositionEntryLimit);
         using HotBeamRetention retention = new();
         using HotParallelExpander expander = new(dop) { MeasurePhasePerformance = policy.MeasurePhasePerformance };
+        retention.AttachWorkers(expander.Workers, dop);
         using HotRolloutEvaluator? rolloutEvaluator = policy.EnableTurnBoundaryRollouts
             ? new HotRolloutEvaluator(dop, expander.Workers)
             : null;
@@ -6173,6 +6253,7 @@ internal static class HotSearchCoordinator
         using HotTranspositionTable tt = new(hotPolicy.TranspositionEntryLimit);
         using HotBeamRetention retention = new();
         using HotParallelExpander expander = new(dop) { MeasurePhasePerformance = policy.MeasurePhasePerformance };
+        retention.AttachWorkers(expander.Workers, dop);
         using HotRolloutEvaluator? rolloutEvaluator = policy.EnableTurnBoundaryRollouts
             ? new HotRolloutEvaluator(dop, expander.Workers)
             : null;

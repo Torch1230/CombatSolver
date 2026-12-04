@@ -245,8 +245,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
         public void Prepare(int rootCount)
         {
-            int steps = rootCount * MaxTotalRolloutSteps;
-            int choices = rootCount * MaxTraceChoicesPerPilot;
+            int preRoots = Math.Min(rootCount, 16);
+            int steps = preRoots * MaxTotalRolloutSteps;
+            int choices = preRoots * MaxTraceChoicesPerPilot;
             if (PromotedSteps.Length < steps)
                 PromotedSteps = new HotRolloutTraceStep[steps];
             if (PromotedChoices.Length < choices)
@@ -315,10 +316,21 @@ internal sealed class HotRolloutEvaluator : IDisposable
     private HotEvalMode _jobMode;
     private int _jobHorizon;
     private bool _jobRelaxRunEndingOngoingHp;
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PaddedCounter
+    {
+#pragma warning disable CS0169
+        private long _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7;
+        public int Value;
+        private long _p8, _p9, _p10, _p11, _p12, _p13, _p14, _p15;
+#pragma warning restore CS0169
+    }
+
     private int _jobCount;
     private int _jobWorkers;
-    private int _nextJobIndex;
+    private PaddedCounter _nextJobIndex;
     private CancellationToken _jobCancellation;
+    private SearchInteractionState? _jobInteraction;
     private HotRolloutCacheEntry[]? _rolloutCache;
     private HotRules? _rolloutCacheRules;
     private CombatHotState _commitState;
@@ -395,7 +407,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         ref HotRouteKey runningBestVictoryKey,
         ref HotRolloutStats stats,
         CancellationToken cancellationToken,
-        bool relaxRunEndingOngoingHp = false)
+        bool relaxRunEndingOngoingHp = false,
+        SearchInteractionState? interaction = null)
     {
         int count = shortlistNodeIds.Length;
         if (count == 0 || horizonTurns <= 0)
@@ -440,11 +453,21 @@ internal sealed class HotRolloutEvaluator : IDisposable
         _jobRelaxRunEndingOngoingHp = relaxRunEndingOngoingHp;
         _jobCount = count;
         _jobWorkers = workerCount;
-        _nextJobIndex = 0;
+        _nextJobIndex.Value = 0;
         _jobCancellation = cancellationToken;
-        _workers.Run(workerCount, _evaluateWorker);
+        _jobInteraction = interaction;
+        try
+        {
+            _workers.Run(workerCount, _evaluateWorker);
+        }
+        finally
+        {
+            _jobInteraction = null;
+        }
 
         cancellationToken.ThrowIfCancellationRequested();
+        if (interaction?.CurrentTakeoverRequest != null)
+            return;
 
         // Aggregate worker counters deterministically (0..workerCount-1).
         stats.RolloutCandidates += count;
@@ -3236,6 +3259,11 @@ internal sealed class HotRolloutEvaluator : IDisposable
         }
 
         int cachedHandIdx = -1;
+        int dupSkipHandIdx = -1;
+        ulong scoredHandMask = 0UL;
+        bool canDedupHand = s.HandCount > 1
+            && (cold == null || (cold.DecimalVars == null && cold.CostOverflow == null))
+            && (blockedBits[0] | blockedBits[1] | blockedBits[2] | blockedBits[3]) == 0UL;
         HandCardScoreInfo cardInfo = default;
 
         for (int i = 0; i < actionCount; i++)
@@ -3257,9 +3285,46 @@ internal sealed class HotRolloutEvaluator : IDisposable
             else if (act.Kind == HotActionKind.PlayCard && act.SlotOrHandIdx < s.HandCount)
             {
                 int handIdx = act.SlotOrHandIdx;
+                if (handIdx == dupSkipHandIdx)
+                    continue;
                 if (handIdx != cachedHandIdx)
                 {
+                    if (canDedupHand && handIdx < 32 && scoredHandMask != 0UL)
+                    {
+                        ref readonly HotCard cj = ref s.Cards[handIdx];
+                        if ((cj.Flags & HotCardFlags.HasCostOverflow) == 0)
+                        {
+                            int eCostJ = handEnergyCosts[handIdx];
+                            int sCostJ = handStarCosts[handIdx];
+                            ReadOnlySpan<byte> bytesJ = HotStatePacker.AsReadOnlyBytes(in cj);
+                            ulong mask = scoredHandMask;
+                            bool isDup = false;
+                            while (mask != 0UL)
+                            {
+                                int prev = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                                mask &= mask - 1UL;
+                                if (handEnergyCosts[prev] != eCostJ || handStarCosts[prev] != sCostJ)
+                                    continue;
+                                ref readonly HotCard ci = ref s.Cards[prev];
+                                if (ci.CardDefId != cj.CardDefId)
+                                    continue;
+                                if (HotStatePacker.AsReadOnlyBytes(in ci)[4..].SequenceEqual(bytesJ[4..]))
+                                {
+                                    isDup = true;
+                                    break;
+                                }
+                            }
+                            if (isDup)
+                            {
+                                dupSkipHandIdx = handIdx;
+                                continue;
+                            }
+                        }
+                    }
+
                     cachedHandIdx = handIdx;
+                    if (canDedupHand && handIdx < 32 && (s.Cards[handIdx].Flags & HotCardFlags.HasCostOverflow) == 0)
+                        scoredHandMask |= 1UL << handIdx;
                     PrepareHandCardScoreInfo(
                         in s,
                         cold,
@@ -4949,9 +5014,11 @@ internal sealed class HotRolloutEvaluator : IDisposable
     {
         HotRolloutWorkspace ws = _workspaces[index];
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        while (!_jobCancellation.IsCancellationRequested)
+        SearchInteractionState? interaction = _jobInteraction;
+        while (!_jobCancellation.IsCancellationRequested
+            && (interaction == null || interaction.CurrentTakeoverRequest == null))
         {
-            int i = Interlocked.Increment(ref _nextJobIndex) - 1;
+            int i = Interlocked.Increment(ref _nextJobIndex.Value) - 1;
             if (i >= _jobCount)
                 break;
             EvaluateCandidate(ws, index, _jobRoots[i], _jobNodes, _jobStates, _jobRules,

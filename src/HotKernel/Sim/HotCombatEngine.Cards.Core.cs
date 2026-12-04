@@ -2235,7 +2235,7 @@ internal static partial class HotCombatEngine
                 ushort[] otherPool = rules.OtherCharacterCardPool;
                 if (otherPool.Length > 0)
                 {
-                    Span<ushort> otherAttacks = otherPool.Length <= 512
+                    Span<ushort> otherAttacks = otherPool.Length <= 1024
                         ? stackalloc ushort[otherPool.Length]
                         : new ushort[otherPool.Length];
                     int atkCount = 0;
@@ -3418,7 +3418,7 @@ internal static partial class HotCombatEngine
         if (count <= 0 || pool.Length == 0)
             return;
 
-        Span<ushort> filtered = pool.Length <= 512
+        Span<ushort> filtered = pool.Length <= 1024
             ? stackalloc ushort[pool.Length]
             : new ushort[pool.Length];
         int filteredCount = 0;
@@ -3460,7 +3460,7 @@ internal static partial class HotCombatEngine
         if (pool.Length == 0 || dst.IsEmpty)
             return 0;
 
-        Span<ushort> filtered = pool.Length <= 512
+        Span<ushort> filtered = pool.Length <= 1024
             ? stackalloc ushort[pool.Length]
             : new ushort[pool.Length];
         int filteredCount = 0;

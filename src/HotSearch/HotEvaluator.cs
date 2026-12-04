@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using CombatSolver.HotKernel;
 using MegaCrit.Sts2.Core.Entities.Ascension;
 using MegaCrit.Sts2.Core.Entities.Cards;
@@ -14,6 +15,18 @@ internal enum HotEvalMode : byte
     Offense = 2,
     DesperateRescue = 3,
     BaseScoreOnly = 4,
+}
+
+[Flags]
+internal enum HotCardEvalFlags : byte
+{
+    None = 0,
+    IsStatusOrCurse = 1 << 0,
+    IsSovereignBlade = 1 << 1,
+    IsToken = 1 << 2,
+    IsGoodThin = 1 << 3,
+    HasBaseExhaust = 1 << 4,
+    IsSkill = 1 << 5,
 }
 
 [Flags]
@@ -365,6 +378,8 @@ internal readonly struct HotEvalLookup
     public readonly byte HexedAfflId;
     public readonly HotCardRoleFlags[] CardRoles;
     public readonly HotRolloutCardMeta[] RolloutCardMeta;
+    public readonly HotCardEvalFlags[] CardEvalFlags;
+    public readonly bool HasAnyStatusOrCurseInRules;
 
     public HotEvalLookup(HotRules rules)
     {
@@ -469,6 +484,7 @@ internal readonly struct HotEvalLookup
         HexedAfflId = HexDefId != 0 ? rules.GetAfflictionDefId(HotAfflictionId.Hexed) : (byte)0;
         CardRoles = HotEvaluator.BuildCardRoles(rules);
         RolloutCardMeta = HotEvaluator.BuildRolloutCardMeta(rules, CardRoles);
+        CardEvalFlags = HotEvaluator.BuildCardEvalFlags(rules, out HasAnyStatusOrCurseInRules);
     }
 }
 
@@ -537,6 +553,41 @@ internal static class HotEvaluator
             }
         }
         return fallback;
+    }
+
+    internal static HotCardEvalFlags[] BuildCardEvalFlags(HotRules rules, out bool hasAnyStatusOrCurse)
+    {
+        HotCardDef[] cards = rules.Cards;
+        HotCardEvalFlags[] flags = new HotCardEvalFlags[cards.Length];
+        bool anyStatusOrCurse = false;
+        for (int i = 1; i < cards.Length; i++)
+        {
+            HotCardDef? def = cards[i];
+            if (def == null)
+                continue;
+            HotCardEvalFlags f = HotCardEvalFlags.None;
+            bool isStatusOrCurse = def.Type is CardType.Status or CardType.Curse;
+            if (isStatusOrCurse)
+            {
+                f |= HotCardEvalFlags.IsStatusOrCurse | HotCardEvalFlags.IsGoodThin;
+                anyStatusOrCurse = true;
+            }
+            else if (def.Rarity == CardRarity.Basic && (def.IsStrikeTag || def.IsDefendTag))
+            {
+                f |= HotCardEvalFlags.IsGoodThin;
+            }
+            if (def.CardId == HotCustomCardId.SovereignBlade)
+                f |= HotCardEvalFlags.IsSovereignBlade;
+            if (def.Domain == HotCardDomain.Token)
+                f |= HotCardEvalFlags.IsToken;
+            if ((def.BaseKeywords & (byte)HotCardKeywordMask.Exhaust) != 0)
+                f |= HotCardEvalFlags.HasBaseExhaust;
+            if (def.Type == CardType.Skill)
+                f |= HotCardEvalFlags.IsSkill;
+            flags[i] = f;
+        }
+        hasAnyStatusOrCurse = anyStatusOrCurse;
+        return flags;
     }
 
     internal static HotCardRoleFlags[] BuildCardRoles(HotRules rules)
@@ -1103,6 +1154,8 @@ internal static class HotEvaluator
         in HotIncumbentBound bound,
         in HotSearchPolicy policy)
     {
+        if (!bound.HasCertifiedZeroPotionBound && !bound.HasCertifiedOverallBound)
+            return false;
         if (policy.HasAnyHealOrUnknownGeneration || policy.HasGrowthTargets || policy.HasForcedDirectives
             || policy.HasAlchemizeInDeck || policy.HasPaidEntropicBrew || policy.BaseReplacementCreditCenti > 0
             || summary.PotionInventoryCreditHp != 0)
@@ -1304,6 +1357,58 @@ internal static class HotEvaluator
             return;
         }
 
+        EvaluateOngoingState(
+            in s,
+            cold,
+            rules,
+            in policy,
+            in lookup,
+            in summary,
+            netPotionCostCenti,
+            actionCount,
+            evalMode,
+            out features,
+            computeStructSigs,
+            relaxRunEndingOngoingHp);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EnemyEvalScratch
+    {
+        public int Str;
+        public int TempStrRecovery;
+        public int Vigor;
+        public int PaperCuts;
+        public int Weak;
+        public int Poison;
+        public int Doom;
+        public int SteamEruption;
+        public int ReattachHp;
+        public uint PowerHash;
+        public byte HasDamageCap;
+        public byte CanRevive;
+        public byte HasInfested;
+        public byte IsMinion;
+        public byte EscapeArtist;
+        public byte Flutter;
+        public ushort Pad;
+    }
+
+    [SkipLocalsInit]
+    private static void EvaluateOngoingState(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        in HotSearchPolicy policy,
+        in HotEvalLookup lookup,
+        in HotFastSummary summary,
+        int netPotionCostCenti,
+        int actionCount,
+        HotEvalMode evalMode,
+        out HotEvalFeatures features,
+        bool computeStructSigs,
+        bool relaxRunEndingOngoingHp)
+    {
         // Mode weights (integer math for zero float variance)
         long hpWeightPerCenti;
         long enemyHpWeight;
@@ -1409,24 +1514,10 @@ internal static class HotEvaluator
         int minSandpitTurns = int.MaxValue;
         int rewardedTheHunts = 0;
 
-        Span<int> enemyStr = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyTempStrRecovery = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyVigor = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyPaperCuts = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyWeak = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyPoison = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyDoom = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemySteamEruption = stackalloc int[HotLimits.MaxEnemies];
-        Span<int> enemyReattachHp = stackalloc int[HotLimits.MaxEnemies];
-        Span<byte> enemyHasDamageCap = stackalloc byte[HotLimits.MaxEnemies];
-        Span<byte> enemyCanRevive = stackalloc byte[HotLimits.MaxEnemies];
-        Span<byte> enemyHasInfested = stackalloc byte[HotLimits.MaxEnemies];
-        Span<byte> enemyIsMinion = stackalloc byte[HotLimits.MaxEnemies];
-        Span<byte> enemyEscapeArtist = stackalloc byte[HotLimits.MaxEnemies];
-        Span<byte> enemyFlutter = stackalloc byte[HotLimits.MaxEnemies];
-        Span<uint> enemyPowerHash = stackalloc uint[HotLimits.MaxEnemies];
-        if (computeStructSigs)
-            enemyPowerHash.Clear();
+        int enemyCount = Math.Min((int)s.EnemyCount, HotLimits.MaxEnemies);
+        Span<EnemyEvalScratch> enemyScratch = stackalloc EnemyEvalScratch[HotLimits.MaxEnemies];
+        if (enemyCount > 0)
+            enemyScratch[..enemyCount].Clear();
         ulong playerPowerAcc = 0UL;
         bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
         int aliveRecoverableGold = 0;
@@ -1508,21 +1599,22 @@ internal static class HotEvaluator
             else if (p.OwnerSlot >= 3)
             {
                 int eSlot = p.OwnerSlot - 3;
-                if ((uint)eSlot >= HotLimits.MaxEnemies)
+                if ((uint)eSlot >= (uint)enemyCount)
                     continue;
 
                 ref readonly HotEnemy ownerEnemy = ref s.Enemies[eSlot];
+                ref EnemyEvalScratch es = ref enemyScratch[eSlot];
                 bool isAlive = (ownerEnemy.Vital.Flags & HotCreatureFlags.Alive) != 0;
 
                 if (computeStructSigs && (isAlive || ownerEnemy.DeathPhase == HotDeathPhase.Reviving))
                 {
-                    enemyPowerHash[eSlot] += MixSigU32(
+                    es.PowerHash += MixSigU32(
                         ((uint)defId << 16) ^ ((uint)p.Amount * 0x9E3779B1u) ^ ((uint)p.Flags << 12));
                 }
 
                 if (defId == lookup.ReattachDefId && p.Amount > 0)
                 {
-                    enemyReattachHp[eSlot] = p.Amount;
+                    es.ReattachHp = p.Amount;
                     continue;
                 }
 
@@ -1530,7 +1622,7 @@ internal static class HotEvaluator
                     continue;
 
                 if (defId == lookup.MinionDefId && p.Amount > 0)
-                    enemyIsMinion[eSlot] = 1;
+                    es.IsMinion = 1;
 
                 bool isTempStrDown = defId < rules.Powers.Length
                     && IsTemporaryEnemyStrengthDownPower(rules.Powers[defId].PowerId);
@@ -1545,23 +1637,23 @@ internal static class HotEvaluator
 
                 if (isTempStrDown && p.Amount > 0)
                 {
-                    enemyTempStrRecovery[eSlot] += p.Amount;
+                    es.TempStrRecovery += p.Amount;
                 }
                 else if (defId == lookup.StrengthDefId)
                 {
-                    enemyStr[eSlot] += p.Amount;
+                    es.Str += p.Amount;
                 }
                 else if (defId == lookup.VigorDefId && p.Amount > 0)
                 {
-                    enemyVigor[eSlot] += p.Amount;
+                    es.Vigor += p.Amount;
                 }
                 else if (defId == lookup.PaperCutsDefId && p.Amount > 0)
                 {
-                    enemyPaperCuts[eSlot] += p.Amount;
+                    es.PaperCuts += p.Amount;
                 }
                 else if (defId == lookup.WeakDefId && p.Amount > 0)
                 {
-                    enemyWeak[eSlot] += p.Amount;
+                    es.Weak += p.Amount;
                     enemyDebuffValue += Math.Min(p.Amount, 5) * 4;
                 }
                 else if (defId == lookup.VulnerableDefId && p.Amount > 0)
@@ -1570,12 +1662,12 @@ internal static class HotEvaluator
                 }
                 else if (defId == lookup.PoisonDefId && p.Amount > 0)
                 {
-                    enemyPoison[eSlot] += p.Amount;
+                    es.Poison += p.Amount;
                     totalPoisonAndDoom += Math.Min(p.Amount, 100_000);
                 }
                 else if (defId == lookup.DoomDefId && p.Amount > 0)
                 {
-                    enemyDoom[eSlot] += p.Amount;
+                    es.Doom += p.Amount;
                     totalPoisonAndDoom += Math.Min(p.Amount, 100_000);
                 }
                 else if (defId == lookup.RitualDefId && p.Amount > 0)
@@ -1589,7 +1681,7 @@ internal static class HotEvaluator
                 }
                 else if (defId == lookup.SteamEruptionDefId && p.Amount > 0)
                 {
-                    enemySteamEruption[eSlot] += p.Amount;
+                    es.SteamEruption += p.Amount;
                 }
                 else if (p.Amount > 0
                     && (defId == lookup.IntangibleDefId
@@ -1598,17 +1690,17 @@ internal static class HotEvaluator
                         || defId == lookup.HardToKillDefId
                         || defId == lookup.HardenedShellDefId))
                 {
-                    enemyHasDamageCap[eSlot] = 1;
+                    es.HasDamageCap = 1;
                 }
                 else if (p.Amount > 0
                     && (defId == lookup.AdaptableDefId
                         || defId == lookup.IllusionDefId))
                 {
-                    enemyCanRevive[eSlot] = 1;
+                    es.CanRevive = 1;
                 }
                 else if (p.Amount > 0 && defId == lookup.InfestedDefId)
                 {
-                    enemyHasInfested[eSlot] = 1;
+                    es.HasInfested = 1;
                 }
 
                 if (preserveTheft || summary.OutstandingStolen > 0)
@@ -1620,9 +1712,9 @@ internal static class HotEvaluator
                     else if (defId == lookup.SwipeDefId && (p.Amount > 0 || p.AuxCardUid != 0))
                         aliveRecoverableCards++;
                     else if (preserveTheft && defId == lookup.EscapeArtistDefId && p.Amount > 0)
-                        enemyEscapeArtist[eSlot] = (byte)Math.Min(p.Amount, byte.MaxValue);
+                        es.EscapeArtist = (byte)Math.Min(p.Amount, byte.MaxValue);
                     else if (preserveTheft && defId == lookup.FlutterDefId && p.Amount > 0)
-                        enemyFlutter[eSlot] = (byte)Math.Min(p.Amount, byte.MaxValue);
+                        es.Flutter = (byte)Math.Min(p.Amount, byte.MaxValue);
                 }
             }
         }
@@ -1763,6 +1855,7 @@ internal static class HotEvaluator
         {
             byte eSlot = s.ActiveEnemyRoster[r];
             ref readonly HotEnemy enemy = ref s.Enemies[eSlot];
+            ref readonly EnemyEvalScratch es = ref enemyScratch[eSlot];
             bool enemyAlive = (enemy.Vital.Flags & HotCreatureFlags.Alive) != 0;
             int curHp = enemyAlive ? HotRouteQuality.EnemyHpForProgress(in enemy, policy.WaterfallGiantDefId) : 0;
             if (computeStructSigs)
@@ -1773,24 +1866,24 @@ internal static class HotEvaluator
                     | ((ulong)(byte)enemy.DeathPhase << 48)
                     | ((ulong)(ushort)Math.Min(enemyBlkForSig, ushort.MaxValue) << 32)
                     | (uint)Math.Max(0, curHp);
-                enemyDistAcc += SplitMix64(enemySigWord ^ ((ulong)enemyPowerHash[eSlot] * 0x9E3779B97F4A7C15UL));
+                enemyDistAcc += SplitMix64(enemySigWord ^ ((ulong)es.PowerHash * 0x9E3779B97F4A7C15UL));
             }
 
             if (!enemyAlive)
             {
                 if (enemy.DeathPhase == HotDeathPhase.Reviving)
                 {
-                    int revHp = enemyReattachHp[eSlot] > 0
-                        ? enemyReattachHp[eSlot]
+                    int revHp = es.ReattachHp > 0
+                        ? es.ReattachHp
                         : Math.Max(15, enemy.Vital.MaxHp / 2);
                     revivingHpPenalty += revHp;
                 }
                 continue;
             }
 
-            bool hasReattach = enemyReattachHp[eSlot] > 0;
-            bool isRevivingEnemy = hasReattach || enemyCanRevive[eSlot] != 0;
-            bool hasInfested = enemyHasInfested[eSlot] != 0;
+            bool hasReattach = es.ReattachHp > 0;
+            bool isRevivingEnemy = hasReattach || es.CanRevive != 0;
+            bool hasInfested = es.HasInfested != 0;
             if (hasInfested)
             {
                 infestedAliveCount++;
@@ -1802,7 +1895,7 @@ internal static class HotEvaluator
                 highestAliveEnemyHp = curHp;
 
             // Poison ticks at start of enemy turn BEFORE enemy attacks (1 + Accelerant ticks, HotCombatEngine.Turn.cs:402-446).
-            int poison = enemyPoison[eSlot];
+            int poison = es.Poison;
             long poisonTickDamage = 0;
             if (poison > 0)
             {
@@ -1812,7 +1905,7 @@ internal static class HotEvaluator
             bool poisonLethalBeforeAttack = curHp > 0
                 && poisonTickDamage >= curHp
                 && !isRevivingEnemy
-                && enemyHasDamageCap[eSlot] == 0;
+                && es.HasDamageCap == 0;
 
             if (poisonLethalBeforeAttack)
             {
@@ -1825,9 +1918,9 @@ internal static class HotEvaluator
             }
 
             bool doomLethal = false;
-            if (curHp > 0 && enemyDoom[eSlot] > 0)
+            if (curHp > 0 && es.Doom > 0)
             {
-                if (enemyDoom[eSlot] >= curHp && !isRevivingEnemy)
+                if (es.Doom >= curHp && !isRevivingEnemy)
                 {
                     doomLethal = true;
                     if (!hasInfested)
@@ -1836,7 +1929,7 @@ internal static class HotEvaluator
                 }
                 else
                 {
-                    effectiveDoomValue += Math.Min(enemyDoom[eSlot], curHp);
+                    effectiveDoomValue += Math.Min(es.Doom, curHp);
                 }
             }
 
@@ -1851,7 +1944,7 @@ internal static class HotEvaluator
             }
 
             int effectivePoisonReduction = (int)Math.Min((long)curHp, poisonTickDamage);
-            int effectiveEnemyHp = Math.Max(0, curHp - effectivePoisonReduction - enemyDoom[eSlot]);
+            int effectiveEnemyHp = Math.Max(0, curHp - effectivePoisonReduction - es.Doom);
             if (effectiveEnemyHp < lowestEnemyHp)
                 lowestEnemyHp = effectiveEnemyHp;
 
@@ -1862,15 +1955,15 @@ internal static class HotEvaluator
                 {
                     bool isEscapingNow = lookup.ThievingHopperEscapeMoveNode >= 0
                         && enemy.CurrentMoveNode == lookup.ThievingHopperEscapeMoveNode;
-                    int turnsLeft = isEscapingNow ? 1 : (enemyEscapeArtist[eSlot] > 0 ? enemyEscapeArtist[eSlot] : 5);
+                    int turnsLeft = isEscapingNow ? 1 : (es.EscapeArtist > 0 ? es.EscapeArtist : 5);
                     int poisonCredit = isEscapingNow
                         ? effectivePoisonReduction
                         : (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
-                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - (isEscapingNow ? 0 : enemyDoom[eSlot]));
+                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - (isEscapingNow ? 0 : es.Doom));
                     long perHpUrgency = turnsLeft <= 2 ? 50_000L : 35_000L;
                     aliveThiefUrgencyPenalty += (long)thiefRemHp * perHpUrgency;
-                    if (enemyFlutter[eSlot] > 0)
-                        aliveThiefUrgencyPenalty += (long)enemyFlutter[eSlot] * 40_000L;
+                    if (es.Flutter > 0)
+                        aliveThiefUrgencyPenalty += (long)es.Flutter * 40_000L;
                 }
                 else if (!rules.RulesSnapshot.IsBlitz && mDefId != 0 && mDefId == lookup.FatGremlinMonsterDefId)
                 {
@@ -1879,23 +1972,23 @@ internal static class HotEvaluator
                     int poisonCredit = isFleeingNow
                         ? effectivePoisonReduction
                         : (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
-                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - (isFleeingNow ? 0 : enemyDoom[eSlot]));
+                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - (isFleeingNow ? 0 : es.Doom));
                     long perHpUrgency = isFleeingNow ? 60_000L : 45_000L;
                     aliveThiefUrgencyPenalty += (long)thiefRemHp * perHpUrgency + (isFleeingNow ? 250_000L : 120_000L);
                 }
                 else if (!rules.RulesSnapshot.IsBlitz && mDefId != 0 && mDefId == lookup.GremlinMercMonsterDefId)
                 {
                     int poisonCredit = (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
-                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - enemyDoom[eSlot]);
+                    int thiefRemHp = Math.Max(0, curHp - poisonCredit - es.Doom);
                     aliveThiefUrgencyPenalty += (long)thiefRemHp * 22_000L;
                 }
             }
 
-            if (!doomLethal && enemyIsMinion[eSlot] == 0)
+            if (!doomLethal && es.IsMinion == 0)
                 aliveNonMinionEnemies++;
 
             // Distinguish permanent Strength / -Strength (e.g. Malaise) from temporary 1-turn -Strength (PiercingWail/EnfeeblingTouch).
-            int permanentEnemyStr = enemyStr[eSlot] + Math.Max(0, enemyTempStrRecovery[eSlot]);
+            int permanentEnemyStr = es.Str + Math.Max(0, es.TempStrRecovery);
             if (permanentEnemyStr > 0)
             {
                 enemyThreatPowerPenalty += Math.Min(permanentEnemyStr, 20) * 3;
@@ -1913,25 +2006,25 @@ internal static class HotEvaluator
             if (enemy.SteamPhase == 1)
             {
                 steamPreparing++;
-                int eruption = enemySteamEruption[eSlot];
+                int eruption = es.SteamEruption;
                 steamNextTurnDamage += ScaleEnemyHit(
-                    eruption, permanentEnemyStr + enemyVigor[eSlot], enemyWeak[eSlot] > 1,
+                    eruption, permanentEnemyStr + es.Vigor, es.Weak > 1,
                     playerVuln > 1, playerIntangible > 1, in lookup);
                 continue;
             }
 
             if (enemy.SteamPhase == 0
-                && (enemySteamEruption[eSlot] > 0
+                && (es.SteamEruption > 0
                     || (policy.WaterfallGiantDefId != 0 && enemy.MonsterDefId == policy.WaterfallGiantDefId)))
             {
-                int steam = enemySteamEruption[eSlot];
+                int steam = es.SteamEruption;
                 int pressureGun = Math.Max(0, enemy.AiRegs[0]);
                 int steamThreat = steam + pressureGun;
                 if (steam > 0)
                 {
                     steamPhase0Count++;
                     steamPhase0BaseThreat += ScaleEnemyHit(
-                        steam, permanentEnemyStr + enemyVigor[eSlot], enemyWeak: false,
+                        steam, permanentEnemyStr + es.Vigor, enemyWeak: false,
                         playerVulnerable: false, playerIntangible > 1, in lookup);
                 }
                 if (steamThreat > steamPhase0MaxThreat)
@@ -1939,7 +2032,7 @@ internal static class HotEvaluator
                 if (steamThreat > 0 && curHp > 0)
                 {
                     int poisonCredit = (int)Math.Min((long)curHp, Math.Max(poisonTickDamage, expectedPoisonDmg));
-                    int remShellHp = Math.Max(0, curHp - poisonCredit - enemyDoom[eSlot]);
+                    int remShellHp = Math.Max(0, curHp - poisonCredit - es.Doom);
                     steamPhase0RemShellHp += remShellHp;
                 }
                 if (pressureGun > 0)
@@ -1949,10 +2042,10 @@ internal static class HotEvaluator
             int rawIncoming = EstimateEnemyIncomingDamage(
                 in enemy,
                 rules,
-                enemyStr[eSlot],
-                enemyVigor[eSlot],
-                enemyPaperCuts[eSlot],
-                enemyWeak[eSlot] > 0,
+                es.Str,
+                es.Vigor,
+                es.PaperCuts,
+                es.Weak > 0,
                 playerVuln > 0,
                 playerIntangible > 0,
                 in lookup,
@@ -1973,8 +2066,8 @@ internal static class HotEvaluator
                 enragePhaseThreatDmg += EstimateActivatedPhaseThreat(
                     in enemy,
                     rules,
-                    enemyStr[eSlot],
-                    enemyWeak[eSlot] > 1,
+                    es.Str,
+                    es.Weak > 1,
                     playerVuln > 1,
                     playerIntangible > 1,
                     summary.AliveEnemyCount,
@@ -2439,66 +2532,164 @@ internal static class HotEvaluator
         int livePileEnd = discardStart + s.DiscardCount;
         ulong drawAcc = 0UL;
         ulong discardAcc = 0UL;
-        for (int idx = s.DrawStart; idx < livePileEnd; idx++)
+        HotCardEvalFlags[]? cardEvalFlags = lookup.CardEvalFlags;
+        bool needNightmareScan = playerRetainHand > 0 && hasNightmareInHand;
+        if (!computeStructSigs && !trackCombatUpgrades && !trackOngoingGrowth && !needNightmareScan)
         {
-            ref readonly HotCard pileCard = ref s.Cards[idx];
-            if (computeStructSigs)
+            if (lookup.HasAnyStatusOrCurseInRules || lookup.SovereignBladeDefId != 0)
             {
-                ulong pileKey = (ulong)pileCard.CardDefId
-                    | ((ulong)pileCard.UpgradeLevel << 16)
-                    | ((ulong)pileCard.EnchId << 24)
-                    | ((ulong)pileCard.AfflId << 32)
-                    | ((ulong)(ushort)pileCard.Var0Delta << 40);
-                if (idx < discardStart)
-                    drawAcc += SplitMix64(pileKey ^ 0x1B873593517CC1B7UL);
+                if (cardEvalFlags != null)
+                {
+                    for (int idx = s.DrawStart; idx < livePileEnd; idx++)
+                    {
+                        ref readonly HotCard pileCard = ref s.Cards[idx];
+                        HotCardEvalFlags ef = cardEvalFlags[pileCard.CardDefId];
+                        if ((ef & HotCardEvalFlags.IsStatusOrCurse) != 0)
+                        {
+                            deckClutter++;
+                        }
+                        else if ((ef & HotCardEvalFlags.IsSovereignBlade) != 0)
+                        {
+                            HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
+                            int bladeDmg = Math.Max(0, pileDef.GetDamage(pileCard.UpgradeLevel, pileCard.Var0Delta));
+                            int forgedDelta = Math.Max(0, bladeDmg - 10);
+                            totalForgedDelta += forgedDelta;
+                            if (forgedDelta > 0)
+                                forgedBladeBonus += ((long)forgedDelta * 3_000L * bladeSynergyMult) / 100L;
+                        }
+                    }
+                }
                 else
-                    discardAcc += SplitMix64(pileKey ^ 0x85EBCA6B9E3779B9UL);
+                {
+                    for (int idx = s.DrawStart; idx < livePileEnd; idx++)
+                    {
+                        ref readonly HotCard pileCard = ref s.Cards[idx];
+                        HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
+                        if (pileDef.Type is CardType.Status or CardType.Curse)
+                            deckClutter++;
+                        else if (pileDef.CardId == HotCustomCardId.SovereignBlade)
+                        {
+                            int bladeDmg = Math.Max(0, pileDef.GetDamage(pileCard.UpgradeLevel, pileCard.Var0Delta));
+                            int forgedDelta = Math.Max(0, bladeDmg - 10);
+                            totalForgedDelta += forgedDelta;
+                            if (forgedDelta > 0)
+                                forgedBladeBonus += ((long)forgedDelta * 3_000L * bladeSynergyMult) / 100L;
+                        }
+                    }
+                }
             }
-
-            HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
-            if (pileDef.Type is CardType.Status or CardType.Curse)
+        }
+        else
+        {
+            for (int idx = s.DrawStart; idx < livePileEnd; idx++)
             {
-                deckClutter++;
-                continue;
-            }
+                ref readonly HotCard pileCard = ref s.Cards[idx];
+                if (computeStructSigs)
+                {
+                    ulong pileKey = (ulong)pileCard.CardDefId
+                        | ((ulong)pileCard.UpgradeLevel << 16)
+                        | ((ulong)pileCard.EnchId << 24)
+                        | ((ulong)pileCard.AfflId << 32)
+                        | ((ulong)(ushort)pileCard.Var0Delta << 40);
+                    if (idx < discardStart)
+                        drawAcc += SplitMix64(pileKey ^ 0x1B873593517CC1B7UL);
+                    else
+                        discardAcc += SplitMix64(pileKey ^ 0x85EBCA6B9E3779B9UL);
+                }
 
-            if (trackCombatUpgrades
-                && pileCard.UpgradeLevel > 0
-                && (pileCard.Flags & HotCardFlags.IsClone) == 0
-                && pileDef.Domain != HotCardDomain.Token)
-            {
-                liveUpgradedDeckCards += pileCard.UpgradeLevel;
-            }
+                if (cardEvalFlags != null)
+                {
+                    HotCardEvalFlags ef = cardEvalFlags[pileCard.CardDefId];
+                    if ((ef & HotCardEvalFlags.IsStatusOrCurse) != 0)
+                    {
+                        deckClutter++;
+                        continue;
+                    }
 
-            if (trackOngoingGrowth)
-            {
-                int growthBudget = GetTrackedFatalGrowthBudget(pileCard.CardDefId, in lookup, in policy);
-                if (growthBudget > activeGrowthDeckBudget)
-                    activeGrowthDeckBudget = growthBudget;
-            }
+                    if (trackCombatUpgrades
+                        && pileCard.UpgradeLevel > 0
+                        && (pileCard.Flags & HotCardFlags.IsClone) == 0
+                        && (ef & HotCardEvalFlags.IsToken) == 0)
+                    {
+                        liveUpgradedDeckCards += pileCard.UpgradeLevel;
+                    }
 
-            if (pileDef.CardId == HotCustomCardId.SovereignBlade)
-            {
-                int bladeDmg = Math.Max(0, pileDef.GetDamage(pileCard.UpgradeLevel, pileCard.Var0Delta));
-                int forgedDelta = Math.Max(0, bladeDmg - 10);
-                totalForgedDelta += forgedDelta;
-                if (forgedDelta > 0)
-                    forgedBladeBonus += ((long)forgedDelta * 3_000L * bladeSynergyMult) / 100L;
-            }
+                    if (trackOngoingGrowth)
+                    {
+                        int growthBudget = GetTrackedFatalGrowthBudget(pileCard.CardDefId, in lookup, in policy);
+                        if (growthBudget > activeGrowthDeckBudget)
+                            activeGrowthDeckBudget = growthBudget;
+                    }
 
-            if (playerRetainHand > 0 && hasNightmareInHand)
-            {
-                int candW = pileDef.SetupWeight;
-                if (pileDef.Type == CardType.Power && candW < 18)
-                    candW = 18;
-                if (pileCard.UpgradeLevel > 0 && candW > 0)
-                    candW += 5;
-                if (candW > maxUndrawnSetupWeight)
-                    maxUndrawnSetupWeight = candW;
+                    if ((ef & HotCardEvalFlags.IsSovereignBlade) != 0)
+                    {
+                        HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
+                        int bladeDmg = Math.Max(0, pileDef.GetDamage(pileCard.UpgradeLevel, pileCard.Var0Delta));
+                        int forgedDelta = Math.Max(0, bladeDmg - 10);
+                        totalForgedDelta += forgedDelta;
+                        if (forgedDelta > 0)
+                            forgedBladeBonus += ((long)forgedDelta * 3_000L * bladeSynergyMult) / 100L;
+                    }
+
+                    if (needNightmareScan)
+                    {
+                        HotCardDef pileDef = rules.Cards[pileCard.CardDefId];
+                        int candW = pileDef.SetupWeight;
+                        if (pileDef.Type == CardType.Power && candW < 18)
+                            candW = 18;
+                        if (pileCard.UpgradeLevel > 0 && candW > 0)
+                            candW += 5;
+                        if (candW > maxUndrawnSetupWeight)
+                            maxUndrawnSetupWeight = candW;
+                    }
+                    continue;
+                }
+
+                HotCardDef fallbackDef = rules.Cards[pileCard.CardDefId];
+                if (fallbackDef.Type is CardType.Status or CardType.Curse)
+                {
+                    deckClutter++;
+                    continue;
+                }
+
+                if (trackCombatUpgrades
+                    && pileCard.UpgradeLevel > 0
+                    && (pileCard.Flags & HotCardFlags.IsClone) == 0
+                    && fallbackDef.Domain != HotCardDomain.Token)
+                {
+                    liveUpgradedDeckCards += pileCard.UpgradeLevel;
+                }
+
+                if (trackOngoingGrowth)
+                {
+                    int growthBudget = GetTrackedFatalGrowthBudget(pileCard.CardDefId, in lookup, in policy);
+                    if (growthBudget > activeGrowthDeckBudget)
+                        activeGrowthDeckBudget = growthBudget;
+                }
+
+                if (fallbackDef.CardId == HotCustomCardId.SovereignBlade)
+                {
+                    int bladeDmg = Math.Max(0, fallbackDef.GetDamage(pileCard.UpgradeLevel, pileCard.Var0Delta));
+                    int forgedDelta = Math.Max(0, bladeDmg - 10);
+                    totalForgedDelta += forgedDelta;
+                    if (forgedDelta > 0)
+                        forgedBladeBonus += ((long)forgedDelta * 3_000L * bladeSynergyMult) / 100L;
+                }
+
+                if (needNightmareScan)
+                {
+                    int candW = fallbackDef.SetupWeight;
+                    if (fallbackDef.Type == CardType.Power && candW < 18)
+                        candW = 18;
+                    if (pileCard.UpgradeLevel > 0 && candW > 0)
+                        candW += 5;
+                    if (candW > maxUndrawnSetupWeight)
+                        maxUndrawnSetupWeight = candW;
+                }
             }
         }
 
-        if (playerRetainHand > 0 && hasNightmareInHand && maxUndrawnSetupWeight >= 20)
+        if (needNightmareScan && maxUndrawnSetupWeight >= 20)
         {
             retainedHoldBonus += (long)Math.Min(maxUndrawnSetupWeight, 50) * 12_000L;
             playerSetup += Math.Min(maxUndrawnSetupWeight / 3, 16);
@@ -2524,6 +2715,26 @@ internal static class HotEvaluator
             }
             if (policy.HasPureGrowthTargets && exCard.CardDefId == lookup.TheHuntCardDefId)
                 exhaustedTheHunts++;
+
+            if (cardEvalFlags != null)
+            {
+                HotCardEvalFlags ef = cardEvalFlags[exCard.CardDefId];
+                if ((ef & HotCardEvalFlags.IsToken) != 0)
+                    continue;
+                if ((ef & HotCardEvalFlags.IsGoodThin) != 0)
+                {
+                    goodThinnedCards++;
+                }
+                else if ((ef & HotCardEvalFlags.HasBaseExhaust) == 0
+                    && (exCard.LocalKeywordsMask & HotCardKeywordMask.Exhaust) == 0
+                    && (exCard.Flags & HotCardFlags.IsClone) == 0
+                    && (!hasPlayerCorruption || (ef & HotCardEvalFlags.IsSkill) == 0))
+                {
+                    wastedEngineExhausts++;
+                }
+                continue;
+            }
+
             HotCardDef exDef = rules.Cards[exCard.CardDefId];
             if (exDef.Domain == HotCardDomain.Token)
                 continue;

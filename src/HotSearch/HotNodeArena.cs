@@ -220,6 +220,30 @@ internal sealed class HotNodeArena : IDisposable
         return id;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref HotSearchNode AllocNodeRef(out int nodeId, bool hasPackedState)
+    {
+        int id = _nodeCount;
+        int chunkIdx = id >> ChunkShift;
+        if (chunkIdx >= _nodeChunks.Count)
+            _nodeChunks.Add(ArrayPool<HotSearchNode>.Shared.Rent(ChunkSize));
+        if (hasPackedState)
+        {
+            EnsurePackedIndexCapacity(_packedNodeCount + 1);
+            _packedNodeIds[_packedNodeCount++] = id;
+        }
+        _nodeCount = id + 1;
+        nodeId = id;
+        return ref _nodeChunks[chunkIdx][id & ChunkMask];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void RegisterPackedNode(int nodeId)
+    {
+        EnsurePackedIndexCapacity(_packedNodeCount + 1);
+        _packedNodeIds[_packedNodeCount++] = nodeId;
+    }
+
     private void EnsurePackedIndexCapacity(int required)
     {
         if (required <= _packedNodeIds.Length)

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using CombatSolver.HotKernel;
 
 namespace CombatSolver.HotSearch;
@@ -11,6 +12,14 @@ internal enum HotTtResult : byte
     Admitted = 0,
     Dominated = 1,
     BypassedLimit = 2,
+    DominatedFingerprintOnly = 3,
+}
+
+internal enum HotTtPreProbeResult : byte
+{
+    Miss = 0,
+    Dominated = 1,
+    NeedsScore = 2,
     DominatedFingerprintOnly = 3,
 }
 
@@ -54,6 +63,17 @@ internal readonly record struct HotTtQuality(
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Dominates(in HotTtQuality other)
+        => DominatesWithoutScore(in other)
+            && Score >= other.Score;
+
+    /// <summary>
+    /// Sound score-independent dominance check for identical ongoing states within the same search pass.
+    /// Since <see cref="HotEvaluator.EvaluateState"/> depends externally only on <c>netPotionCostCenti</c>
+    /// (monotone in <see cref="OptionalPaidPotionCount"/> / <see cref="PotionStrategicCost"/>) and
+    /// <c>-ActionCount * 5</c>, dominating on all non-score dimensions guarantees <c>Score &gt;= other.Score</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool DominatesWithoutScore(in HotTtQuality other)
         => (ForcedPotionMask & other.ForcedPotionMask) == other.ForcedPotionMask
             && ExplicitPotionProgress == other.ExplicitPotionProgress
             && RemainingPotionUses >= other.RemainingPotionUses
@@ -66,13 +86,13 @@ internal readonly record struct HotTtQuality(
             && AlchemizeCount >= other.AlchemizeCount
             && DeathSaveUseCount <= other.DeathSaveUseCount
             && DeathSaveHpRestored <= other.DeathSaveHpRestored
-            && HpLost <= other.HpLost
-            && Score >= other.Score;
+            && HpLost <= other.HpLost;
 }
 
 /// <summary>
 /// Open-addressed power-of-2 transposition table with epoch-based O(1) pass reset,
 /// intrusive pooled label slab (zero per-collision <c>List&lt;T&gt;</c> allocations),
+/// lock-free read-only pre-eval worker probing, deferred mid-turn staging support,
 /// exact <see cref="HotHash.PackedEquals"/> verification on hash matches, and multi-objective
 /// Pareto dominance using <see cref="HotTtQuality"/>.
 /// </summary>
@@ -115,12 +135,95 @@ internal sealed class HotTranspositionTable : IDisposable
             GrowLabels();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal unsafe void PrefetchSlot(ulong hashLo)
+    {
+        if (Sse.IsSupported)
+        {
+            int slot = (int)(hashLo & (ulong)_mask);
+            fixed (HotTtEntry* p = &_entries[slot])
+                Sse.Prefetch0(p);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal unsafe void PrefetchLabelIfPresent(in HotHash128 hash)
+    {
+        if (Sse.IsSupported)
+        {
+            int slot = (int)(hash.Lo & (ulong)_mask);
+            ref readonly HotTtEntry entry = ref _entries[slot];
+            if (entry.Generation == _generation && entry.Hash == hash)
+            {
+                int labelIdx = entry.FirstLabelIdx;
+                if ((uint)labelIdx < (uint)_labels.Length)
+                {
+                    fixed (int* lp = &_labels[labelIdx].NodeId)
+                        Sse.Prefetch0(lp);
+                }
+            }
+        }
+    }
+
     public int ActiveEntryCount => _activeEntries;
     public int LabelCount => _labelCount;
     public int DominatedPrunes { get; private set; }
     public int FingerprintOnlyDominatedPrunes { get; private set; }
     public int LimitBypasses { get; private set; }
     public int HashCollisionGuards { get; private set; }
+
+    internal void RecordPreEvalDominatedPrunes(int totalCount, int fpCount)
+    {
+        DominatedPrunes += totalCount;
+        FingerprintOnlyDominatedPrunes += fpCount;
+    }
+
+    /// <summary>
+    /// Thread-safe, strictly read-only pre-evaluation dominance probe against committed TT entries
+    /// from prior waves/batches. Never mutates table state or counters.
+    /// </summary>
+    public HotTtPreProbeResult ProbePreEvalReadOnly(
+        in HotHash128 hash,
+        in HotTtQuality preQuality,
+        ReadOnlySpan<byte> candidatePacked,
+        HotColdSidecar? candidateCold,
+        PackedStateArena mainArena)
+    {
+        HotTtEntry[] entries = _entries;
+        HotTtLabel[] labels = _labels;
+        int mask = _mask;
+        uint gen = _generation;
+        int slot = (int)(hash.Lo & (ulong)mask);
+
+        while (true)
+        {
+            ref readonly HotTtEntry entry = ref entries[slot];
+            if (entry.Generation != gen)
+                return HotTtPreProbeResult.Miss;
+
+            if (entry.Hash == hash)
+            {
+                int labelIdx = entry.FirstLabelIdx;
+                while (labelIdx >= 0)
+                {
+                    ref readonly HotTtLabel existing = ref labels[labelIdx];
+                    if (existing.Active && existing.Quality.DominatesWithoutScore(in preQuality))
+                    {
+                        if (LabelMatchesState(in existing, candidatePacked, candidateCold, mainArena, out bool fingerprintOnly))
+                        {
+                            return fingerprintOnly
+                                ? HotTtPreProbeResult.DominatedFingerprintOnly
+                                : HotTtPreProbeResult.Dominated;
+                        }
+                    }
+                    labelIdx = existing.NextLabelIdx;
+                }
+                return HotTtPreProbeResult.NeedsScore;
+            }
+
+            slot = (slot + 1) & mask;
+        }
+    }
 
     /// <summary>
     /// O(1) reset between search passes by bumping the generation counter (zero allocation, zero GC).
@@ -131,10 +234,7 @@ internal sealed class HotTranspositionTable : IDisposable
             return;
 
         if (_labelCount > 0)
-        {
-            // Clear managed Cold references inside active label range.
             Array.Clear(_labels, 0, Math.Min(_labelCount, _labels.Length));
-        }
 
         _generation++;
         if (_generation == 0)
@@ -152,9 +252,6 @@ internal sealed class HotTranspositionTable : IDisposable
 
     /// <summary>
     /// Updates active TT label handles after a mid-turn packed-state compaction.
-    /// Still-live nodes get their relocated <see cref="HotStateHandle"/>; reclaimed nodes transition
-    /// cleanly to handle-free 128-bit hash + <see cref="HotTtLabel.PackedLength"/> + <see cref="HotColdSidecar"/>
-    /// verification so TT dominance survives across mid-turn compactions with zero allocations.
     /// </summary>
     public void RelocateHandles(HotNodeArena nodeArena)
     {
@@ -177,7 +274,7 @@ internal sealed class HotTranspositionTable : IDisposable
                 if (relocated.Length == 0)
                     label.NodeId = -1;
             }
-            else
+            else if (nodeId == -1)
             {
                 label.StateHandle = default;
             }
@@ -205,24 +302,61 @@ internal sealed class HotTranspositionTable : IDisposable
                 existing.Cold);
         }
 
-        // Evicted across mid-turn compaction: HotTtEntry.Hash == probe.Hash already matched all 128 bits
-        // of HotHash.ComputeHash(packed, cold) (covering 100% of canonical packed bytes + cold sidecar).
         fingerprintOnly = true;
         return existing.PackedLength != 0
             && existing.PackedLength == candidatePacked.Length
             && HotColdSidecar.StructuralEquals(candidateCold, existing.Cold);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool LabelMatchesStateOrStaged(
+        in HotTtLabel existing,
+        ReadOnlySpan<byte> candidatePacked,
+        HotColdSidecar? candidateCold,
+        PackedStateArena mainArena,
+        HotExpansionWorkspace[]? workspaces,
+        out bool fingerprintOnly)
+    {
+        if (existing.NodeId <= -2 && workspaces != null)
+        {
+            fingerprintOnly = false;
+            return HotHash.PackedEquals(
+                candidatePacked,
+                candidateCold,
+                workspaces[-existing.NodeId - 2].StagingArena.GetSpan(existing.StateHandle),
+                existing.Cold);
+        }
+
+        return LabelMatchesState(in existing, candidatePacked, candidateCold, mainArena, out fingerprintOnly);
+    }
+
     /// <summary>
     /// Checks whether <paramref name="probe"/> is dominated by an existing identical state in the table.
     /// Does NOT mutate the table; safe to call before committing packed bytes to the main arena.
-    /// Returns the bucket slot index in <paramref name="resolvedSlot"/> for fast insertion if admitted.
     /// </summary>
     public HotTtResult CheckDominance(
         in HotTtProbeData probe,
         ReadOnlySpan<byte> candidatePacked,
         HotColdSidecar? candidateCold,
         PackedStateArena mainArena,
+        out int resolvedSlot)
+        => CheckDominanceCore(in probe, candidatePacked, candidateCold, mainArena, workspaces: null, out resolvedSlot);
+
+    internal HotTtResult CheckDominanceOrStaged(
+        in HotTtProbeData probe,
+        ReadOnlySpan<byte> candidatePacked,
+        HotColdSidecar? candidateCold,
+        PackedStateArena mainArena,
+        HotExpansionWorkspace[] workspaces,
+        out int resolvedSlot)
+        => CheckDominanceCore(in probe, candidatePacked, candidateCold, mainArena, workspaces, out resolvedSlot);
+
+    private HotTtResult CheckDominanceCore(
+        in HotTtProbeData probe,
+        ReadOnlySpan<byte> candidatePacked,
+        HotColdSidecar? candidateCold,
+        PackedStateArena mainArena,
+        HotExpansionWorkspace[]? workspaces,
         out int resolvedSlot)
     {
         HotTtEntry[] entries = _entries;
@@ -253,7 +387,7 @@ internal sealed class HotTranspositionTable : IDisposable
                     ref readonly HotTtLabel existing = ref _labels[labelIdx];
                     if (existing.Active && existing.Quality.Dominates(in quality))
                     {
-                        if (LabelMatchesState(in existing, candidatePacked, candidateCold, mainArena, out bool fingerprintOnly))
+                        if (LabelMatchesStateOrStaged(in existing, candidatePacked, candidateCold, mainArena, workspaces, out bool fingerprintOnly))
                         {
                             DominatedPrunes++;
                             if (fingerprintOnly)
@@ -274,18 +408,72 @@ internal sealed class HotTranspositionTable : IDisposable
         }
     }
 
-    /// <summary>
-    /// Inserts an already-committed packed state into the table using the <paramref name="resolvedSlot"/>
-    /// returned by <see cref="CheckDominance"/> when still valid, avoiding a redundant probe scan.
-    /// Safely falls back to full probing if the table grew or another key occupied the slot in between.
-    /// </summary>
     public void InsertAdmitted(
         in HotTtProbeData probe,
         HotStateHandle committedHandle,
         HotColdSidecar? cold,
         PackedStateArena mainArena,
         int resolvedSlot,
+        int nodeId = -1,
+        bool skipDominanceRecheck = false)
+        => _ = InsertAdmittedInternal(in probe, committedHandle, cold, mainArena, workspaces: null, resolvedSlot, nodeId, skipDominanceRecheck);
+
+    public void InsertAdmitted(
+        in HotTtProbeData probe,
+        HotStateHandle committedHandle,
+        HotColdSidecar? cold,
+        PackedStateArena mainArena,
         int nodeId = -1)
+        => _ = InsertAdmittedSlow(in probe, committedHandle, cold, mainArena, workspaces: null, nodeId);
+
+    /// <summary>
+    /// Inserts an admitted state during a deferred mid-turn wave (either an immediately packed
+    /// end-turn child with <c>nodeId &gt;= 0</c>, or a deferred mid-turn child whose packed bytes
+    /// temporarily reside in <c>workspaces[wsIdx].StagingArena</c> with <c>nodeId = -(wsIdx + 2)</c>).
+    /// Returns the allocated/overwritten label index (or <c>-1</c> if capped or limit-bypassed).
+    /// </summary>
+    internal int InsertAdmittedWithDeferredSupport(
+        in HotTtProbeData probe,
+        HotStateHandle handle,
+        HotColdSidecar? cold,
+        PackedStateArena mainArena,
+        HotExpansionWorkspace[] workspaces,
+        int resolvedSlot,
+        int nodeId,
+        bool skipDominanceRecheck)
+        => InsertAdmittedInternal(in probe, handle, cold, mainArena, workspaces, resolvedSlot, nodeId, skipDominanceRecheck);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void BindDeferredLabel(int labelIdx, int wsIdx, HotStateHandle expectedStagedHandle, HotStateHandle committedHandle, int nodeId)
+    {
+        ref HotTtLabel label = ref _labels[labelIdx];
+        if (label.Active && label.NodeId == -(wsIdx + 2) && label.StateHandle == expectedStagedHandle)
+        {
+            label.StateHandle = committedHandle;
+            label.NodeId = nodeId;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void DemoteDeferredLabelToFingerprint(int labelIdx, int wsIdx, HotStateHandle expectedStagedHandle)
+    {
+        ref HotTtLabel label = ref _labels[labelIdx];
+        if (label.Active && label.NodeId == -(wsIdx + 2) && label.StateHandle == expectedStagedHandle)
+        {
+            label.StateHandle = default;
+            label.NodeId = -1;
+        }
+    }
+
+    private int InsertAdmittedInternal(
+        in HotTtProbeData probe,
+        HotStateHandle handle,
+        HotColdSidecar? cold,
+        PackedStateArena mainArena,
+        HotExpansionWorkspace[]? workspaces,
+        int resolvedSlot,
+        int nodeId,
+        bool skipDominanceRecheck)
     {
         HotTtEntry[] entries = _entries;
         uint gen = _generation;
@@ -295,8 +483,7 @@ internal sealed class HotTranspositionTable : IDisposable
             ref HotTtEntry entry = ref entries[resolvedSlot];
             if (entry.Generation == gen && entry.Hash == probe.Hash)
             {
-                AttachLabelToEntry(resolvedSlot, in probe, committedHandle, nodeId, cold, mainArena);
-                return;
+                return AttachLabelToEntry(resolvedSlot, in probe, handle, nodeId, cold, mainArena, workspaces, skipDominanceRecheck);
             }
 
             if (entry.Generation != gen)
@@ -311,49 +498,43 @@ internal sealed class HotTranspositionTable : IDisposable
                     if (_entryLimit > 0 && _activeEntries >= _entryLimit)
                     {
                         LimitBypasses++;
-                        return;
+                        return -1;
                     }
 
                     if ((_activeEntries + 1) * 8 < (_mask + 1) * 5)
                     {
-                        int newLabelIdx = AllocateLabel(in probe, committedHandle, nodeId, cold, nextLabelIdx: -1);
+                        int newLabelIdx = AllocateLabel(in probe, handle, nodeId, cold, nextLabelIdx: -1);
                         entry.Hash = probe.Hash;
                         entry.Generation = gen;
                         entry.FirstLabelIdx = newLabelIdx;
                         _activeEntries++;
-                        return;
+                        return newLabelIdx;
                     }
                 }
             }
         }
 
-        InsertAdmitted(in probe, committedHandle, cold, mainArena, nodeId);
+        return InsertAdmittedSlow(in probe, handle, cold, mainArena, workspaces, nodeId);
     }
 
-    /// <summary>
-    /// Inserts an already-committed packed state into the table, evicting any existing exact-state labels
-    /// that are Pareto-dominated by the new label.
-    /// </summary>
-    public void InsertAdmitted(
+    private int InsertAdmittedSlow(
         in HotTtProbeData probe,
-        HotStateHandle committedHandle,
+        HotStateHandle handle,
         HotColdSidecar? cold,
         PackedStateArena mainArena,
-        int nodeId = -1)
+        HotExpansionWorkspace[]? workspaces,
+        int nodeId)
     {
         if (_entryLimit > 0 && _activeEntries >= _entryLimit)
         {
-            // Only update existing hash keys once the limit is reached; never grow/insert new keys.
             if (!TryFindExistingSlot(probe.Hash, out int existingSlot))
             {
                 LimitBypasses++;
-                return;
+                return -1;
             }
-            AttachLabelToEntry(existingSlot, in probe, committedHandle, nodeId, cold, mainArena);
-            return;
+            return AttachLabelToEntry(existingSlot, in probe, handle, nodeId, cold, mainArena, workspaces, skipDominanceRecheck: false);
         }
 
-        // Maintain load factor <= 0.625 for short probe chains.
         if ((_activeEntries + 1) * 8 >= (_mask + 1) * 5)
             GrowTable();
 
@@ -367,56 +548,60 @@ internal sealed class HotTranspositionTable : IDisposable
             ref HotTtEntry entry = ref entries[slot];
             if (entry.Generation != gen)
             {
-                int newLabelIdx = AllocateLabel(in probe, committedHandle, nodeId, cold, nextLabelIdx: -1);
+                int newLabelIdx = AllocateLabel(in probe, handle, nodeId, cold, nextLabelIdx: -1);
                 entry.Hash = probe.Hash;
                 entry.Generation = gen;
                 entry.FirstLabelIdx = newLabelIdx;
                 _activeEntries++;
-                return;
+                return newLabelIdx;
             }
 
             if (entry.Hash == probe.Hash)
             {
-                AttachLabelToEntry(slot, in probe, committedHandle, nodeId, cold, mainArena);
-                return;
+                return AttachLabelToEntry(slot, in probe, handle, nodeId, cold, mainArena, workspaces, skipDominanceRecheck: false);
             }
 
             slot = (slot + 1) & mask;
         }
     }
 
-    private void AttachLabelToEntry(
+    private int AttachLabelToEntry(
         int slot,
         in HotTtProbeData probe,
-        HotStateHandle committedHandle,
+        HotStateHandle handle,
         int nodeId,
         HotColdSidecar? cold,
-        PackedStateArena mainArena)
+        PackedStateArena mainArena,
+        HotExpansionWorkspace[]? workspaces,
+        bool skipDominanceRecheck)
     {
-        ReadOnlySpan<byte> committedSpan = mainArena.GetSpan(committedHandle);
+        ReadOnlySpan<byte> committedSpan = nodeId <= -2 && workspaces != null
+            ? workspaces[-nodeId - 2].StagingArena.GetSpan(handle)
+            : mainArena.GetSpan(handle);
         ref HotTtEntry entry = ref _entries[slot];
         HotTtQuality quality = probe.Quality;
 
-        // Pass 1 (non-mutating): reject already-dominated inserts (e.g. from same parallel wave).
-        int checkIdx = entry.FirstLabelIdx;
-        while (checkIdx >= 0)
+        if (!skipDominanceRecheck)
         {
-            ref readonly HotTtLabel existing = ref _labels[checkIdx];
-            if (existing.Active && existing.Quality.Dominates(in quality))
+            int checkIdx = entry.FirstLabelIdx;
+            while (checkIdx >= 0)
             {
-                if (LabelMatchesState(in existing, committedSpan, cold, mainArena, out bool fingerprintOnly))
+                ref readonly HotTtLabel existing = ref _labels[checkIdx];
+                if (existing.Active && existing.Quality.Dominates(in quality))
                 {
-                    DominatedPrunes++;
-                    if (fingerprintOnly)
-                        FingerprintOnlyDominatedPrunes++;
-                    return;
+                    if (LabelMatchesStateOrStaged(in existing, committedSpan, cold, mainArena, workspaces, out bool fingerprintOnly))
+                    {
+                        DominatedPrunes++;
+                        if (fingerprintOnly)
+                            FingerprintOnlyDominatedPrunes++;
+                        return -1;
+                    }
+                    HashCollisionGuards++;
                 }
-                HashCollisionGuards++;
+                checkIdx = existing.NextLabelIdx;
             }
-            checkIdx = existing.NextLabelIdx;
         }
 
-        // Pass 2: deactivate strictly dominated labels and reuse their slots.
         int activeCount = 0;
         int reusableIdx = -1;
 
@@ -426,40 +611,43 @@ internal sealed class HotTranspositionTable : IDisposable
             ref HotTtLabel existing = ref _labels[labelIdx];
             if (!existing.Active)
             {
-                if (reusableIdx < 0)
+                if (reusableIdx < 0 && existing.NodeId == -1)
                     reusableIdx = labelIdx;
                 labelIdx = existing.NextLabelIdx;
                 continue;
             }
 
             if (quality.Dominates(in existing.Quality) && quality != existing.Quality
-                && LabelMatchesState(in existing, committedSpan, cold, mainArena, out _))
+                && LabelMatchesStateOrStaged(in existing, committedSpan, cold, mainArena, workspaces, out _))
             {
-                // New state strictly dominates existing label -> deactivate and mark slot reusable.
+                bool wasIntraWaveDeferred = existing.NodeId <= -2;
                 existing.Active = false;
                 existing.Cold = null;
                 existing.StateHandle = default;
-                existing.NodeId = -1;
-                if (reusableIdx < 0)
+                existing.NodeId = wasIntraWaveDeferred ? int.MinValue : -1;
+                if (!wasIntraWaveDeferred && reusableIdx < 0)
                     reusableIdx = labelIdx;
             }
             else
+            {
                 activeCount++;
+            }
 
             labelIdx = existing.NextLabelIdx;
         }
 
         if (reusableIdx >= 0)
         {
-            OverwriteLabel(reusableIdx, in probe, committedHandle, nodeId, cold);
-            return;
+            OverwriteLabel(reusableIdx, in probe, handle, nodeId, cold);
+            return reusableIdx;
         }
 
         if (activeCount >= MaxLabelsPerHashKey)
-            return;
+            return -1;
 
-        int newIdx = AllocateLabel(in probe, committedHandle, nodeId, cold, entry.FirstLabelIdx);
+        int newIdx = AllocateLabel(in probe, handle, nodeId, cold, entry.FirstLabelIdx);
         entry.FirstLabelIdx = newIdx;
+        return newIdx;
     }
 
     private bool TryFindExistingSlot(HotHash128 hash, out int foundSlot)
@@ -538,7 +726,6 @@ internal sealed class HotTranspositionTable : IDisposable
         _tableVersion++;
         _lastCheckSlot = -1;
         _lastCheckVersion = -1;
-        // Return previous array cleanly to prevent ArrayPool leaks.
         ArrayPool<HotTtEntry>.Shared.Return(oldEntries, clearArray: false);
     }
 
