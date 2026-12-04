@@ -4861,6 +4861,416 @@ internal static class HotKernelChecks
                 Check(allocOpt3 == 0, $"Suite 7 (Opt3-6): exact potion subset hot path allocated {allocOpt3} managed bytes (expected 0).");
             }
 
+            // ---- Opt4-1: GUARDS-style 36-damage forced EndTurn boundary -> exact -3600 bound, lethal Dead, & L3 prune ----
+            HotRootBundle forcedHighDmgBundle;
+            HotSearchPolicy forcedHighDmgPol;
+            {
+                HotCardEffectOp[] gOps =
+                [
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                ];
+                HotCardDef strike6 = MakeTestCard(1, "STRIKE6", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                HotCardDef defend24 = MakeTestCard(2, "DEFEND24", CardType.Skill, TargetType.Self, cost: 1, block: 24, opStart: 1, opCount: 1);
+                HotCardDef kill30 = MakeTestCard(3, "KILL30", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 30, opStart: 0, opCount: 1);
+                HotRules gRules = BuildRichSyntheticRules([null!, strike6, defend24, kill30], gOps, [null!], [null!], enemyDamage: 36, baseMaxEnergy: 1, baseHandDraw: 1);
+                HotSearchPolicy gPol = new(80, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled);
+
+                // Direct forced-boundary check: 0 energy, 1-cost Strike in hand -> ONLY legal action is EndTurn -> eats 36 dmg (-3600)!
+                CombatHotState exposedState = MakeBaseState(80, 90, enemyHp: 30, energy: 0);
+                HotPiles.AddCard(ref exposedState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref exposedState, new HotCard { CardDefId = 3, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+
+                Check(HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                        in exposedState, null, gRules, in gPol,
+                        allowPaidInContinuation: false, allowFreeInContinuation: false,
+                        allowForcedInContinuation: false, canUseMoreExplicitPotions: false),
+                    "Suite 7 (Opt4-1): 0-energy state with only 1-cost card MUST be detected as forced EndTurn boundary.");
+
+                // Old static upper bound is 0 (cannot prune against -1200 incumbent!)
+                HotIncumbentBound incMinus1200 = HotIncumbentBound.None;
+                HotRouteKey winMinus1200 = MakeCleanWinKey(-1200, 0, projectedBattleHpLost: 12, endTurn: 2);
+                Check(HotEvaluator.TryUpdateCertifiedIncumbent(ref incMinus1200, in winMinus1200, in gPol),
+                    "Suite 7 (Opt4-1): -1200 incumbent must register.");
+                HotFastSummary exposedSummary = HotEvaluator.ExtractStage1(in exposedState, in gPol);
+                Check(!HotEvaluator.IsPrunedByCertifiedIncumbent(in exposedSummary, 0, 0, 0, in incMinus1200, in gPol, 0, allowPaidOptionalPotions: false),
+                    "Suite 7 (Opt4-1): baseline static upper bound (0) cannot prune 80/90 exposed node before EndTurn.");
+
+                CombatHotState baseBuf = default, workBuf = default;
+                HotExecScratch fScratch = new();
+                HotChoiceSelection[] fOptBuf = new HotChoiceSelection[128];
+                HotChoicePrefix[] fLayerA = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotChoicePrefix[] fLayerB = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotForcedEndTurnConstraintKey zKey = new(0, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.None);
+
+                HotTrackUpperBound forced36 = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in exposedState, null, gRules, in gPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(forced36.IsBounded && !forced36.IsDead
+                    && forced36.MaxValueCenti == -3600 && forced36.MaxNetHpDeltaCenti == -3600
+                    && forced36.MinProjectedBattleHpLost == 36 && forced36.MinCombatEndedTurn == 2,
+                    $"Suite 7 (Opt4-1): expected exact (-3600,-3600,hpLost=36,turn=2), got (b={forced36.IsBounded},dead={forced36.IsDead},V={forced36.MaxValueCenti},H={forced36.MaxNetHpDeltaCenti},hp={forced36.MinProjectedBattleHpLost},t={forced36.MinCombatEndedTurn}).");
+                Check(HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in forced36, 0, 0, in incMinus1200, in gPol, allowPaidOptionalPotions: false),
+                    "Suite 7 (Opt4-1): -3600 forced-EndTurn bound MUST immediately prune against -1200 incumbent.");
+
+                HotIncumbentBound incMinus4000 = HotIncumbentBound.None;
+                HotRouteKey winMinus4000 = MakeCleanWinKey(-4000, 0, projectedBattleHpLost: 40, endTurn: 2);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref incMinus4000, in winMinus4000, in gPol);
+                Check(!HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in forced36, 0, 0, in incMinus4000, in gPol, allowPaidOptionalPotions: false),
+                    "Suite 7 (Opt4-1): -3600 forced-EndTurn bound MUST NOT prune against worse -4000 incumbent.");
+
+                // Lethal forced EndTurn (30 HP vs 36 incoming -> Dead!)
+                CombatHotState lethalState = exposedState;
+                lethalState.Player.CurrentHp = 30;
+                HotTrackUpperBound forcedDead = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in lethalState, null, gRules, in gPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(forcedDead.IsDead
+                    && HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in forcedDead, 0, 0, in incMinus4000, in gPol, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt4-1): lethal forced EndTurn MUST return Dead and prune against any clean incumbent (got b={forcedDead.IsBounded}, dead={forcedDead.IsDead}).");
+
+                // End-to-end beam pass: Hand=[STRIKE6 (cost 1 -> 0 energy, eats 36 dmg!), DEFEND24 (cost 1 -> blocks 24, eats 12 dmg!)], Draw=[KILL30]
+                // Seeded with -2000 incumbent (or via DEFEND24 line): STRIKE6 child MUST be pruned immediately by forced-EndTurn lookahead!
+                CombatHotState fightState = MakeBaseState(80, 90, enemyHp: 30, energy: 1);
+                HotPiles.AddCard(ref fightState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref fightState, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref fightState, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                forcedHighDmgBundle = new HotRootBundle(gRules, fightState, null);
+                forcedHighDmgPol = gPol;
+
+                HotIncumbentBound seed2000 = HotIncumbentBound.None;
+                HotRouteKey seedWin2000 = MakeCleanWinKey(-2000, 0, projectedBattleHpLost: 20, endTurn: 2);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref seed2000, in seedWin2000, in gPol);
+                HotPassOutcome gPass = RunPassCustom(
+                    forcedHighDmgBundle, in gPol, [],
+                    allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                    seedIncumbent: seed2000);
+                Check(gPass.HasVictory && gPass.BestKey.ProjectedBattleHpLost == 12 && gPass.Stats.ForcedEndTurnPrunes > 0,
+                    $"Suite 7 (Opt4-1): GUARDS-style pass MUST trigger ForcedEndTurnPrunes>0 on exposed 36-dmg branch and win at 12 dmg (got won={gPass.HasVictory}, hpLost={gPass.BestKey.ProjectedBattleHpLost}, fPrunes={gPass.Stats.ForcedEndTurnPrunes}).");
+            }
+
+            // ---- Opt4-2: Poison suicide & Thorns counter-kill during EndTurn MUST NOT be falsely pruned ----
+            {
+                HotPowerDef poisonPow = MakeSyntheticPowerDef(1, HotPowerId.PoisonPower, HotPowerDomain.Core, "POISON_POWER", PowerType.Debuff, HotHookMask.AfterSideTurnStart);
+                HotPowerDef thornsPow = MakeSyntheticPowerDef(2, HotPowerId.ThornsPower, HotPowerDomain.Core, "THORNS_POWER", PowerType.Buff, HotHookMask.BeforeDamageReceived);
+                HotCardDef dummyCard = MakeTestCard(1, "DUMMY1", CardType.Skill, TargetType.Self, cost: 1);
+                HotRules ptRules = BuildRichSyntheticRules([null!, dummyCard], [], [null!, poisonPow, thornsPow], [null!], enemyDamage: 36, baseMaxEnergy: 1, baseHandDraw: 1);
+                HotSearchPolicy ptPol = new(80, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled);
+
+                CombatHotState baseBuf = default, workBuf = default;
+                HotExecScratch fScratch = new();
+                HotChoiceSelection[] fOptBuf = new HotChoiceSelection[128];
+                HotChoicePrefix[] fLayerA = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotChoicePrefix[] fLayerB = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotForcedEndTurnConstraintKey zKey = new(0, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.None);
+
+                // 2a: Enemy (10 HP, intends 36) has 10 Poison -> dies at Enemy Turn Start with 0 player HP lost!
+                CombatHotState poisonState = MakeBaseState(80, 90, enemyHp: 10, energy: 0);
+                HotPiles.AddCard(ref poisonState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                poisonState.PowerCount = 1;
+                poisonState.Powers[0] = new HotPower { OwnerSlot = 3, PowerDefId = 1, Amount = 10 };
+                poisonState.ActiveHookMask = (ulong)HotHookMask.AfterSideTurnStart;
+
+                HotTrackUpperBound poisonBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in poisonState, null, ptRules, in ptPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                HotIncumbentBound incZero = HotIncumbentBound.None;
+                HotRouteKey winZero = MakeCleanWinKey(0, 0, projectedBattleHpLost: 0, endTurn: 1);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref incZero, in winZero, in ptPol);
+                Check(poisonBound.IsBounded && !poisonBound.IsDead
+                    && poisonBound.MaxValueCenti == 0 && poisonBound.MaxNetHpDeltaCenti == 0
+                    && poisonBound.MinProjectedBattleHpLost == 0 && poisonBound.MinCombatEndedTurn == 1
+                    && !HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in poisonBound, 0, 0, in incZero, in ptPol, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt4-2a): lethal Poison EndTurn victory MUST yield V=0/H=0/turn=1 and MUST NOT prune (got b={poisonBound.IsBounded}, dead={poisonBound.IsDead}, V={poisonBound.MaxValueCenti}, hp={poisonBound.MinProjectedBattleHpLost}, t={poisonBound.MinCombatEndedTurn}).");
+
+                // 2b: Player has 26 Block + 15 Thorns vs 10-HP enemy hitting for 36 -> takes 10 dmg, Thorns counter-kills for Turn-1 Victory (-1000)!
+                CombatHotState thornsState = MakeBaseState(80, 90, enemyHp: 10, energy: 0);
+                thornsState.Player.Block = 26;
+                HotPiles.AddCard(ref thornsState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                thornsState.PowerCount = 1;
+                thornsState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 2, Amount = 15 };
+                thornsState.ActiveHookMask = (ulong)HotHookMask.BeforeDamageReceived;
+
+                HotTrackUpperBound thornsBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in thornsState, null, ptRules, in ptPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                HotIncumbentBound incMinus2000 = HotIncumbentBound.None;
+                HotRouteKey winMinus2000 = MakeCleanWinKey(-2000, 0, projectedBattleHpLost: 20, endTurn: 1);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref incMinus2000, in winMinus2000, in ptPol);
+                HotIncumbentBound incMinus500 = HotIncumbentBound.None;
+                HotRouteKey winMinus500 = MakeCleanWinKey(-500, 0, projectedBattleHpLost: 5, endTurn: 1);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref incMinus500, in winMinus500, in ptPol);
+                Check(thornsBound.IsBounded && !thornsBound.IsDead
+                    && thornsBound.MaxValueCenti == -1000 && thornsBound.MaxNetHpDeltaCenti == -1000
+                    && thornsBound.MinProjectedBattleHpLost == 10 && thornsBound.MinCombatEndedTurn == 1
+                    && !HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in thornsBound, 0, 0, in incMinus2000, in ptPol, allowPaidOptionalPotions: false)
+                    && HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in thornsBound, 0, 0, in incMinus500, in ptPol, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt4-2b): Thorns counter-kill MUST reflect exact -1000 victory (got V={thornsBound.MaxValueCenti}, hp={thornsBound.MinProjectedBattleHpLost}, t={thornsBound.MinCombatEndedTurn}).");
+
+                // 2c: With BurningBlood(+6) post-combat heal, the same Thorns counter-kill yields -400 > -500 -> MUST NOT prune!
+                HotSearchPolicy thornsBbPol = new(80, 90, postCombatRelicHeal: new PostCombatRelicHealProfile(6, 0, 0), effectivePotionPolicy: SolverPotionPolicy.Disabled);
+                HotTrackUpperBound thornsBbBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in thornsState, null, ptRules, in thornsBbPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(thornsBbBound.IsBounded && thornsBbBound.MaxValueCenti == -400
+                    && !HotEvaluator.IsBoundPrunedByCertifiedIncumbent(in thornsBbBound, 0, 0, in incMinus500, in thornsBbPol, allowPaidOptionalPotions: false),
+                    $"Suite 7 (Opt4-2c): Thorns counter-kill with BurningBlood(+6) MUST yield -400 and NOT prune against -500 (got V={thornsBbBound.MaxValueCenti}).");
+            }
+
+            // ---- Opt4-3: Paid BlockPotion counterexample protection (MUST NOT apply EndTurn-only lookahead on Paid track!) ----
+            HotRootBundle paidBlockPotBundle;
+            HotSearchPolicy paidBlockPotPol;
+            {
+                HotCardEffectOp[] bpOps =
+                [
+                    new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                    new HotCardEffectOp(HotCardOpKind.GainBlock, HotCardOpFlags.UseCardBlock),
+                ];
+                HotCardDef strike10 = MakeTestCard(1, "STRIKE10", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, opStart: 0, opCount: 1);
+                HotCardDef weakDef2 = MakeTestCard(2, "WEAK_DEF2", CardType.Skill, TargetType.Self, cost: 1, block: 2, opStart: 1, opCount: 1);
+                HotCardDef finish20 = MakeTestCard(3, "FINISH20", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 20, opStart: 0, opCount: 1);
+                HotPotionDef blockPot = MakeTestPotion(1, HotCustomPotionId.BlockPotion, "BLOCK_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 12);
+                HotPotionDef rockPot = MakeTestPotion(2, HotCustomPotionId.PotionShapedRock, "POTION_SHAPED_ROCK", PotionRarity.Token, TargetType.AnyEnemy, primaryValue: 15);
+                HotRules bpRules = BuildRichSyntheticRules([null!, strike10, weakDef2, finish20], bpOps, [null!], [null!, blockPot, rockPot], enemyDamage: 36, baseMaxEnergy: 1, baseHandDraw: 1);
+
+                HotSearchPolicy bpPol = new(
+                    80, 90, effectivePotionPolicy: SolverPotionPolicy.Smart,
+                    emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 0,
+                    paidOptionalSlotMask: 0b0001,
+                    paidSlotMinSpendCenti: [900],
+                    paidSlotHealKind: [HotEconomicUpperBounds.HealKindNone],
+                    paidSlotHealParam: [0],
+                    potionCarryHp: [0, 9, 0]);
+
+                // 0-energy state holding BlockPotion in slot 0:
+                // - Paid track (allowPaid=true): MUST NOT be forced turn boundary (BlockPotion blocks 12 -> net -3300 > -3600)!
+                // - ZeroPaid track (allowPaid=false): IS forced turn boundary (paid potion forbidden -> eats 36 dmg -> -3600)!
+                CombatHotState potExposed = MakeBaseState(80, 90, enemyHp: 20, energy: 0, potionSlots: 1);
+                potExposed.Potions[0] = 1; // BlockPotion
+                HotPiles.AddCard(ref potExposed, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+
+                Check(!HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                        in potExposed, null, bpRules, in bpPol,
+                        allowPaidInContinuation: true, allowFreeInContinuation: true,
+                        allowForcedInContinuation: false, canUseMoreExplicitPotions: true),
+                    "Suite 7 (Opt4-3): Paid track with usable BlockPotion MUST NEVER be treated as a forced EndTurn boundary!");
+                Check(HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                        in potExposed, null, bpRules, in bpPol,
+                        allowPaidInContinuation: false, allowFreeInContinuation: true,
+                        allowForcedInContinuation: false, canUseMoreExplicitPotions: true),
+                    "Suite 7 (Opt4-3): ZeroPaid track with only a paid BlockPotion IS a forced EndTurn boundary.");
+
+                // Free potion (POTION_SHAPED_ROCK) MUST prevent forced-EndTurn when allowFree=true, and allow it when maxPotionUses=0 (allowFree=false)!
+                CombatHotState rockExposed = MakeBaseState(80, 90, enemyHp: 15, energy: 0, potionSlots: 1);
+                rockExposed.Potions[0] = 2; // PotionShapedRock
+                HotPiles.AddCard(ref rockExposed, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                Check(!HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                        in rockExposed, null, bpRules, in bpPol,
+                        allowPaidInContinuation: false, allowFreeInContinuation: true,
+                        allowForcedInContinuation: false, canUseMoreExplicitPotions: true),
+                    "Suite 7 (Opt4-3): ZeroPaid track with usable POTION_SHAPED_ROCK MUST NOT be forced EndTurn boundary.");
+                Check(HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                        in rockExposed, null, bpRules, in bpPol,
+                        allowPaidInContinuation: false, allowFreeInContinuation: false,
+                        allowForcedInContinuation: false, canUseMoreExplicitPotions: false),
+                    "Suite 7 (Opt4-3): strict 0-potion track forbids POTION_SHAPED_ROCK so forced EndTurn boundary applies.");
+
+                // End-to-end Paid fight: Enemy 20 HP dealing 36; Hand=[STRIKE10 (cost 1), WEAK_DEF2 (cost 1)], Draw=[FINISH20], Belt=[BlockPotion(12 block, cost 9)].
+                // Every 0-potion 0-energy child at depth 0 eats >= 34 dmg (STRIKE10 -> -3600, WEAK_DEF2 -> -3400), BOTH strictly worse than a -3200 seed incumbent!
+                // Best Paid line: WEAK_DEF2 (now 0 energy, 2 Block!) -> drink BlockPotion (+12 Block = 14 Block) -> EndTurn takes 22 dmg -> Turn 2 FINISH20 -> V = -2200 - 900 = -3100 > -3200!
+                // If Paid track falsely applied EndTurn-only lookahead to the 0-energy children, BOTH children would be pruned (< -3200) and the optimal -3100 win would be lost!
+                CombatHotState bpFight = MakeBaseState(80, 90, enemyHp: 20, energy: 1, potionSlots: 1);
+                bpFight.Potions[0] = 1; // BlockPotion
+                HotPiles.AddCard(ref bpFight, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref bpFight, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref bpFight, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 0);
+                paidBlockPotBundle = new HotRootBundle(bpRules, bpFight, null);
+                paidBlockPotPol = bpPol;
+
+                HotIncumbentBound inc3200 = HotIncumbentBound.None;
+                HotRouteKey win3200 = MakeCleanWinKey(-3200, 0, projectedBattleHpLost: 32, endTurn: 2);
+                HotEvaluator.TryUpdateCertifiedIncumbent(ref inc3200, in win3200, in bpPol);
+                HotPassOutcome bpPaidOut = RunPassCustom(
+                    paidBlockPotBundle, in bpPol, [9],
+                    allowPaid: true, allowFree: true, allowForced: false, maxPotionUses: -1, dop: 1,
+                    seedIncumbent: inc3200);
+                long bpPaidV = (long)bpPaidOut.BestKey.NetPersistentHpDeltaCenti - bpPaidOut.BestKey.NetPotionOpportunityCostCenti;
+                Check(bpPaidOut.HasVictory && bpPaidV == -3100 && bpPaidOut.BestKey.OptionalPaidPotionCount == 1,
+                    $"Suite 7 (Opt4-3): Paid pass MUST preserve 0-energy BlockPotion line and win at V=-3100 (got won={bpPaidOut.HasVictory}, V={bpPaidV}, paid={bpPaidOut.BestKey.OptionalPaidPotionCount}).");
+            }
+
+            // ---- Opt4-4: Next-turn Setup multi-choice upper envelope Join (<=8) + overflow (>8) safe fallback ----
+            {
+                HotCardEffectOp[] setupOps =
+                [
+                    new HotCardEffectOp(HotCardOpKind.LoseHp, HotCardOpFlags.LiteralAmount, arg0: 10),
+                    new HotCardEffectOp(HotCardOpKind.LoseHp, HotCardOpFlags.LiteralAmount, arg0: 5),
+                ];
+                HotCardDef slyHurt10 = MakeTestCard(1, "SLY_HURT10", CardType.Skill, TargetType.Self, cost: 1, opStart: 0, opCount: 1, baseKeywords: HotCardKeywordMask.Sly);
+                HotCardDef slyHurt5 = MakeTestCard(2, "SLY_HURT5", CardType.Skill, TargetType.Self, cost: 1, opStart: 1, opCount: 1, baseKeywords: HotCardKeywordMask.Sly);
+                HotCardDef plainCard = MakeTestCard(3, "PLAIN_SKILL", CardType.Skill, TargetType.Self, cost: 1);
+                HotPowerDef toolsPow = MakeSyntheticPowerDef(1, HotPowerId.ToolsOfTheTradePower, HotPowerDomain.Core, "TOOLS_OF_THE_TRADE_POWER", PowerType.Buff, HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart);
+                HotRules setupRules = BuildRichSyntheticRules([null!, slyHurt10, slyHurt5, plainCard], setupOps, [null!, toolsPow], [null!], enemyDamage: 12, baseMaxEnergy: 1, baseHandDraw: 2);
+                HotSearchPolicy setupPol = new(80, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled);
+
+                CombatHotState baseBuf = default, workBuf = default;
+                HotExecScratch fScratch = new();
+                HotChoiceSelection[] fOptBuf = new HotChoiceSelection[128];
+                HotChoicePrefix[] fLayerA = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotChoicePrefix[] fLayerB = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotForcedEndTurnConstraintKey zKey = new(0, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.None);
+
+                // 4a: 3 Turn-2 Setup choices (discard SLY_HURT10 -> -2200, discard SLY_HURT5 -> -1700, discard PLAIN -> -1200) -> upper envelope MUST be -1200!
+                CombatHotState envState = MakeBaseState(80, 90, enemyHp: 30, energy: 0);
+                envState.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                envState.PowerCount = 1;
+                envState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 1 };
+                envState.ActiveHookMask = (ulong)(HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart);
+                HotPiles.AddCard(ref envState, new HotCard { CardDefId = 3, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref envState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 0);
+                HotPiles.AddCard(ref envState, new HotCard { CardDefId = 2, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 1);
+                HotPiles.AddCard(ref envState, new HotCard { CardDefId = 3, CardUid = 4, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, 2);
+
+                HotTrackUpperBound envBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in envState, null, setupRules, in setupPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(envBound.IsBounded && !envBound.IsDead
+                    && envBound.MaxValueCenti == -1200 && envBound.MaxNetHpDeltaCenti == -1200
+                    && envBound.MinProjectedBattleHpLost == 12 && envBound.MinCombatEndedTurn == 2,
+                    $"Suite 7 (Opt4-4a): 3-branch Setup upper envelope MUST pick loosest branch (-1200,hp=12,t=2), got (b={envBound.IsBounded},V={envBound.MaxValueCenti},hp={envBound.MinProjectedBattleHpLost},t={envBound.MinCombatEndedTurn}).");
+
+                // 4b: All 3 cards are SLY_HURT10 -> every single Setup choice eats 12+10=22 dmg -> envelope tightens to -2200!
+                CombatHotState allHurtState = MakeBaseState(80, 90, enemyHp: 30, energy: 0);
+                allHurtState.Counters[(int)HotCounterSlot.BaseHandDraw] = 2;
+                allHurtState.PowerCount = 1;
+                allHurtState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 1 };
+                allHurtState.ActiveHookMask = (ulong)(HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart);
+                HotPiles.AddCard(ref allHurtState, new HotCard { CardDefId = 3, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                for (int i = 0; i < 3; i++)
+                    HotPiles.AddCard(ref allHurtState, new HotCard { CardDefId = 1, CardUid = (ushort)(2 + i), BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, i);
+                HotTrackUpperBound allHurtBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in allHurtState, null, setupRules, in setupPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(allHurtBound.IsBounded && allHurtBound.MaxValueCenti == -2200 && allHurtBound.MinProjectedBattleHpLost == 22,
+                    $"Suite 7 (Opt4-4b): uniform 3-branch Setup MUST tighten envelope to -2200, got (b={allHurtBound.IsBounded},V={allHurtBound.MaxValueCenti},hp={allHurtBound.MinProjectedBattleHpLost}).");
+
+                // 4c: 9 distinct Turn-2 Setup choices (> 8 cap) -> MUST safely abort and return Unbounded!
+                HotCardDef[] nineCards = new HotCardDef[10];
+                for (int i = 1; i <= 9; i++)
+                    nineCards[i] = MakeTestCard((ushort)i, $"PLAIN_SKILL_{i}", CardType.Skill, TargetType.Self, cost: 1);
+                HotRules overflowRules = BuildRichSyntheticRules(nineCards, [], [null!, toolsPow], [null!], enemyDamage: 12, baseMaxEnergy: 1, baseHandDraw: 8);
+                CombatHotState overflowState = MakeBaseState(80, 90, enemyHp: 30, energy: 0);
+                overflowState.Counters[(int)HotCounterSlot.BaseHandDraw] = 8;
+                overflowState.PowerCount = 1;
+                overflowState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 1 };
+                overflowState.ActiveHookMask = (ulong)(HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart);
+                HotPiles.AddCard(ref overflowState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                for (int i = 0; i < 9; i++)
+                    HotPiles.AddCard(ref overflowState, new HotCard { CardDefId = (ushort)(i + 1), CardUid = (ushort)(2 + i), BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Draw, i);
+                HotTrackUpperBound overflowBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in overflowState, null, overflowRules, in setupPol, in zKey,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(!overflowBound.IsBounded,
+                    $"Suite 7 (Opt4-4c): >8 Setup choices MUST safely fall back to Unbounded (got IsBounded={overflowBound.IsBounded}, V={overflowBound.MaxValueCenti}).");
+            }
+
+            // ---- Opt4-5: Cache hit vs miss bit-exact parity, PackedEquals/Cold/ConstraintKey collision guard, & 0 B hot-path alloc ----
+            {
+                HotCardDef dummy1 = MakeTestCard(1, "DUMMY1", CardType.Skill, TargetType.Self, cost: 1);
+                HotRules cRules = BuildRichSyntheticRules([null!, dummy1], [], [null!], [null!], enemyDamage: 36, baseMaxEnergy: 1, baseHandDraw: 1);
+                HotSearchPolicy cPolA = new(80, 90, effectivePotionPolicy: SolverPotionPolicy.Disabled);
+                HotSearchPolicy cPolB = new(80, 90, postCombatRelicHeal: new PostCombatRelicHealProfile(6, 0, 0), effectivePotionPolicy: SolverPotionPolicy.Disabled);
+
+                CombatHotState stA = MakeBaseState(80, 90, enemyHp: 30, energy: 0);
+                HotPiles.AddCard(ref stA, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                CombatHotState stB = stA;
+                stB.Player.Block = 10; // takes 26 instead of 36!
+
+                byte[] packA = new byte[HotLimits.MaxPackedStateBytes];
+                byte[] packB = new byte[HotLimits.MaxPackedStateBytes];
+                HotColdSidecar? coldNull = null;
+                HotColdSidecar cold1 = new(MonsterLogs: [new(0, [1])]);
+                HotColdSidecar cold2 = new(MonsterLogs: [new(0, [2])]);
+                int lenA = HotStatePacker.Pack(ref stA, ref coldNull, packA, canonicalize: true);
+                int lenB = HotStatePacker.Pack(ref stB, ref coldNull, packB, canonicalize: true);
+                HotHash128 hashA = HotHash.ComputeHash(packA.AsSpan(0, lenA), null);
+                HotHash128 hashB = HotHash.ComputeHash(packB.AsSpan(0, lenB), null);
+
+                using HotForcedEndTurnBoundCache cache = new();
+                byte pidA = cache.ResolvePolicyId(cRules, in cPolA);
+                byte pidB = cache.ResolvePolicyId(cRules, in cPolB);
+                Check(pidA != pidB && cache.ResolvePolicyId(cRules, in cPolA) == pidA,
+                    "Suite 7 (Opt4-5): distinct policies MUST resolve distinct PolicyIds and identical policy MUST reuse same PolicyId.");
+
+                CombatHotState baseBuf = default, workBuf = default;
+                HotExecScratch fScratch = new();
+                HotChoiceSelection[] fOptBuf = new HotChoiceSelection[128];
+                HotChoicePrefix[] fLayerA = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+                HotChoicePrefix[] fLayerB = new HotChoicePrefix[HotForcedEndTurnBoundEngine.MaxLookaheadChoiceQueue];
+
+                HotForcedEndTurnConstraintKey keyA = new(pidA, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.None);
+                HotForcedEndTurnConstraintKey keyA_diffCost = new(pidA, 0, 0, 0, 0, 900, HotForcedEndTurnTrackFlags.None);
+                HotForcedEndTurnConstraintKey keyA_diffFlags = new(pidA, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.AllowPaidInContinuation);
+                HotForcedEndTurnConstraintKey keyA_diffPol = new(pidB, 0, 0, 0, 0, 0, HotForcedEndTurnTrackFlags.None);
+
+                HotTrackUpperBound missBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                    in stA, null, cRules, in cPolA, in keyA,
+                    ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                Check(cache.TryInsert(in hashA, packA.AsSpan(0, lenA), null, in keyA, in missBound),
+                    "Suite 7 (Opt4-5): cache insert MUST succeed.");
+                Check(cache.TryGet(in hashA, packA.AsSpan(0, lenA), null, in keyA, out HotTrackUpperBound hitBound)
+                    && hitBound.IsBounded == missBound.IsBounded
+                    && hitBound.MaxValueCenti == missBound.MaxValueCenti
+                    && hitBound.MaxNetHpDeltaCenti == missBound.MaxNetHpDeltaCenti
+                    && hitBound.MinProjectedBattleHpLost == missBound.MinProjectedBattleHpLost
+                    && hitBound.MinProjectedBattlePotions == missBound.MinProjectedBattlePotions
+                    && hitBound.MinCombatEndedTurn == missBound.MinCombatEndedTurn
+                    && hitBound.MinEnemyHp == missBound.MinEnemyHp
+                    && hitBound.MaxVictoryScore == missBound.MaxVictoryScore,
+                    "Suite 7 (Opt4-5): cache HIT MUST match cache MISS bit-for-bit.");
+
+                // Simulated 128-bit hash collision (passing hashA with packB or different Cold or different ConstraintKey!) MUST MISS!
+                Check(!cache.TryGet(in hashA, packB.AsSpan(0, lenB), null, in keyA, out _),
+                    "Suite 7 (Opt4-5): simulated 128-bit hash collision with different packed bytes MUST miss via PackedEquals.");
+                Check(!cache.TryGet(in hashA, packA.AsSpan(0, lenA), cold1, in keyA, out _),
+                    "Suite 7 (Opt4-5): different Cold sidecar MUST miss via PackedEquals.");
+                Check(!cache.TryGet(in hashA, packA.AsSpan(0, lenA), null, in keyA_diffCost, out _),
+                    "Suite 7 (Opt4-5): different NetPotionCostCenti MUST miss.");
+                Check(!cache.TryGet(in hashA, packA.AsSpan(0, lenA), null, in keyA_diffFlags, out _),
+                    "Suite 7 (Opt4-5): different TrackFlags MUST miss.");
+                Check(!cache.TryGet(in hashA, packA.AsSpan(0, lenA), null, in keyA_diffPol, out _),
+                    "Suite 7 (Opt4-5): different PolicyId MUST miss.");
+
+                // Cold sidecar equality isolation (cold1 vs cold2)
+                HotHash128 hashCold1 = HotHash.ComputeHash(packA.AsSpan(0, lenA), cold1);
+                Check(cache.TryInsert(in hashCold1, packA.AsSpan(0, lenA), cold1, in keyA, in missBound)
+                    && cache.TryGet(in hashCold1, packA.AsSpan(0, lenA), cold1, in keyA, out _)
+                    && !cache.TryGet(in hashCold1, packA.AsSpan(0, lenA), cold2, in keyA, out _),
+                    "Suite 7 (Opt4-5): exact Cold sidecar equality MUST distinguish cold1 from cold2 even under forced hash match.");
+
+                // Hot-path 0 B managed allocation verification (warm up once, then assert 0 B across 100 iterations!)
+                _ = HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(in stA, null, cRules, in cPolA, false, false, false, false);
+                _ = HotForcedEndTurnBoundEngine.ComputeUncached(in stA, null, cRules, in cPolA, in keyA, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                _ = cache.TryGet(in hashA, packA.AsSpan(0, lenA), null, in keyA, out _);
+                _ = HotForcedEndTurnBoundEngine.PolicyBoundsEqual(in cPolA, in cPolA);
+
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int iter = 0; iter < 100; iter++)
+                {
+                    bool isBoundary = HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(in stA, null, cRules, in cPolA, false, false, false, false);
+                    int pLen = HotStatePacker.Pack(ref stA, ref coldNull, packA, canonicalize: true);
+                    HotHash128 pHash = HotHash.ComputeHash(packA.AsSpan(0, pLen), null);
+                    bool got = cache.TryGet(in pHash, packA.AsSpan(0, pLen), null, in keyA, out HotTrackUpperBound cachedB);
+                    HotTrackUpperBound freshB = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in stA, null, cRules, in cPolA, in keyA, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    if (!isBoundary || !got || cachedB.MaxValueCenti != freshB.MaxValueCenti)
+                        throw new InvalidOperationException("Suite 7 (Opt4-5): unexpected mismatch during 0 B allocation loop.");
+                }
+                long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                Check(allocDelta == 0,
+                    $"Suite 7 (Opt4-5): forced-EndTurn boundary check + pack + hash + cache hit + real-kernel lookahead MUST allocate 0 B on hot path, got {allocDelta} B.");
+            }
+
             // =========================================================================
             // Suite 8: Small-tree truly unpruned exhaustive oracle vs L0–L3 + policy-pruned exact full-comparator parity
             // =========================================================================
@@ -5215,6 +5625,10 @@ internal static class HotKernelChecks
                     potionCarryHp: [0, 22, 20]);
                 AssertExactOracleParity("DualRegen-PlusBlood-LiveStacking", new HotRootBundle(r8k, s8k, null), in p8k, [22, 22, 20], allowPaid: true, allowFree: true);
             }
+
+            // 8m..8n: Exact true-unpruned-oracle parity for Opt4 forced high-damage turn & paid BlockPotion counterexample (DOP=1 & DOP=4)!
+            AssertExactOracleParity("Opt4-ForcedHighDamageTurn-ZeroPaid", forcedHighDmgBundle, in forcedHighDmgPol, [], allowPaid: false, allowFree: false);
+            AssertExactOracleParity("Opt4-PaidBlockPotion-Counterexample", paidBlockPotBundle, in paidBlockPotPol, [9], allowPaid: true, allowFree: true);
         }
     }
 

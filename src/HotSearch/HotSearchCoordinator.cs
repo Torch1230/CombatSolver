@@ -4120,7 +4120,9 @@ internal static class HotSearchCoordinator
             allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions,
             disableDuplicateHandPruning: disableDuplicateHandPruning,
             disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
-            disableNoOpPotionPruning: disableNoOpPotionPruning);
+            disableNoOpPotionPruning: disableNoOpPotionPruning,
+            allowZeroCostOptionalPotionsInContinuation: allowZeroCostOptionalPotions,
+            allowForcedPotionsInContinuation: allowForcedPotions);
         HotWaveExpansionConfig standPatConfig = new(
             allowPaidOptionalPotions: false,
             allowZeroCostOptionalPotions: false,
@@ -4143,7 +4145,9 @@ internal static class HotSearchCoordinator
             allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions,
             disableDuplicateHandPruning: disableDuplicateHandPruning,
             disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
-            disableNoOpPotionPruning: disableNoOpPotionPruning);
+            disableNoOpPotionPruning: disableNoOpPotionPruning,
+            allowZeroCostOptionalPotionsInContinuation: allowZeroCostOptionalPotions,
+            allowForcedPotionsInContinuation: allowForcedPotions);
 
         (int earlyTurnBoundaryWidth, int earlyMidTurnWidth) = EarlyWidths(beamWidth);
         int maxFrontierWidth = Math.Max(beamWidth, earlyTurnBoundaryWidth);
@@ -4325,10 +4329,12 @@ internal static class HotSearchCoordinator
                     enableStructuralDedup: enableStructuralDedup,
                     computeStructSigs: enableEnhancedRetention,
                     relaxRunEndingOngoingHp: relaxRunEndingOngoingHp,
-                    allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions,
+                    allowPaidOptionalPotionsInContinuation: allowPaidOptionalPotions && maxPotionUses != 0,
                     disableDuplicateHandPruning: disableDuplicateHandPruning,
                     disableCertifiedIncumbentPruning: disableCertifiedIncumbentPruning,
-                    disableNoOpPotionPruning: disableNoOpPotionPruning);
+                    disableNoOpPotionPruning: disableNoOpPotionPruning,
+                    allowZeroCostOptionalPotionsInContinuation: allowZeroCostOptionalPotions && maxPotionUses != 0,
+                    allowForcedPotionsInContinuation: allowForcedPotions && maxPotionUses != 0);
 
                 HotIncumbentBound frozenIncumbent = incumbent;
                 int setupPrunesBefore = stats.IncumbentPrunes;
@@ -5240,8 +5246,9 @@ internal static class HotSearchCoordinator
                         {
                             for (int i = 0; i < nextTurnCandidates.Count; i++)
                             {
+                                ref readonly HotSearchNode n = ref nodeArena.GetRef(nextTurnCandidates[i]);
                                 HotTrackUpperBound nodeBound = HotEconomicUpperBounds.ComputeZeroPaidTrackNodeBound(
-                                    in nodeArena.GetRef(nextTurnCandidates[i]),
+                                    in n,
                                     in hotPolicy,
                                     maxPotionUses,
                                     maxOptionalPaidPotions);
@@ -5251,7 +5258,23 @@ internal static class HotSearchCoordinator
                                     break;
                                 }
                                 if (!nodeBound.IsDead)
-                                    remZero = HotTrackUpperBound.UnionOf(in remZero, in nodeBound);
+                                {
+                                    nodeBound = expander.RefineL2FrontierNodeBound(
+                                        in n,
+                                        mainStateArena,
+                                        rootBundle.Rules,
+                                        in hotPolicy,
+                                        in nodeBound,
+                                        allowPaidInContinuation: false,
+                                        allowFreeInContinuation: allowZeroCostOptionalPotions,
+                                        allowForcedInContinuation: allowForcedPotions,
+                                        paidTrackRequiresSpend: false,
+                                        maxPotionUses: maxPotionUses,
+                                        nodeNetPotionCostCenti: 0,
+                                        ref stats);
+                                    if (!nodeBound.IsDead)
+                                        remZero = HotTrackUpperBound.UnionOf(in remZero, in nodeBound);
+                                }
                             }
                         }
 
@@ -5278,8 +5301,9 @@ internal static class HotSearchCoordinator
                         {
                             for (int i = 0; i < nextTurnCandidates.Count; i++)
                             {
+                                ref readonly HotSearchNode n = ref nodeArena.GetRef(nextTurnCandidates[i]);
                                 HotTrackUpperBound nodeBound = HotEconomicUpperBounds.ComputePaidTrackNodeBound(
-                                    in nodeArena.GetRef(nextTurnCandidates[i]),
+                                    in n,
                                     in hotPolicy,
                                     maxPotionUses,
                                     maxOptionalPaidPotions);
@@ -5289,7 +5313,26 @@ internal static class HotSearchCoordinator
                                     break;
                                 }
                                 if (!nodeBound.IsDead)
-                                    remPaid = HotTrackUpperBound.UnionOf(in remPaid, in nodeBound);
+                                {
+                                    int nodeNetPotionCost = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
+                                        n.PotionStrategicCost, n.OptionalPaidPotionCount, in hotPolicy);
+                                    bool allowMorePaid = maxOptionalPaidPotions < 0 || n.OptionalPaidPotionCount < maxOptionalPaidPotions;
+                                    nodeBound = expander.RefineL2FrontierNodeBound(
+                                        in n,
+                                        mainStateArena,
+                                        rootBundle.Rules,
+                                        in hotPolicy,
+                                        in nodeBound,
+                                        allowPaidInContinuation: allowMorePaid,
+                                        allowFreeInContinuation: allowZeroCostOptionalPotions,
+                                        allowForcedInContinuation: allowForcedPotions,
+                                        paidTrackRequiresSpend: n.OptionalPaidPotionCount == 0,
+                                        maxPotionUses: maxPotionUses,
+                                        nodeNetPotionCostCenti: nodeNetPotionCost,
+                                        ref stats);
+                                    if (!nodeBound.IsDead)
+                                        remPaid = HotTrackUpperBound.UnionOf(in remPaid, in nodeBound);
+                                }
                             }
                         }
 

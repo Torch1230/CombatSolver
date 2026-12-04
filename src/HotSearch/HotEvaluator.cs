@@ -1289,6 +1289,90 @@ internal static class HotEvaluator
     }
 
     /// <summary>
+    /// Fast check whether <paramref name="bound"/> holds any certified victory incumbent capable of pruning.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool HasActiveCertifiedIncumbent(in HotIncumbentBound bound)
+        => bound.HasCertifiedOverallBound || bound.HasCertifiedZeroPotionBound || bound.HasCleanTheftIncumbent;
+
+    /// <summary>
+    /// Strict Step 1–9 dominance test comparing a certified <see cref="HotTrackUpperBound"/> (such as a
+    /// forced-<c>EndTurn</c> 1-turn lookahead bound) against a frozen <see cref="HotIncumbentBound"/>.
+    /// Never prunes on a Step 9 turn tie, preserving <c>RecordPruneThreshold</c> L2 ledger soundness.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsBoundPrunedByCertifiedIncumbent(
+        in HotTrackUpperBound nodeBound,
+        int optionalPaidCount,
+        int explicitPotionCount,
+        in HotIncumbentBound bound,
+        in HotSearchPolicy policy,
+        bool allowPaidOptionalPotions)
+    {
+        if (!nodeBound.IsBounded || !HasActiveCertifiedIncumbent(in bound))
+            return false;
+        if (policy.TheftPolicy == SolverTheftPolicy.PreserveResources && !bound.HasCleanTheftIncumbent)
+            return false;
+
+        if (nodeBound.IsDead)
+        {
+            return bound.HasCertifiedOverallBound
+                || (!allowPaidOptionalPotions && optionalPaidCount == 0 && explicitPotionCount == 0 && bound.HasCertifiedZeroPotionBound)
+                || (policy.TheftPolicy == SolverTheftPolicy.PreserveResources && bound.HasCleanTheftIncumbent);
+        }
+
+        if (policy.HasForcedDirectives)
+            return false;
+
+        // Zero-potion certified bound (only applies on non-paid passes to 0-potion branches)
+        if (!allowPaidOptionalPotions
+            && optionalPaidCount == 0
+            && explicitPotionCount == 0
+            && bound.HasCertifiedZeroPotionBound)
+        {
+            if (nodeBound.MaxNetHpDeltaCenti < bound.BestZeroPotionHpDeltaCenti)
+                return true;
+            if (nodeBound.MaxNetHpDeltaCenti == bound.BestZeroPotionHpDeltaCenti
+                && !nodeBound.HasUnboundedGrowthUpside
+                && !policy.HasPotentialGrowthUpside
+                && (!policy.HasAnyStrategyTargets || bound.BestZeroPotionAllTargetsSatisfied)
+                && (nodeBound.MinProjectedBattleHpLost > bound.BestZeroPotionBattleHpLost
+                    || (nodeBound.MinProjectedBattleHpLost == bound.BestZeroPotionBattleHpLost
+                        && nodeBound.MinCombatEndedTurn > bound.BestZeroPotionEndTurn)))
+            {
+                return true;
+            }
+        }
+
+        // Overall unified economic value bound: V -> H -> StrategyGoals -> BattleHpLost -> Potions -> Turn
+        if (bound.HasCertifiedOverallBound)
+        {
+            if (nodeBound.MaxValueCenti < bound.BestOverallValueCenti)
+                return true;
+
+            if (nodeBound.MaxValueCenti == bound.BestOverallValueCenti)
+            {
+                if (nodeBound.MaxNetHpDeltaCenti < bound.BestOverallHpDeltaCenti)
+                    return true;
+                if (nodeBound.MaxNetHpDeltaCenti == bound.BestOverallHpDeltaCenti
+                    && !nodeBound.HasUnboundedGrowthUpside
+                    && !policy.HasPotentialGrowthUpside
+                    && (!policy.HasAnyStrategyTargets || bound.BestOverallAllTargetsSatisfied)
+                    && nodeBound.MinProjectedBattleHpLost >= bound.BestOverallBattleHpLost
+                    && (nodeBound.MinProjectedBattleHpLost > bound.BestOverallBattleHpLost
+                        || nodeBound.MinProjectedBattlePotions > bound.BestOverallPotionCount
+                        || (nodeBound.MinProjectedBattlePotions == bound.BestOverallPotionCount
+                            && nodeBound.MinCombatEndedTurn > bound.BestOverallEndTurn)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Certified centi-HP incumbent bound check right after Stage 1 (before Stage 2 scoring).
     /// Uses <see cref="HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound"/> for track-aware, death-save-safe,
     /// bounded-heal-potion, bounded-relic-target, and full-belt replacement-credit soundness, plus irreversible
