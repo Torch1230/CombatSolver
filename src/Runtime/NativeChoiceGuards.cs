@@ -9,10 +9,194 @@ internal enum NativeChoiceSurfaceKind
     HandUpgrade,
 }
 
+internal enum NativeChoiceSurfaceState
+{
+    ExpectedVisible,
+    CoveredByOtherOverlay,
+    Missing,
+}
+
+internal enum NativeChoiceOcclusionReason
+{
+    None,
+    Map,
+    Capstone,
+    Modal,
+    InspectCard,
+    InspectRelic,
+    Feedback,
+    OverlayStack,
+    Peek,
+}
+
+internal readonly record struct NativeChoiceSurfaceObservation(
+    bool IsHandSurface,
+    bool SurfacePresent,
+    bool SurfaceIsTopOfOverlayStack,
+    bool SurfaceVisibleInTree,
+    bool SurfacePeeking,
+    bool HasOtherOverlayOnStack,
+    NativeChoiceOcclusionReason GlobalOcclusion);
+
+internal readonly record struct NativeChoiceSurfaceAssessment(
+    NativeChoiceSurfaceState State,
+    NativeChoiceOcclusionReason OcclusionReason);
+
+internal readonly record struct NativeChoiceLockedSurfaceAssessment(
+    bool IsFatalMismatch,
+    NativeChoiceSurfaceState State,
+    NativeChoiceOcclusionReason OcclusionReason);
+
+internal sealed class NativeChoiceWaitBudget
+{
+    public const long DefaultTimeoutMilliseconds = 30_000;
+
+    private long _lastObservedAt;
+    private long _remainingMilliseconds;
+
+    public NativeChoiceWaitBudget(long startedAt, long timeoutMilliseconds = DefaultTimeoutMilliseconds)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMilliseconds);
+        _lastObservedAt = startedAt;
+        _remainingMilliseconds = timeoutMilliseconds;
+    }
+
+    public long RemainingMilliseconds => Math.Max(0L, _remainingMilliseconds);
+
+    /// <summary>
+    /// Advances the wait budget to <paramref name="observedAt"/>.
+    /// Time spent in <see cref="NativeChoiceSurfaceState.CoveredByOtherOverlay"/> is paused
+    /// so player inspection (Map / Deck / Pile / Pause / Modal / Inspect / Peek) never burns
+    /// the 30-second surface timeout. When <paramref name="chargeWhenVisible"/> is true
+    /// (commit-phase waits), unoccluded <see cref="NativeChoiceSurfaceState.ExpectedVisible"/>
+    /// waiting still deducts budget so an unready surface still times out cleanly.
+    /// </summary>
+    public bool AdvanceAndIsExpired(
+        NativeChoiceSurfaceState state,
+        long observedAt,
+        bool chargeWhenVisible = false)
+    {
+        if (observedAt < _lastObservedAt)
+            throw new ArgumentOutOfRangeException(nameof(observedAt));
+        long elapsed = observedAt - _lastObservedAt;
+        _lastObservedAt = observedAt;
+        if (state == NativeChoiceSurfaceState.Missing
+            || (chargeWhenVisible && state == NativeChoiceSurfaceState.ExpectedVisible))
+        {
+            _remainingMilliseconds -= elapsed;
+        }
+        return _remainingMilliseconds <= 0;
+    }
+}
+
+/// <summary>
+/// Enforces a single process-frame settle window after transitioning from temporary player
+/// occlusion (<see cref="NativeChoiceSurfaceState.CoveredByOtherOverlay"/>) back to
+/// <see cref="NativeChoiceSurfaceState.ExpectedVisible"/> so restored nodes and buttons finish
+/// re-enabling before automated input is emitted. Adds zero frames on the unoccluded fast path.
+/// </summary>
+internal struct NativeChoiceOcclusionSettleGate
+{
+    private bool _wasOccluded;
+
+    public bool WasOccluded => _wasOccluded;
+
+    public bool ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState state)
+    {
+        if (state == NativeChoiceSurfaceState.CoveredByOtherOverlay)
+        {
+            _wasOccluded = true;
+            return false;
+        }
+        if (state == NativeChoiceSurfaceState.ExpectedVisible && _wasOccluded)
+        {
+            _wasOccluded = false;
+            return true;
+        }
+        return false;
+    }
+}
+
 internal static class NativeChoiceGuards
 {
     public const ulong ChooseCardMinimumOpenMilliseconds = 350;
     public const long HandCardHolderRetryMilliseconds = 2_000;
+
+    public static NativeChoiceSurfaceAssessment AssessUnlockedSurface(
+        NativeChoiceSurfaceObservation observation)
+    {
+        NativeChoiceOcclusionReason occlusion = ResolveOcclusionReason(observation, allowOtherOverlayWhenMissing: true);
+        if (occlusion != NativeChoiceOcclusionReason.None)
+            return new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, occlusion);
+
+        bool expectedVisible = observation.SurfacePresent
+            && observation.SurfaceVisibleInTree
+            && (observation.IsHandSurface || observation.SurfaceIsTopOfOverlayStack);
+        return expectedVisible
+            ? new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.ExpectedVisible, NativeChoiceOcclusionReason.None)
+            : new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.Missing, NativeChoiceOcclusionReason.None);
+    }
+
+    public static NativeChoiceLockedSurfaceAssessment AssessLockedSurface(
+        NativeChoiceSurfaceObservation observation,
+        bool surfaceLive,
+        bool requestPending,
+        bool handSelectionValid)
+    {
+        if (!surfaceLive
+            || !requestPending
+            || (observation.IsHandSurface ? !handSelectionValid : !observation.SurfacePresent))
+        {
+            return new NativeChoiceLockedSurfaceAssessment(
+                IsFatalMismatch: true,
+                NativeChoiceSurfaceState.Missing,
+                NativeChoiceOcclusionReason.None);
+        }
+
+        NativeChoiceOcclusionReason occlusion = ResolveOcclusionReason(observation, allowOtherOverlayWhenMissing: false);
+        if (occlusion != NativeChoiceOcclusionReason.None)
+        {
+            return new NativeChoiceLockedSurfaceAssessment(
+                IsFatalMismatch: false,
+                NativeChoiceSurfaceState.CoveredByOtherOverlay,
+                occlusion);
+        }
+
+        bool expectedVisible = observation.SurfaceVisibleInTree
+            && (observation.IsHandSurface || observation.SurfaceIsTopOfOverlayStack);
+        return expectedVisible
+            ? new NativeChoiceLockedSurfaceAssessment(
+                IsFatalMismatch: false,
+                NativeChoiceSurfaceState.ExpectedVisible,
+                NativeChoiceOcclusionReason.None)
+            : new NativeChoiceLockedSurfaceAssessment(
+                IsFatalMismatch: false,
+                NativeChoiceSurfaceState.Missing,
+                NativeChoiceOcclusionReason.None);
+    }
+
+    private static NativeChoiceOcclusionReason ResolveOcclusionReason(
+        NativeChoiceSurfaceObservation observation,
+        bool allowOtherOverlayWhenMissing)
+    {
+        if (observation.GlobalOcclusion != NativeChoiceOcclusionReason.None)
+            return observation.GlobalOcclusion;
+        if (observation.IsHandSurface)
+        {
+            if (observation.HasOtherOverlayOnStack)
+                return NativeChoiceOcclusionReason.OverlayStack;
+        }
+        else
+        {
+            if (observation.SurfacePresent && !observation.SurfaceIsTopOfOverlayStack)
+                return NativeChoiceOcclusionReason.OverlayStack;
+            if (allowOtherOverlayWhenMissing && !observation.SurfacePresent && observation.HasOtherOverlayOnStack)
+                return NativeChoiceOcclusionReason.OverlayStack;
+        }
+        if (observation.SurfacePresent && observation.SurfacePeeking)
+            return NativeChoiceOcclusionReason.Peek;
+        return NativeChoiceOcclusionReason.None;
+    }
 
     public static bool ComputeRequiresSurface(
         NativeChoiceSurfaceKind surface,

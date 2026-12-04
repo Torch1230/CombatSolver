@@ -15,20 +15,15 @@ using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using STS2RitsuLib.Patching.Models;
 using CombatSolver.HotKernel;
 using CombatSolver.HotSearch;
 
 namespace CombatSolver;
-
-internal enum NativeChoiceSurfaceState
-{
-    ExpectedVisible,
-    CoveredByOtherOverlay,
-    Missing,
-}
 
 internal readonly record struct NativeChoiceObservedOption(
     string CardId,
@@ -392,10 +387,7 @@ internal sealed class NativeChoiceSession : IDisposable
         {
             if (!_firstVisibleRequest.Task.IsCompletedSuccessfully || !_firstVisibleRequest.Task.Result.IsPending)
                 return false;
-            NativeChoiceSurfaceKind surface = _firstVisibleRequest.Task.Result.Surface;
-            return surface is NativeChoiceSurfaceKind.Hand or NativeChoiceSurfaceKind.HandUpgrade
-                ? NPlayerHand.Instance?.IsInCardSelection == true
-                : NativeChoiceSurface.IsVisible(surface);
+            return NativeChoiceSurface.IsPresent(_firstVisibleRequest.Task.Result.Surface);
         }
     }
 
@@ -432,23 +424,25 @@ internal sealed class NativeChoiceSession : IDisposable
         }
 
         NativeChoiceRequest request = await _firstVisibleRequest.Task.WaitAsync(token);
-        NativeChoiceSurfaceWaitBudget waitBudget = new(System.Environment.TickCount64);
+        NativeChoiceWaitBudget waitBudget = new(System.Environment.TickCount64, NativeChoiceWaitBudget.DefaultTimeoutMilliseconds);
         NativeChoiceSurfaceState previousState = NativeChoiceSurfaceState.Missing;
+        NativeChoiceOcclusionReason previousReason = NativeChoiceOcclusionReason.None;
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            if (phaseTask.IsCompleted) return false;
-            NativeChoiceSurfaceState state = NativeChoiceSurface.GetState(request.Surface, out _);
-            if (state == NativeChoiceSurfaceState.ExpectedVisible)
+            if (phaseTask.IsCompleted || !request.IsPending) return false;
+            NativeChoiceSurfaceAssessment assessment = NativeChoiceSurface.Assess(request.Surface, out _);
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible)
                 break;
-            if (state != previousState)
+            if (assessment.State != previousState || assessment.OcclusionReason != previousReason)
             {
                 Entry.Logger.Info(
                     $"[CombatSolver/Test] NATIVE_CHOICE_SURFACE owner={Owner} sequence={request.Sequence} " +
-                    $"surface={request.Surface} state={state}");
-                previousState = state;
+                    $"surface={request.Surface} phase=wait state={assessment.State} reason={assessment.OcclusionReason}");
+                previousState = assessment.State;
+                previousReason = assessment.OcclusionReason;
             }
-            if (waitBudget.IsExpired(state, System.Environment.TickCount64))
+            if (waitBudget.AdvanceAndIsExpired(assessment.State, System.Environment.TickCount64, chargeWhenVisible: false))
                 throw new NativeChoiceSurfaceTimeoutException($"30 秒内没有出现原生选牌页面 {request.Surface}（来源 {request.SourceId}）。");
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
@@ -1004,10 +998,37 @@ internal sealed class NativeChoiceSurfaceLock(
     bool handUnhandledInput) : IDisposable
 {
     private bool _disposed;
+    private NativeChoiceOcclusionSettleGate _settleGate;
+    private NativeChoiceSurfaceState _lastLoggedState = NativeChoiceSurfaceState.ExpectedVisible;
+    private NativeChoiceOcclusionReason _lastLoggedReason = NativeChoiceOcclusionReason.None;
 
     public NativeChoiceRequest Request { get; } = request;
     public Node Surface { get; } = surface;
     public Task<IEnumerable<CardModel>> Completion { get; } = completion;
+
+    public void SetInputBlocked(bool blocked)
+    {
+        if (_disposed || !GodotObject.IsInstanceValid(blocker))
+            return;
+        blocker.Visible = blocked;
+        blocker.MouseFilter = blocked
+            ? Control.MouseFilterEnum.Stop
+            : Control.MouseFilterEnum.Ignore;
+    }
+
+    public bool ObserveLockedAssessment(NativeChoiceSurfaceAssessment assessment, string phase)
+    {
+        SetInputBlocked(assessment.State == NativeChoiceSurfaceState.ExpectedVisible);
+        if (assessment.State != _lastLoggedState || assessment.OcclusionReason != _lastLoggedReason)
+        {
+            Entry.Logger.Info(
+                $"[CombatSolver/Test] NATIVE_CHOICE_SURFACE sequence={Request.Sequence} " +
+                $"surface={Request.Surface} phase={phase} state={assessment.State} reason={assessment.OcclusionReason}");
+            _lastLoggedState = assessment.State;
+            _lastLoggedReason = assessment.OcclusionReason;
+        }
+        return _settleGate.ObserveAndNeedsSettleFrame(assessment.State);
+    }
 
     public void Dispose()
     {
@@ -1026,7 +1047,7 @@ internal sealed class NativeChoiceSurfaceLock(
 
 internal static class NativeChoiceSurface
 {
-    private const long SurfaceTimeoutMilliseconds = 30_000;
+    private const long SurfaceTimeoutMilliseconds = NativeChoiceWaitBudget.DefaultTimeoutMilliseconds;
     private const ulong OtherSurfaceMinimumOpenMilliseconds = 250;
     private const ulong MultiSelectStepMilliseconds = 150;
     private static readonly FieldInfo ChooseCardOptionsField = AccessTools.Field(typeof(NChooseACardSelectionScreen), "_cards")
@@ -1035,53 +1056,138 @@ internal static class NativeChoiceSurface
         ?? throw new MissingFieldException(typeof(NChooseACardSelectionScreen).FullName, "_openedTicks");
     private static readonly FieldInfo ChooseCardCompletionField = AccessTools.Field(typeof(NChooseACardSelectionScreen), "_completionSource")
         ?? throw new MissingFieldException(typeof(NChooseACardSelectionScreen).FullName, "_completionSource");
+    private static readonly FieldInfo ChooseCardPeekButtonField = AccessTools.Field(typeof(NChooseACardSelectionScreen), "_peekButton")
+        ?? throw new MissingFieldException(typeof(NChooseACardSelectionScreen).FullName, "_peekButton");
 
     private static readonly FieldInfo OverlayEntriesField = AccessTools.Field(typeof(NOverlayStack), "_overlays")
         ?? throw new MissingFieldException(typeof(NOverlayStack).FullName, "_overlays");
     private static readonly FieldInfo GridCompletionField = AccessTools.Field(typeof(NCardGridSelectionScreen), "_completionSource")
         ?? throw new MissingFieldException(typeof(NCardGridSelectionScreen).FullName, "_completionSource");
+    private static readonly FieldInfo GridPeekButtonField = AccessTools.Field(typeof(NCardGridSelectionScreen), "_peekButton")
+        ?? throw new MissingFieldException(typeof(NCardGridSelectionScreen).FullName, "_peekButton");
     private static readonly FieldInfo HandCompletionField = AccessTools.Field(typeof(NPlayerHand), "_selectionCompletionSource")
         ?? throw new MissingFieldException(typeof(NPlayerHand).FullName, "_selectionCompletionSource");
 
     private static bool IsLive(Node node)
         => GodotObject.IsInstanceValid(node) && !node.IsQueuedForDeletion() && node.IsInsideTree();
 
+    private static bool IsHandKind(NativeChoiceSurfaceKind kind)
+        => kind is NativeChoiceSurfaceKind.Hand or NativeChoiceSurfaceKind.HandUpgrade;
+
     public static bool IsVisible(NativeChoiceSurfaceKind kind)
-        => GetState(kind, out _) == NativeChoiceSurfaceState.ExpectedVisible;
+        => Assess(kind, out _).State == NativeChoiceSurfaceState.ExpectedVisible;
+
+    public static bool IsPresent(NativeChoiceSurfaceKind kind)
+    {
+        if (IsHandKind(kind))
+            return NPlayerHand.Instance is { } hand && IsLive(hand) && hand.IsInCardSelection;
+        return FindOverlaySurface(kind, out _, out _) != null;
+    }
 
     internal static NativeChoiceSurfaceState GetState(
         NativeChoiceSurfaceKind kind,
         out Node? surface)
+        => Assess(kind, out surface).State;
+
+    internal static NativeChoiceSurfaceAssessment Assess(
+        NativeChoiceSurfaceKind kind,
+        out Node? surface)
     {
-        Node? overlayTop = NOverlayStack.Instance?.Peek() as Node;
-        surface = FindSurface(kind);
-        bool isHand = kind is NativeChoiceSurfaceKind.Hand or NativeChoiceSurfaceKind.HandUpgrade;
-        bool expectedVisible = surface is CanvasItem canvas
-            && IsLive(canvas)
-            && canvas.IsVisibleInTree()
-            && (!isHand || overlayTop == null);
-        bool covered = overlayTop != null
-            && (!ReferenceEquals(overlayTop, surface) || !expectedVisible);
-        return Classify(expectedVisible, covered);
+        bool isHand = IsHandKind(kind);
+        bool isTopOfOverlayStack;
+        bool hasOtherOverlayOnStack;
+        if (isHand)
+        {
+            surface = NPlayerHand.Instance is { } hand && IsLive(hand) && hand.IsInCardSelection ? hand : null;
+            isTopOfOverlayStack = false;
+            hasOtherOverlayOnStack = HasAnyOverlayOnStack();
+        }
+        else
+        {
+            surface = FindOverlaySurface(kind, out isTopOfOverlayStack, out hasOtherOverlayOnStack);
+        }
+
+        bool surfacePresent = surface != null;
+        bool surfaceVisibleInTree = surface is CanvasItem canvas && IsLive(canvas) && canvas.IsVisibleInTree();
+        bool surfacePeeking = surface != null && IsSurfacePeeking(surface);
+        NativeChoiceOcclusionReason globalOcclusion = DetectGlobalOcclusion();
+        NativeChoiceSurfaceObservation observation = new(
+            IsHandSurface: isHand,
+            SurfacePresent: surfacePresent,
+            SurfaceIsTopOfOverlayStack: isTopOfOverlayStack,
+            SurfaceVisibleInTree: surfaceVisibleInTree,
+            SurfacePeeking: surfacePeeking,
+            HasOtherOverlayOnStack: hasOtherOverlayOnStack,
+            GlobalOcclusion: globalOcclusion);
+        return NativeChoiceGuards.AssessUnlockedSurface(observation);
     }
 
-    private static NativeChoiceSurfaceState Classify(bool expectedVisible, bool covered)
-        => expectedVisible
-            ? NativeChoiceSurfaceState.ExpectedVisible
-            : covered
-                ? NativeChoiceSurfaceState.CoveredByOtherOverlay
-                : NativeChoiceSurfaceState.Missing;
+    private static NativeChoiceOcclusionReason DetectGlobalOcclusion()
+    {
+        if (NGame.Instance is { } game && GodotObject.IsInstanceValid(game))
+        {
+            if (game.FeedbackScreen is { } feedback && GodotObject.IsInstanceValid(feedback) && feedback.Visible)
+                return NativeChoiceOcclusionReason.Feedback;
+            if (game.InspectCardScreen is { } inspectCard && GodotObject.IsInstanceValid(inspectCard) && inspectCard.Visible)
+                return NativeChoiceOcclusionReason.InspectCard;
+            if (game.InspectRelicScreen is { } inspectRelic && GodotObject.IsInstanceValid(inspectRelic) && inspectRelic.Visible)
+                return NativeChoiceOcclusionReason.InspectRelic;
+        }
+        if (NModalContainer.Instance is { } modal && GodotObject.IsInstanceValid(modal) && modal.OpenModal != null)
+            return NativeChoiceOcclusionReason.Modal;
+        if (NCapstoneContainer.Instance is { } capstone && GodotObject.IsInstanceValid(capstone) && capstone.InUse)
+            return NativeChoiceOcclusionReason.Capstone;
+        if (NMapScreen.Instance is { } map && GodotObject.IsInstanceValid(map) && map.IsOpen)
+            return NativeChoiceOcclusionReason.Map;
+        return NativeChoiceOcclusionReason.None;
+    }
+
+    private static bool IsSurfacePeeking(Node surface)
+    {
+        NPeekButton? peekButton = surface switch
+        {
+            NPlayerHand hand => hand.PeekButton,
+            NChooseACardSelectionScreen => ChooseCardPeekButtonField.GetValue(surface) as NPeekButton,
+            NCardGridSelectionScreen => GridPeekButtonField.GetValue(surface) as NPeekButton,
+            _ => null,
+        };
+        return peekButton != null && GodotObject.IsInstanceValid(peekButton) && peekButton.IsPeeking;
+    }
 
     internal static bool VerifyCoveredSurfaceWaitPolicyForTesting()
     {
-        NativeChoiceSurfaceWaitBudget budget = new(0);
-        return Classify(expectedVisible: true, covered: false) == NativeChoiceSurfaceState.ExpectedVisible
-            && Classify(expectedVisible: false, covered: true) == NativeChoiceSurfaceState.CoveredByOtherOverlay
-            && Classify(expectedVisible: false, covered: false) == NativeChoiceSurfaceState.Missing
-            && !budget.IsExpired(NativeChoiceSurfaceState.Missing, 10_000)
-            && !budget.IsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, 70_000)
-            && !budget.IsExpired(NativeChoiceSurfaceState.Missing, 89_999)
-            && budget.IsExpired(NativeChoiceSurfaceState.Missing, 90_000);
+        NativeChoiceWaitBudget budget = new(0, SurfaceTimeoutMilliseconds);
+        NativeChoiceSurfaceAssessment visible = NativeChoiceGuards.AssessUnlockedSurface(new(
+            IsHandSurface: false,
+            SurfacePresent: true,
+            SurfaceIsTopOfOverlayStack: true,
+            SurfaceVisibleInTree: true,
+            SurfacePeeking: false,
+            HasOtherOverlayOnStack: false,
+            GlobalOcclusion: NativeChoiceOcclusionReason.None));
+        NativeChoiceSurfaceAssessment covered = NativeChoiceGuards.AssessUnlockedSurface(new(
+            IsHandSurface: false,
+            SurfacePresent: true,
+            SurfaceIsTopOfOverlayStack: true,
+            SurfaceVisibleInTree: false,
+            SurfacePeeking: false,
+            HasOtherOverlayOnStack: false,
+            GlobalOcclusion: NativeChoiceOcclusionReason.Map));
+        NativeChoiceSurfaceAssessment missing = NativeChoiceGuards.AssessUnlockedSurface(new(
+            IsHandSurface: false,
+            SurfacePresent: false,
+            SurfaceIsTopOfOverlayStack: false,
+            SurfaceVisibleInTree: false,
+            SurfacePeeking: false,
+            HasOtherOverlayOnStack: false,
+            GlobalOcclusion: NativeChoiceOcclusionReason.None));
+        return visible.State == NativeChoiceSurfaceState.ExpectedVisible
+            && covered.State == NativeChoiceSurfaceState.CoveredByOtherOverlay
+            && missing.State == NativeChoiceSurfaceState.Missing
+            && !budget.AdvanceAndIsExpired(NativeChoiceSurfaceState.Missing, 10_000)
+            && !budget.AdvanceAndIsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, 70_000)
+            && !budget.AdvanceAndIsExpired(NativeChoiceSurfaceState.Missing, 89_999)
+            && budget.AdvanceAndIsExpired(NativeChoiceSurfaceState.Missing, 90_000);
     }
 
     public static async Task<NativeChoiceSurfaceLock> WaitAndLockAsync(
@@ -1089,13 +1195,16 @@ internal static class NativeChoiceSurface
         NativeChoiceRequest request,
         CancellationToken token)
     {
-        NativeChoiceSurfaceWaitBudget waitBudget = new(System.Environment.TickCount64);
+        NativeChoiceWaitBudget waitBudget = new(System.Environment.TickCount64, SurfaceTimeoutMilliseconds);
+        NativeChoiceOcclusionSettleGate settleGate = default;
         NativeChoiceSurfaceState previousState = NativeChoiceSurfaceState.Missing;
+        NativeChoiceOcclusionReason previousReason = NativeChoiceOcclusionReason.None;
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            NativeChoiceSurfaceState state = GetState(request.Surface, out Node? surface);
-            if (state == NativeChoiceSurfaceState.ExpectedVisible && surface != null)
+            NativeChoiceSurfaceAssessment assessment = Assess(request.Surface, out Node? surface);
+            bool needsSettle = settleGate.ObserveAndNeedsSettleFrame(assessment.State);
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible && surface != null && !needsSettle)
             {
                 var completion = ReadSurfaceCompletion(surface);
                 Control blocker = new()
@@ -1113,14 +1222,19 @@ internal static class NativeChoiceSurface
                 blocker.CallDeferred(Control.MethodName.GrabFocus);
                 return new NativeChoiceSurfaceLock(request, surface, completion, blocker, hand, handUnhandledInput);
             }
-            if (state != previousState)
+            if (assessment.State != NativeChoiceSurfaceState.ExpectedVisible && !request.IsPending)
+            {
+                throw new NativeChoiceSurfaceMismatchException("原生选牌请求在页面就绪前已结束。");
+            }
+            if (assessment.State != previousState || assessment.OcclusionReason != previousReason)
             {
                 Entry.Logger.Info(
                     $"[CombatSolver/Test] NATIVE_CHOICE_SURFACE sequence={request.Sequence} " +
-                    $"surface={request.Surface} state={state}");
-                previousState = state;
+                    $"surface={request.Surface} phase=lock state={assessment.State} reason={assessment.OcclusionReason}");
+                previousState = assessment.State;
+                previousReason = assessment.OcclusionReason;
             }
-            if (waitBudget.IsExpired(state, System.Environment.TickCount64))
+            if (waitBudget.AdvanceAndIsExpired(assessment.State, System.Environment.TickCount64, chargeWhenVisible: false))
             {
                 throw new NativeChoiceSurfaceTimeoutException(
                     $"30 秒内没有出现原生选牌页面 {request.Surface}（来源 {request.SourceId}）。");
@@ -1149,73 +1263,105 @@ internal static class NativeChoiceSurface
     {
         token.ThrowIfCancellationRequested();
         Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
-        long deadline = System.Environment.TickCount64 + SurfaceTimeoutMilliseconds;
+        NativeChoiceWaitBudget commitBudget = new(System.Environment.TickCount64, SurfaceTimeoutMilliseconds);
         if (request.Surface == NativeChoiceSurfaceKind.ChooseCard)
         {
-            await SelectChooseCardAsync(host, surfaceLock, selected, deadline, token);
+            await SelectChooseCardAsync(host, surfaceLock, selected, commitBudget, token);
             return;
         }
 
-        await WaitMillisecondsAsync(host, OtherSurfaceMinimumOpenMilliseconds, deadline, token);
-        await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
-        switch (request.Surface)
+        await WaitLockedMillisecondsAsync(host, surfaceLock, OtherSurfaceMinimumOpenMilliseconds, commitBudget, token);
+        await WaitForLockedSurfaceAsync(host, surfaceLock, commitBudget, token);
+        if (!completion.IsCompleted)
         {
-            case NativeChoiceSurfaceKind.SimpleGrid:
-            case NativeChoiceSurfaceKind.CombatPile:
-                await SelectGridAsync(host, surfaceLock, selected, deadline, token);
-                break;
-            case NativeChoiceSurfaceKind.Hand:
-            case NativeChoiceSurfaceKind.HandUpgrade:
-                await SelectHandAsync(host, surfaceLock, selected, deadline, token);
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(request.Surface), request.Surface, null);
+            switch (request.Surface)
+            {
+                case NativeChoiceSurfaceKind.SimpleGrid:
+                case NativeChoiceSurfaceKind.CombatPile:
+                    await SelectGridAsync(host, surfaceLock, selected, commitBudget, token);
+                    break;
+                case NativeChoiceSurfaceKind.Hand:
+                case NativeChoiceSurfaceKind.HandUpgrade:
+                    await SelectHandAsync(host, surfaceLock, selected, commitBudget, token);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(request.Surface), request.Surface, null);
+            }
         }
         RequireCompletedSelection(completion, selected);
         await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
     }
 
-    private static NativeChoiceSurfaceState GetLockedSurfaceState(NativeChoiceSurfaceLock surfaceLock)
+    private static NativeChoiceSurfaceAssessment AssessLockedSurface(NativeChoiceSurfaceLock surfaceLock)
     {
         Node surface = surfaceLock.Surface;
         NativeChoiceRequest request = surfaceLock.Request;
-        if (!IsLive(surface) || !request.IsPending
+        bool isHand = IsHandKind(request.Surface);
+        bool surfaceLive = IsLive(surface);
+        bool handSelectionValid = !isHand
             || (surface is NPlayerHand hand
-                && (!hand.IsInCardSelection || !ReferenceEquals(ReadSurfaceCompletion(hand), surfaceLock.Completion))))
-            throw new NativeChoiceSurfaceMismatchException("原生选牌页面在计划提交前发生变化。");
+                && surfaceLive
+                && hand.IsInCardSelection
+                && ReferenceEquals(ReadSurfaceCompletion(hand), surfaceLock.Completion));
 
-        NativeChoiceSurfaceState state = GetState(request.Surface, out Node? current);
-        if (state == NativeChoiceSurfaceState.ExpectedVisible && ReferenceEquals(current, surface))
-            return state;
-
-        // The stack can hide this instance under another overlay and show it again later.
-        if (surface is IOverlayScreen overlay
-            && NOverlayStack.Instance is { } stack
-            && GodotObject.IsInstanceValid(stack)
-            && ((List<IOverlayScreen>)OverlayEntriesField.GetValue(stack)!).Contains(overlay))
+        bool surfacePresent;
+        bool surfaceIsTop;
+        bool hasOtherOverlayOnStack;
+        if (isHand)
         {
-            return NativeChoiceSurfaceState.CoveredByOtherOverlay;
+            surfacePresent = handSelectionValid;
+            surfaceIsTop = false;
+            hasOtherOverlayOnStack = HasAnyOverlayOnStack();
         }
-        if (state == NativeChoiceSurfaceState.CoveredByOtherOverlay && ReferenceEquals(current, surface))
-            return state;
+        else
+        {
+            surfacePresent = FindLockedOverlayInStack(surface, out surfaceIsTop, out hasOtherOverlayOnStack);
+        }
 
-        throw new NativeChoiceSurfaceMismatchException("原生选牌页面在计划提交前发生变化。");
+        bool surfaceVisibleInTree = surface is CanvasItem canvas && surfaceLive && canvas.IsVisibleInTree();
+        bool surfacePeeking = surfaceLive && IsSurfacePeeking(surface);
+        NativeChoiceOcclusionReason globalOcclusion = DetectGlobalOcclusion();
+        NativeChoiceSurfaceObservation observation = new(
+            IsHandSurface: isHand,
+            SurfacePresent: surfacePresent,
+            SurfaceIsTopOfOverlayStack: surfaceIsTop,
+            SurfaceVisibleInTree: surfaceVisibleInTree,
+            SurfacePeeking: surfacePeeking,
+            HasOtherOverlayOnStack: hasOtherOverlayOnStack,
+            GlobalOcclusion: globalOcclusion);
+        NativeChoiceLockedSurfaceAssessment locked = NativeChoiceGuards.AssessLockedSurface(
+            observation,
+            surfaceLive: surfaceLive,
+            requestPending: request.IsPending,
+            handSelectionValid: handSelectionValid);
+        if (locked.IsFatalMismatch)
+            throw new NativeChoiceSurfaceMismatchException("原生选牌页面在计划提交前发生变化。");
+        return new NativeChoiceSurfaceAssessment(locked.State, locked.OcclusionReason);
     }
 
-    private static void CheckCommitDeadline(long deadline, CancellationToken token)
+    private static void AdvanceCommitBudgetOrThrow(
+        NativeChoiceWaitBudget commitBudget,
+        NativeChoiceSurfaceState state,
+        CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (System.Environment.TickCount64 >= deadline)
+        if (commitBudget.AdvanceAndIsExpired(state, System.Environment.TickCount64, chargeWhenVisible: true))
             throw new NativeChoiceSurfaceTimeoutException("原生选牌页面在 30 秒内仍无法提交选择。");
     }
 
     private static async Task WaitForLockedSurfaceAsync(
-        NGame host, NativeChoiceSurfaceLock surfaceLock, long deadline, CancellationToken token)
+        NGame host,
+        NativeChoiceSurfaceLock surfaceLock,
+        NativeChoiceWaitBudget commitBudget,
+        CancellationToken token)
     {
-        while (true)
+        while (!surfaceLock.Completion.IsCompleted)
         {
-            CheckCommitDeadline(deadline, token);
-            if (GetLockedSurfaceState(surfaceLock) == NativeChoiceSurfaceState.ExpectedVisible)
+            token.ThrowIfCancellationRequested();
+            NativeChoiceSurfaceAssessment assessment = AssessLockedSurface(surfaceLock);
+            bool needsSettle = surfaceLock.ObserveLockedAssessment(assessment, "commit");
+            AdvanceCommitBudgetOrThrow(commitBudget, assessment.State, token);
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible && !needsSettle)
                 return;
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
@@ -1225,7 +1371,7 @@ internal static class NativeChoiceSurface
         NGame host,
         NativeChoiceSurfaceLock surfaceLock,
         IReadOnlyList<CardModel> selected,
-        long deadline,
+        NativeChoiceWaitBudget commitBudget,
         CancellationToken token)
     {
         var screen = (NChooseACardSelectionScreen)surfaceLock.Surface;
@@ -1233,12 +1379,21 @@ internal static class NativeChoiceSurface
         Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
         while (!completion.IsCompleted)
         {
-            CheckCommitDeadline(deadline, token);
-            if (GetLockedSurfaceState(surfaceLock) == NativeChoiceSurfaceState.ExpectedVisible)
+            token.ThrowIfCancellationRequested();
+            NativeChoiceSurfaceAssessment assessment = AssessLockedSurface(surfaceLock);
+            bool needsSettle = surfaceLock.ObserveLockedAssessment(assessment, "commit");
+            AdvanceCommitBudgetOrThrow(commitBudget, assessment.State, token);
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible && !needsSettle)
             {
                 ulong openedAt = (ulong)ChooseCardOpenedTicksField.GetValue(screen)!;
                 if (NativeChoiceGuards.HasChooseCardOpenGateElapsed(openedAt, Time.GetTicksMsec()))
-                    break;
+                {
+                    if (selected.Count > 0 || !request.CanSkip
+                        || screen.GetNode<NChoiceSelectionSkipButton>("SkipButton").IsEnabled)
+                    {
+                        break;
+                    }
+                }
             }
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
@@ -1285,7 +1440,7 @@ internal static class NativeChoiceSurface
         NGame host,
         NativeChoiceSurfaceLock surfaceLock,
         IReadOnlyList<CardModel> selected,
-        long deadline,
+        NativeChoiceWaitBudget commitBudget,
         CancellationToken token)
     {
         Node surface = surfaceLock.Surface;
@@ -1294,32 +1449,40 @@ internal static class NativeChoiceSurface
         var highlighted = (IEnumerable<CardModel>)AccessTools.Field(surface.GetType(), "_selectedCards").GetValue(surface)!;
         foreach (CardModel card in highlighted.ToArray())
         {
-            NGridCardHolder holder = await FindGridCardHolderAsync(host, surfaceLock, grid, card, deadline, token);
+            NGridCardHolder? holder = await FindGridCardHolderAsync(host, surfaceLock, grid, card, commitBudget, token);
+            if (holder == null || completion.IsCompleted)
+                break;
             grid.EmitSignal(NCardGrid.SignalName.HolderPressed, holder);
         }
         for (int i = 0; i < selected.Count && !completion.IsCompleted; i++)
         {
             if (i != 0)
-                await WaitMillisecondsAsync(host, MultiSelectStepMilliseconds, deadline, token);
-            NGridCardHolder holder = await FindGridCardHolderAsync(host, surfaceLock, grid, selected[i], deadline, token);
+                await WaitLockedMillisecondsAsync(host, surfaceLock, MultiSelectStepMilliseconds, commitBudget, token);
+            if (completion.IsCompleted)
+                break;
+            NGridCardHolder? holder = await FindGridCardHolderAsync(host, surfaceLock, grid, selected[i], commitBudget, token);
+            if (holder == null || completion.IsCompleted)
+                break;
             grid.EmitSignal(NCardGrid.SignalName.HolderPressed, holder);
         }
 
         if (surfaceLock.Request.RequireManualConfirmation && !completion.IsCompleted)
         {
-            await ConfirmSelectionAsync(host, surfaceLock, "%Confirm", deadline, token);
+            await ConfirmSelectionAsync(host, surfaceLock, "%Confirm", commitBudget, token);
         }
     }
 
-    private static async Task<NGridCardHolder> FindGridCardHolderAsync(
+    private static async Task<NGridCardHolder?> FindGridCardHolderAsync(
         NGame host,
         NativeChoiceSurfaceLock surfaceLock,
         NCardGrid grid,
         CardModel card,
-        long deadline,
+        NativeChoiceWaitBudget commitBudget,
         CancellationToken token)
     {
-        await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
+        await WaitForLockedSurfaceAsync(host, surfaceLock, commitBudget, token);
+        if (surfaceLock.Completion.IsCompleted)
+            return null;
         if (!IsLive(grid))
             throw new NativeChoiceSurfaceMismatchException("原生网格页面在计划提交前发生变化。");
         NGridCardHolder? holder = grid.CurrentlyDisplayedCardHolders
@@ -1332,10 +1495,17 @@ internal static class NativeChoiceSurface
         int sweepSteps = Math.Max(1, surfaceLock.Request.Options.Count);
         for (int step = 1; step <= sweepSteps; step++)
         {
+            await WaitForLockedSurfaceAsync(host, surfaceLock, commitBudget, token);
+            if (surfaceLock.Completion.IsCompleted)
+                return null;
+            if (!IsLive(grid))
+                throw new NativeChoiceSurfaceMismatchException("原生网格页面在计划提交前发生变化。");
             grid.SetScrollPosition(Mathf.Lerp(top, bottom, step / (float)sweepSteps));
             grid.Call(NCardGrid.MethodName.AllocateCardHolders);
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
-            await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
+            await WaitForLockedSurfaceAsync(host, surfaceLock, commitBudget, token);
+            if (surfaceLock.Completion.IsCompleted)
+                return null;
             if (!IsLive(grid))
                 throw new NativeChoiceSurfaceMismatchException("原生网格页面在计划提交前发生变化。");
             holder = grid.CurrentlyDisplayedCardHolders
@@ -1352,12 +1522,11 @@ internal static class NativeChoiceSurface
         NGame host,
         NativeChoiceSurfaceLock surfaceLock,
         IReadOnlyList<CardModel> selected,
-        long deadline,
+        NativeChoiceWaitBudget commitBudget,
         CancellationToken token)
     {
         var hand = (NPlayerHand)surfaceLock.Surface;
         Task<IEnumerable<CardModel>> completion = surfaceLock.Completion;
-        hand.PeekButton.SetPeeking(false);
         // Rebuild a selection that was highlighted before the solver locked the hand.
         var highlighted = (List<CardModel>)AccessTools.Field(typeof(NPlayerHand), "_selectedCards").GetValue(hand)!;
         CardModel[] highlightedCards = highlighted.ToArray();
@@ -1370,24 +1539,24 @@ internal static class NativeChoiceSurface
         }
         if (NativeChoiceGuards.ShouldWaitAfterHandDeselect(highlightedCards.Length))
         {
-            CheckCommitDeadline(deadline, token);
+            token.ThrowIfCancellationRequested();
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
         for (int i = 0; i < selected.Count && !completion.IsCompleted; i++)
         {
             if (i != 0)
-                await WaitMillisecondsAsync(host, MultiSelectStepMilliseconds, deadline, token);
+                await WaitLockedMillisecondsAsync(host, surfaceLock, MultiSelectStepMilliseconds, commitBudget, token);
             if (completion.IsCompleted)
                 break;
             CardModel card = selected[i];
-            NHandCardHolder? holder = await FindHandCardHolderAsync(host, surfaceLock, hand, card, deadline, token);
+            NHandCardHolder? holder = await FindHandCardHolderAsync(host, surfaceLock, hand, card, commitBudget, token);
             if (holder == null || completion.IsCompleted)
                 break;
             holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
         }
         if (!completion.IsCompleted)
         {
-            await ConfirmSelectionAsync(host, surfaceLock, "%SelectModeConfirmButton", deadline, token);
+            await ConfirmSelectionAsync(host, surfaceLock, "%SelectModeConfirmButton", commitBudget, token);
         }
     }
 
@@ -1396,54 +1565,84 @@ internal static class NativeChoiceSurface
         NativeChoiceSurfaceLock surfaceLock,
         NPlayerHand hand,
         CardModel card,
-        long deadline,
+        NativeChoiceWaitBudget commitBudget,
         CancellationToken token)
     {
-        long holderDeadline = NativeChoiceGuards.ComputeHolderWaitDeadline(
-            deadline,
-            System.Environment.TickCount64);
-        while (true)
+        NativeChoiceWaitBudget holderBudget = new(
+            System.Environment.TickCount64,
+            NativeChoiceGuards.HandCardHolderRetryMilliseconds);
+        while (!surfaceLock.Completion.IsCompleted)
         {
-            if (surfaceLock.Completion.IsCompleted)
-                return null;
-            await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
-            if (surfaceLock.Completion.IsCompleted)
-                return null;
-            if (hand.GetCardHolder(card) is NHandCardHolder holder && IsLive(holder))
-                return holder;
             token.ThrowIfCancellationRequested();
-            if (System.Environment.TickCount64 >= holderDeadline)
+            NativeChoiceSurfaceAssessment assessment = AssessLockedSurface(surfaceLock);
+            bool needsSettle = surfaceLock.ObserveLockedAssessment(assessment, "commit");
+            long now = System.Environment.TickCount64;
+            if (commitBudget.AdvanceAndIsExpired(assessment.State, now, chargeWhenVisible: true))
+                throw new NativeChoiceSurfaceTimeoutException("原生选牌页面在 30 秒内仍无法提交选择。");
+            bool holderExpired = holderBudget.AdvanceAndIsExpired(assessment.State, now, chargeWhenVisible: true);
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible && !needsSettle)
             {
-                throw new NativeChoicePlanMismatchException(
-                    $"原生手牌选择没有 {card.Id.Entry} 的卡牌节点。");
+                if (hand.GetCardHolder(card) is NHandCardHolder holder && IsLive(holder))
+                    return holder;
+                if (holderExpired)
+                {
+                    throw new NativeChoicePlanMismatchException(
+                        $"原生手牌选择没有 {card.Id.Entry} 的卡牌节点。");
+                }
             }
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
+        return null;
     }
 
     private static async Task ConfirmSelectionAsync(
-        NGame host, NativeChoiceSurfaceLock surfaceLock, string buttonPath,
-        long deadline, CancellationToken token)
+        NGame host,
+        NativeChoiceSurfaceLock surfaceLock,
+        string buttonPath,
+        NativeChoiceWaitBudget commitBudget,
+        CancellationToken token)
     {
         while (!surfaceLock.Completion.IsCompleted)
         {
-            await WaitForLockedSurfaceAsync(host, surfaceLock, deadline, token);
-            NConfirmButton confirm = surfaceLock.Surface.GetNode<NConfirmButton>(buttonPath);
-            if (confirm.IsEnabled)
+            token.ThrowIfCancellationRequested();
+            NativeChoiceSurfaceAssessment assessment = AssessLockedSurface(surfaceLock);
+            bool needsSettle = surfaceLock.ObserveLockedAssessment(assessment, "commit");
+            AdvanceCommitBudgetOrThrow(commitBudget, assessment.State, token);
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible && !needsSettle)
             {
-                confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
-                return;
+                NConfirmButton confirm = surfaceLock.Surface.GetNode<NConfirmButton>(buttonPath);
+                if (confirm.IsEnabled)
+                {
+                    confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
+                    return;
+                }
             }
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
     }
 
-    private static async Task WaitMillisecondsAsync(NGame host, ulong milliseconds, long deadline, CancellationToken token)
+    private static async Task WaitLockedMillisecondsAsync(
+        NGame host,
+        NativeChoiceSurfaceLock surfaceLock,
+        ulong milliseconds,
+        NativeChoiceWaitBudget commitBudget,
+        CancellationToken token)
     {
-        ulong startedAt = Time.GetTicksMsec();
-        while (Time.GetTicksMsec() - startedAt < milliseconds)
+        ulong lastTick = Time.GetTicksMsec();
+        ulong unoccludedElapsed = 0;
+        while (unoccludedElapsed < milliseconds && !surfaceLock.Completion.IsCompleted)
         {
-            CheckCommitDeadline(deadline, token);
+            token.ThrowIfCancellationRequested();
+            NativeChoiceSurfaceAssessment assessment = AssessLockedSurface(surfaceLock);
+            bool needsSettle = surfaceLock.ObserveLockedAssessment(assessment, "commit");
+            AdvanceCommitBudgetOrThrow(commitBudget, assessment.State, token);
+            ulong currentTick = Time.GetTicksMsec();
+            ulong delta = currentTick >= lastTick ? currentTick - lastTick : 0;
+            lastTick = currentTick;
+            if (assessment.State == NativeChoiceSurfaceState.ExpectedVisible && !needsSettle)
+                unoccludedElapsed += delta;
+            if (unoccludedElapsed >= milliseconds)
+                break;
             await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
         }
     }
@@ -1457,7 +1656,7 @@ internal static class NativeChoiceSurface
         }
 
         if (kind is not { } surfaceKind
-            || FindSurface(surfaceKind) is not IOverlayScreen screen
+            || FindOverlaySurface(surfaceKind, out _, out _) is not IOverlayScreen screen
             || NOverlayStack.Instance is not { } stack)
         {
             return;
@@ -1465,15 +1664,73 @@ internal static class NativeChoiceSurface
         stack.Remove(screen);
     }
 
-    private static Node? FindSurface(NativeChoiceSurfaceKind kind)
+    private static List<IOverlayScreen>? TryGetOverlayEntries()
+    {
+        if (NOverlayStack.Instance is not { } stack || !GodotObject.IsInstanceValid(stack))
+            return null;
+        return OverlayEntriesField.GetValue(stack) as List<IOverlayScreen>;
+    }
+
+    private static bool HasAnyOverlayOnStack()
+        => TryGetOverlayEntries() is { Count: > 0 };
+
+    private static Node? FindOverlaySurface(
+        NativeChoiceSurfaceKind kind,
+        out bool isTopOfOverlayStack,
+        out bool hasOtherOverlayOnStack)
+    {
+        isTopOfOverlayStack = false;
+        hasOtherOverlayOnStack = false;
+        List<IOverlayScreen>? overlays = TryGetOverlayEntries();
+        if (overlays == null || overlays.Count == 0)
+            return null;
+
+        for (int i = overlays.Count - 1; i >= 0; i--)
+        {
+            if (MatchesOverlayKind(overlays[i], kind) && overlays[i] is Node node && IsLive(node))
+            {
+                isTopOfOverlayStack = i == overlays.Count - 1;
+                hasOtherOverlayOnStack = !isTopOfOverlayStack;
+                return node;
+            }
+        }
+
+        hasOtherOverlayOnStack = true;
+        return null;
+    }
+
+    private static bool FindLockedOverlayInStack(
+        Node surface,
+        out bool isTopOfOverlayStack,
+        out bool hasOtherOverlayOnStack)
+    {
+        isTopOfOverlayStack = false;
+        hasOtherOverlayOnStack = false;
+        List<IOverlayScreen>? overlays = TryGetOverlayEntries();
+        if (overlays == null || overlays.Count == 0)
+            return false;
+
+        for (int i = overlays.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(overlays[i], surface))
+            {
+                isTopOfOverlayStack = i == overlays.Count - 1;
+                hasOtherOverlayOnStack = !isTopOfOverlayStack;
+                return true;
+            }
+        }
+
+        hasOtherOverlayOnStack = true;
+        return false;
+    }
+
+    private static bool MatchesOverlayKind(IOverlayScreen screen, NativeChoiceSurfaceKind kind)
         => kind switch
         {
-            NativeChoiceSurfaceKind.ChooseCard => NOverlayStack.Instance?.Peek() as NChooseACardSelectionScreen,
-            NativeChoiceSurfaceKind.SimpleGrid => NOverlayStack.Instance?.Peek() as NSimpleCardSelectScreen,
-            NativeChoiceSurfaceKind.CombatPile => NOverlayStack.Instance?.Peek() as NCombatPileCardSelectScreen,
-            NativeChoiceSurfaceKind.Hand or NativeChoiceSurfaceKind.HandUpgrade
-                when NPlayerHand.Instance is { } hand && IsLive(hand) && hand.IsInCardSelection => hand,
-            _ => null,
+            NativeChoiceSurfaceKind.ChooseCard => screen is NChooseACardSelectionScreen,
+            NativeChoiceSurfaceKind.SimpleGrid => screen is NSimpleCardSelectScreen,
+            NativeChoiceSurfaceKind.CombatPile => screen is NCombatPileCardSelectScreen,
+            _ => false,
         };
 
     private static IEnumerable<T> Descendants<T>(Node node) where T : Node
@@ -1485,23 +1742,6 @@ internal static class NativeChoiceSurface
             foreach (T descendant in Descendants<T>(child))
                 yield return descendant;
         }
-    }
-}
-
-internal sealed class NativeChoiceSurfaceWaitBudget(long startedAt)
-{
-    private long _lastObservedAt = startedAt;
-    private long _missingMillisecondsRemaining = 30_000;
-
-    public bool IsExpired(NativeChoiceSurfaceState state, long observedAt)
-    {
-        if (observedAt < _lastObservedAt)
-            throw new ArgumentOutOfRangeException(nameof(observedAt));
-        long elapsed = observedAt - _lastObservedAt;
-        _lastObservedAt = observedAt;
-        if (state == NativeChoiceSurfaceState.Missing)
-            _missingMillisecondsRemaining -= elapsed;
-        return _missingMillisecondsRemaining <= 0;
     }
 }
 

@@ -384,6 +384,215 @@ static void Check(bool pass, string name)
         "Defense14: ChooseCard open gate requires openedAt > 0, rejects underflow, and enforces strict > 350ms");
 }
 
+// =========================================================================
+// 8. Choice Overlay Occlusion (Map / Deck / Pile / Peek / Modal / Inspect / Stack)
+// =========================================================================
+{
+    // 8a: Unlocked & locked classification across overlay surfaces (ChooseCard / Grid) and Hand.
+    NativeChoiceSurfaceObservation visibleOverlay = new(
+        IsHandSurface: false,
+        SurfacePresent: true,
+        SurfaceIsTopOfOverlayStack: true,
+        SurfaceVisibleInTree: true,
+        SurfacePeeking: false,
+        HasOtherOverlayOnStack: false,
+        GlobalOcclusion: NativeChoiceOcclusionReason.None);
+    Check(NativeChoiceGuards.AssessUnlockedSurface(visibleOverlay)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.ExpectedVisible, NativeChoiceOcclusionReason.None),
+        "Occlusion8a: unoccluded top overlay surface classifies as ExpectedVisible");
+
+    foreach (NativeChoiceOcclusionReason globalReason in new[]
+             {
+                 NativeChoiceOcclusionReason.Map,
+                 NativeChoiceOcclusionReason.Capstone,
+                 NativeChoiceOcclusionReason.Modal,
+                 NativeChoiceOcclusionReason.InspectCard,
+                 NativeChoiceOcclusionReason.InspectRelic,
+                 NativeChoiceOcclusionReason.Feedback,
+             })
+    {
+        // Overlay hidden by Map/Capstone (VisibleInTree=false) AND vanilla ShowOverlays quirk (VisibleInTree=true while Capstone/Inspect open).
+        NativeChoiceSurfaceObservation hiddenOverlay = visibleOverlay with
+        {
+            SurfaceVisibleInTree = false,
+            GlobalOcclusion = globalReason,
+        };
+        NativeChoiceSurfaceObservation visibleUnderGlobal = visibleOverlay with
+        {
+            SurfaceVisibleInTree = true,
+            GlobalOcclusion = globalReason,
+        };
+        NativeChoiceSurfaceObservation handUnderGlobal = new(
+            IsHandSurface: true,
+            SurfacePresent: true,
+            SurfaceIsTopOfOverlayStack: false,
+            SurfaceVisibleInTree: true,
+            SurfacePeeking: false,
+            HasOtherOverlayOnStack: false,
+            GlobalOcclusion: globalReason);
+
+        Check(NativeChoiceGuards.AssessUnlockedSurface(hiddenOverlay)
+                == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, globalReason)
+            && NativeChoiceGuards.AssessUnlockedSurface(visibleUnderGlobal)
+                == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, globalReason)
+            && NativeChoiceGuards.AssessUnlockedSurface(handUnderGlobal)
+                == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, globalReason)
+            && NativeChoiceGuards.AssessLockedSurface(hiddenOverlay, surfaceLive: true, requestPending: true, handSelectionValid: true)
+                == new NativeChoiceLockedSurfaceAssessment(false, NativeChoiceSurfaceState.CoveredByOtherOverlay, globalReason)
+            && NativeChoiceGuards.AssessLockedSurface(handUnderGlobal, surfaceLive: true, requestPending: true, handSelectionValid: true)
+                == new NativeChoiceLockedSurfaceAssessment(false, NativeChoiceSurfaceState.CoveredByOtherOverlay, globalReason),
+            $"Occlusion8a: global occluder {globalReason} pauses both overlay and hand surfaces even when node stays VisibleInTree");
+    }
+
+    // 8b: Peek mode (小眼睛) on both overlay (ChooseCard/Grid) and Hand keeps root VisibleInTree=true yet must pause.
+    NativeChoiceSurfaceObservation peekingOverlay = visibleOverlay with { SurfacePeeking = true };
+    NativeChoiceSurfaceObservation peekingHand = new(
+        IsHandSurface: true,
+        SurfacePresent: true,
+        SurfaceIsTopOfOverlayStack: false,
+        SurfaceVisibleInTree: true,
+        SurfacePeeking: true,
+        HasOtherOverlayOnStack: false,
+        GlobalOcclusion: NativeChoiceOcclusionReason.None);
+    Check(NativeChoiceGuards.AssessUnlockedSurface(peekingOverlay)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.Peek)
+        && NativeChoiceGuards.AssessUnlockedSurface(peekingHand)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.Peek)
+        && NativeChoiceGuards.AssessLockedSurface(peekingOverlay, surfaceLive: true, requestPending: true, handSelectionValid: true)
+            == new NativeChoiceLockedSurfaceAssessment(false, NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.Peek)
+        && NativeChoiceGuards.AssessLockedSurface(peekingHand, surfaceLive: true, requestPending: true, handSelectionValid: true)
+            == new NativeChoiceLockedSurfaceAssessment(false, NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.Peek),
+        "Occlusion8b: Peek mode (NPeekButton.IsPeeking) classifies as CoveredByOtherOverlay(Peek) for overlay and hand");
+
+    // 8c: Deep NOverlayStack lookup — buried choice overlay stays occluded, hand under any overlay stays occluded,
+    // while genuinely missing or inexplicably hidden surface without any occluder stays Missing (consumes timeout).
+    NativeChoiceSurfaceObservation buriedOverlay = visibleOverlay with
+    {
+        SurfaceIsTopOfOverlayStack = false,
+        SurfaceVisibleInTree = false,
+        HasOtherOverlayOnStack = true,
+    };
+    NativeChoiceSurfaceObservation handUnderOverlay = new(
+        IsHandSurface: true,
+        SurfacePresent: true,
+        SurfaceIsTopOfOverlayStack: false,
+        SurfaceVisibleInTree: true,
+        SurfacePeeking: false,
+        HasOtherOverlayOnStack: true,
+        GlobalOcclusion: NativeChoiceOcclusionReason.None);
+    NativeChoiceSurfaceObservation unoccludedHiddenOverlay = visibleOverlay with { SurfaceVisibleInTree = false };
+    NativeChoiceSurfaceObservation genuinelyMissingOverlay = visibleOverlay with
+    {
+        SurfacePresent = false,
+        SurfaceIsTopOfOverlayStack = false,
+        SurfaceVisibleInTree = false,
+    };
+    Check(NativeChoiceGuards.AssessUnlockedSurface(buriedOverlay)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.OverlayStack)
+        && NativeChoiceGuards.AssessLockedSurface(buriedOverlay, surfaceLive: true, requestPending: true, handSelectionValid: true)
+            == new NativeChoiceLockedSurfaceAssessment(false, NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.OverlayStack)
+        && NativeChoiceGuards.AssessUnlockedSurface(handUnderOverlay)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.CoveredByOtherOverlay, NativeChoiceOcclusionReason.OverlayStack)
+        && NativeChoiceGuards.AssessUnlockedSurface(unoccludedHiddenOverlay)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.Missing, NativeChoiceOcclusionReason.None)
+        && NativeChoiceGuards.AssessLockedSurface(unoccludedHiddenOverlay, surfaceLive: true, requestPending: true, handSelectionValid: true)
+            == new NativeChoiceLockedSurfaceAssessment(false, NativeChoiceSurfaceState.Missing, NativeChoiceOcclusionReason.None)
+        && NativeChoiceGuards.AssessUnlockedSurface(genuinelyMissingOverlay)
+            == new NativeChoiceSurfaceAssessment(NativeChoiceSurfaceState.Missing, NativeChoiceOcclusionReason.None),
+        "Occlusion8c: buried stack screen pauses while unoccluded missing/hidden surface consumes timeout budget");
+
+    // 8d: WaitBudget pauses during >35s occlusion (Map -> Capstone -> Peek) and still times out cleanly afterward.
+    NativeChoiceWaitBudget commitBudget = new(startedAt: 1_000, timeoutMilliseconds: 30_000);
+    Check(!commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 1_200, chargeWhenVisible: true)
+        && commitBudget.RemainingMilliseconds == 29_800,
+        "Occlusion8d: unoccluded commit wait deducts active elapsed ms");
+    // Simulate 45 seconds of player viewing Map -> Deck/Pile -> Peek (total > 35s!).
+    Check(!commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, 21_200, chargeWhenVisible: true)
+        && !commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, 36_200, chargeWhenVisible: true)
+        && !commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, 46_200, chargeWhenVisible: true)
+        && commitBudget.RemainingMilliseconds == 29_800,
+        "Occlusion8d: 45s of Map/Deck/Peek occlusion pauses commit timeout budget with 0ms deducted");
+    // Occlusion clears: immediate recovery with full remaining budget, then if stuck unready for 29.8s, still times out!
+    Check(!commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 46_216, chargeWhenVisible: true)
+        && !commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 75_999, chargeWhenVisible: true)
+        && commitBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 76_000, chargeWhenVisible: true),
+        "Occlusion8d: after occlusion clears, genuinely unready surface still times out within remaining active budget");
+
+    // 8e: Hand holder retry budget (2s) also pauses during >35s occlusion and expires cleanly when unoccluded.
+    NativeChoiceWaitBudget holderBudget = new(startedAt: 5_000, timeoutMilliseconds: NativeChoiceGuards.HandCardHolderRetryMilliseconds);
+    Check(!holderBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 5_500, chargeWhenVisible: true)
+        && !holderBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, 45_500, chargeWhenVisible: true)
+        && holderBudget.RemainingMilliseconds == 1_500
+        && !holderBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 46_999, chargeWhenVisible: true)
+        && holderBudget.AdvanceAndIsExpired(NativeChoiceSurfaceState.ExpectedVisible, 47_000, chargeWhenVisible: true),
+        "Occlusion8e: hand card holder 2s retry window pauses during 40s occlusion and expires after remaining 1.5s active wait");
+
+    // 8f: Post-occlusion settle gate adds 0 frames on happy path, 1 settle frame after occlusion, and re-arms on re-occlusion.
+    NativeChoiceOcclusionSettleGate settleGate = default;
+    Check(!settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.ExpectedVisible)
+        && !settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.CoveredByOtherOverlay)
+        && settleGate.WasOccluded
+        && settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.ExpectedVisible)
+        && !settleGate.WasOccluded
+        && !settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.ExpectedVisible),
+        "Occlusion8f: settle gate adds zero latency unoccluded and exactly 1 frame after occlusion recovery");
+    Check(!settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.CoveredByOtherOverlay)
+        && settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.ExpectedVisible)
+        && !settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.CoveredByOtherOverlay)
+        && settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.ExpectedVisible)
+        && !settleGate.ObserveAndNeedsSettleFrame(NativeChoiceSurfaceState.ExpectedVisible),
+        "Occlusion8f: settle gate re-arms cleanly if player re-opens Map/Deck/Peek during settle frame");
+
+    // 8g: Immediate clean exit while occluded when native request completes, surface dies/pops, hand exits, or token cancels.
+    NativeChoiceSurfaceObservation occludedOverlay = visibleOverlay with
+    {
+        SurfaceVisibleInTree = false,
+        GlobalOcclusion = NativeChoiceOcclusionReason.Map,
+    };
+    NativeChoiceSurfaceObservation removedOverlayWhileMapOpen = occludedOverlay with { SurfacePresent = false };
+    NativeChoiceSurfaceObservation occludedHand = new(
+        IsHandSurface: true,
+        SurfacePresent: true,
+        SurfaceIsTopOfOverlayStack: false,
+        SurfaceVisibleInTree: true,
+        SurfacePeeking: false,
+        HasOtherOverlayOnStack: false,
+        GlobalOcclusion: NativeChoiceOcclusionReason.Capstone);
+    Check(NativeChoiceGuards.AssessLockedSurface(occludedOverlay, surfaceLive: true, requestPending: false, handSelectionValid: true).IsFatalMismatch
+        && NativeChoiceGuards.AssessLockedSurface(occludedOverlay, surfaceLive: false, requestPending: true, handSelectionValid: true).IsFatalMismatch
+        && NativeChoiceGuards.AssessLockedSurface(removedOverlayWhileMapOpen, surfaceLive: true, requestPending: true, handSelectionValid: true).IsFatalMismatch
+        && NativeChoiceGuards.AssessLockedSurface(occludedHand, surfaceLive: true, requestPending: true, handSelectionValid: false).IsFatalMismatch,
+        "Occlusion8g: completed request, freed/removed surface, or exited hand selection aborts immediately even during occlusion");
+
+    using CancellationTokenSource cts = new();
+    bool canceledCleanly = false;
+    Task occludedWaitLoop = Task.Run(async () =>
+    {
+        NativeChoiceWaitBudget wait = new(0, 30_000);
+        long simulatedTick = 0;
+        try
+        {
+            while (true)
+            {
+                cts.Token.ThrowIfCancellationRequested();
+                simulatedTick += 10_000;
+                if (wait.AdvanceAndIsExpired(NativeChoiceSurfaceState.CoveredByOtherOverlay, simulatedTick, chargeWhenVisible: true))
+                    throw new InvalidOperationException("Occluded wait must not time out while covered.");
+                await Task.Delay(5, cts.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            canceledCleanly = true;
+        }
+    });
+    Task.Delay(25).GetAwaiter().GetResult();
+    cts.Cancel();
+    occludedWaitLoop.GetAwaiter().GetResult();
+    Check(canceledCleanly,
+        "Occlusion8g: canceling deployment/full-auto/combat immediately terminates occluded wait loop without leak");
+}
+
 Console.WriteLine("RUNTIME_REPLAN_AND_CHOICE_CHECKS_OK");
 
 internal sealed class TestChoiceRequest(string[] options, bool requiresSurface)
