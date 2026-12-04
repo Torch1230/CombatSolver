@@ -1662,7 +1662,12 @@ internal sealed class HotParallelExpander : IDisposable
         HotHash128 hash = HotHash.ComputeHash(packedSpan, cold);
         ulong structHash = enableStructuralDedup ? HotHash.ComputeStructuralHash(packedSpan, cold) : 0UL;
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy, cold, rules);
+        HotSubtreeHazardFlags parentHazards = (HotSubtreeHazardFlags)parent.SubtreeHazardFlags;
+        bool allowLazyStandPatInherit = policy.CanSubtreeBecomeBounded
+            && parentHazards == HotSubtreeHazardFlags.Scanned
+            && ws.WorkingState.CombatGeneratedPotionMask == 0;
+        HotFastSummary summary = HotEvaluator.ExtractStage1(
+            in ws.WorkingState, in policy, cold, rules, parentHazards, allowLazyStandPatInherit);
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             parent.PotionStrategicCost,
             parent.OptionalPaidPotionCount,
@@ -2913,6 +2918,7 @@ internal sealed class HotParallelExpander : IDisposable
                         in evalLookup,
                         in config,
                         in frozenIncumbent,
+                        action.Kind,
                         in pfx,
                         resolvedCap,
                         nextExplicit,
@@ -3165,6 +3171,7 @@ internal sealed class HotParallelExpander : IDisposable
                         in evalLookup,
                         in config,
                         in frozenIncumbent,
+                        action.Kind,
                         in greedyPfx,
                         resolvedCap,
                         nextExplicit,
@@ -3651,6 +3658,51 @@ internal sealed class HotParallelExpander : IDisposable
             isEndTurnStartPrefix, netPotionCostCenti, childActionCount);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool CanLazyInheritSubtreeHazards(
+        HotSubtreeHazardFlags parentHazards,
+        in CombatHotState parentState,
+        in CombatHotState childState,
+        HotActionKind actionKind,
+        bool isTurnOrSetupBoundary,
+        bool hasChoices,
+        bool hasActiveCertifiedIncumbent)
+    {
+        if ((parentHazards & HotSubtreeHazardFlags.Scanned) == 0)
+            return false;
+
+        // Potions can introduce RegenPower, combat-generated potions, or dirty generated cards.
+        if (actionKind == HotActionKind.UsePotion
+            || childState.CombatGeneratedPotionMask != parentState.CombatGeneratedPotionMask)
+        {
+            return false;
+        }
+
+        // Clean-parent monotone inheritance: once proven 0-hazard (only Scanned set), non-potion descendants stay 0-hazard.
+        if (parentHazards == HotSubtreeHazardFlags.Scanned)
+            return true;
+
+        // Dirty parent: always rescan at turn boundaries (EndTurn) and TurnSetup completion boundaries.
+        if (isTurnOrSetupBoundary)
+            return false;
+
+        // Mid-turn dirty micro-steps: without an active certified incumbent, L3 mid-turn pruning cannot fire;
+        // defer rescan until turn boundary (sound conservative superset inheritance).
+        if (!hasActiveCertifiedIncumbent)
+            return true;
+
+        // With an active certified incumbent, only rescan when this step could plausibly clear a hazard
+        // (resolved a choice, changed Exhaust count, played/removed a card decreasing total count e.g. Power,
+        // removed a Power e.g. ShowOffPower, or cleared ModifyHealAmount hook).
+        bool mayClearHazard = hasChoices
+            || childState.ExhaustCount != parentState.ExhaustCount
+            || childState.TotalCardCount < parentState.TotalCardCount
+            || childState.PowerCount < parentState.PowerCount
+            || ((parentHazards & HotSubtreeHazardFlags.ModifyHealHook) != 0
+                && (childState.ActiveHookMask & (ulong)HotHookMask.ModifyHealAmount) == 0);
+        return !mayClearHazard;
+    }
+
     private static void TryRecordResolvedChoice(
         HotExpansionWorkspace ws,
         in HotSearchNode parent,
@@ -3660,6 +3712,7 @@ internal sealed class HotParallelExpander : IDisposable
         in HotEvalLookup evalLookup,
         in HotWaveExpansionConfig config,
         in HotIncumbentBound frozenIncumbent,
+        HotActionKind actionKind,
         in HotChoicePrefix pfx,
         int resolvedCap,
         int nextExplicit,
@@ -3677,7 +3730,27 @@ internal sealed class HotParallelExpander : IDisposable
             return;
         }
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy, branchCold, rules);
+        HotSubtreeHazardFlags parentHazards = (HotSubtreeHazardFlags)parent.SubtreeHazardFlags;
+        bool allowLazyInherit = false;
+        if (policy.CanSubtreeBecomeBounded)
+        {
+            bool isTurnOrSetupBoundary = actionKind == HotActionKind.EndTurn
+                || ws.WorkingState.PlayerTurnNumber != ws.ParentState.PlayerTurnNumber
+                || ((ws.ParentState.CombatFlags & HotCombatFlags.PendingTurnSetup) != 0
+                    && (ws.WorkingState.CombatFlags & HotCombatFlags.PendingTurnSetup) == 0);
+            bool hasActiveIncumbent = !config.DisableCertifiedIncumbentPruning
+                && (frozenIncumbent.HasCertifiedZeroPotionBound || frozenIncumbent.HasCertifiedOverallBound);
+            allowLazyInherit = CanLazyInheritSubtreeHazards(
+                parentHazards,
+                in ws.ParentState,
+                in ws.WorkingState,
+                actionKind,
+                isTurnOrSetupBoundary,
+                hasChoices: true,
+                hasActiveIncumbent);
+        }
+        HotFastSummary summary = HotEvaluator.ExtractStage1(
+            in ws.WorkingState, in policy, branchCold, rules, parentHazards, allowLazyInherit);
         int netPotionCostCenti = HotPotionPolicy.ComputeNetPotionOpportunityCostCenti(
             nextPotionCost,
             nextOptionalPaid,
@@ -5105,7 +5178,27 @@ internal sealed class HotParallelExpander : IDisposable
         byte autoPotionDelta = DetectAutoPotionDelta(in ws.ParentState, in ws.WorkingState, explicitPotionDelta);
         byte totalPotionDelta = (byte)(explicitPotionDelta + autoPotionDelta);
 
-        HotFastSummary summary = HotEvaluator.ExtractStage1(in ws.WorkingState, in policy, childCold, rules);
+        HotSubtreeHazardFlags parentHazards = (HotSubtreeHazardFlags)parent.SubtreeHazardFlags;
+        bool allowLazyInherit = false;
+        if (policy.CanSubtreeBecomeBounded)
+        {
+            bool isTurnOrSetupBoundary = action.Kind == HotActionKind.EndTurn
+                || ws.WorkingState.PlayerTurnNumber != ws.ParentState.PlayerTurnNumber
+                || ((ws.ParentState.CombatFlags & HotCombatFlags.PendingTurnSetup) != 0
+                    && (ws.WorkingState.CombatFlags & HotCombatFlags.PendingTurnSetup) == 0);
+            bool hasActiveIncumbent = !config.DisableCertifiedIncumbentPruning
+                && (frozenIncumbent.HasCertifiedZeroPotionBound || frozenIncumbent.HasCertifiedOverallBound);
+            allowLazyInherit = CanLazyInheritSubtreeHazards(
+                parentHazards,
+                in ws.ParentState,
+                in ws.WorkingState,
+                action.Kind,
+                isTurnOrSetupBoundary,
+                hasChoices: choices.Length > 0,
+                hasActiveIncumbent);
+        }
+        HotFastSummary summary = HotEvaluator.ExtractStage1(
+            in ws.WorkingState, in policy, childCold, rules, parentHazards, allowLazyInherit);
 
         int nextExplicit = parent.ExplicitPotionCount + explicitPotionDelta;
         int nextOptionalPaid = parent.OptionalPaidPotionCount + optionalPaidCountDelta;

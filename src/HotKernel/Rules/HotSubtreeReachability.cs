@@ -747,6 +747,10 @@ internal static class HotSubtreeReachability
         _ => -1,
     };
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsGeneratorPotionId(HotCustomPotionId potionId)
+        => potionId == HotCustomPotionId.EntropicBrew || ResolvePotionGeneratorPool(potionId) >= 0;
+
     private static int ResolvePotionGeneratorPool(HotCustomPotionId potionId) => potionId switch
     {
         HotCustomPotionId.AttackPotion => PoolCharAttack,

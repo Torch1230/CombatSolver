@@ -1095,13 +1095,17 @@ internal static class HotEvaluator
     /// <summary>
     /// Stage 1: Zero-allocation scalar extraction straight from <see cref="CombatHotState"/>.
     /// When <paramref name="rules"/> is supplied and <see cref="HotSearchPolicy.CanSubtreeBecomeBounded"/>
-    /// is active, also computes the zero-allocation per-subtree <see cref="HotSubtreeHazardFlags"/>.
+    /// is active, either inherits <paramref name="inheritedParentHazards"/> in O(1) (clean-parent monotone
+    /// inheritance or conservative dirty-parent deferral with live O(1) guards merged) or runs the
+    /// zero-allocation per-subtree <see cref="HotSubtreeReachability.ScanStateHazards"/> scan.
     /// </summary>
     public static HotFastSummary ExtractStage1(
         in CombatHotState s,
         in HotSearchPolicy policy,
         HotColdSidecar? cold = null,
-        HotRules? rules = null)
+        HotRules? rules = null,
+        HotSubtreeHazardFlags inheritedParentHazards = HotSubtreeHazardFlags.None,
+        bool allowLazySubtreeInherit = false)
     {
         int enemyHpSum = 0;
         int enemyBlockSum = 0;
@@ -1203,9 +1207,31 @@ internal static class HotEvaluator
             }
         }
 
-        HotSubtreeHazardFlags subtreeHazards = (rules != null && policy.CanSubtreeBecomeBounded)
-            ? HotSubtreeReachability.ScanStateHazards(in s, cold, rules, policy.HasSozu, policy.IgnoreLongTermRewards)
-            : (s.CombatGeneratedPotionMask != 0 ? HotSubtreeHazardFlags.LiveCombatGeneratedPotion : HotSubtreeHazardFlags.None);
+        HotSubtreeHazardFlags subtreeHazards;
+        if (rules != null && policy.CanSubtreeBecomeBounded)
+        {
+            if (allowLazySubtreeInherit && (inheritedParentHazards & HotSubtreeHazardFlags.Scanned) != 0)
+            {
+                subtreeHazards = inheritedParentHazards;
+                if (activeRegenStacks > 0)
+                    subtreeHazards |= HotSubtreeHazardFlags.ActiveRegenPower | HotSubtreeHazardFlags.NonPotionHealOrMaxHp;
+                if (s.CombatGeneratedPotionMask != 0)
+                    subtreeHazards |= HotSubtreeHazardFlags.LiveCombatGeneratedPotion;
+                if ((s.ActiveHookMask & (ulong)HotHookMask.ModifyHealAmount) != 0)
+                    subtreeHazards |= HotSubtreeHazardFlags.ModifyHealHook;
+            }
+            else
+            {
+                subtreeHazards = HotSubtreeReachability.ScanStateHazards(
+                    in s, cold, rules, policy.HasSozu, policy.IgnoreLongTermRewards);
+            }
+        }
+        else
+        {
+            subtreeHazards = s.CombatGeneratedPotionMask != 0
+                ? HotSubtreeHazardFlags.LiveCombatGeneratedPotion
+                : HotSubtreeHazardFlags.None;
+        }
 
         return new HotFastSummary(
             playerHp: s.Player.CurrentHp,

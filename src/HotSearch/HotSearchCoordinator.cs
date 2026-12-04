@@ -939,7 +939,7 @@ internal static class HotSearchCoordinator
             int portfolioWidthCeiling = PortfolioWidthCeiling(softBudgetMs);
 
             long totalExpanded = 0, totalTransitions = 0, totalChoices = 0, totalAllocated = 0;
-            long totalTtPrunes = 0, totalDupPrunes = 0;
+            long totalTtPrunes = 0, totalDupPrunes = 0, totalIncumbentPrunes = 0;
             long totalStageWall = 0, totalCommitWall = 0, totalPruneMidWall = 0, totalPruneTurnWall = 0, totalCompactWall = 0, totalStandPatWall = 0;
             long totalChoiceTreeCpu = 0, totalChoiceProbeCpu = 0, totalPackHashCpu = 0, totalEvalCpu = 0, totalNonChoiceStepCpu = 0;
             int totalGen0 = 0, totalGen1 = 0, totalGen2 = 0;
@@ -1244,6 +1244,7 @@ internal static class HotSearchCoordinator
                 MergePassUpperBounds(in pass, allowZeroPaidMerge: memberCoversZeroPaid, allowPaidMerge: memberCoversPaid);
                 totalTtPrunes += pass.Stats.TranspositionPrunes;
                 totalDupPrunes += pass.Stats.DuplicateCardsPruned;
+                totalIncumbentPrunes += pass.Stats.IncumbentPrunes;
                 totalStageWall += pass.Stats.StageWallTicks;
                 totalCommitWall += pass.Stats.CommitWallTicks;
                 totalPruneMidWall += pass.Stats.PruneMidWallTicks;
@@ -1529,7 +1530,11 @@ internal static class HotSearchCoordinator
                         && bestKey.EnemyHp <= 0 && bestKey.OptionalPaidPotionCount == 0
                         && loss * 4L < hotPolicy.InitialPlayerHp && loss < (eliteOrBoss ? 8 : 18);
                 }
-                bool cheapWin = !prefixTruncated && totalExpanded <= 32_768 && totalTransitions <= 262_144 && SmallTreeWin()
+                bool cheapWin = !prefixTruncated
+                    && totalExpanded + totalIncumbentPrunes <= 32_768
+                    && totalTransitions <= 262_144
+                    && SmallTreeWin()
+                    && (!paidPotions || staticPaidCeiling.IsDead || IsPaidTrackRetired())
                     && (!sharedZeroPrefix || !hasZeroCostOptionalPotions || searchedFreePotionPass || IsZeroPaidTrackRetired());
                 bool widenCheapWin = cheapWin && prefixPruned && !PracticalZeroLoss()
                     && Math.Max(bestKey.ProjectedBattleHpLost, bestKey.StrategicHpDeficit) > 0;

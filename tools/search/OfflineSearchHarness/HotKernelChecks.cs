@@ -3604,7 +3604,10 @@ internal static class HotKernelChecks
                 bool hasGrowthSource = false,
                 ushort[]? combatColorlessPool = null,
                 ushort[]? unlockedCharPool = null,
-                ushort[]? otherCharPool = null)
+                ushort[]? otherCharPool = null,
+                ushort[]? combatCharAttackPool = null,
+                ushort[]? combatCharSkillPool = null,
+                ushort[]? combatCharPowerPool = null)
             {
                 HotMonsterNode hitNode = new()
                 {
@@ -3689,6 +3692,9 @@ internal static class HotKernelChecks
                     CardDefIdByCardId = cardDefByCardId,
                     PowerDefIdByPowerId = powerDefByPowerId,
                     CombatColorlessPool = combatColorlessPool ?? [],
+                    CombatCharacterAttackPool = combatCharAttackPool ?? [],
+                    CombatCharacterSkillPool = combatCharSkillPool ?? [],
+                    CombatCharacterPowerPool = combatCharPowerPool ?? [],
                     UnlockedCharacterCardPool = unlockedCharPool ?? [],
                     OtherCharacterCardPool = otherCharPool ?? [],
                     UnlockedPotionPool = unlockedPotionPool ?? [],
@@ -5943,6 +5949,149 @@ internal static class HotKernelChecks
                 long allocAfter = GC.GetAllocatedBytesForCurrentThread();
                 Check(allocAfter - allocBefore == 0 && accMask != int.MinValue,
                     $"Suite 7 (Opt1-4): per-subtree scan + ExtractStage1 + bound MUST allocate 0 B on hot path, got {allocAfter - allocBefore} B.");
+
+                // Opt1-5: POWER_POTION / WHITE_NOISE with SELF_REPAIR (direct CanHealPlayer AND bytecode ApplyPowerSelf -> heal power)
+                // plus full generator-potion soundness audit (SKILL_POTION, ATTACK_POTION, COLORLESS_POTION, OROBIC_ACID, ENTROPIC_BREW).
+                {
+                    HotPowerDef selfRepairPow = new()
+                    {
+                        DefId = 1,
+                        PowerId = HotPowerId.None,
+                        Domain = HotPowerDomain.Defect,
+                        Entry = "SELF_REPAIR_POWER",
+                        Type = PowerType.Buff,
+                        StackType = PowerStackType.Counter,
+                        HookMask = HotHookMask.AfterCombatEnd,
+                        CanHealPlayer = true,
+                        HasRelevantTurnStartAmount = false,
+                        HasRelevantSkipDurationTick = false,
+                        SetupWeight = 0,
+                        OrderedVarNames = [],
+                        DefaultVarValues = [],
+                    };
+                    HotCardEffectOp[] potOps =
+                    [
+                        new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage),
+                        new HotCardEffectOp(HotCardOpKind.ApplyPowerSelf, HotCardOpFlags.UseCardMagic, 1),
+                    ];
+                    HotCardDef cleanAtk = MakeTestCard(1, "CLEAN_ATK", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 6, opStart: 0, opCount: 1);
+                    HotCardDef cleanSkl = MakeTestCard(2, "CLEAN_SKL", CardType.Skill, TargetType.Self, cost: 1, block: 5);
+                    HotCardDef cleanPow = MakeTestCard(3, "CLEAN_POW", CardType.Power, TargetType.Self, cost: 1);
+                    HotCardDef selfRepairDirect = MakeTestCard(4, "SELF_REPAIR", CardType.Power, TargetType.Self, cost: 1, magic: 7, canHeal: true);
+                    HotCardDef selfRepairBytecode = MakeTestCard(5, "SELF_REPAIR_BC", CardType.Power, TargetType.Self, cost: 1, magic: 7, opStart: 1, opCount: 1, canHeal: false);
+                    HotCardDef whiteNoiseCard = MakeTestCard(6, "WHITE_NOISE", CardType.Skill, TargetType.Self, cost: 1, cardId: HotCustomCardId.WhiteNoise, canGenerateUnknown: true, baseKeywords: HotCardKeywordMask.Exhaust);
+                    HotCardDef feedAtk = MakeTestCard(7, "FEED", CardType.Attack, TargetType.AnyEnemy, cost: 1, damage: 10, cardId: HotCustomCardId.Feed, canHeal: true);
+                    HotCardDef alchSkl = MakeTestCard(8, "ALCHEMIZE", CardType.Skill, TargetType.Self, cost: 1, cardId: HotCustomCardId.Alchemize, canGenerateUnknown: true);
+                    HotCardDef healColorless = MakeTestCard(9, "BANDAGE_UP", CardType.Skill, TargetType.Self, cost: 0, canHeal: true);
+
+                    HotPotionDef powerPot = MakeTestPotion(1, HotCustomPotionId.PowerPotion, "POWER_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 1, canGenerateUnknown: true);
+                    HotPotionDef skillPot = MakeTestPotion(2, HotCustomPotionId.SkillPotion, "SKILL_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 1, canGenerateUnknown: true);
+                    HotPotionDef attackPot = MakeTestPotion(3, HotCustomPotionId.AttackPotion, "ATTACK_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 1, canGenerateUnknown: true);
+                    HotPotionDef colorlessPot = MakeTestPotion(4, HotCustomPotionId.ColorlessPotion, "COLORLESS_POTION", PotionRarity.Common, TargetType.Self, primaryValue: 1, canGenerateUnknown: true);
+                    HotPotionDef orobicPot = MakeTestPotion(5, HotCustomPotionId.OrobicAcid, "OROBIC_ACID", PotionRarity.Rare, TargetType.Self, primaryValue: 1, canGenerateUnknown: true);
+                    HotPotionDef entropicPot = MakeTestPotion(6, HotCustomPotionId.EntropicBrew, "ENTROPIC_BREW", PotionRarity.Rare, TargetType.Self, primaryValue: 1, canHeal: true, canGenerateUnknown: true);
+
+                    HotCardDef[] allCards = [null!, cleanAtk, cleanSkl, cleanPow, selfRepairDirect, selfRepairBytecode, whiteNoiseCard, feedAtk, alchSkl, healColorless];
+                    HotPotionDef[] allPots = [null!, powerPot, skillPot, attackPot, colorlessPot, orobicPot, entropicPot];
+
+                    // Case A: SELF_REPAIR (direct CanHealPlayer) in Power pool; clean Attack/Skill/Colorless pools.
+                    HotRules srDirectRules = BuildRichSyntheticRules(
+                        allCards, potOps, [null!, selfRepairPow], allPots, enemyDamage: 6,
+                        combatColorlessPool: [2],
+                        combatCharAttackPool: [1],
+                        combatCharSkillPool: [2],
+                        combatCharPowerPool: [3, 4]);
+                    HotSubtreeCapabilityTable tDirect = srDirectRules.SubtreeCapabilities;
+                    Check(!tDirect.IsPotionCardGenClean(1, ignoreLongTermRewards: false, hasSozu: false)
+                        && !tDirect.IsPotionCardGenClean(5, ignoreLongTermRewards: false, hasSozu: false)
+                        && !tDirect.IsPotionCardGenClean(6, ignoreLongTermRewards: false, hasSozu: false)
+                        && tDirect.IsPotionCardGenClean(2, ignoreLongTermRewards: false, hasSozu: false)
+                        && tDirect.IsPotionCardGenClean(3, ignoreLongTermRewards: false, hasSozu: false)
+                        && tDirect.IsPotionCardGenClean(4, ignoreLongTermRewards: false, hasSozu: false),
+                        "Suite 7 (Opt1-5a): POWER_POTION/OROBIC_ACID with SELF_REPAIR in Power pool and ENTROPIC_BREW MUST be flagged unclean while clean Skill/Attack/Colorless pools pass.");
+
+                    // Case B: SELF_REPAIR_BC (CanHealPlayer=false on card, heals via ApplyPowerSelf -> SELF_REPAIR_POWER with CanHealPlayer=true)
+                    HotRules srBytecodeRules = BuildRichSyntheticRules(
+                        allCards, potOps, [null!, selfRepairPow], allPots, enemyDamage: 6,
+                        combatColorlessPool: [9],
+                        combatCharAttackPool: [7],
+                        combatCharSkillPool: [8],
+                        combatCharPowerPool: [3, 5]);
+                    HotSubtreeCapabilityTable tBc = srBytecodeRules.SubtreeCapabilities;
+                    Check(!tBc.IsPotionCardGenClean(1, ignoreLongTermRewards: true, hasSozu: true)
+                        && !tBc.IsPotionCardGenClean(2, ignoreLongTermRewards: false, hasSozu: false)
+                        && !tBc.IsPotionCardGenClean(3, ignoreLongTermRewards: true, hasSozu: true)
+                        && !tBc.IsPotionCardGenClean(4, ignoreLongTermRewards: true, hasSozu: true)
+                        && !tBc.IsPotionCardGenClean(5, ignoreLongTermRewards: true, hasSozu: true)
+                        && !tBc.IsPotionCardGenClean(6, ignoreLongTermRewards: true, hasSozu: true),
+                        "Suite 7 (Opt1-5b): ALL hazardous generator potions (POWER/SKILL/ATTACK/COLORLESS/OROBIC/ENTROPIC) including bytecode-power SELF_REPAIR MUST be flagged unclean.");
+
+                    // Verify WHITE_NOISE with SELF_REPAIR_BC in Power pool blocks ZeroPaid & Paid bounds while live,
+                    // and after WHITE_NOISE exhausts (generating clean power), ZeroPaid unblocks while Paid with POWER_POTION stays Unbounded!
+                    CombatHotState wnState = MakeBaseState(68, 85, enemyHp: 20, energy: 3, potionSlots: 1);
+                    wnState.Potions[0] = 1; // POWER_POTION in belt
+                    HotPiles.AddCard(ref wnState, new HotCard { CardDefId = 6, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Exhaust }, HotPileKind.Hand, 0);
+                    HotPiles.AddCard(ref wnState, new HotCard { CardDefId = 1, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1 }, HotPileKind.Hand, 1);
+
+                    HotSubtreeHazardFlags wnLiveFlags = HotSubtreeReachability.ScanStateHazards(
+                        in wnState, null, srBytecodeRules, hasSozu: false, ignoreLongTermRewards: false);
+                    Check((wnLiveFlags & HotSubtreeHazardFlags.NonPotionHealOrMaxHp) != 0,
+                        $"Suite 7 (Opt1-5c): live WHITE_NOISE with SELF_REPAIR_BC in Power pool MUST flag NonPotionHealOrMaxHp, got {wnLiveFlags}.");
+
+                    HotSearchPolicy wnPaidPol = new(
+                        68, 85, effectivePotionPolicy: SolverPotionPolicy.Smart,
+                        emptyRootPotionSlots: 0, beltFullAtRoot: true, replacementHpCredit: 0,
+                        paidOptionalSlotMask: 0b0001,
+                        paidUnknownGenSlotMask: 0b0001, // POWER_POTION flagged unclean -> PaidUnknownGenSlotMask set
+                        paidSlotMinSpendCenti: [900],
+                        paidSlotHealKind: [0],
+                        paidSlotHealParam: [0],
+                        hasNonDeathSaveHealOrUnknown: true,
+                        hasNonPotionNonDeathSaveHealOrUnknown: true,
+                        canSubtreeBecomeBounded: true);
+
+                    Check(!HotEconomicUpperBounds.ComputeStaticPaidCeiling(in wnPaidPol).IsBounded,
+                        "Suite 7 (Opt1-5d): Paid ceiling with hazardous POWER_POTION (SELF_REPAIR in pool) MUST be Unbounded.");
+
+                    CombatHotState wnExhausted = wnState;
+                    HotPiles.MoveCard(ref wnExhausted, 0, HotPileKind.Exhaust, 0);
+                    HotPiles.AddCard(ref wnExhausted, new HotCard { CardDefId = 3, CardUid = 99, BaseEnergyCost = 0, BaseStarCost = -1 }, HotPileKind.Hand, 0);
+                    HotFastSummary wnExhSum = HotEvaluator.ExtractStage1(in wnExhausted, in wnPaidPol, null, srBytecodeRules);
+                    Check(wnExhSum.SubtreeHazardFlags == HotSubtreeHazardFlags.Scanned
+                        && HotEconomicUpperBounds.TryComputeNodeTerminalUpperBound(
+                            68, 85, 0, 0, 0, 0, 0, allowPaidOptionalPotions: false, in wnPaidPol, out _, out _, subtreeHazards: wnExhSum.SubtreeHazardFlags)
+                        && !HotEconomicUpperBounds.TryComputeNodePaidTrackUpperBound(
+                            68, 85, 0, 0, 0, 0, 0, 0, in wnPaidPol, out _, out _, subtreeHazards: wnExhSum.SubtreeHazardFlags),
+                        $"Suite 7 (Opt1-5e): after WHITE_NOISE resolves clean, ZeroPaid may bound while Paid with hazardous POWER_POTION MUST remain Unbounded (flags={wnExhSum.SubtreeHazardFlags}).");
+
+                    // Opt1-6: Clean-parent monotone inheritance + dirty-parent lazy micro-step deferral & boundary/hazard-clear rescan invariants
+                    CombatHotState microPlayChild = wnExhausted;
+                    bool cleanNonPotInherit = HotParallelExpander.CanLazyInheritSubtreeHazards(
+                        HotSubtreeHazardFlags.Scanned, in wnExhausted, in microPlayChild,
+                        HotActionKind.PlayCard, isTurnOrSetupBoundary: false, hasChoices: false, hasActiveCertifiedIncumbent: true);
+                    bool cleanPotMustRescan = HotParallelExpander.CanLazyInheritSubtreeHazards(
+                        HotSubtreeHazardFlags.Scanned, in wnExhausted, in microPlayChild,
+                        HotActionKind.UsePotion, isTurnOrSetupBoundary: false, hasChoices: false, hasActiveCertifiedIncumbent: true);
+                    bool dirtyNoIncumbentDefer = HotParallelExpander.CanLazyInheritSubtreeHazards(
+                        wnLiveFlags, in wnState, in wnState,
+                        HotActionKind.PlayCard, isTurnOrSetupBoundary: false, hasChoices: false, hasActiveCertifiedIncumbent: false);
+                    bool dirtyTurnBoundaryMustRescan = HotParallelExpander.CanLazyInheritSubtreeHazards(
+                        wnLiveFlags, in wnState, in wnState,
+                        HotActionKind.EndTurn, isTurnOrSetupBoundary: true, hasChoices: false, hasActiveCertifiedIncumbent: false);
+                    bool dirtyPlainPlayWithIncumbentDefer = HotParallelExpander.CanLazyInheritSubtreeHazards(
+                        wnLiveFlags, in wnState, in wnState,
+                        HotActionKind.PlayCard, isTurnOrSetupBoundary: false, hasChoices: false, hasActiveCertifiedIncumbent: true);
+                    bool dirtyExhaustWithIncumbentMustRescan = HotParallelExpander.CanLazyInheritSubtreeHazards(
+                        wnLiveFlags, in wnState, in wnExhausted,
+                        HotActionKind.PlayCard, isTurnOrSetupBoundary: false, hasChoices: false, hasActiveCertifiedIncumbent: true);
+                    Check(cleanNonPotInherit
+                        && !cleanPotMustRescan
+                        && dirtyNoIncumbentDefer
+                        && !dirtyTurnBoundaryMustRescan
+                        && dirtyPlainPlayWithIncumbentDefer
+                        && !dirtyExhaustWithIncumbentMustRescan,
+                        $"Suite 7 (Opt1-6): lazy subtree inheritance invariant failed (cleanNonPot={cleanNonPotInherit}, cleanPot={cleanPotMustRescan}, dirtyNoInc={dirtyNoIncumbentDefer}, dirtyTurn={dirtyTurnBoundaryMustRescan}, dirtyPlain={dirtyPlainPlayWithIncumbentDefer}, dirtyExh={dirtyExhaustWithIncumbentMustRescan}).");
+                }
             }
             }
 

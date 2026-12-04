@@ -507,7 +507,8 @@ internal readonly struct HotSearchPolicy
 
             HotPotionDef pDef = rules.Potions[defId];
             HotCustomPotionId pId = HotPotionPolicy.ResolvePotionId(pDef);
-            bool potionUnknownGen = pDef.CanGenerateUnknown
+            bool isGeneratorPotion = pDef.CanGenerateUnknown || HotSubtreeReachability.IsGeneratorPotionId(pId);
+            bool potionUnknownGen = isGeneratorPotion
                 && !subtreeCaps.IsPotionCardGenClean(defId, IgnoreLongTermRewards, HasSozu);
             if (pDef.CanHealPlayer || potionUnknownGen)
             {
