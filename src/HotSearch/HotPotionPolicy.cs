@@ -108,8 +108,14 @@ internal static class HotPotionPolicy
             return 0;
 
         int carry = policy.PotionCarryHp[defId];
-        int cost = generated ? carry : rootCosts[slot];
-        bool overridden = !generated && policy.PotionThresholds.TryGetOverride(def.Entry, out _);
+        string entry = string.IsNullOrEmpty(def.Entry) && id != HotCustomPotionId.None
+            ? HotPotionCatalog.Get(id).Entry
+            : def.Entry;
+        int overrideHp = 0;
+        bool overridden = !string.IsNullOrEmpty(entry) && policy.PotionThresholds.TryGetOverride(entry, out overrideHp);
+        int cost = generated
+            ? (overridden ? overrideHp : carry)
+            : rootCosts[slot];
         if (!overridden)
         {
             switch (id)
@@ -180,6 +186,22 @@ internal static class HotPotionPolicy
     }
 
     /// <summary>
+    /// Returns <c>true</c> when a combat-generated potion may be drunk beyond a restricted
+    /// <paramref name="maxOptionalPaidPotions"/> (&gt;= 1) cap because a root <c>EntropicBrew</c>
+    /// has already been consumed on this path (preventing 1-potion tier deadlock on newly rolled outputs
+    /// while remaining governed by actual strategic cost cap, <c>maxPotionUses</c>, and <c>V(route)</c>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool CanUseEntropicGeneratedBeyondPaidCap(
+        in CombatHotState state,
+        ushort currentPotionMask,
+        in HotSearchPolicy policy,
+        int maxOptionalPaidPotions)
+        => maxOptionalPaidPotions >= 1
+            && state.CombatGeneratedPotionMask != 0
+            && (currentPotionMask & policy.EntropicBrewSlotMask) != 0;
+
+    /// <summary>
     /// Fast O(1) legality + cost classification for a manual potion use at <paramref name="slot"/>,
     /// distinguishing original root potions from mid-combat generated potions via
     /// <see cref="CombatHotState.CombatGeneratedPotionMask"/>.
@@ -205,7 +227,8 @@ internal static class HotPotionPolicy
         int currentOptionalPaidPotionCount = 0,
         int maxOptionalPaidPotions = -1,
         int currentPotionStrategicCost = 0,
-        int maxOptionalPotionStrategicCost = -1)
+        int maxOptionalPotionStrategicCost = -1,
+        ushort currentPotionMask = 0)
     {
         isGenerated = false;
         isForced = false;
@@ -233,8 +256,12 @@ internal static class HotPotionPolicy
                 return allowZeroCostOptionalPotions;
             if (!allowPaidOptionalPotions)
                 return false;
-            if (maxOptionalPaidPotions >= 0 && currentOptionalPaidPotionCount >= maxOptionalPaidPotions)
+            if (maxOptionalPaidPotions >= 0
+                && currentOptionalPaidPotionCount >= maxOptionalPaidPotions
+                && !CanUseEntropicGeneratedBeyondPaidCap(in state, currentPotionMask, in policy, maxOptionalPaidPotions))
+            {
                 return false;
+            }
             optionalPaidCountDelta = 1;
             return true;
         }
@@ -407,7 +434,7 @@ internal static class HotPotionPolicy
     {
         if (policy.EffectivePotionPolicy != SolverPotionPolicy.Smart)
             return false;
-        if (policy.HasAlchemizeInDeck && !policy.HasSozu)
+        if ((policy.HasAlchemizeInDeck || policy.HasForcedEntropicBrew) && !policy.HasSozu)
             return true;
         bool canUseFreePotion = policy.ZeroCostOptionalPotionCount > 0 || policy.CanGenerateRockAtTurnSetup;
         if (policy.PaidOptionalPotionCount == 0 && !canUseFreePotion)
@@ -465,7 +492,7 @@ internal static class HotPotionPolicy
         HotRules? rules)
     {
         ushort remainingPaidMask = (ushort)(policy.PaidOptionalSlotMask & ~key.PotionMask);
-        if (policy.HasAlchemizeInDeck && !policy.HasSozu)
+        if ((policy.HasAlchemizeInDeck || policy.HasForcedEntropicBrew) && !policy.HasSozu)
             return true;
         if ((remainingPaidMask & policy.PaidEntropicBrewSlotMask) != 0 && !policy.HasSozu)
             return true;

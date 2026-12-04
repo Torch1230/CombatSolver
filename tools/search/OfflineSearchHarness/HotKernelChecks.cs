@@ -477,6 +477,127 @@ internal static class HotKernelChecks
             && !HotPotionPolicy.ExceedsOptionalPotionStrategicCostCap(0, 0, optionalPaidCountDelta: 1, maxOptionalPotionStrategicCost: 0),
             "Forced slots, uncapped policies, and zero-net-cost generated potions must never be rejected.");
 
+        // 1.0.7 Bug #6: generated potions respect explicit PotionThresholds overrides & EntropicBrew relaxes 1-potion deadlock.
+        PotionHpThresholds genOverrides = PotionHpThresholds.Default
+            .WithOverride("REGEN_POTION", 10)
+            .WithOverride("BLOCK_POTION", 15);
+        HotSearchPolicy overriddenGenPolicy = new(
+            relicTargets: null,
+            effectiveGrowthBudgets: default,
+            requiredGrowthCounts: null,
+            postCombatRelicHeal: default,
+            potionCarryHp: [0, 10, 15],
+            potionThresholds: genOverrides,
+            entropicBrewSlotMask: 0b0010);
+        int genRegenOverriddenSpend = HotPotionPolicy.ComputePotionSpendHp(
+            in beforeRegen, in afterRegen, 0, minRules, rootCosts, in overriddenGenPolicy);
+        Check(genRegenOverriddenSpend == 0,
+            $"Generated RegenPotion with explicit override=10 must skip dynamic 31 HP surcharge and have 0 extra spend, got {genRegenOverriddenSpend}.");
+        int genRegenKeptCredit = HotPotionPolicy.InventoryCreditHp(in beforeRegen, emptySlots: 0, in overriddenGenPolicy);
+        Check(genRegenKeptCredit == 10,
+            $"Kept generated RegenPotion with override=10 must credit 10 HP inventory value, got {genRegenKeptCredit}.");
+        long threshFpAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        ulong fpNoThresh = regenPolicy.ComputeEvalCacheFingerprint();
+        ulong fpWithThresh = overriddenGenPolicy.ComputeEvalCacheFingerprint();
+        long threshFpAllocAfter = GC.GetAllocatedBytesForCurrentThread() - threshFpAllocBefore;
+        Check(threshFpAllocAfter == 0, $"ComputeEvalCacheFingerprint with PotionThresholds allocated {threshFpAllocAfter} bytes.");
+        Check(fpNoThresh != fpWithThresh, "PotionThresholds overrides must distinguish eval cache fingerprint.");
+
+        // EntropicBrew consumed (bit 1) unlocks generated potion at slot 0 under maxOptionalPaidPotions == 1,
+        // while keeping non-Entropic generated potions, second root paid potions, and maxOptionalPaidPotions == 0 blocked.
+        CombatHotState afterEntropic = default;
+        afterEntropic.PotionSlotCount = 2;
+        afterEntropic.Potions[0] = 2; // generated BlockPotion
+        afterEntropic.Potions[1] = 0;
+        afterEntropic.CombatGeneratedPotionMask = 0b0001;
+        Check(HotPotionPolicy.TryClassifyPotionUseForPass(
+                in afterEntropic, 0, 2, minRules, rootCosts, in overriddenGenPolicy,
+                allowPaidOptionalPotions: true, allowZeroCostOptionalPotions: true, allowForcedPotions: false,
+                currentExplicitPotionCount: 1, maxPotionUses: -1,
+                out bool entGenIsGen, out _, out _, out byte entGenPaidDelta, out _,
+                currentOptionalPaidPotionCount: 1, maxOptionalPaidPotions: 1,
+                currentPotionStrategicCost: 18, maxOptionalPotionStrategicCost: 27,
+                currentPotionMask: 0b0010)
+            && entGenIsGen && entGenPaidDelta == 1,
+            "Generated potion after consuming root EntropicBrew must be admitted under maxOptionalPaidPotions == 1.");
+        Check(!HotPotionPolicy.TryClassifyPotionUseForPass(
+                in afterEntropic, 0, 2, minRules, rootCosts, in overriddenGenPolicy,
+                allowPaidOptionalPotions: true, allowZeroCostOptionalPotions: true, allowForcedPotions: false,
+                currentExplicitPotionCount: 1, maxPotionUses: -1,
+                out _, out _, out _, out _, out _,
+                currentOptionalPaidPotionCount: 1, maxOptionalPaidPotions: 1,
+                currentPotionStrategicCost: 9, maxOptionalPotionStrategicCost: 27,
+                currentPotionMask: 0b0000),
+            "Generated potion without root EntropicBrew consumption must stay blocked at maxOptionalPaidPotions == 1.");
+        Check(!HotPotionPolicy.TryClassifyPotionUseForPass(
+                in afterEntropic, 0, 2, minRules, rootCosts, in overriddenGenPolicy,
+                allowPaidOptionalPotions: true, allowZeroCostOptionalPotions: true, allowForcedPotions: false,
+                currentExplicitPotionCount: 1, maxPotionUses: -1,
+                out _, out _, out _, out _, out _,
+                currentOptionalPaidPotionCount: 1, maxOptionalPaidPotions: 0,
+                currentPotionStrategicCost: 18, maxOptionalPotionStrategicCost: 27,
+                currentPotionMask: 0b0010),
+            "maxOptionalPaidPotions == 0 must never allow generated paid potions even after EntropicBrew.");
+        CombatHotState rootSecondPotion = afterEntropic;
+        rootSecondPotion.CombatGeneratedPotionMask = 0;
+        Check(!HotPotionPolicy.TryClassifyPotionUseForPass(
+                in rootSecondPotion, 0, 2, minRules, rootCosts, in overriddenGenPolicy,
+                allowPaidOptionalPotions: true, allowZeroCostOptionalPotions: true, allowForcedPotions: false,
+                currentExplicitPotionCount: 1, maxPotionUses: -1,
+                out _, out _, out _, out _, out _,
+                currentOptionalPaidPotionCount: 1, maxOptionalPaidPotions: 1,
+                currentPotionStrategicCost: 18, maxOptionalPotionStrategicCost: 40,
+                currentPotionMask: 0b0010),
+            "Second root paid potion must still be blocked under maxOptionalPaidPotions == 1 even after EntropicBrew.");
+
+        // Forced EntropicBrew with 0 optional root potions must still unlock Smart paid pass for generated outputs (unless Sozu or Disabled).
+        HotSearchPolicy forcedEntropicPolicy = new(
+            relicTargets: null,
+            effectiveGrowthBudgets: default,
+            requiredGrowthCounts: null,
+            postCombatRelicHeal: default,
+            potionCarryHp: [0, 22, 12],
+            forcedPotionSlotMask: 0b0010,
+            forcedRootPotionDefs: [0, 2],
+            entropicBrewSlotMask: 0b0010,
+            effectivePotionPolicy: SolverPotionPolicy.Smart,
+            hasSozu: false);
+        HotSearchPolicy forcedEntropicSozu = new(
+            relicTargets: null,
+            effectiveGrowthBudgets: default,
+            requiredGrowthCounts: null,
+            postCombatRelicHeal: default,
+            potionCarryHp: [0, 22, 12],
+            forcedPotionSlotMask: 0b0010,
+            forcedRootPotionDefs: [0, 2],
+            entropicBrewSlotMask: 0b0010,
+            effectivePotionPolicy: SolverPotionPolicy.Smart,
+            hasSozu: true);
+        HotSearchPolicy forcedEntropicDisabled = new(
+            relicTargets: null,
+            effectiveGrowthBudgets: default,
+            requiredGrowthCounts: null,
+            postCombatRelicHeal: default,
+            potionCarryHp: [0, 22, 12],
+            forcedPotionSlotMask: 0b0010,
+            forcedRootPotionDefs: [0, 2],
+            entropicBrewSlotMask: 0b0010,
+            effectivePotionPolicy: SolverPotionPolicy.Disabled,
+            hasSozu: false);
+        HotRouteKey cleanBaseline = default(HotRouteKey) with
+        {
+            Won = true,
+            Survives = true,
+            PotionMask = 0b0010,
+            ExplicitPotionCount = 1,
+        };
+        Check(forcedEntropicPolicy.HasForcedEntropicBrew
+            && HotPotionPolicy.ShouldRunSmartPotionPass(in cleanBaseline, in forcedEntropicPolicy)
+            && HotPotionPolicy.CanAnyPaidPotionImproveOn(in cleanBaseline, in forcedEntropicPolicy)
+            && !HotPotionPolicy.ShouldRunSmartPotionPass(in cleanBaseline, in forcedEntropicSozu)
+            && !HotPotionPolicy.ShouldRunSmartPotionPass(in cleanBaseline, in forcedEntropicDisabled),
+            "Forced EntropicBrew (without Sozu/Disabled) must unlock Smart paid pass for its generated potions.");
+
         // W6 Codex P1-2: choice/branch truncation (e.g. Stage 2 Turn-1 25->24) must mark prefixPruned for widen gating.
         Check(!HotSearchCoordinator.IsPrefixPruned(default)
             && HotSearchCoordinator.IsPrefixPruned(new HotWaveStats { BranchTruncations = 1 }),

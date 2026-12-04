@@ -91,6 +91,7 @@ internal readonly struct HotSearchPolicy
     public readonly ushort PaidHealPotionSlotMask;
     public readonly ushort PaidFruitJuiceSlotMask;
     public readonly ushort PaidEntropicBrewSlotMask;
+    public readonly ushort EntropicBrewSlotMask;
     public readonly byte ForcedDirectiveCount;
     public readonly byte DisabledDirectiveCount;
     public readonly byte SearchablePotionCount;
@@ -354,6 +355,7 @@ internal readonly struct HotSearchPolicy
         ushort paidHealMask = 0;
         ushort paidFruitJuiceMask = 0;
         ushort paidEntropicMask = 0;
+        ushort entropicMask = 0;
         byte forcedCount = 0;
         byte disabledCount = 0;
         byte searchableCount = 0;
@@ -366,7 +368,7 @@ internal readonly struct HotSearchPolicy
         PotionCarryHp = new int[rules.Potions.Length];
         for (int i = 1; i < rules.Potions.Length; i++)
             PotionCarryHp[i] = HotPotionPolicy.ComputePotionDefCost(
-                rules.Potions[i], HasRenewablePotionShapedRock, InitialPlayerMaxHp, PotionHpThresholds.Default);
+                rules.Potions[i], HasRenewablePotionShapedRock, InitialPlayerMaxHp, PotionThresholds);
         ForcedRootPotionDefs = [];
         int forcedCost = 0;
         byte forcedAmbergris = 0;
@@ -405,6 +407,8 @@ internal readonly struct HotSearchPolicy
                 forcedCost += PotionCarryHp[defId];
                 if (isAmbergris)
                     forcedAmbergris++;
+                if (pId == HotCustomPotionId.EntropicBrew)
+                    entropicMask |= (ushort)(1 << slot);
             }
             else if (directive == SolverPotionDirective.Disabled)
             {
@@ -449,6 +453,7 @@ internal readonly struct HotSearchPolicy
                     {
                         hasPaidEntropicBrew = true;
                         paidEntropicMask |= slotBit;
+                        entropicMask |= slotBit;
                     }
                 }
             }
@@ -486,6 +491,7 @@ internal readonly struct HotSearchPolicy
         PaidHealPotionSlotMask = paidHealMask;
         PaidFruitJuiceSlotMask = paidFruitJuiceMask;
         PaidEntropicBrewSlotMask = paidEntropicMask;
+        EntropicBrewSlotMask = entropicMask;
         ForcedDirectiveCount = forcedCount;
         DisabledDirectiveCount = disabledCount;
         SearchablePotionCount = searchableCount;
@@ -510,10 +516,16 @@ internal readonly struct HotSearchPolicy
         PostCombatRelicHealProfile postCombatRelicHeal,
         int[]? potionCarryHp = null,
         ushort forcedPotionSlotMask = 0,
-        ushort[]? forcedRootPotionDefs = null)
+        ushort[]? forcedRootPotionDefs = null,
+        PotionHpThresholds potionThresholds = default,
+        ushort entropicBrewSlotMask = 0,
+        SolverPotionPolicy effectivePotionPolicy = SolverPotionPolicy.Smart,
+        bool hasSozu = false)
     {
         this = default;
-        PotionThresholds = PotionHpThresholds.Default;
+        EffectivePotionPolicy = effectivePotionPolicy;
+        ConfiguredPotionPolicy = effectivePotionPolicy;
+        PotionThresholds = potionThresholds;
         PostCombatRelicHeal = postCombatRelicHeal;
         EffectiveGrowthBudgets = effectiveGrowthBudgets;
         HasPureGrowthTargets = effectiveGrowthBudgets.IsEnabled || (requiredGrowthCounts is { Length: > 0 });
@@ -527,12 +539,15 @@ internal readonly struct HotSearchPolicy
         ForcedPotionSlotMask = forcedPotionSlotMask;
         ForcedRootPotionDefs = forcedRootPotionDefs ?? [];
         ForcedDirectiveCount = (byte)System.Numerics.BitOperations.PopCount(forcedPotionSlotMask);
+        EntropicBrewSlotMask = entropicBrewSlotMask;
+        HasSozu = hasSozu;
     }
 
     public int EconomicGrowthHp(int growthHp, int alchemizeCount)
         => IgnoreLongTermRewards ? 0 : growthHp - alchemizeCount * EffectiveGrowthBudgets.Alchemize;
 
     public bool HasForcedDirectives => ForcedDirectiveCount > 0;
+    public bool HasForcedEntropicBrew => (EntropicBrewSlotMask & ForcedPotionSlotMask) != 0;
     public bool HasHardPotionConstraint => ForcedDirectiveCount > 0 || EffectivePotionPolicy == SolverPotionPolicy.RequireAtLeastOne;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -781,6 +796,17 @@ internal readonly struct HotSearchPolicy
                     ushort defId = (uint)slot < (uint)ForcedRootPotionDefs.Length ? ForcedRootPotionDefs[slot] : (ushort)0;
                     h = (h ^ ((ulong)defId | ((ulong)(uint)slot << 16))) * 0x94D049BB133111EBUL;
                 }
+            }
+
+            ReadOnlySpan<KeyValuePair<string, int>> potionOverrides = PotionThresholds.Entries;
+            for (int i = 0; i < potionOverrides.Length; i++)
+            {
+                string key = potionOverrides[i].Key;
+                ulong keyHash = 0xCBF29CE484222325UL;
+                for (int c = 0; c < key.Length; c++)
+                    keyHash = (keyHash ^ key[c]) * 0x100000001B3UL;
+                h = (h ^ keyHash) * 0x94D049BB133111EBUL;
+                h = (h ^ (ulong)(uint)potionOverrides[i].Value) * 0xBF58476D1CE4E5B9UL;
             }
 
             if (!IgnoreLongTermRewards)
