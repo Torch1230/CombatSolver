@@ -1,6 +1,23 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace CombatSolver;
+
+internal sealed record BugReportMonster(string Id, string Name);
+internal sealed record BugReportCombat(
+    string SessionId, string? EncounterId, string? EncounterName, string? EncounterType,
+    string? CharacterId, string? CharacterName, BugReportMonster[] Monsters,
+    int Ascension, int Act, int Floor, string ControlMode,
+    string? GameMode = null, string? DominionId = null, string? EngineBackend = null);
+
+internal sealed record BugReportHostIdentity(
+    string ModVersion,
+    string? GameVersion,
+    string? GameCommit,
+    string? SubmitterName,
+    object? RunStatistics,
+    object? RunStatisticsFailure);
 
 internal enum CombatBugReportIssueKind
 {
@@ -86,12 +103,15 @@ internal sealed class CombatBugReportIssueLedger
         => _issues.Values.OrderBy(issue => issue.Kind).ToArray();
 
     public bool RequiresPlayerUpload
-        => _issues.Keys.Any(kind => kind is not (
+        => _issues.Keys.Any(IsPlayerUploadIssue);
+
+    internal static bool IsPlayerUploadIssue(CombatBugReportIssueKind kind)
+        => kind is not (
             CombatBugReportIssueKind.BetterWorldline
             or CombatBugReportIssueKind.ManualHpLossIncreased
             or CombatBugReportIssueKind.ManualSearchResultStale
             or CombatBugReportIssueKind.IncompatibleGameplayMod
-            or CombatBugReportIssueKind.FullAutoStoppedAtDeathTurn));
+            or CombatBugReportIssueKind.FullAutoStoppedAtDeathTurn);
 
     private static bool IsUnexpectedChoiceFailure(string message)
         => message.Contains("计划外选择", StringComparison.Ordinal)
@@ -121,10 +141,125 @@ internal static class CombatBugReportDescription
 {
     public const int MaximumPlayerDescriptionCharacters = 4_000;
     private const int MaximumDetailLength = 320;
+    private static readonly JsonSerializerOptions ReportJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    internal static string SerializeReportMetadataJson(
+        string reportId,
+        string? description,
+        BugReportCombat? combat,
+        CombatBugReportClassificationSnapshot classification,
+        BugReportHostIdentity identity,
+        WorldlineWitness? worldline = null,
+        BugReportTriageBlock? triage = null,
+        DateTimeOffset? createdAt = null)
+    {
+        if (!Guid.TryParseExact(reportId, "N", out _)) throw new InvalidDataException("问题包编号格式无效。");
+        if (worldline?.SessionId != combat?.SessionId)
+            worldline = null;
+        WorldlineWitness? projection = worldline is { Kind: WorldlineWitnessKind.ReSearch } ? worldline : null;
+        WorldlineLegacyHpLoss? hpLoss = projection == null ? null
+            : WorldlineComparison.LegacyHpLoss(projection.Anchor, projection.Candidate);
+        return JsonSerializer.Serialize(new
+        {
+            schemaVersion = 2,
+            reportId,
+            createdAt = createdAt ?? DateTimeOffset.UtcNow,
+            modVersion = identity.ModVersion,
+            gameVersion = identity.GameVersion,
+            playerDescription = description ?? string.Empty,
+            submitterName = identity.SubmitterName,
+            runStatistics = identity.RunStatistics,
+            runStatisticsFailure = identity.RunStatisticsFailure,
+            combat,
+            classification,
+            triage,
+            worldlineComparison = worldline == null ? null : WorldlineComparison.ToReportPayload(worldline),
+            comparisonKind = projection == null ? null : "projected_comparison",
+            manualProjectionComparison = projection == null || hpLoss is not { } legacy ? null : new
+            {
+                originalTurnNumber = projection.AnchorRootTurn,
+                currentTurnNumber = projection.CandidateRootTurn,
+                previousProjectedBattleHpLost = legacy.Before,
+                currentProjectedBattleHpLost = legacy.After,
+                previousProjectedBattlePotionCount = projection.Anchor.ProjectedBattlePotionCount,
+                currentProjectedBattlePotionCount = projection.Candidate.ProjectedBattlePotionCount,
+                legacy.AdditionalPotionCount,
+                legacy.PotionHpCost,
+                legacy.PotionAdjustedHpReduction,
+                stateDifference = $"player_divergence_event={projection.PlayerDivergenceEvent}",
+                originalCheckpointId = projection.AnchorCheckpointId,
+                currentCheckpointId = projection.CandidateCheckpointId,
+            },
+            hpLoss,
+            bundle = new { schemaVersion = 2, checkpointIndexPath = "replay/checkpoint.json" },
+        }, ReportJsonOptions);
+    }
+
+    public static bool EvaluateUploadGuidance(
+        bool vanillaContentGatePassed,
+        EnvironmentClassification? environment)
+        => vanillaContentGatePassed
+           && (environment == null || !environment.HasNonVanillaOrSuspiciousEnvironment);
+
+    /// <summary>
+    /// Decides whether the overlay should automatically pop up the anomaly upload banner.
+    /// Pure search-horizon <c>continuation_missing</c> (with zero unexpected replans, zero plan
+    /// exhaustion, and zero actionable issues) stays silent so normal continuation boundaries do
+    /// not spam players; manual upload remains available in Settings at all times.
+    /// </summary>
+    public static bool ShouldRecommendAutoUpload(
+        bool allowsPlayerUploadGuidance,
+        CombatBugReportClassificationSnapshot snapshot)
+    {
+        if (!allowsPlayerUploadGuidance)
+            return false;
+        int unexpectedReplans = snapshot.StateMismatchReplans + snapshot.DeploymentDriftReplans;
+        if (unexpectedReplans > 0 || snapshot.PlanExhaustedReplans > 0)
+            return true;
+        return snapshot.Issues.Any(static issue => CombatBugReportIssueLedger.IsPlayerUploadIssue(issue.Kind));
+    }
+
+    public static string FormatReplanAuditCounts(
+        int searchesStarted,
+        int continuationsReused,
+        int routesRestored,
+        int solverDeploysCompleted,
+        int solverActionCount,
+        int playerActionCount,
+        int systemActionCount,
+        string? engineBackend,
+        string replanCauseTokens,
+        string controlMode,
+        int? lastSolverDeployedTurn)
+        => $"searches={searchesStarted} reused={continuationsReused} restored={routesRestored} " +
+           $"deploys={solverDeploysCompleted} solver_actions={solverActionCount} " +
+           $"player_actions={playerActionCount} system_actions={systemActionCount} " +
+           $"engine={(string.IsNullOrWhiteSpace(engineBackend) ? "-" : engineBackend)} " +
+           $"{replanCauseTokens} " +
+           $"control_mode={controlMode} " +
+           $"last_solver_deployed_turn={lastSolverDeployedTurn?.ToString() ?? "-"}";
+
+    public static string? BuildPrimaryIssueSummary(CombatBugReportClassificationSnapshot snapshot)
+    {
+        if (snapshot.Issues.Count == 0)
+            return null;
+        CombatBugReportIssue primary = snapshot.Issues
+            .FirstOrDefault(static issue => CombatBugReportIssueLedger.IsPlayerUploadIssue(issue.Kind))
+            ?? snapshot.Issues[0];
+        return string.IsNullOrWhiteSpace(primary.Detail)
+            ? primary.Kind.ToString()
+            : $"{primary.Kind}: {primary.Detail}";
+    }
 
     public static string AppendAutomaticClassification(
         string playerDescription,
-        CombatBugReportClassificationSnapshot snapshot)
+        CombatBugReportClassificationSnapshot snapshot,
+        EnvironmentClassification? environment = null)
     {
         if (playerDescription.Length > MaximumPlayerDescriptionCharacters)
         {
@@ -143,6 +278,7 @@ internal static class CombatBugReportDescription
         builder.AppendLine("【CombatSolver 自动分类】");
         builder.Append("- CombatSolver 版本：");
         builder.AppendLine(CurrentModVersion);
+        AppendEnvironmentClassificationLines(builder, environment);
         if (classifications.Count == 0)
         {
             builder.Append("- 未检测到求解器已记录的异常信号");
@@ -157,6 +293,52 @@ internal static class CombatBugReportDescription
                 builder.AppendLine();
         }
         return builder.ToString();
+    }
+
+    internal static string DescribeEnvironmentFlagZh(string flag)
+        => flag switch
+        {
+            LoadedAssemblyClassifier.FlagModelHashMismatch => "模型哈希与原版不一致",
+            LoadedAssemblyClassifier.FlagTrainerIpc => "修改器/外部注入",
+            LoadedAssemblyClassifier.FlagMobilePort => "移动端移植环境",
+            LoadedAssemblyClassifier.FlagTimelineOrTurnHookMod => "时间线/回合钩子 Mod",
+            LoadedAssemblyClassifier.FlagThirdPartyContent => "第三方机制 Mod",
+            _ => flag,
+        };
+
+    private static void AppendEnvironmentClassificationLines(
+        StringBuilder builder,
+        EnvironmentClassification? environment)
+    {
+        if (environment == null || !environment.HasNonVanillaOrSuspiciousEnvironment)
+            return;
+
+        string[] flags = environment.SuspiciousEnvFlags;
+        string summary = flags.Length > 0
+            ? string.Join("、", flags.Select(DescribeEnvironmentFlagZh))
+            : "非原版环境";
+        builder.Append("- 运行环境：非原版/特殊环境（");
+        builder.Append(summary);
+        builder.AppendLine("）");
+
+        if (environment.ModelIdHash is uint hash && environment.ModelHashMatchesVanilla == false)
+        {
+            builder.Append("- 模型哈希：");
+            builder.Append(hash);
+            builder.AppendLine("（与原版不一致）");
+        }
+
+        if (environment.ThirdPartyMods.Length > 0)
+        {
+            const int maxListed = 12;
+            string listed = string.Join(", ", environment.ThirdPartyMods.Take(maxListed));
+            string suffix = environment.ThirdPartyMods.Length > maxListed
+                ? $" 等共 {environment.ThirdPartyMods.Length} 项"
+                : string.Empty;
+            builder.Append("- 第三方程序集：");
+            builder.Append(listed);
+            builder.AppendLine(suffix);
+        }
     }
 
     internal static string CurrentModVersion

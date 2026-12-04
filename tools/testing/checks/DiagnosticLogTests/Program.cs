@@ -25,6 +25,15 @@ CombatLogArchive first = await frozen;
 CombatLogArchive second = await journal.CaptureAsync();
 string firstText = Encoding.UTF8.GetString(first.Events.JsonLines);
 Check(firstText.Contains("before upload") && !firstText.Contains("after upload"), "upload prefix was not frozen");
+Check(firstText.Contains("\"time\":") && firstText.Contains("\"level\":") && firstText.Contains("\"message\":")
+    && !firstText.Contains("\"Time\":") && !firstText.Contains("\"Level\":") && !firstText.Contains("\"Message\":"),
+    "diagnostic journal must serialize camelCase JSONL keys");
+JsonSerializerOptions caseInsensitive = new() { PropertyNameCaseInsensitive = true };
+CombatLogEntry legacyEntry = JsonSerializer.Deserialize<CombatLogEntry>(
+    "{\"Time\":123,\"Level\":\"error\",\"Message\":\"legacy pascal line\"}",
+    caseInsensitive)!;
+Check(legacyEntry.Time == 123 && legacyEntry.Level == "error" && legacyEntry.Message == "legacy pascal line",
+    "case-insensitive reader must stay compatible with legacy PascalCase log lines");
 Check(second.History.Length == 1 && second.History[0].Errors == 1 && second.History[0].LastError == "after upload", "previous fight summary missing");
 string secondText = Encoding.UTF8.GetString(second.Events.JsonLines);
 Check(secondText.Contains("second battle") && !secondText.Contains("before upload") && !secondText.Contains("old callback"), "combat isolation failed");

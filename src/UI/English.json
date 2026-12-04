@@ -454,5 +454,13 @@
   "第 {0} 回合 · 路线已复用": "Turn {0} · Route reused",
   "第 {0} 回合 · 路线已恢复": "Turn {0} · Route restored",
   "已查阅 {0:N0} 条世界线（{1:N0} 条/s）· 已用 {2:F1} s": "Checked {0:N0} worldlines ({1:N0}/s) · {2:F1}s",
-  "已查阅 {0:N0} 条世界线 · 已用 {1:F1} s": "Checked {0:N0} worldlines · {1:F1}s"
+  "已查阅 {0:N0} 条世界线 · 已用 {1:F1} s": "Checked {0:N0} worldlines · {1:F1}s",
+  "、": ", ",
+  "非原版环境": "non-vanilla environment",
+  "模型哈希与原版不一致": "non-vanilla model hash",
+  "修改器/外部注入": "trainer or external injection",
+  "移动端移植环境": "mobile port environment",
+  "时间线/回合钩子 Mod": "timeline or turn-hook mod",
+  "第三方机制 Mod": "third-party gameplay mod",
+  "检测到非原版或第三方环境（{0}），可能无法离线复现；仍可在设置页手动上传问题包。": "Non-vanilla or third-party environment detected ({0}); offline reproduction may not be possible. You can still upload a report manually from Settings."
 }
