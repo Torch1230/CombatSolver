@@ -792,7 +792,9 @@ internal static partial class HotCombatEngine
                     else
                     {
                         int picks = Math.Min(amount, Math.Min(drawCount, HotLimits.MaxChoicesPerAction));
-                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
+                        // Preserve pick order: MoveCardToHandOrDiscard appends to Hand in selection order,
+                        // which downstream Hand-order effects (e.g., ToolsOfTheTrade auto-discard of Sly cards) observe.
+                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.MultiPick);
                         for (int pick = 0; pick < picks && pickedCount < s.DrawCount; pick++)
                         {
                             if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.DrawPile, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, cold: cold, intent: HotChoiceIntent.ToHand))
@@ -3586,7 +3588,9 @@ internal static partial class HotCombatEngine
                     else
                     {
                         int picks = Math.Min(amount, Math.Min(drawCount, HotLimits.MaxChoicesPerAction));
-                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
+                        // Preserve pick order: MoveCardToHandOrDiscard appends to Hand in selection order,
+                        // which downstream Hand-order effects (e.g., ToolsOfTheTrade auto-discard of Sly cards) observe.
+                        scratch.BeginChoiceGroup(HotChoiceGroupFlags.MultiPick);
                         for (int k = 0; k < picks && pickedCount < s.DrawCount; k++)
                         {
                             if (!RequestChoiceExcluding(ref s, scratch, HotChoiceKind.DrawPile, 0, 1, 1, pickedUids[..pickedCount], out HotChoiceSelection sel, cold: cold, intent: HotChoiceIntent.ToHand))

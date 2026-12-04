@@ -5810,6 +5810,108 @@ internal static class HotKernelChecks
                     }
                     long p1Alloc = GC.GetAllocatedBytesForCurrentThread() - p1AllocBefore;
                     Check(p1Alloc == 0, $"RC109 P1-1: Sly multi-discard forced-EndTurn hot path allocated {p1Alloc} B (expected 0).");
+
+                    // ---- RC109 Astra P1-1b: Stratagem & ForegoneConclusion draw-to-hand multi-pick ordering ----
+                    // 4 HP, 3 stacks ToolsOfTheTrade, enemy 5 HP + 5 Thorns, 3 Sly cards in ascending UID order
+                    // [1: Flick Flack (4 dmg), 2: Flick Flack+ (5 dmg), 3: Untouchable (6 block)].
+                    // All 3 ascending-UID pairs fire Flick Flack/Flick Flack+ before Untouchable -> 5 Thorns kills 4 HP player.
+                    // Only the reverse ordered pick (Untouchable -> Flick Flack+) puts Untouchable first in Hand so
+                    // ToolsOfTheTrade's handCount<=3 bypass discards Untouchable (+6 block) then Flick Flack+ (5 dmg kills 5 HP enemy,
+                    // 5 Thorns absorbed by 6 block -> 4 HP surviving win!).
+                    HotPowerDef stratagemPow = MakeSyntheticPowerDef(4, HotPowerId.StratagemPower, HotPowerDomain.Silent, "STRATAGEM_POWER", PowerType.Buff, HotHookMask.AfterShuffle);
+                    HotPowerDef foregonePow = MakeSyntheticPowerDef(5, HotPowerId.ForegoneConclusionPower, HotPowerDomain.Regent, "FOREGONE_CONCLUSION_POWER", PowerType.Buff, HotHookMask.BeforeHandDraw);
+                    HotRules drawPickRules = BuildRichSyntheticRules(
+                        [null!, flickFlack, flickFlackPlus, untouchable, plainCost2],
+                        slyOps,
+                        [null!, toolsPow, thornsPow, poisonPow, stratagemPow, foregonePow],
+                        [null!],
+                        enemyDamage: 0,
+                        baseMaxEnergy: 1,
+                        baseHandDraw: 1);
+
+                    // 1) Stratagem (2-pick on AfterShuffle when Turn-2 draw shuffles 3 Sly cards from Discard -> Draw)
+                    CombatHotState stratagemState = MakeBaseState(4, 80, enemyHp: 5, energy: 0);
+                    stratagemState.Counters[(int)HotCounterSlot.BaseHandDraw] = 1;
+                    stratagemState.PowerCount = 3;
+                    stratagemState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 3 }; // ToolsOfTheTrade(3)
+                    stratagemState.Powers[1] = new HotPower { OwnerSlot = 0, PowerDefId = 4, Amount = 2 }; // Stratagem(2)
+                    stratagemState.Powers[2] = new HotPower { OwnerSlot = 3, PowerDefId = 2, Amount = 5 }; // Enemy Thorns(5)
+                    stratagemState.ActiveHookMask = (ulong)(HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart | HotHookMask.AfterShuffle | HotHookMask.BeforeDamageReceived);
+                    HotPiles.AddCard(ref stratagemState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Discard, 0);
+                    HotPiles.AddCard(ref stratagemState, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Discard, 1);
+                    HotPiles.AddCard(ref stratagemState, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Discard, 2);
+
+                    Check(HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                            in stratagemState, null, drawPickRules, in slyPol, false, false, false, false),
+                        "RC109 P1-1b: Stratagem Turn-1 state must be a forced EndTurn boundary.");
+                    HotTrackUpperBound stratagemBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in stratagemState, null, drawPickRules, in slyPol, in zKey,
+                        ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    Check(stratagemBound.IsBounded && !stratagemBound.IsDead && stratagemBound.MinProjectedBattleHpLost == 0,
+                        $"RC109 P1-1b: Stratagem 3-pick-2 MUST enumerate all 6 ordered picks and NOT return Dead (got b={stratagemBound.IsBounded}, dead={stratagemBound.IsDead}, hp={stratagemBound.MinProjectedBattleHpLost}).");
+
+                    HotPassOutcome stratagemPass = RunPassCustom(
+                        new HotRootBundle(drawPickRules, stratagemState, null), in slyPol, [],
+                        allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                        seedIncumbent: worseInc);
+                    Check(stratagemPass.HasVictory && stratagemPass.BestKey.Survives && stratagemPass.BestKey.PlayerHp == 4 && stratagemPass.BestKey.ProjectedBattleHpLost == 0,
+                        $"RC109 P1-1b: Stratagem search MUST find 4 HP surviving win via Untouchable->FlickFlack+ (got won={stratagemPass.HasVictory}, surv={stratagemPass.BestKey.Survives}, hp={stratagemPass.BestKey.PlayerHp}, lost={stratagemPass.BestKey.ProjectedBattleHpLost}).");
+
+                    CombatHotState stratagemOverflow = stratagemState;
+                    HotPiles.AddCard(ref stratagemOverflow, new HotCard { CardDefId = 4, CardUid = 4, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Discard, 3);
+                    HotTrackUpperBound stratagemOverflowBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in stratagemOverflow, null, drawPickRules, in slyPol, in zKey,
+                        ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    Check(!stratagemOverflowBound.IsBounded,
+                        $"RC109 P1-1b: Stratagem 4-pick-2 (12 > 8 ordered picks) MUST return Unbounded (got IsBounded={stratagemOverflowBound.IsBounded}, dead={stratagemOverflowBound.IsDead}).");
+
+                    // 2) ForegoneConclusion (2-pick on BeforeHandDraw from 3 Sly cards in Draw pile)
+                    CombatHotState foregoneState = MakeBaseState(4, 80, enemyHp: 5, energy: 0);
+                    foregoneState.Counters[(int)HotCounterSlot.BaseHandDraw] = 1;
+                    foregoneState.PowerCount = 3;
+                    foregoneState.Powers[0] = new HotPower { OwnerSlot = 0, PowerDefId = 1, Amount = 3 }; // ToolsOfTheTrade(3)
+                    foregoneState.Powers[1] = new HotPower { OwnerSlot = 0, PowerDefId = 5, Amount = 2 }; // ForegoneConclusion(2)
+                    foregoneState.Powers[2] = new HotPower { OwnerSlot = 3, PowerDefId = 2, Amount = 5 }; // Enemy Thorns(5)
+                    foregoneState.ActiveHookMask = (ulong)(HotHookMask.ModifyHandDraw | HotHookMask.AfterSideTurnStart | HotHookMask.BeforeHandDraw | HotHookMask.BeforeDamageReceived);
+                    HotPiles.AddCard(ref foregoneState, new HotCard { CardDefId = 1, CardUid = 1, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 0);
+                    HotPiles.AddCard(ref foregoneState, new HotCard { CardDefId = 2, CardUid = 2, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 1);
+                    HotPiles.AddCard(ref foregoneState, new HotCard { CardDefId = 3, CardUid = 3, BaseEnergyCost = 1, BaseStarCost = -1, LocalKeywordsMask = HotCardKeywordMask.Sly }, HotPileKind.Draw, 2);
+
+                    Check(HotForcedEndTurnBoundEngine.IsForcedTurnBoundary(
+                            in foregoneState, null, drawPickRules, in slyPol, false, false, false, false),
+                        "RC109 P1-1b: ForegoneConclusion Turn-1 state must be a forced EndTurn boundary.");
+                    HotTrackUpperBound foregoneBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in foregoneState, null, drawPickRules, in slyPol, in zKey,
+                        ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    Check(foregoneBound.IsBounded && !foregoneBound.IsDead && foregoneBound.MinProjectedBattleHpLost == 0,
+                        $"RC109 P1-1b: ForegoneConclusion 3-pick-2 MUST enumerate all 6 ordered picks and NOT return Dead (got b={foregoneBound.IsBounded}, dead={foregoneBound.IsDead}, hp={foregoneBound.MinProjectedBattleHpLost}).");
+
+                    HotPassOutcome foregonePass = RunPassCustom(
+                        new HotRootBundle(drawPickRules, foregoneState, null), in slyPol, [],
+                        allowPaid: false, allowFree: false, allowForced: false, maxPotionUses: 0, dop: 1,
+                        seedIncumbent: worseInc);
+                    Check(foregonePass.HasVictory && foregonePass.BestKey.Survives && foregonePass.BestKey.PlayerHp == 4 && foregonePass.BestKey.ProjectedBattleHpLost == 0,
+                        $"RC109 P1-1b: ForegoneConclusion search MUST find 4 HP surviving win via Untouchable->FlickFlack+ (got won={foregonePass.HasVictory}, surv={foregonePass.BestKey.Survives}, hp={foregonePass.BestKey.PlayerHp}, lost={foregonePass.BestKey.ProjectedBattleHpLost}).");
+
+                    CombatHotState foregoneOverflow = foregoneState;
+                    HotPiles.AddCard(ref foregoneOverflow, new HotCard { CardDefId = 4, CardUid = 4, BaseEnergyCost = 2, BaseStarCost = -1 }, HotPileKind.Draw, 3);
+                    HotTrackUpperBound foregoneOverflowBound = HotForcedEndTurnBoundEngine.ComputeUncached(
+                        in foregoneOverflow, null, drawPickRules, in slyPol, in zKey,
+                        ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    Check(!foregoneOverflowBound.IsBounded,
+                        $"RC109 P1-1b: ForegoneConclusion 4-pick-2 (12 > 8 ordered picks) MUST return Unbounded (got IsBounded={foregoneOverflowBound.IsBounded}, dead={foregoneOverflowBound.IsDead}).");
+
+                    // 3) 0 B hot-path allocation check for both Stratagem and ForegoneConclusion ordered 6-pick lookaheads
+                    _ = HotForcedEndTurnBoundEngine.ComputeUncached(in stratagemState, null, drawPickRules, in slyPol, in zKey, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    _ = HotForcedEndTurnBoundEngine.ComputeUncached(in foregoneState, null, drawPickRules, in slyPol, in zKey, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    long p1bAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                    for (int iter = 0; iter < 50; iter++)
+                    {
+                        _ = HotForcedEndTurnBoundEngine.ComputeUncached(in stratagemState, null, drawPickRules, in slyPol, in zKey, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                        _ = HotForcedEndTurnBoundEngine.ComputeUncached(in foregoneState, null, drawPickRules, in slyPol, in zKey, ref baseBuf, ref workBuf, fScratch, fOptBuf, fLayerA, fLayerB);
+                    }
+                    long p1bAlloc = GC.GetAllocatedBytesForCurrentThread() - p1bAllocBefore;
+                    Check(p1bAlloc == 0, $"RC109 P1-1b: Stratagem/ForegoneConclusion ordered draw-to-hand lookahead allocated {p1bAlloc} B (expected 0).");
                 }
 
                 // ---- RC109 Astra P1-2: CanUseEntropicGeneratedBeyondPaidCap in TryCheckForcedEndTurnIncumbentPrune & L2 & Cache ----
