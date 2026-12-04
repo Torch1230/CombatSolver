@@ -9,6 +9,8 @@ string controllerPath = Path.Combine(repoRoot, "src", "Runtime", "SolverControll
 string overlayPath = Path.Combine(repoRoot, "src", "UI", "SolverOverlay.cs");
 string snapshotPath = Path.Combine(repoRoot, "src", "UI", "SolverOverlaySnapshot.cs");
 string phaseTextPath = Path.Combine(repoRoot, "src", "UI", "SearchPhaseText.cs");
+string worldlineBannerTextPath = Path.Combine(repoRoot, "src", "UI", "WorldlineBannerText.cs");
+string worldlineTrackerPath = Path.Combine(repoRoot, "src", "Runtime", "WorldlineAnchorTracker.cs");
 
 SolverText.LoadEnglish(englishPath);
 
@@ -21,13 +23,13 @@ VerifySearchPhaseKindEnumSync(progressPath);
 VerifyAllSearchPhaseMappings(englishMap);
 
 // 3. Verify zero missing keys in English.json across modified UI & Runtime files
-VerifyLocalizationCompleteness(englishMap, [phaseTextPath, snapshotPath, overlayPath, controllerPath]);
+VerifyLocalizationCompleteness(englishMap, [phaseTextPath, worldlineBannerTextPath, snapshotPath, overlayPath, controllerPath]);
 
-// 4. Verify SearchProgressGuards (routeCache isolation, BetterWorldline isolation, CanAdoptCurrentRoute under FullAuto)
+// 4. Verify SearchProgressGuards (routeCache isolation, BetterWorldline eligibility, CanAdoptCurrentRoute under FullAuto)
 VerifySearchProgressGuards();
 
-// 5. Verify Controller, Snapshot & Overlay regression invariants (status card layout, no engine badge, live preview guards)
-VerifyRuntimeAndOverlayInvariants(controllerPath, overlayPath, snapshotPath, englishMap);
+// 5. Verify Controller, Snapshot, Overlay & WorldlineTracker regression invariants
+VerifyRuntimeAndOverlayInvariants(controllerPath, overlayPath, snapshotPath, worldlineTrackerPath, englishMap);
 
 Console.WriteLine($"UI_LIVE_PROGRESS_CHECKS_OK english_keys={englishMap.Count} phases={Enum.GetValues<SearchPhaseKind>().Length}");
 return 0;
@@ -214,15 +216,24 @@ static void VerifySearchProgressGuards()
     Check(!SearchProgressGuards.ShouldStoreInRouteCache(isSearchCompletion: true, stopRequested: false, isPreliminary: true),
         "Preliminary result MUST NOT pollute routeCache.");
 
-    // BetterWorldline guard: ONLY completed C# SearchCompletion without player input or showcase mode
+    // BetterWorldline guard: completed C# SearchCompletion (including cache restore) or exact winning RouteAdoption,
+    // never preliminary, unwon adoption, CurrentTurnAdoption, player-interrupted, showcase, or non-C#.
     Check(SearchProgressGuards.ShouldObserveForBetterWorldline(
             showcaseMode: false, completedCSharpSearch: true, playerInputObserved: false,
             isSearchCompletion: true, isPreliminary: false),
         "Completed C# SearchCompletion should be observed for BetterWorldline.");
+    Check(SearchProgressGuards.ShouldObserveForBetterWorldline(
+            showcaseMode: false, completedCSharpSearch: true, playerInputObserved: false,
+            isSearchCompletion: false, isPreliminary: false, isRouteAdoptionWithExactVictory: true),
+        "Exact winning RouteAdoption should be observed for BetterWorldline.");
     Check(!SearchProgressGuards.ShouldObserveForBetterWorldline(
             showcaseMode: false, completedCSharpSearch: true, playerInputObserved: false,
-            isSearchCompletion: false, isPreliminary: false),
-        "RouteAdoption MUST NOT trigger BetterWorldline comparison.");
+            isSearchCompletion: false, isPreliminary: false, isRouteAdoptionWithExactVictory: false),
+        "Unwon RouteAdoption / CurrentTurnAdoption MUST NOT trigger BetterWorldline comparison.");
+    Check(!SearchProgressGuards.ShouldObserveForBetterWorldline(
+            showcaseMode: false, completedCSharpSearch: true, playerInputObserved: false,
+            isSearchCompletion: false, isPreliminary: true, isRouteAdoptionWithExactVictory: true),
+        "Preliminary result MUST NOT trigger BetterWorldline comparison even when winning.");
     Check(!SearchProgressGuards.ShouldObserveForBetterWorldline(
             showcaseMode: false, completedCSharpSearch: true, playerInputObserved: true,
             isSearchCompletion: true, isPreliminary: false),
@@ -255,6 +266,7 @@ static void VerifyRuntimeAndOverlayInvariants(
     string controllerPath,
     string overlayPath,
     string snapshotPath,
+    string worldlineTrackerPath,
     Dictionary<string, string> englishMap)
 {
     string controller = File.ReadAllText(controllerPath);
@@ -268,8 +280,30 @@ static void VerifyRuntimeAndOverlayInvariants(
         "SolverController must guard BetterWorldline observation with SearchProgressGuards.ShouldObserveForBetterWorldline.");
     Check(controller.Contains("SolverText.Get(\"方案就绪 · 已采用当前路线\")", StringComparison.Ordinal),
         "MarkRouteAdopted must localize its status string via SolverText.Get.");
+    Check(controller.Contains("SolverOverlay.PreservePostCombatWorldlineBanner(", StringComparison.Ordinal),
+        "SolverController.ResetCore must preserve post-combat BetterWorldline floating bar on combat_ended.");
+    Check(Regex.IsMatch(controller, @"RecordBetterWorldline\(\)[\s\S]{0,160}SolverOverlay\.RefreshControls\(\)", RegexOptions.Singleline),
+        "SolverController.RecordBetterWorldline must actively refresh SolverOverlay controls.");
+
+    string tracker = File.ReadAllText(worldlineTrackerPath);
+    Check(!tracker.Contains("result.BoundaryReason == SearchBoundaryReason.None", StringComparison.Ordinal),
+        "WorldlineAnchorTracker must not reject winning routes solely due to non-None BoundaryReason.");
+    Check(!tracker.Contains("result.ActionLimitTruncations == 0", StringComparison.Ordinal),
+        "WorldlineAnchorTracker must not reject winning routes solely due to unrelated ActionLimitTruncations.");
+    Check(tracker.Contains("WorldlineComparison.TryQualifySearch(", StringComparison.Ordinal),
+        "WorldlineAnchorTracker must evaluate eligibility via WorldlineComparison.TryQualifySearch.");
+    Check(tracker.Contains("[CombatSolver/Worldline] skip stage=", StringComparison.Ordinal),
+        "WorldlineAnchorTracker must emit structured skip diagnostic logs.");
+    Check(!Regex.IsMatch(tracker, @"if\s*\(\s*verdict\s*==\s*WorldlineVerdict\.RescueVictory\s*\)\s*\{[^}]*return;", RegexOptions.Singleline),
+        "WorldlineAnchorTracker.Publish must confirm RescueVictory instead of returning early.");
 
     string overlay = File.ReadAllText(overlayPath);
+    Check(overlay.Contains("CreateWorldlineBanner()", StringComparison.Ordinal)
+        && overlay.Contains("RefreshWorldlineBanner()", StringComparison.Ordinal)
+        && overlay.Contains("PreservePostCombatWorldlineBanner(", StringComparison.Ordinal),
+        "SolverOverlay must render an independent in-combat golden worldline banner and post-combat floating bar.");
+    Check(!Regex.IsMatch(overlay, @"RefreshFeedbackBanner\(\)[\s\S]{0,1200}else\s+if\s*\(\s*CombatBugReportExporter\.CurrentWorldline", RegexOptions.Singleline),
+        "SolverOverlay.RefreshFeedbackBanner must not hide BetterWorldline behind an else-if anomaly branch.");
     Check(overlay.Contains("SearchPhaseText.Format(progress.PhaseKind, progress.PhaseFocusTurn)", StringComparison.Ordinal),
         "SolverOverlay.ShowProgress must format search phases via SearchPhaseText.Format.");
     Check(!overlay.Contains("StartsWith(\"正在搜索\"", StringComparison.Ordinal),

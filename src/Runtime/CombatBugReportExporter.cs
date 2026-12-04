@@ -318,29 +318,45 @@ internal static class CombatBugReportExporter
         }).GetAwaiter().GetResult();
     }
 
-    internal static void ConfirmWorldline(string anchorId, string candidateId, long sequence,
+    internal static bool ConfirmWorldline(string anchorId, string candidateId, long sequence,
         WorldlineWitnessKind kind, int anchorRootTurn, int candidateRootTurn,
         WorldlineValue anchor, WorldlineValue candidate)
     {
         if (_currentSession is not { } session)
-            return;
-        bool confirmed = QueueBackground(() =>
         {
-            if (session.WorldlineAnchorId != anchorId || session.Recording is not { IncompleteReason: null }
-                || FindWorldlineCheckpoint(session, anchorId) is not { EventCursor: long anchorCursor }
-                || FindWorldlineCheckpoint(session, candidateId) is not
-                    { EventCursor: long candidateCursor } checkpoint
-                || sequence < anchorCursor || sequence >= candidateCursor
-                || (kind == WorldlineWitnessKind.ReSearch && !checkpoint.Searchable)
-                || (kind == WorldlineWitnessKind.CombatVictory && checkpoint.Label != "worldline_pre_end"))
-                return false;
+            Entry.Logger.Info($"[CombatSolver/Worldline] skip stage=exporter reason=no_current_session kind={kind}");
+            return false;
+        }
+        (bool confirmed, string? rejectReason) = QueueBackground(() =>
+        {
+            if (session.WorldlineAnchorId != anchorId)
+                return (false, "anchor_id_mismatch");
+            if (session.Recording is not { IncompleteReason: null })
+                return (false, "unclean_recording");
+            if (FindWorldlineCheckpoint(session, anchorId) is not { EventCursor: long anchorCursor })
+                return (false, "missing_anchor_checkpoint");
+            if (FindWorldlineCheckpoint(session, candidateId) is not { EventCursor: long candidateCursor } checkpoint)
+                return (false, "missing_candidate_checkpoint");
+            if (sequence < anchorCursor || sequence >= candidateCursor)
+                return (false, $"divergence_cursor_out_of_range({sequence}<{anchorCursor}..{candidateCursor})");
+            if (kind == WorldlineWitnessKind.ReSearch && !checkpoint.Searchable)
+                return (false, "candidate_not_searchable");
+            if (kind == WorldlineWitnessKind.CombatVictory && checkpoint.Label != "worldline_pre_end")
+                return (false, $"candidate_label_mismatch({checkpoint.Label})");
             WorldlineWitness witness = new(session.SessionId, anchorId, candidateId, sequence, kind,
                 anchorRootTurn, candidateRootTurn, anchor, candidate);
             session.Worldline = witness;
-            return true;
+            return (true, (string?)null);
         }).GetAwaiter().GetResult();
-        if (confirmed)
-            SolverController.RecordBetterWorldline();
+        if (!confirmed)
+        {
+            Entry.Logger.Info(
+                $"[CombatSolver/Worldline] skip stage=exporter reason={rejectReason} kind={kind} " +
+                $"anchor={anchorId} candidate={candidateId} seq={sequence}");
+            return false;
+        }
+        SolverController.RecordBetterWorldline();
+        return true;
     }
 
     private static ForensicCheckpoint? FindWorldlineCheckpoint(ForensicSession session, string id)

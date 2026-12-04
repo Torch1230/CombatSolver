@@ -22,7 +22,10 @@ internal readonly record struct WorldlineValue(
 internal sealed record WorldlineWitness(
     string SessionId, string AnchorCheckpointId, string CandidateCheckpointId,
     long PlayerDivergenceEvent, WorldlineWitnessKind Kind, int AnchorRootTurn, int CandidateRootTurn,
-    WorldlineValue Anchor, WorldlineValue Candidate);
+    WorldlineValue Anchor, WorldlineValue Candidate)
+{
+    public bool IsRescueVictory => !Anchor.Won && Candidate.Won;
+}
 
 internal readonly record struct WorldlineLegacyHpLoss(
     string Kind, int Before, int After, int Reduction, int AdditionalPotionCount,
@@ -30,9 +33,82 @@ internal readonly record struct WorldlineLegacyHpLoss(
 
 internal static class WorldlineComparison
 {
-    public static bool IsCompleteSearch(bool freshCSharp, bool stopped, bool completed,
-        bool exactTerminal, int actionLimitTruncations)
-        => freshCSharp && !stopped && completed && exactTerminal && actionLimitTruncations == 0;
+    /// <summary>
+    /// Evaluates whether a search result can establish or tighten a BetterWorldline anchor
+    /// or serve as a mid-combat ReSearch comparison candidate.
+    /// Exact centi-precision winning routes qualify regardless of search-widening boundary limits,
+    /// unrelated branch action-limit truncations, PlayerTarget early stops, route-cache restoration,
+    /// or full-route RouteAdoption. Defeat anchors require a non-adopted, completed search.
+    /// </summary>
+    public static bool TryQualifySearch(
+        bool isSearchCompletion,
+        bool isRouteAdoption,
+        bool isPreliminary,
+        bool stopped,
+        bool hasExactCentiTerminal,
+        bool terminalWon,
+        bool defeatTerminalEligible,
+        bool defeatSearchCompleted,
+        out string? skipReason)
+    {
+        if (stopped)
+        {
+            skipReason = "stopped_by_user";
+            return false;
+        }
+        if (isPreliminary)
+        {
+            skipReason = "preliminary_result";
+            return false;
+        }
+        if (!isSearchCompletion && !isRouteAdoption)
+        {
+            skipReason = "unsupported_result_scope";
+            return false;
+        }
+        if (!hasExactCentiTerminal)
+        {
+            skipReason = "no_exact_terminal";
+            return false;
+        }
+        if (terminalWon)
+        {
+            skipReason = null;
+            return true;
+        }
+        if (isRouteAdoption)
+        {
+            skipReason = "unwon_route_adoption";
+            return false;
+        }
+        if (!defeatTerminalEligible)
+        {
+            skipReason = "not_defeat_terminal";
+            return false;
+        }
+        if (!defeatSearchCompleted)
+        {
+            skipReason = "incomplete_defeat_search";
+            return false;
+        }
+        skipReason = null;
+        return true;
+    }
+
+    public static bool ShouldConfirmCandidate(
+        WorldlineVerdict verdict,
+        WorldlineWitnessKind kind,
+        WorldlineValue? previousCandidate,
+        WorldlineValue candidate,
+        bool preserveResources)
+    {
+        if (verdict is not (WorldlineVerdict.Improved or WorldlineVerdict.RescueVictory))
+            return false;
+        if (kind == WorldlineWitnessKind.CombatVictory || previousCandidate is not { } previous)
+            return true;
+        return Compare(previous, candidate, preserveResources)
+            is WorldlineVerdict.Improved or WorldlineVerdict.RescueVictory;
+    }
 
     public static bool CanTighten(bool sameRoot, bool samePolicy, bool diverged, WorldlineVerdict verdict)
         => sameRoot && samePolicy && !diverged && verdict is WorldlineVerdict.Improved or WorldlineVerdict.RescueVictory;

@@ -50,25 +50,66 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
     public void ObserveSearch(CombatState combat, WorldlineSearchInput input, SolverResult result, string? checkpointId)
     {
         var (root, _, policy, settings, bottles, _) = input;
-        if (_invalid || checkpointId == null || !Eligible(combat)
-            || result.ExactTerminalRouteKey is not { HasCentiPrecision: true } terminal
-            || !WorldlineComparison.IsCompleteSearch(
-                !result.WasRestoredFromCache && !result.IsPreliminary
-                    && result.ResultScope == SolverResultScope.SearchCompletion,
-                stopped: false,
-                result.StopReason is not (SearchStopReason.None or SearchStopReason.PlayerTarget
-                    or SearchStopReason.ActionLimit or SearchStopReason.CapacityLimit),
-                (terminal.Won && result.BoundaryReason == SearchBoundaryReason.None)
-                    || (result.IsDefeatProven && !terminal.Survives && !terminal.IsEventDefeat),
-                result.ActionLimitTruncations))
+        if (_invalid)
+        {
+            LogSkip("observe", "already_invalid", $"turn={root.StartTurnNumber}");
             return;
+        }
+        if (checkpointId == null)
+        {
+            LogSkip("observe", "missing_checkpoint", $"turn={root.StartTurnNumber}");
+            return;
+        }
+        if (!TryCheckEligible(combat, out string? ineligibleReason))
+        {
+            LogSkip("observe", ineligibleReason!, $"turn={root.StartTurnNumber}");
+            return;
+        }
+        if (result.ExactTerminalRouteKey is not { } rawTerminal)
+        {
+            LogSkip("observe", "no_exact_terminal",
+                $"turn={root.StartTurnNumber} scope={result.ResultScope} stop={result.StopReason} boundary={result.BoundaryReason}");
+            return;
+        }
+        if (!rawTerminal.HasCentiPrecision)
+        {
+            LogSkip("observe", "missing_centi_precision",
+                $"turn={root.StartTurnNumber} won={rawTerminal.Won} scope={result.ResultScope}");
+            return;
+        }
+
+        HotRouteKey terminal = rawTerminal;
+        bool defeatTerminalEligible = !terminal.Won && !terminal.Survives && !terminal.IsEventDefeat
+            && (result.IsDefeatProven || result.OnlyDeathRoutesFound);
+        bool defeatSearchCompleted = result.StopReason is not (SearchStopReason.None or SearchStopReason.PlayerTarget
+            or SearchStopReason.ActionLimit or SearchStopReason.CapacityLimit);
+        if (!WorldlineComparison.TryQualifySearch(
+                isSearchCompletion: result.ResultScope == SolverResultScope.SearchCompletion,
+                isRouteAdoption: result.ResultScope == SolverResultScope.RouteAdoption,
+                isPreliminary: result.IsPreliminary,
+                stopped: false,
+                hasExactCentiTerminal: terminal.HasCentiPrecision,
+                terminalWon: terminal.Won,
+                defeatTerminalEligible: defeatTerminalEligible,
+                defeatSearchCompleted: defeatSearchCompleted,
+                out string? qualifySkipReason))
+        {
+            LogSkip("observe", qualifySkipReason!,
+                $"turn={root.StartTurnNumber} won={terminal.Won} scope={result.ResultScope} " +
+                $"stop={result.StopReason} boundary={result.BoundaryReason} " +
+                $"defeat_proven={result.IsDefeatProven} only_death={result.OnlyDeathRoutesFound}");
+            return;
+        }
 
         WorldlineValue value = ReadTerminal(in terminal);
         if (_anchor is { } anchor)
         {
             bool samePolicy = MatchesPolicy(anchor, settings, policy.TheftPolicy);
             if (!samePolicy)
+            {
+                LogSkip("observe", "policy_changed", $"turn={root.StartTurnNumber}");
                 return;
+            }
             bool sameRoot = _followedActions == 0 && root.LiveStamp == anchor.Root.LiveStamp
                 && policy.RelicTargets.SequenceEqual(anchor.Policy.RelicTargets)
                 && policy.GrowthOpportunityTargets.RequiredRewards == anchor.Policy.GrowthOpportunityTargets.RequiredRewards
@@ -77,22 +118,46 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
             if (!WorldlineComparison.CanTighten(sameRoot, samePolicy, HasSettledPlayerDivergence,
                 WorldlineComparison.Compare(anchor.Value, value, _prefix!.PreservesResources)))
             {
-                if (HasSettledPlayerDivergence && terminal.Won && _pending == null)
+                if (!HasSettledPlayerDivergence)
                 {
-                    if (!_prefix!.Matches(root.HotRoot, anchor.Bottles, root.PlayerIdentity.PotionSlots, victory: false))
-                    {
-                        Invalidate("suffix_root_mismatch");
-                        return;
-                    }
-                    VerifySuffix(result, terminal, checkpointId, anchor);
+                    LogSkip("observe", sameRoot ? "anchor_not_tightened" : "no_player_divergence",
+                        $"turn={root.StartTurnNumber} followed={_followedActions}");
+                    return;
                 }
+                if (!terminal.Won)
+                {
+                    LogSkip("observe", "candidate_not_won", $"turn={root.StartTurnNumber}");
+                    return;
+                }
+                if (_pending != null)
+                {
+                    LogSkip("observe", "pending_action_unsettled", $"turn={root.StartTurnNumber}");
+                    return;
+                }
+                if (!_prefix!.Matches(root.HotRoot, anchor.Bottles, root.PlayerIdentity.PotionSlots, victory: false))
+                {
+                    Invalidate("suffix_root_mismatch");
+                    return;
+                }
+                VerifySuffix(result, terminal, checkpointId, anchor);
                 return;
             }
         }
 
         WorldlineReplay origin = new(input);
-        if (!origin.AllowsAnchor(in terminal) || !CombatBugReportExporter.PinWorldlineAnchor(checkpointId))
+        if (!origin.AllowsAnchor(in terminal))
+        {
+            LogSkip("anchor", "hard_potion_constraint_unsatisfied",
+                $"turn={root.StartTurnNumber} checkpoint={checkpointId} won={terminal.Won}");
             return;
+        }
+        if (!CombatBugReportExporter.PinWorldlineAnchor(checkpointId))
+        {
+            LogSkip("anchor", "pin_checkpoint_failed",
+                $"turn={root.StartTurnNumber} checkpoint={checkpointId}");
+            return;
+        }
+        bool tightened = _anchor != null;
         SolverPotionDirective[] directives = bottles.Select((potion, slot) => potion == null
             ? SolverPotionDirective.Smart
             : policy.PotionStrategy.Directives.FirstOrDefault(entry =>
@@ -101,6 +166,12 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
             value with { PostCombatRelicHeal = origin.AnchorRelicHeal(in terminal) },
             checkpointId, result.BestNode.Actions.ToArray(), result.TurnSetupChoices.ToArray(), bottles, directives);
         _prefix = origin;
+        Entry.Logger.Info(
+            $"[CombatSolver/Worldline] {(tightened ? "anchor_tightened" : "anchor_set")} " +
+            $"checkpoint={checkpointId} turn={root.StartTurnNumber} won={terminal.Won} " +
+            $"hp_loss={terminal.ProjectedBattleHpLost} potions={terminal.ProjectedBattlePotionCount} " +
+            $"scope={result.ResultScope} cached={result.WasRestoredFromCache} " +
+            $"stop={result.StopReason} boundary={result.BoundaryReason} action_truncs={result.ActionLimitTruncations}");
         if (policy.IncludeTurnSetup)
             _pending = new(null, HotAction.TurnSetup(), "system", 0, CountPrimaryEscapes(combat), []);
         if (_executor != null)
@@ -234,13 +305,67 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
 
     public void ConfirmVictory(CombatState combat)
     {
-        if (!ReferenceEquals(combat, _combat) || _end is not { Escape: false, CheckpointId: { } checkpoint } sample
-            || _anchor is not { } anchor || !Eligible(combat)
-            || !MatchesPolicy(anchor, SolverSettings.Capture(), SolverController.ResolveTheftPolicy(combat))
-            || !Settle(sample.Root, sample.Bottles, victory: true) || !HasSettledPlayerDivergence
-            || !WorldlineComparison.IsVictoryWitness(nativeVictory: true, _prefix!.IsVictory, _prefix.PlayerHp > 0)
-            || !_prefix!.TryValue(out var candidate))
+        if (_invalid)
+        {
+            LogSkip("confirm_victory", "already_invalid");
             return;
+        }
+        if (_anchor is not { } anchor)
+        {
+            LogSkip("confirm_victory", "no_anchor");
+            return;
+        }
+        if (!ReferenceEquals(combat, _combat))
+        {
+            LogSkip("confirm_victory", "combat_mismatch");
+            return;
+        }
+        if (_end is not { } sample)
+        {
+            LogSkip("confirm_victory", "missing_pre_end_snapshot");
+            return;
+        }
+        if (sample.Escape)
+        {
+            LogSkip("confirm_victory", "primary_escaped");
+            return;
+        }
+        if (sample.CheckpointId is not { } checkpoint)
+        {
+            LogSkip("confirm_victory", "missing_pre_end_checkpoint");
+            return;
+        }
+        if (!TryCheckEligible(combat, out string? ineligibleReason))
+        {
+            LogSkip("confirm_victory", ineligibleReason!);
+            return;
+        }
+        if (!MatchesPolicy(anchor, SolverSettings.Capture(), SolverController.ResolveTheftPolicy(combat)))
+        {
+            LogSkip("confirm_victory", "policy_changed");
+            return;
+        }
+        if (!Settle(sample.Root, sample.Bottles, victory: true))
+        {
+            LogSkip("confirm_victory", "settle_failed");
+            return;
+        }
+        if (!HasSettledPlayerDivergence)
+        {
+            LogSkip("confirm_victory", "no_player_divergence");
+            return;
+        }
+        if (!WorldlineComparison.IsVictoryWitness(nativeVictory: true, _prefix!.IsVictory, _prefix.PlayerHp > 0))
+        {
+            LogSkip("confirm_victory", "victory_witness_mismatch",
+                $"sim_victory={_prefix.IsVictory} sim_hp={_prefix.PlayerHp}");
+            return;
+        }
+        if (!_prefix.TryValue(out var candidate))
+        {
+            LogSkip("confirm_victory", "candidate_policy_unsatisfied");
+            return;
+        }
         Publish(anchor, candidate, checkpoint, WorldlineWitnessKind.CombatVictory, candidate.Turn);
     }
 
@@ -252,13 +377,34 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
         WorldlineReplay candidate = _prefix!.Fork();
         foreach (PlanAction action in result.BestNode.Actions)
         {
-            if (!candidate.TryBind(action, out HotAction bound)
-                || !TryStep(candidate, bound, ExpectedChoices(action)))
+            if (!candidate.TryBind(action, out HotAction bound))
+            {
+                LogSkip("verify_suffix", "action_bind_failed", $"turn={action.Turn} kind={action.Kind}");
                 return;
+            }
+            if (!TryStep(candidate, bound, ExpectedChoices(action)))
+            {
+                LogSkip("verify_suffix", "action_step_failed", $"turn={action.Turn} kind={action.Kind}");
+                return;
+            }
         }
-        if (candidate.PlayerHp != terminal.PlayerHp || candidate.PlayerMaxHp != terminal.EndPlayerMaxHp
-            || !candidate.TryValue(out var value) || value.Turn != terminal.CombatEndedTurn)
+        if (candidate.PlayerHp != terminal.PlayerHp || candidate.PlayerMaxHp != terminal.EndPlayerMaxHp)
+        {
+            LogSkip("verify_suffix", "terminal_hp_mismatch",
+                $"replay_hp={candidate.PlayerHp}/{candidate.PlayerMaxHp} terminal_hp={terminal.PlayerHp}/{terminal.EndPlayerMaxHp}");
             return;
+        }
+        if (!candidate.TryValue(out var value))
+        {
+            LogSkip("verify_suffix", "candidate_policy_unsatisfied", $"turn={result.StartTurnNumber}");
+            return;
+        }
+        if (value.Turn != terminal.CombatEndedTurn)
+        {
+            LogSkip("verify_suffix", "terminal_turn_mismatch",
+                $"replay_turn={value.Turn} terminal_turn={terminal.CombatEndedTurn}");
+            return;
+        }
         Publish(anchor, value, checkpointId, WorldlineWitnessKind.ReSearch, result.StartTurnNumber);
     }
 
@@ -266,27 +412,74 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
         WorldlineWitnessKind kind, int candidateRootTurn)
     {
         WorldlineVerdict verdict = WorldlineComparison.Compare(anchor.Value, candidate, _prefix!.PreservesResources);
-        if (verdict == WorldlineVerdict.RescueVictory)
+        if (verdict is not (WorldlineVerdict.Improved or WorldlineVerdict.RescueVictory))
         {
-            Entry.Logger.Info("[CombatSolver/Worldline] verdict=RescueVictory");
+            LogSkip("publish", $"verdict_{verdict}",
+                $"kind={kind} anchor_hp_loss={anchor.Value.ProjectedBattleHpLost} " +
+                $"candidate_hp_loss={candidate.ProjectedBattleHpLost} " +
+                $"net_delta_centi={candidate.NetValueCenti - anchor.Value.NetValueCenti}");
             return;
         }
-        if (verdict == WorldlineVerdict.Improved && _divergence is long sequence
-            && (kind == WorldlineWitnessKind.CombatVictory
-                || CombatBugReportExporter.CurrentWorldline is not { } previous
-                || WorldlineComparison.Compare(previous.Candidate, candidate, _prefix.PreservesResources)
-                    == WorldlineVerdict.Improved))
-            CombatBugReportExporter.ConfirmWorldline(anchor.CheckpointId, candidateId, sequence, kind,
-                anchor.Root.StartTurnNumber, candidateRootTurn, anchor.Value, candidate);
+        if (_divergence is not long sequence)
+        {
+            LogSkip("publish", "missing_divergence_sequence", $"kind={kind} verdict={verdict}");
+            return;
+        }
+        WorldlineValue? previousCandidate = CombatBugReportExporter.CurrentWorldline?.Candidate;
+        if (!WorldlineComparison.ShouldConfirmCandidate(
+                verdict,
+                kind,
+                previousCandidate,
+                candidate,
+                _prefix.PreservesResources))
+        {
+            LogSkip("publish", "not_better_than_previous",
+                $"kind={kind} verdict={verdict} candidate_hp_loss={candidate.ProjectedBattleHpLost}");
+            return;
+        }
+        if (verdict == WorldlineVerdict.RescueVictory)
+            Entry.Logger.Info($"[CombatSolver/Worldline] verdict=RescueVictory kind={kind} hp_loss={candidate.ProjectedBattleHpLost}");
+        if (CombatBugReportExporter.ConfirmWorldline(anchor.CheckpointId, candidateId, sequence, kind,
+                anchor.Root.StartTurnNumber, candidateRootTurn, anchor.Value, candidate))
+        {
+            Entry.Logger.Info(
+                $"[CombatSolver/Worldline] confirmed kind={kind} verdict={verdict} " +
+                $"anchor={anchor.CheckpointId} candidate={candidateId} " +
+                $"hp_loss={anchor.Value.ProjectedBattleHpLost}->{candidate.ProjectedBattleHpLost} " +
+                $"potions={anchor.Value.ProjectedBattlePotionCount}->{candidate.ProjectedBattlePotionCount} " +
+                $"net_delta_centi={candidate.NetValueCenti - anchor.Value.NetValueCenti}");
+        }
     }
 
     private bool Eligible(CombatState state)
+        => TryCheckEligible(state, out _);
+
+    private bool TryCheckEligible(CombatState state, out string? reason)
     {
         uploadPolicy.Observe(state);
-        return state.Players.Count == 1 && RunManager.Instance.NetService.Type == NetGameType.Singleplayer
-            && uploadPolicy.AllowsPlayerUploadGuidance
-            && CombatBugReportExporter.HasCleanWorldlineRecording;
+        if (state.Players.Count != 1 || RunManager.Instance.NetService.Type != NetGameType.Singleplayer)
+        {
+            reason = "not_singleplayer";
+            return false;
+        }
+        if (!uploadPolicy.AllowsPlayerUploadGuidance)
+        {
+            reason = "upload_policy_disallowed";
+            return false;
+        }
+        if (!CombatBugReportExporter.HasCleanWorldlineRecording)
+        {
+            reason = "unclean_recording";
+            return false;
+        }
+        reason = null;
+        return true;
     }
+
+    private static void LogSkip(string stage, string reason, string? detail = null)
+        => Entry.Logger.Info(string.IsNullOrEmpty(detail)
+            ? $"[CombatSolver/Worldline] skip stage={stage} reason={reason}"
+            : $"[CombatSolver/Worldline] skip stage={stage} reason={reason} {detail}");
 
     private bool TryCapture(CombatState combat, out HotRootBundle root)
     {

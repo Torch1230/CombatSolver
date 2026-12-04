@@ -1226,6 +1226,7 @@ internal static partial class SolverController
                     && routeCache?.Read(rootSnapshot.Forecast) is { } cached)
                 {
                     token.ThrowIfCancellationRequested();
+                    search.CompletedCSharpSearch = true;
                     return cached;
                 }
                 Entry.Logger.Info($"[CombatSolver/Test] SEARCH_WORKER_START generation={generation} thread={System.Environment.CurrentManagedThreadId} main_thread={NGame.IsMainThread()}");
@@ -2234,6 +2235,7 @@ internal static partial class SolverController
             SearchCompletionNotifier.Notify(SearchCompletionNotificationKind.Canceled);
         CancelDeployment();
         Task deploymentReferenceRelease = DrainDeploymentReferenceReleases();
+        bool combatWonObserved = _combat.CombatWonObserved;
         _combat.Worldline.Dispose();
         _combat = new SolverCombatSession();
         _combatSolverDeploysCompleted = 0;
@@ -2254,6 +2256,20 @@ internal static partial class SolverController
         SolverOverlay.Hide();
         // 战斗重置隐藏界面，并登记下一个可操作边界的初始化请求。
         SolverOverlay.MarkInitializationPending();
+        if (string.Equals(reason, "combat_ended", StringComparison.Ordinal)
+            && CombatBugReportExporter.SelectedWorldline is { } postCombatWorldline
+            && (combatWonObserved || postCombatWorldline.Kind == WorldlineWitnessKind.CombatVictory))
+        {
+            SolverOverlay.PreservePostCombatWorldlineBanner(NGame.Instance, postCombatWorldline, combatWonObserved);
+        }
+        else if (string.Equals(reason, "combat_starting", StringComparison.Ordinal))
+        {
+            SolverOverlay.OnCombatStartingForWorldlineBanner();
+        }
+        else
+        {
+            SolverOverlay.ClearPostCombatWorldlineBanner();
+        }
         Task referenceRelease = Task.WhenAll(
             searchReferenceRelease,
             deploymentReferenceRelease,
@@ -2590,12 +2606,16 @@ internal static partial class SolverController
 
     internal static void ConfirmWorldlineVictory(CombatRoom room)
     {
+        _combat.CombatWonObserved = true;
         if (CombatManager.Instance.DebugOnlyGetState() is { } state && ReferenceEquals(state.RunState.CurrentRoom, room))
             _combat.Worldline.ConfirmVictory(state);
     }
 
     internal static void RecordBetterWorldline()
-        => _combat.BugReportIssues.Record(CombatBugReportIssueKind.BetterWorldline);
+    {
+        _combat.BugReportIssues.Record(CombatBugReportIssueKind.BetterWorldline);
+        SolverOverlay.RefreshControls();
+    }
 
     internal static void RecordSearchResultStale(SolverSearchSession search)
         => _combat.BugReportIssues.Record(
@@ -2768,15 +2788,42 @@ internal static partial class SolverController
             result,
             DescribeReplanAudit(),
             precomputedStateText: search.WorldlineInput?.Root.ContinuationStamp.StateText);
+        bool isRouteAdoptionWithExactVictory = result.ResultScope == SolverResultScope.RouteAdoption
+            && result.ExactTerminalRouteKey is { Won: true, HasCentiPrecision: true };
         if (SearchProgressGuards.ShouldObserveForBetterWorldline(
                 _combat.ShowcaseMode,
                 search.CompletedCSharpSearch,
                 search.PlayerInputObserved,
                 result.ResultScope == SolverResultScope.SearchCompletion,
-                result.IsPreliminary)
-            && search.WorldlineInput is { } comparison)
+                result.IsPreliminary,
+                isRouteAdoptionWithExactVictory))
         {
-            _combat.Worldline.ObserveSearch(searchedState, comparison, result, completedCheckpointId);
+            if (search.WorldlineInput is { } comparison)
+            {
+                _combat.Worldline.ObserveSearch(searchedState, comparison, result, completedCheckpointId);
+            }
+            else
+            {
+                Entry.Logger.Info(
+                    $"[CombatSolver/Worldline] skip stage=controller reason=missing_worldline_input " +
+                    $"turn={result.StartTurnNumber} scope={result.ResultScope}");
+            }
+        }
+        else if (!_combat.ShowcaseMode)
+        {
+            _ = SearchProgressGuards.TryObserveForBetterWorldline(
+                _combat.ShowcaseMode,
+                search.CompletedCSharpSearch,
+                search.PlayerInputObserved,
+                result.ResultScope == SolverResultScope.SearchCompletion,
+                result.IsPreliminary,
+                isRouteAdoptionWithExactVictory,
+                out string? observeSkipReason);
+            Entry.Logger.Info(
+                $"[CombatSolver/Worldline] skip stage=controller reason={observeSkipReason ?? "unknown"} " +
+                $"turn={result.StartTurnNumber} scope={result.ResultScope} " +
+                $"csharp={search.CompletedCSharpSearch} cached={result.WasRestoredFromCache} " +
+                $"player_input={search.PlayerInputObserved} prelim={result.IsPreliminary}");
         }
         SolverOverlaySnapshot completedSnapshot = currentTurnAdopted
             ? SolverOverlaySnapshot.CaptureCurrentTurn(SolverCurrentTurnPreview.FromResult(result))

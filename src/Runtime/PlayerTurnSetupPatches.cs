@@ -1035,13 +1035,16 @@ internal static class PlayerTurnSetupCoordinator
             if (result.TurnSetupChoices.Count == 0)
                 throw new InvalidOperationException("原生页面已经请求选牌，但回合准备搜索没有返回计划选择。");
             SearchTakeoverRequest? completed = active.Interaction.CompleteTakeover();
+            bool isRouteAdoptionWithExactVictory = result.ResultScope == SolverResultScope.RouteAdoption
+                && result.ExactTerminalRouteKey is { Won: true, HasCentiPrecision: true };
             if (!active.Interaction.StopRequested && completed?.StopAfterResult != true
                 && SearchProgressGuards.ShouldObserveForBetterWorldline(
                     showcaseMode: false,
                     completedCSharpSearch: true,
                     playerInputObserved: false,
                     result.ResultScope == SolverResultScope.SearchCompletion,
-                    result.IsPreliminary)
+                    result.IsPreliminary,
+                    isRouteAdoptionWithExactVictory)
                 && context.WorldlineInput is { } worldline)
                 SolverController.ObserveWorldlineSetupSearch(active.Combat, worldline, result, context.WorldlineCheckpointId);
             active.Result = result;

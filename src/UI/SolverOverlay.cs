@@ -111,8 +111,22 @@ internal static class SolverOverlay
     private static Label? _feedbackBannerLabel;
     private static Button? _feedbackUploadButton;
     private static SolverButtonStyle? _renderedFeedbackUploadButtonStyle;
+    private static PanelContainer? _worldlineBanner;
+    private static Label? _worldlineBannerLabel;
+    private static Button? _worldlineUploadButton;
+    private static SolverButtonStyle? _renderedWorldlineUploadButtonStyle;
+    private static readonly WorldlineBannerState WorldlineBannerState = new();
+    private static CanvasLayer? _postCombatWorldlineLayer;
+    private static PanelContainer? _postCombatWorldlinePanel;
+    private static Label? _postCombatWorldlineLabel;
+    private static Button? _postCombatWorldlineUploadButton;
+    private static Button? _postCombatWorldlineCloseButton;
+    private static SolverButtonStyle? _renderedPostCombatUploadButtonStyle;
+    private static Viewport? _postCombatViewport;
     private static string? _activeFeedbackPromptKey;
     private static FeedbackUploadOutcome _feedbackUploadOutcome;
+    private static string? _activeWorldlinePromptKey;
+    private static FeedbackUploadOutcome _worldlineUploadOutcome;
     private static bool _feedbackUploadInProgress;
     private static bool _feedbackUploadDialogOpen;
     private static HBoxContainer? _theftPolicyControls;
@@ -190,6 +204,8 @@ internal static class SolverOverlay
     {
         _activeFeedbackPromptKey = null;
         _feedbackUploadOutcome = FeedbackUploadOutcome.None;
+        _activeWorldlinePromptKey = null;
+        _worldlineUploadOutcome = FeedbackUploadOutcome.None;
     }
 
     internal static bool TheftPolicyVisibleForTesting
@@ -202,9 +218,16 @@ internal static class SolverOverlay
             && _feedbackBannerLabel.Text.Contains(
                 SolverUiTokens.BugReportUploadInstruction,
                 StringComparison.Ordinal);
+    internal static bool WorldlineBannerVisibleForTesting
+        => _worldlineBanner?.Visible == true;
+    internal static bool PostCombatWorldlineBarVisibleForTesting
+        => _postCombatWorldlineLayer != null
+            && GodotObject.IsInstanceValid(_postCombatWorldlineLayer)
+            && _postCombatWorldlineLayer.Visible
+            && _postCombatWorldlinePanel?.Visible == true;
     internal static bool FeedbackQuickSubmitButtonVisibleForTesting
-        => _feedbackBanner?.Visible == true
-            && _feedbackUploadButton?.Visible == true;
+        => (_feedbackBanner?.Visible == true && _feedbackUploadButton?.Visible == true)
+            || (_worldlineBanner?.Visible == true && _worldlineUploadButton?.Visible == true);
     internal static string? ExecuteButtonTextForTesting => _executeButton?.Text;
     internal static bool ExecuteButtonDisabledForTesting => _executeButton?.Disabled ?? true;
     internal static void PressExecuteButtonForTesting()
@@ -1544,6 +1567,7 @@ internal static class SolverOverlay
             return;
 
         RefreshFeedbackBanner();
+        RefreshWorldlineBanner();
         RefreshGuidanceHints();
 
         bool solverDisabled = SolverController.SolverDisabled;
@@ -1748,6 +1772,11 @@ internal static class SolverOverlay
         bool wereDetailsVisible = _detailsVisible;
         SolverOverlayPresentation presentation = _presentation;
         bool wasWaitingForNextTurnPlan = _waitingForNextTurnPlan;
+        bool hadPostCombatBar = _postCombatWorldlineLayer != null
+            && GodotObject.IsInstanceValid(_postCombatWorldlineLayer)
+            && _postCombatWorldlineLayer.Visible
+            && WorldlineBannerState.PostCombatWitness != null;
+        DisposePostCombatWorldlineLayer();
         CanvasLayer oldLayer = _layer;
         oldLayer.Visible = false;
         oldLayer.QueueFree();
@@ -1780,6 +1809,10 @@ internal static class SolverOverlay
         _feedbackBannerLabel = null;
         _feedbackUploadButton = null;
         _renderedFeedbackUploadButtonStyle = null;
+        _worldlineBanner = null;
+        _worldlineBannerLabel = null;
+        _worldlineUploadButton = null;
+        _renderedWorldlineUploadButtonStyle = null;
         _feedbackUploadInProgress = false;
         _feedbackUploadDialogOpen = false;
 
@@ -1856,6 +1889,14 @@ internal static class SolverOverlay
         ApplyOverlayOpacity();
         if (!wasVisible)
             Hide();
+        if (hadPostCombatBar && WorldlineBannerState.PostCombatWitness is not null)
+        {
+            EnsurePostCombatWorldlineBarCreated(host);
+            RefreshPostCombatWorldlineBanner();
+            ApplyPostCombatWorldlineLayout();
+            if (_postCombatWorldlineLayer != null && GodotObject.IsInstanceValid(_postCombatWorldlineLayer))
+                _postCombatWorldlineLayer.Visible = true;
+        }
         Entry.Logger.Info(
             $"[CombatSolver/Test] UI_THEME_APPLIED theme={SolverSettings.Current.OverlayTheme} " +
             $"opacity={SolverSettings.Current.OverlayOpacity:0.##}");
@@ -1929,6 +1970,7 @@ internal static class SolverOverlay
         contentColumns.AddChild(primaryColumn);
         _primaryColumn = primaryColumn;
         primaryColumn.AddChild(CreateFeedbackBanner());
+        primaryColumn.AddChild(CreateWorldlineBanner());
         primaryColumn.AddChild(CreateDivider());
 
         VBoxContainer lowerStack = new()
@@ -2296,6 +2338,56 @@ internal static class SolverOverlay
 
         _feedbackBanner.AddChild(row);
         return _feedbackBanner;
+    }
+
+    private static Control CreateWorldlineBanner()
+    {
+        _worldlineBanner = new PanelContainer
+        {
+            Name = "WorldlineBanner",
+            Visible = false,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
+        _worldlineBanner.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
+            SolverUiTokens.Palette.WorldlineBannerBackground,
+            SolverUiTokens.Palette.WorldlineBannerBorder,
+            SolverUiTokens.Radius.Small,
+            SolverUiTokens.Spacing.Md,
+            SolverUiTokens.Spacing.Sm));
+        HBoxContainer row = new()
+        {
+            Name = "WorldlineBannerRow",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
+        row.AddThemeConstantOverride("separation", SolverUiTokens.Spacing.Sm);
+
+        _worldlineBannerLabel = CreateTextLabel(
+            string.Empty,
+            SolverUiTokens.Type.Body,
+            SolverUiTokens.Palette.WorldlineGold,
+            FontType.Bold);
+        _worldlineBannerLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _worldlineBannerLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _worldlineBannerLabel.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        row.AddChild(_worldlineBannerLabel);
+
+        _worldlineUploadButton = SolverUiTokens.CreateButton(
+            SolverText.Get("一键提交"),
+            SolverButtonStyle.Highlight);
+        _worldlineUploadButton.Name = "WorldlineQuickSubmitButton";
+        _worldlineUploadButton.Visible = false;
+        _worldlineUploadButton.CustomMinimumSize = new Vector2(0, 30);
+        _worldlineUploadButton.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        _worldlineUploadButton.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        _worldlineUploadButton.Pressed += OnWorldlineQuickSubmitPressed;
+        _renderedWorldlineUploadButtonStyle = SolverButtonStyle.Highlight;
+        row.AddChild(_worldlineUploadButton);
+
+        _worldlineBanner.AddChild(row);
+        SolverLocaleRefresh.Bind(_worldlineBanner, RefreshWorldlineBanner);
+        return _worldlineBanner;
     }
 
     private static Button CreateHeaderButton(string text, float minimumWidth)
@@ -2731,6 +2823,44 @@ internal static class SolverOverlay
             Entry.Logger.Info("[CombatSolver/Test] UI_ACTION action=feedback_quick_submit_dialog");
     }
 
+    private static void OnWorldlineQuickSubmitPressed()
+    {
+        if (_feedbackUploadInProgress || _feedbackUploadDialogOpen
+            || _worldlineUploadOutcome == FeedbackUploadOutcome.Succeeded
+            || WorldlineBannerState.IsSubmitted(CombatBugReportExporter.SelectedWorldline))
+        {
+            return;
+        }
+        if (EnsureSettingsPanel()?.TriggerUploadDialogFromBanner() == true)
+            Entry.Logger.Info("[CombatSolver/Test] UI_ACTION action=worldline_quick_submit_dialog");
+    }
+
+    private static void OnPostCombatQuickSubmitPressed()
+    {
+        if (_feedbackUploadInProgress || _feedbackUploadDialogOpen
+            || _worldlineUploadOutcome == FeedbackUploadOutcome.Succeeded
+            || WorldlineBannerState.IsSubmitted(CombatBugReportExporter.SelectedWorldline))
+        {
+            return;
+        }
+        if ((_primaryColumn == null || !GodotObject.IsInstanceValid(_primaryColumn))
+            && NGame.Instance is { } host)
+        {
+            EnsureCreated(host);
+            if (_layer != null && GodotObject.IsInstanceValid(_layer))
+                _layer.Visible = false;
+        }
+        if (EnsureSettingsPanel()?.TriggerUploadDialogFromBanner() == true)
+            Entry.Logger.Info("[CombatSolver/Test] UI_ACTION action=post_combat_worldline_quick_submit_dialog");
+    }
+
+    private static void OnPostCombatWorldlineDismissed()
+    {
+        WorldlineBannerState.DismissPostCombat();
+        HidePostCombatWorldlineLayer();
+        Entry.Logger.Info("[CombatSolver/Test] UI_ACTION action=post_combat_worldline_dismissed");
+    }
+
     private static void OnBugReportUploadStateChanged(BugReportUploadUiState state)
     {
         switch (state)
@@ -2745,23 +2875,36 @@ internal static class SolverOverlay
             case BugReportUploadUiState.Succeeded:
                 _feedbackUploadDialogOpen = false;
                 _feedbackUploadInProgress = false;
-                _feedbackUploadOutcome = FeedbackUploadOutcome.Succeeded;
+                if (_activeFeedbackPromptKey != null)
+                    _feedbackUploadOutcome = FeedbackUploadOutcome.Succeeded;
+                if (CombatBugReportExporter.SelectedWorldline is { } uploadedWorldline)
+                {
+                    WorldlineBannerState.MarkSubmitted(uploadedWorldline);
+                    _worldlineUploadOutcome = FeedbackUploadOutcome.Succeeded;
+                }
                 break;
             case BugReportUploadUiState.Failed:
                 _feedbackUploadDialogOpen = false;
                 _feedbackUploadInProgress = false;
-                _feedbackUploadOutcome = FeedbackUploadOutcome.Failed;
+                if (_activeFeedbackPromptKey != null)
+                    _feedbackUploadOutcome = FeedbackUploadOutcome.Failed;
+                if (CombatBugReportExporter.SelectedWorldline != null)
+                    _worldlineUploadOutcome = FeedbackUploadOutcome.Failed;
                 break;
             case BugReportUploadUiState.Canceled:
                 _feedbackUploadDialogOpen = false;
                 _feedbackUploadInProgress = false;
                 _feedbackUploadOutcome = FeedbackUploadOutcome.None;
+                if (!WorldlineBannerState.IsSubmitted(CombatBugReportExporter.SelectedWorldline))
+                    _worldlineUploadOutcome = FeedbackUploadOutcome.None;
                 break;
             default:
                 _feedbackUploadDialogOpen = false;
                 break;
         }
         RefreshFeedbackBanner();
+        RefreshWorldlineBanner();
+        RefreshPostCombatWorldlineBanner();
     }
 
     private static void RefreshFeedbackBanner()
@@ -2772,7 +2915,6 @@ internal static class SolverOverlay
         string? text;
         Color tone;
         bool canQuickSubmit = false;
-        bool isWorldlineBanner = false;
         string? promptKey = null;
 
         if (SolverController.AllowsPlayerUploadGuidance && SolverController.UnexpectedReplanCount > 0)
@@ -2790,14 +2932,6 @@ internal static class SolverOverlay
             tone = Danger;
             canQuickSubmit = true;
             promptKey = "recommended";
-        }
-        else if (CombatBugReportExporter.CurrentWorldline is { } witness)
-        {
-            text = DescribeVerifiedWorldline(witness);
-            tone = SolverUiTokens.Palette.WorldlineGold;
-            canQuickSubmit = true;
-            isWorldlineBanner = true;
-            promptKey = $"worldline:{witness.SessionId}:{witness.Kind}:{witness.CandidateCheckpointId}";
         }
         else
         {
@@ -2826,15 +2960,9 @@ internal static class SolverOverlay
         {
             _feedbackBannerLabel.Text = text;
             _feedbackBannerLabel.AddThemeColorOverride("font_color", tone);
-            Color bannerBackground = isWorldlineBanner
-                ? SolverUiTokens.Palette.WorldlineBannerBackground
-                : SolverUiTokens.Palette.SurfaceRaised;
-            Color bannerBorder = isWorldlineBanner
-                ? SolverUiTokens.Palette.WorldlineBannerBorder
-                : SolverUiTokens.Palette.BorderSubtle;
             _feedbackBanner.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
-                bannerBackground,
-                bannerBorder,
+                SolverUiTokens.Palette.SurfaceRaised,
+                SolverUiTokens.Palette.BorderSubtle,
                 SolverUiTokens.Radius.Small,
                 SolverUiTokens.Spacing.Md,
                 SolverUiTokens.Spacing.Sm));
@@ -2848,47 +2976,11 @@ internal static class SolverOverlay
             _feedbackUploadButton.Visible = buttonVisible;
             if (buttonVisible)
             {
-                bool busy = _feedbackUploadInProgress || _feedbackUploadDialogOpen
-                    || _settingsPanel?.IsUploadBusy == true;
-                string buttonText;
-                bool disabled;
-                SolverButtonStyle buttonStyle;
-                if (_feedbackUploadInProgress)
-                {
-                    buttonText = SolverText.Get("提交中…");
-                    disabled = true;
-                    buttonStyle = SolverButtonStyle.Secondary;
-                }
-                else if (_feedbackUploadOutcome == FeedbackUploadOutcome.Succeeded)
-                {
-                    buttonText = SolverText.Get("已提交");
-                    disabled = true;
-                    buttonStyle = SolverButtonStyle.Positive;
-                }
-                else if (_feedbackUploadOutcome == FeedbackUploadOutcome.Failed)
-                {
-                    buttonText = SolverText.Get("重试提交");
-                    disabled = busy;
-                    buttonStyle = isWorldlineBanner
-                        ? SolverButtonStyle.Highlight
-                        : SolverButtonStyle.Danger;
-                }
-                else
-                {
-                    buttonText = SolverText.Get("一键提交");
-                    disabled = busy;
-                    buttonStyle = isWorldlineBanner
-                        ? SolverButtonStyle.Highlight
-                        : SolverButtonStyle.Primary;
-                }
-
-                _feedbackUploadButton.Text = buttonText;
-                _feedbackUploadButton.Disabled = disabled;
-                if (_renderedFeedbackUploadButtonStyle != buttonStyle)
-                {
-                    SolverUiTokens.ApplyButtonStyle(_feedbackUploadButton, buttonStyle);
-                    _renderedFeedbackUploadButtonStyle = buttonStyle;
-                }
+                ApplyQuickSubmitButtonState(
+                    _feedbackUploadButton,
+                    _feedbackUploadOutcome,
+                    isWorldlineBanner: false,
+                    ref _renderedFeedbackUploadButtonStyle);
             }
         }
 
@@ -2896,10 +2988,344 @@ internal static class SolverOverlay
             QueueResponsiveLayout();
     }
 
+    private static void RefreshWorldlineBanner()
+    {
+        if (_worldlineBanner == null || _worldlineBannerLabel == null
+            || !GodotObject.IsInstanceValid(_worldlineBanner)
+            || !GodotObject.IsInstanceValid(_worldlineBannerLabel))
+        {
+            return;
+        }
+
+        WorldlineWitness? witness = CombatBugReportExporter.CurrentWorldline;
+        string? promptKey = witness == null ? null : $"worldline:{WorldlineBannerState.WitnessKey(witness)}";
+        if (!string.Equals(_activeWorldlinePromptKey, promptKey, StringComparison.Ordinal))
+        {
+            _activeWorldlinePromptKey = promptKey;
+            if (!_feedbackUploadInProgress)
+            {
+                _worldlineUploadOutcome = WorldlineBannerState.IsSubmitted(witness)
+                    ? FeedbackUploadOutcome.Succeeded
+                    : FeedbackUploadOutcome.None;
+            }
+        }
+
+        bool visible = witness != null;
+        bool visibilityChanged = _worldlineBanner.Visible != visible;
+        _worldlineBanner.Visible = visible;
+        if (witness != null)
+        {
+            _worldlineBannerLabel.Text = DescribeVerifiedWorldline(witness);
+            _worldlineBannerLabel.AddThemeColorOverride("font_color", SolverUiTokens.Palette.WorldlineGold);
+            _worldlineBanner.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
+                SolverUiTokens.Palette.WorldlineBannerBackground,
+                SolverUiTokens.Palette.WorldlineBannerBorder,
+                SolverUiTokens.Radius.Small,
+                SolverUiTokens.Spacing.Md,
+                SolverUiTokens.Spacing.Sm));
+        }
+
+        if (_worldlineUploadButton != null && GodotObject.IsInstanceValid(_worldlineUploadButton))
+        {
+            if (_worldlineUploadButton.Visible != visible)
+                visibilityChanged = true;
+            _worldlineUploadButton.Visible = visible;
+            if (visible)
+            {
+                FeedbackUploadOutcome outcome = WorldlineBannerState.IsSubmitted(witness)
+                    ? FeedbackUploadOutcome.Succeeded
+                    : _worldlineUploadOutcome;
+                ApplyQuickSubmitButtonState(
+                    _worldlineUploadButton,
+                    outcome,
+                    isWorldlineBanner: true,
+                    ref _renderedWorldlineUploadButtonStyle);
+            }
+        }
+
+        if (visibilityChanged)
+            QueueResponsiveLayout();
+    }
+
+    internal static void PreservePostCombatWorldlineBanner(
+        Node? host,
+        WorldlineWitness witness,
+        bool combatWon)
+    {
+        if (Entry.IsLiveAutoPilotMode)
+            return;
+        if (!WorldlineBannerState.TryEnterPostCombat(witness, combatWon))
+        {
+            HidePostCombatWorldlineLayer();
+            return;
+        }
+        if (host == null || !GodotObject.IsInstanceValid(host))
+            return;
+        EnsurePostCombatWorldlineBarCreated(host);
+        RefreshPostCombatWorldlineBanner();
+        ApplyPostCombatWorldlineLayout();
+        if (_postCombatWorldlineLayer != null && GodotObject.IsInstanceValid(_postCombatWorldlineLayer))
+            _postCombatWorldlineLayer.Visible = true;
+        Entry.Logger.Info(
+            $"[CombatSolver/Test] UI_POST_COMBAT_WORLDLINE_SHOWN kind={witness.Kind} " +
+            $"rescue={witness.IsRescueVictory} hp={witness.Anchor.ProjectedBattleHpLost}->{witness.Candidate.ProjectedBattleHpLost}");
+    }
+
+    internal static void OnCombatStartingForWorldlineBanner()
+    {
+        WorldlineBannerState.OnCombatStarting();
+        HidePostCombatWorldlineLayer();
+    }
+
+    internal static void ClearPostCombatWorldlineBanner()
+    {
+        WorldlineBannerState.ClearPostCombat();
+        HidePostCombatWorldlineLayer();
+    }
+
+    private static void EnsurePostCombatWorldlineBarCreated(Node host)
+    {
+        if (_postCombatWorldlineLayer != null && GodotObject.IsInstanceValid(_postCombatWorldlineLayer)
+            && _postCombatWorldlinePanel != null && GodotObject.IsInstanceValid(_postCombatWorldlinePanel))
+        {
+            return;
+        }
+
+        DisposePostCombatWorldlineLayer();
+        CanvasLayer layer = new()
+        {
+            Name = "CombatSolverPostCombatWorldline",
+            Layer = 121,
+            Visible = false,
+        };
+        PanelContainer panel = new()
+        {
+            Name = "PostCombatWorldlineBar",
+            MouseFilter = Control.MouseFilterEnum.Stop,
+        };
+        panel.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
+            SolverUiTokens.Palette.WorldlineBannerBackground,
+            SolverUiTokens.Palette.WorldlineBannerBorder,
+            SolverUiTokens.Radius.Medium,
+            SolverUiTokens.Spacing.Md,
+            SolverUiTokens.Spacing.Sm,
+            shadow: true));
+
+        HBoxContainer row = new()
+        {
+            Name = "PostCombatWorldlineRow",
+            MouseFilter = Control.MouseFilterEnum.Pass,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
+        row.AddThemeConstantOverride("separation", SolverUiTokens.Spacing.Sm);
+
+        Label label = CreateTextLabel(
+            string.Empty,
+            SolverUiTokens.Type.Body,
+            SolverUiTokens.Palette.WorldlineGold,
+            FontType.Bold);
+        label.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        label.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        label.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        row.AddChild(label);
+
+        Button uploadButton = SolverUiTokens.CreateButton(
+            SolverText.Get("一键提交"),
+            SolverButtonStyle.Highlight);
+        uploadButton.Name = "PostCombatWorldlineQuickSubmitButton";
+        uploadButton.CustomMinimumSize = new Vector2(0, 30);
+        uploadButton.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        uploadButton.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        uploadButton.Pressed += OnPostCombatQuickSubmitPressed;
+        row.AddChild(uploadButton);
+
+        Button closeButton = SolverUiTokens.CreateButton("×", SolverButtonStyle.Secondary);
+        closeButton.Name = "PostCombatWorldlineCloseButton";
+        closeButton.CustomMinimumSize = new Vector2(28, 30);
+        closeButton.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
+        closeButton.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        closeButton.TooltipText = SolverText.Get("关闭提示");
+        closeButton.Pressed += OnPostCombatWorldlineDismissed;
+        row.AddChild(closeButton);
+
+        panel.AddChild(row);
+        layer.AddChild(panel);
+        host.AddChild(layer);
+
+        _postCombatWorldlineLayer = layer;
+        _postCombatWorldlinePanel = panel;
+        _postCombatWorldlineLabel = label;
+        _postCombatWorldlineUploadButton = uploadButton;
+        _postCombatWorldlineCloseButton = closeButton;
+        _renderedPostCombatUploadButtonStyle = SolverButtonStyle.Highlight;
+
+        _postCombatViewport = host.GetViewport();
+        if (_postCombatViewport != null && GodotObject.IsInstanceValid(_postCombatViewport))
+            _postCombatViewport.SizeChanged += ApplyPostCombatWorldlineLayout;
+        panel.MinimumSizeChanged += QueuePostCombatWorldlineLayout;
+        SolverLocaleRefresh.Bind(panel, RefreshPostCombatWorldlineBanner);
+    }
+
+    private static void RefreshPostCombatWorldlineBanner()
+    {
+        if (_postCombatWorldlineLayer == null || !GodotObject.IsInstanceValid(_postCombatWorldlineLayer)
+            || _postCombatWorldlinePanel == null || !GodotObject.IsInstanceValid(_postCombatWorldlinePanel)
+            || _postCombatWorldlineLabel == null || !GodotObject.IsInstanceValid(_postCombatWorldlineLabel))
+        {
+            return;
+        }
+
+        // _postCombatWitness is armed only after Reset("combat_ended") and cleared on combat start or overlay show;
+        // do not gate on CombatManager.IsInProgress because CombatEndedEvent can fire before that flag flips false.
+        WorldlineBannerView view = WorldlineBannerState.Evaluate(
+            inCombat: false,
+            hasAnomalyPrompt: false,
+            currentWorldline: null,
+            selectedWorldline: CombatBugReportExporter.SelectedWorldline);
+        if (!view.ShowPostCombatWorldlineBar || view.ActiveWorldline is not { } witness)
+        {
+            _postCombatWorldlineLayer.Visible = false;
+            return;
+        }
+
+        _postCombatWorldlineLabel.Text = DescribeVerifiedWorldline(witness);
+        _postCombatWorldlineLabel.AddThemeColorOverride("font_color", SolverUiTokens.Palette.WorldlineGold);
+        _postCombatWorldlinePanel.AddThemeStyleboxOverride("panel", SolverUiTokens.CreateBox(
+            SolverUiTokens.Palette.WorldlineBannerBackground,
+            SolverUiTokens.Palette.WorldlineBannerBorder,
+            SolverUiTokens.Radius.Medium,
+            SolverUiTokens.Spacing.Md,
+            SolverUiTokens.Spacing.Sm,
+            shadow: true));
+
+        if (_postCombatWorldlineUploadButton != null && GodotObject.IsInstanceValid(_postCombatWorldlineUploadButton))
+        {
+            FeedbackUploadOutcome outcome = WorldlineBannerState.IsSubmitted(witness)
+                ? FeedbackUploadOutcome.Succeeded
+                : _worldlineUploadOutcome;
+            ApplyQuickSubmitButtonState(
+                _postCombatWorldlineUploadButton,
+                outcome,
+                isWorldlineBanner: true,
+                ref _renderedPostCombatUploadButtonStyle);
+        }
+        if (_postCombatWorldlineCloseButton != null && GodotObject.IsInstanceValid(_postCombatWorldlineCloseButton))
+            _postCombatWorldlineCloseButton.TooltipText = SolverText.Get("关闭提示");
+
+        QueuePostCombatWorldlineLayout();
+    }
+
+    private static void QueuePostCombatWorldlineLayout()
+        => Callable.From(ApplyPostCombatWorldlineLayout).CallDeferred();
+
+    private static void ApplyPostCombatWorldlineLayout()
+    {
+        if (_postCombatWorldlinePanel == null || !GodotObject.IsInstanceValid(_postCombatWorldlinePanel)
+            || _postCombatViewport == null || !GodotObject.IsInstanceValid(_postCombatViewport))
+        {
+            return;
+        }
+        Vector2 viewportSize = _postCombatViewport.GetVisibleRect().Size;
+        const float margin = 16f;
+        float availableWidth = Math.Max(0f, viewportSize.X - margin * 2f);
+        float availableHeight = Math.Max(0f, viewportSize.Y - margin * 2f);
+        Vector2 minSize = _postCombatWorldlinePanel.GetCombinedMinimumSize();
+        float preferredWidth = Math.Clamp(viewportSize.X * 0.48f, 420f, 680f);
+        float width = Math.Clamp(
+            Math.Max(preferredWidth, minSize.X),
+            Math.Min(minSize.X, availableWidth),
+            availableWidth);
+        float height = Math.Min(Math.Max(minSize.Y, 44f), availableHeight);
+        float x = Math.Clamp(
+            (viewportSize.X - width) * 0.5f,
+            margin,
+            Math.Max(margin, viewportSize.X - width - margin));
+        // Anchor just below the top HUD bar so the central rewards panel and Proceed button stay unobstructed.
+        float y = Math.Clamp(
+            Math.Clamp(viewportSize.Y * 0.085f, 58f, 92f),
+            margin,
+            Math.Max(margin, viewportSize.Y - height - margin));
+        _postCombatWorldlinePanel.OffsetLeft = x;
+        _postCombatWorldlinePanel.OffsetTop = y;
+        _postCombatWorldlinePanel.OffsetRight = x + width;
+        _postCombatWorldlinePanel.OffsetBottom = y + height;
+    }
+
+    private static void HidePostCombatWorldlineLayer()
+    {
+        if (_postCombatWorldlineLayer != null && GodotObject.IsInstanceValid(_postCombatWorldlineLayer))
+            _postCombatWorldlineLayer.Visible = false;
+    }
+
+    private static void DisposePostCombatWorldlineLayer()
+    {
+        if (_postCombatViewport != null && GodotObject.IsInstanceValid(_postCombatViewport))
+            _postCombatViewport.SizeChanged -= ApplyPostCombatWorldlineLayout;
+        if (_postCombatWorldlineLayer != null && GodotObject.IsInstanceValid(_postCombatWorldlineLayer))
+        {
+            _postCombatWorldlineLayer.Visible = false;
+            _postCombatWorldlineLayer.QueueFree();
+        }
+        _postCombatWorldlineLayer = null;
+        _postCombatWorldlinePanel = null;
+        _postCombatWorldlineLabel = null;
+        _postCombatWorldlineUploadButton = null;
+        _postCombatWorldlineCloseButton = null;
+        _renderedPostCombatUploadButtonStyle = null;
+        _postCombatViewport = null;
+    }
+
+    private static void ApplyQuickSubmitButtonState(
+        Button button,
+        FeedbackUploadOutcome outcome,
+        bool isWorldlineBanner,
+        ref SolverButtonStyle? renderedStyle)
+    {
+        bool busy = _feedbackUploadInProgress || _feedbackUploadDialogOpen
+            || _settingsPanel?.IsUploadBusy == true;
+        string buttonText;
+        bool disabled;
+        SolverButtonStyle buttonStyle;
+        if (_feedbackUploadInProgress)
+        {
+            buttonText = SolverText.Get("提交中…");
+            disabled = true;
+            buttonStyle = SolverButtonStyle.Secondary;
+        }
+        else if (outcome == FeedbackUploadOutcome.Succeeded)
+        {
+            buttonText = SolverText.Get("已提交");
+            disabled = true;
+            buttonStyle = SolverButtonStyle.Positive;
+        }
+        else if (outcome == FeedbackUploadOutcome.Failed)
+        {
+            buttonText = SolverText.Get("重试提交");
+            disabled = busy;
+            buttonStyle = isWorldlineBanner
+                ? SolverButtonStyle.Highlight
+                : SolverButtonStyle.Danger;
+        }
+        else
+        {
+            buttonText = SolverText.Get("一键提交");
+            disabled = busy;
+            buttonStyle = isWorldlineBanner
+                ? SolverButtonStyle.Highlight
+                : SolverButtonStyle.Primary;
+        }
+
+        button.Text = buttonText;
+        button.Disabled = disabled;
+        if (renderedStyle != buttonStyle)
+        {
+            SolverUiTokens.ApplyButtonStyle(button, buttonStyle);
+            renderedStyle = buttonStyle;
+        }
+    }
+
     internal static string DescribeVerifiedWorldline(WorldlineWitness witness)
-        => witness.Kind == WorldlineWitnessKind.CombatVictory
-            ? SolverText.Get("你打出了比求解器更优的世界线！欢迎一键提交，帮求解器继续进化！")
-            : SolverText.Get("你打出了比求解器更优的世界线！（手操路线预计更优，欢迎一键提交）");
+        => WorldlineBannerText.Describe(witness);
 
     internal static void RefreshGuidanceHints(bool? speedXPresentForTesting = null)
     {
@@ -2948,6 +3374,8 @@ internal static class SolverOverlay
         _initializationPending = false;
         if (Entry.IsLiveAutoPilotMode)
             return;
+        if (CombatManager.Instance.IsInProgress)
+            ClearPostCombatWorldlineBanner();
         if (_layer != null)
             _layer.Visible = !_userHiddenFromShortcut;
     }
