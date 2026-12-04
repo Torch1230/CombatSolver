@@ -35,6 +35,8 @@ internal static class CombatBugReportExporter
     private const long MaximumCapturedSaveBytes = 4L * 1024 * 1024;
     private const int MaximumCheckpoints = 6;
     private const int MaximumArchivedCheckpoints = 6;
+    internal const int MaximumSearchResultEntries = 2048;
+    internal const long MaximumSearchResultBytes = 8L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -209,6 +211,11 @@ internal static class CombatBugReportExporter
         public long LastSearchableEventCursor = -1;
         public List<object> SearchResults { get; } = [];
         public long SearchResultBytes;
+        public bool SearchResultsTruncated;
+        public int SearchResultsDroppedCount;
+        public int SearchReusedCount;
+        public string? LastFullSearchResultPlanHash { get; set; }
+        public string? LastFullSearchResultCheckpointId { get; set; }
         public int DroppedCaptureErrors;
         public object? LatestEffectivePolicy { get; set; }
         public List<object> SearchPolicies { get; } = [];
@@ -229,7 +236,9 @@ internal static class CombatBugReportExporter
         string ReplanAudit,
         RecordedCombatArchive? Recording,
         object[] SearchPolicies,
-        object[] SearchResults);
+        object[] SearchResults,
+        bool SearchResultsTruncated,
+        int SearchResultsDroppedCount);
 
     private sealed record ForensicArchiveBundle(
         string ManifestJson,
@@ -829,26 +838,23 @@ internal static class CombatBugReportExporter
         }
         if (result != null)
         {
-            object resultRecord = new
-            {
-                checkpointId = session.SearchRootId,
-                eventCursor = session.Recording?.EventCursor,
-                scope = result.ResultScope,
-                result.StartTurnNumber, result.BattleHpLostSoFar, result.ProjectedBattleHpLost,
-                result.CombatEndedTurn, result.DeathTurn, result.BoundaryReason,
-                result.PotionCount, result.BattlePotionsUsedSoFar,
-                plannedActions = result.BestNode.Actions.ToArray(),
-                turnSetupChoices = result.TurnSetupChoices.ToArray(),
-            };
+            object resultRecord = BuildSearchResultRecord(session, label, result);
             _ = QueueBackground(() =>
             {
                 byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(resultRecord, JsonOptions);
-                if (session.SearchResults.Count >= 2048 || session.SearchResultBytes + serialized.Length > 8L * 1024 * 1024)
-                    RegisterBackgroundFailure(session, label, new InvalidDataException("search_result_log_limit"));
-                else
+                bool wasTruncated = session.SearchResultsTruncated;
+                if (!TryAppendSearchResultRecord(
+                        session.SearchResults,
+                        ref session.SearchResultBytes,
+                        ref session.SearchResultsTruncated,
+                        ref session.SearchResultsDroppedCount,
+                        serialized)
+                    && !wasTruncated)
                 {
-                    session.SearchResults.Add(JsonNode.Parse(serialized)!);
-                    session.SearchResultBytes += serialized.Length;
+                    Entry.Logger.Warn(
+                        $"[CombatSolver/Test] BUG_REPORT_SEARCH_RESULT_LOG_TRUNCATED " +
+                        $"label={label} count={session.SearchResults.Count} bytes={session.SearchResultBytes} " +
+                        $"next_bytes={serialized.Length} limit={MaximumSearchResultBytes}");
                 }
                 return true;
             });
@@ -1224,6 +1230,8 @@ internal static class CombatBugReportExporter
             diagnosticOnly = backgroundErrors.Count > 0 || recording?.IncompleteReason != null,
             captureErrors = backgroundErrors.Select(error => error.ToString()).ToArray(),
             droppedCaptureErrors = selectedSession?.DroppedCaptureErrors,
+            searchResultsTruncated = selectedSession?.SearchResultsTruncated ?? false,
+            searchResultsDroppedCount = selectedSession?.SearchResultsDroppedCount ?? 0,
             currentSessionId = current?.SessionId,
             recentSessionId = recent?.SessionId,
             currentEncounterId = current?.EncounterId,
@@ -1260,6 +1268,8 @@ internal static class CombatBugReportExporter
             combatEndCheckpointId = CheckpointIdForLabel(selected, "combat_end"),
             searchPolicies = selected?.SearchPolicies,
             searchResults = selected?.SearchResults,
+            searchResultsTruncated = selected?.SearchResultsTruncated ?? false,
+            searchResultsDroppedCount = selected?.SearchResultsDroppedCount ?? 0,
             collection = selectedSession == null ? null : new
             {
                 checkpointCount = selectedSession.CaptureCount,
@@ -1379,7 +1389,189 @@ internal static class CombatBugReportExporter
             session.ReplanAudit,
             recording,
             session.SearchPolicies.ToArray(),
-            session.SearchResults.ToArray());
+            session.SearchResults.ToArray(),
+            session.SearchResultsTruncated,
+            session.SearchResultsDroppedCount);
+    }
+
+    private static object BuildSearchResultRecord(ForensicSession session, string label, SolverResult result)
+    {
+        string planHash = ComputePlanHash(result.BestNode.Actions, result.TurnSetupChoices);
+        bool isReusedEvent = string.Equals(label, "search_reused", StringComparison.Ordinal) || result.WasReused;
+        bool isDuplicateReference = !isReusedEvent
+            && (label.StartsWith("search_request_", StringComparison.Ordinal)
+                || string.Equals(label, "export_clicked", StringComparison.Ordinal))
+            && string.Equals(planHash, session.LastFullSearchResultPlanHash, StringComparison.Ordinal);
+
+        if (isReusedEvent)
+        {
+            if (string.Equals(label, "search_reused", StringComparison.Ordinal))
+                session.SearchReusedCount++;
+            return BuildCompactSearchResultRecord(
+                checkpointId: session.SearchRootId,
+                label: label,
+                eventCursor: session.Recording?.EventCursor,
+                result: result,
+                planHash: planHash,
+                reused: true,
+                reusedCount: session.SearchReusedCount,
+                referencedCheckpointId: session.LastFullSearchResultCheckpointId ?? session.LastCompletedSearchRootId);
+        }
+
+        if (isDuplicateReference)
+        {
+            return BuildCompactSearchResultRecord(
+                checkpointId: session.SearchRootId,
+                label: label,
+                eventCursor: session.Recording?.EventCursor,
+                result: result,
+                planHash: planHash,
+                reused: false,
+                reusedCount: session.SearchReusedCount,
+                referencedCheckpointId: session.LastFullSearchResultCheckpointId ?? session.LastCompletedSearchRootId);
+        }
+
+        session.LastFullSearchResultPlanHash = planHash;
+        session.LastFullSearchResultCheckpointId = session.SearchRootId;
+        return BuildFullSearchResultRecord(
+            checkpointId: session.SearchRootId,
+            label: label,
+            eventCursor: session.Recording?.EventCursor,
+            result: result,
+            planHash: planHash);
+    }
+
+    internal static object BuildFullSearchResultRecord(
+        string? checkpointId,
+        string label,
+        long? eventCursor,
+        SolverResult result,
+        string? planHash = null)
+        => new
+        {
+            checkpointId,
+            label,
+            eventCursor,
+            scope = result.ResultScope,
+            reused = false,
+            turnNumber = result.StartTurnNumber,
+            result.StartTurnNumber,
+            result.BattleHpLostSoFar,
+            result.ProjectedBattleHpLost,
+            result.CombatEndedTurn,
+            result.DeathTurn,
+            result.BoundaryReason,
+            result.PotionCount,
+            result.BattlePotionsUsedSoFar,
+            plannedActionCount = result.BestNode.Actions.Count,
+            turnSetupChoiceCount = result.TurnSetupChoices.Count,
+            planHash = planHash ?? ComputePlanHash(result.BestNode.Actions, result.TurnSetupChoices),
+            plannedActions = result.BestNode.Actions.ToArray(),
+            turnSetupChoices = result.TurnSetupChoices.ToArray(),
+        };
+
+    internal static object BuildCompactSearchResultRecord(
+        string? checkpointId,
+        string label,
+        long? eventCursor,
+        SolverResult result,
+        string? planHash,
+        bool reused,
+        int reusedCount,
+        string? referencedCheckpointId)
+        => new
+        {
+            checkpointId,
+            label,
+            eventCursor,
+            scope = result.ResultScope,
+            reused,
+            reusedCount,
+            reusedFromCheckpointId = referencedCheckpointId,
+            reusedFromTurn = result.ReusedFromTurn,
+            turnNumber = result.StartTurnNumber,
+            result.StartTurnNumber,
+            result.BattleHpLostSoFar,
+            result.ProjectedBattleHpLost,
+            result.CombatEndedTurn,
+            result.DeathTurn,
+            result.BoundaryReason,
+            result.PotionCount,
+            result.BattlePotionsUsedSoFar,
+            plannedActionCount = result.BestNode.Actions.Count,
+            turnSetupChoiceCount = result.TurnSetupChoices.Count,
+            planHash = planHash ?? ComputePlanHash(result.BestNode.Actions, result.TurnSetupChoices),
+        };
+
+    internal static bool TryAppendSearchResultRecord(
+        List<object> entries,
+        ref long totalBytes,
+        ref bool truncated,
+        ref int droppedCount,
+        byte[] serialized,
+        int maxEntries = MaximumSearchResultEntries,
+        long maxBytes = MaximumSearchResultBytes)
+    {
+        if (truncated
+            || entries.Count >= maxEntries
+            || totalBytes + serialized.Length > maxBytes)
+        {
+            truncated = true;
+            droppedCount++;
+            return false;
+        }
+        entries.Add(JsonNode.Parse(serialized)!);
+        totalBytes += serialized.Length;
+        return true;
+    }
+
+    internal static string ComputePlanHash(
+        IReadOnlyList<PlanAction> actions,
+        IReadOnlyList<PlanCardChoice>? turnSetupChoices = null)
+    {
+        ulong hash = 14695981039346656037UL;
+        static ulong Mix(ulong h, ulong value) => (h ^ value) * 1099511628211UL;
+        static ulong MixString(ulong h, string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return Mix(h, 0UL);
+            for (int i = 0; i < text.Length; i++)
+                h = Mix(h, text[i]);
+            return Mix(h, (ulong)text.Length);
+        }
+
+        hash = Mix(hash, (ulong)actions.Count);
+        for (int i = 0; i < actions.Count; i++)
+        {
+            PlanAction action = actions[i];
+            hash = Mix(hash, (ulong)(int)action.Kind);
+            hash = Mix(hash, unchecked((ulong)action.Turn));
+            hash = MixString(hash, action.CardId);
+            hash = Mix(hash, unchecked((ulong)action.CardUpgradeLevel));
+            hash = Mix(hash, unchecked((ulong)action.CardOccurrence));
+            hash = Mix(hash, unchecked((ulong)action.PotionSlot));
+            hash = MixString(hash, action.PotionId);
+            hash = Mix(hash, unchecked((ulong)action.TargetIndex));
+        }
+
+        int setupCount = turnSetupChoices?.Count ?? 0;
+        hash = Mix(hash, (ulong)setupCount);
+        if (turnSetupChoices != null)
+        {
+            for (int i = 0; i < turnSetupChoices.Count; i++)
+            {
+                PlanCardChoice choice = turnSetupChoices[i];
+                hash = Mix(hash, (ulong)(int)choice.Effect);
+                hash = MixString(hash, choice.SourceId);
+                hash = Mix(hash, (ulong)choice.Cards.Count);
+                for (int j = 0; j < choice.Cards.Count; j++)
+                {
+                    hash = MixString(hash, choice.Cards[j].CardId);
+                    hash = Mix(hash, unchecked((ulong)choice.Cards[j].UpgradeLevel));
+                }
+            }
+        }
+        return hash.ToString("x16");
     }
 
     private static string CaptureExportContext(CombatState? state)

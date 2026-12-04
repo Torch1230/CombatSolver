@@ -212,6 +212,8 @@ internal static class PlayerTurnSetupCoordinator
     private static void RefreshSearchProgress(ActivePlan active)
     {
         if (!IsCurrentActivePlan(active) || !SolverOverlay.IsVisible
+            || active.SearchCancellation is not { IsCancellationRequested: false }
+            || active.ManualRecalculationRequested.Task.IsCompleted
             || !active.Interaction.TryCreateDisplayProgress(
                 System.Environment.TickCount64,
                 out SolverProgress progress))
@@ -330,6 +332,7 @@ internal static class PlayerTurnSetupCoordinator
 
     public static bool CanApplyCurrentTurn
         => _active is { } active
+           && !active.ManualRecalculationRequested.Task.IsCompleted
            && active.SearchCancellation is { IsCancellationRequested: false }
            && active.Interaction.CurrentTakeoverRequest == null
            && active.Interaction.CanAcceptTakeover
@@ -342,6 +345,7 @@ internal static class PlayerTurnSetupCoordinator
     public static bool CanAdoptCurrentRoute
         => _active is { } active
            && !active.PlayerAdvancedChoice
+           && !active.ManualRecalculationRequested.Task.IsCompleted
            && (active.Interaction.StoppedResult != null
                || active.SearchCancellation is { IsCancellationRequested: false }
                    && active.Interaction.CurrentTakeoverRequest == null
@@ -358,6 +362,18 @@ internal static class PlayerTurnSetupCoordinator
             _active.Interaction.RenderedRouteAdoptionSeed = null;
     }
 
+    public static void InvalidateStaleSearchPreview(bool cancelActiveSearch = false)
+    {
+        if (_active is not { } active)
+            return;
+        active.Result = null;
+        active.TakeoverRequested = false;
+        active.DeployAfterSetup = false;
+        if (cancelActiveSearch)
+            active.SearchCancellation?.Cancel();
+        active.Interaction.ResetForSearch();
+    }
+
     public static void ApplyCurrentTurn()
     {
         if (!CanApplyCurrentTurn || _active is not { } active)
@@ -372,8 +388,12 @@ internal static class PlayerTurnSetupCoordinator
 
     public static void AdoptCurrentRoute()
     {
-        if (_active is not { } active)
+        if (_active is not { } active
+            || active.PlayerAdvancedChoice
+            || active.ManualRecalculationRequested.Task.IsCompleted)
+        {
             return;
+        }
         SolverResult? stoppedResult = active.Interaction.TakeStoppedResult(
             LiveCombatStamp.Capture(active.Combat));
         if (stoppedResult != null)
@@ -384,6 +404,8 @@ internal static class PlayerTurnSetupCoordinator
             Entry.Logger.Info("[CombatSolver/Test] UI_ACTION action=turn_setup_adopt_stopped_route");
             return;
         }
+        if (active.SearchCancellation is not { IsCancellationRequested: false })
+            return;
         SolverRouteAdoptionSeed? seed = active.Interaction.RenderedRouteAdoptionSeed;
         if (seed == null || !active.Interaction.RequestAdoptRoute(seed))
             return;
@@ -481,8 +503,12 @@ internal static class PlayerTurnSetupCoordinator
             return false;
         }
 
+        active.Result = null;
         active.DeployAfterSetup = false;
+        active.TakeoverRequested = false;
         active.ManualRecalculationRequested.TrySetResult();
+        active.SearchCancellation?.Cancel();
+        active.Interaction.ResetForSearch();
         SolverOverlay.ShowSearching(
             host,
             active.Player.PlayerCombatState!.TurnNumber,
@@ -490,6 +516,7 @@ internal static class PlayerTurnSetupCoordinator
             SolverController.ReviewedWorldlinesTotal,
             active.InitialSearch.RootSnapshot.PotionRewardOutlook,
             active.InitialSearch.BattleDamage);
+        SolverOverlay.RefreshControls();
         Entry.Logger.Info(
             $"[CombatSolver/Test] TURN_SETUP_MANUAL_RECALCULATE_REQUESTED " +
             $"turn={active.Player.PlayerCombatState.TurnNumber} native_choice_pending=true");
@@ -1030,8 +1057,13 @@ internal static class PlayerTurnSetupCoordinator
                 await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
             }
             SolverResult result = await solveTask;
-            if (!IsCurrentActivePlan(active) || ObservePlayerChoiceProgress(active, phaseTask)
-                || searchToken.IsCancellationRequested) return false;
+            if (!IsCurrentActivePlan(active) || ObservePlayerChoiceProgress(active, phaseTask))
+                return false;
+            if (searchToken.IsCancellationRequested)
+            {
+                active.Result = null;
+                return true;
+            }
             if (result.TurnSetupChoices.Count == 0)
                 throw new InvalidOperationException("原生页面已经请求选牌，但回合准备搜索没有返回计划选择。");
             SearchTakeoverRequest? completed = active.Interaction.CompleteTakeover();

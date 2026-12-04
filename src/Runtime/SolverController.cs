@@ -99,6 +99,7 @@ internal static partial class SolverController
     public static bool SolverDisabled => _solverDisabled;
     public static bool CanApplyCurrentTurn
         => _search is { } search
+               && !search.Cancellation.IsCancellationRequested
                && search.Interaction.CurrentTakeoverRequest == null
                && search.Interaction.CanAcceptTakeover
                && Volatile.Read(ref search.Interaction.Progress)?.CurrentTurnPreview != null
@@ -108,7 +109,7 @@ internal static partial class SolverController
            || PlayerTurnSetupCoordinator.IsApplyingCurrentTurn;
     public static bool CanAdoptCurrentRoute
         => SearchProgressGuards.CanAdoptCurrentRoute(
-            hasActiveSearch: _search != null,
+            hasActiveSearch: _search is { Cancellation.IsCancellationRequested: false },
             hasTakeoverRequest: _search?.Interaction.CurrentTakeoverRequest != null,
             canAcceptTakeover: _search?.Interaction.CanAcceptTakeover == true,
             hasRenderedAdoptionSeed: _search?.Interaction.RenderedRouteAdoptionSeed != null,
@@ -124,6 +125,22 @@ internal static partial class SolverController
         if (_search != null)
             _search.Interaction.RenderedRouteAdoptionSeed = null;
         PlayerTurnSetupCoordinator.InvalidateRenderedRouteAdoptionSeed();
+    }
+
+    internal static void InvalidateStalePreviewForInteraction(SearchInteractionState? interaction)
+        => interaction?.ResetForSearch();
+
+    private static void InvalidateStaleRouteCandidatesForPolicyChange()
+    {
+        _combat.ContinuationSource = null;
+        _combat.PendingCompleteProjectionBaseline = null;
+        _combat.StoppedSearch = null;
+        if (_search is { } search)
+        {
+            InvalidateStalePreviewForInteraction(search.Interaction);
+            CancelSearch();
+        }
+        PlayerTurnSetupCoordinator.InvalidateStaleSearchPreview(cancelActiveSearch: true);
     }
 
     public static bool CanExecuteCurrentTurn
@@ -1770,6 +1787,8 @@ internal static partial class SolverController
             PlayerTurnSetupCoordinator.AdoptCurrentRoute();
             return;
         }
+        if (search.Cancellation.IsCancellationRequested)
+            return;
         SolverRouteAdoptionSeed? seed = search.Interaction.RenderedRouteAdoptionSeed;
         if (seed == null || !search.Interaction.RequestAdoptRoute(seed))
             return;
@@ -1829,8 +1848,7 @@ internal static partial class SolverController
 
         SolverTheftPolicy? previous = _combat.TheftPolicy;
         _combat.TheftPolicy = policy;
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         Entry.Logger.Info(
             $"[CombatSolver/Test] THEFT_POLICY_CHANGED previous={previous?.ToString() ?? "-"} current={policy}");
         SolverOverlay.RefreshControls();
@@ -1881,8 +1899,7 @@ internal static partial class SolverController
         if (_deployment != null || SolverSettings.Current.BrightestFlameMaxHpLossLimit == limit)
             return;
         SolverSettings.Update(SolverSettings.Current with { BrightestFlameMaxHpLossLimit = limit });
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         _combat.LatestResult = null;
         _combat.LatestStamp = null;
         RequestSearch(host, state, SearchReason.Manual);
@@ -1898,8 +1915,7 @@ internal static partial class SolverController
         if (current.GrowthBudgets == budgets)
             return;
         SolverSettings.Update(current with { GrowthBudgets = budgets });
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         _combat.LatestResult = null;
         _combat.LatestStamp = null;
         SolverOverlay.RefreshControls();
@@ -1915,8 +1931,7 @@ internal static partial class SolverController
         var current = SolverSettings.Current;
         if (current.RelicStrategyEnabled == enabled && current.RelicCounterRules.SequenceEqual(copied)) return;
         SolverSettings.Update(current with { RelicStrategyEnabled = enabled, RelicCounterRules = copied });
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         _combat.LatestResult = null;
         _combat.LatestStamp = null;
         SolverOverlay.RefreshControls();
@@ -1933,8 +1948,7 @@ internal static partial class SolverController
         if (current.IgnoreLongTermRewards == ignore)
             return;
         SolverSettings.Update(current with { IgnoreLongTermRewards = ignore });
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         _combat.LatestResult = null;
         _combat.LatestStamp = null;
         SolverOverlay.RefreshControls();
@@ -1974,8 +1988,7 @@ internal static partial class SolverController
             slot,
             potionId,
             directive));
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         Entry.Logger.Info(
             $"[CombatSolver/Test] POTION_DIRECTIVE_CHANGED slot={slot} potion={potionId} directive={directive}");
         SolverOverlay.RefreshControls();
@@ -1993,12 +2006,16 @@ internal static partial class SolverController
         if (SolverSettings.Current.PredictPotionReward == enabled)
             return;
         SolverSettings.Update(SolverSettings.Current with { PredictPotionReward = enabled });
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
         if (_deployment != null)
+        {
+            _combat.ContinuationSource = null;
+            _combat.PendingCompleteProjectionBaseline = null;
             return;
+        }
+        InvalidateStaleRouteCandidatesForPolicyChange();
         _combat.LatestResult = null;
         _combat.LatestStamp = null;
+        SolverOverlay.RefreshControls();
         if (_combat.AutomaticSearchPaused || !AutomaticCalculationEnabled)
         {
             SolverOverlay.ShowPotionRewardSettingChanged(host);
@@ -2044,8 +2061,7 @@ internal static partial class SolverController
             return;
 
         SolverSettings.Update(updated);
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         Entry.Logger.Info($"[CombatSolver/Test] POTION_PRESET_CHANGED preset={preset} potions={searchable.Count}");
         SolverOverlay.RefreshControls();
         if (_combat.AutomaticSearchPaused || !AutomaticCalculationEnabled)
@@ -2091,8 +2107,7 @@ internal static partial class SolverController
         if (host == null || state == null || CombatManager.Instance?.IsInProgress != true)
             return;
 
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         SolverOverlay.RefreshControls();
         if (_combat.AutomaticSearchPaused || !AutomaticCalculationEnabled)
         {
@@ -2124,8 +2139,7 @@ internal static partial class SolverController
         if (host == null || state == null || CombatManager.Instance?.IsInProgress != true)
             return;
 
-        _combat.ContinuationSource = null;
-        _combat.PendingCompleteProjectionBaseline = null;
+        InvalidateStaleRouteCandidatesForPolicyChange();
         SolverOverlay.RefreshControls();
         if (_combat.AutomaticSearchPaused || !AutomaticCalculationEnabled)
         {
@@ -2468,6 +2482,7 @@ internal static partial class SolverController
     {
         AssertMainThread();
         if (_search is not { } search || !SolverOverlay.IsVisible
+            || search.Cancellation.IsCancellationRequested
             || !search.Interaction.TryCreateDisplayProgress(
                 System.Environment.TickCount64,
                 out SolverProgress progress))
@@ -3812,6 +3827,8 @@ internal static partial class SolverController
         if (search == null)
             return;
         search.PreliminaryResult = null;
+        search.Interaction.RenderedRouteAdoptionSeed = null;
+        Volatile.Write(ref search.Interaction.Progress, null);
         search.Cancellation.Cancel();
         if (!search.CallbackScheduled)
             search.CallbackCompletion.TrySetResult();

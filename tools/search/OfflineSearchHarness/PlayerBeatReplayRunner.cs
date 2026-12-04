@@ -378,7 +378,9 @@ internal static class PlayerBeatReplayRunner
         int HotDiffCount,
         int CheckpointMismatchCount,
         string? Error,
-        LockstepStepDiff[] Steps);
+        LockstepStepDiff[] Steps,
+        bool TailChoiceTruncated = false,
+        string? TailChoiceReason = null);
 
     internal sealed record DeployReplanDiff(
         int Turn,
@@ -505,6 +507,9 @@ internal static class PlayerBeatReplayRunner
         [JsonPropertyName("diff_path")]
         public string? DiffPath { get; init; }
 
+        [JsonPropertyName("tail_choice_reason")]
+        public string? TailChoiceReason { get; init; }
+
         [JsonPropertyName("error")]
         public string? Error { get; init; }
     }
@@ -559,6 +564,9 @@ internal static class PlayerBeatReplayRunner
         [JsonPropertyName("deploy_replan_cases")]
         public int DeployReplanCases { get; init; }
 
+        [JsonPropertyName("tail_choice_truncated")]
+        public int TailChoiceTruncatedCases { get; init; }
+
         [JsonPropertyName("error_cases")]
         public int ErrorCases { get; init; }
 
@@ -591,6 +599,9 @@ internal static class PlayerBeatReplayRunner
 
         [JsonPropertyName("skipped_mod_mismatch_ids")]
         public string[] SkippedModMismatchIds { get; init; } = [];
+
+        [JsonPropertyName("tail_choice_truncated_ids")]
+        public string[] TailChoiceTruncatedIds { get; init; } = [];
 
         [JsonPropertyName("error_ids")]
         public string[] ErrorIds { get; init; } = [];
@@ -1318,13 +1329,14 @@ internal static class PlayerBeatReplayRunner
                     "hot_diff" => $"hot_diffs={item.HotDiffs} cp_mm={item.CheckpointMismatches} act={item.ActionsReplayed} {TruncateOneLine(item.FirstHotDiff, 72)}",
                     "checkpoint_mismatch" => $"hot_diffs={item.HotDiffs} cp_mm={item.CheckpointMismatches} act={item.ActionsReplayed}",
                     "deploy_replan" => $"replans={item.DeployReplans} choice_mm={item.DeployChoiceMismatches} won={item.DeployWon} hp={item.DeployHpLoss}",
+                    "tail_choice_truncated" => $"act={item.ActionsReplayed}/{item.TotalEvents} {TruncateOneLine(item.TailChoiceReason, 72)}",
                     "error" => TruncateOneLine(item.Error, 90),
                     _ => lockstepOnly
                         ? $"act={item.ActionsReplayed}/{item.TotalEvents}"
                         : $"won={item.DeployWon} hp={item.DeployHpLoss} pot={item.DeployPotionsUsed} replans={item.DeployReplans}",
                 };
                 Console.WriteLine(
-                    $"[{idx + 1,3}/{shardTargets.Count,-3}] [{item.Status,-20}] {shortId,-12} | {charEnc} | {item.ElapsedMs,6:F0}ms | {extra}");
+                    $"[{idx + 1,3}/{shardTargets.Count,-3}] [{item.Status,-21}] {shortId,-12} | {charEnc} | {item.ElapsedMs,6:F0}ms | {extra}");
             }
         }
         finally
@@ -1342,6 +1354,7 @@ internal static class PlayerBeatReplayRunner
         int hotDiffCases = results.Count(static r => r.HotDiffs > 0);
         int cpMismatchCases = results.Count(static r => r.CheckpointMismatches > 0);
         int deployReplanCases = results.Count(static r => r.DeployReplans > 0 || r.DeployChoiceMismatches > 0);
+        int tailChoiceTruncatedCases = results.Count(static r => r.Status == "tail_choice_truncated");
         int errorCases = results.Count(static r => r.Status == "error");
         int lockstepClean = lockstepOnly
             ? results.Count(static r => r.Status == "clean")
@@ -1367,6 +1380,7 @@ internal static class PlayerBeatReplayRunner
             CheckpointMismatchCases = cpMismatchCases,
             DeployClean = deployClean,
             DeployReplanCases = deployReplanCases,
+            TailChoiceTruncatedCases = tailChoiceTruncatedCases,
             ErrorCases = errorCases,
             TotalHotDiffs = results.Sum(static r => r.HotDiffs),
             TotalCheckpointMismatches = results.Sum(static r => r.CheckpointMismatches),
@@ -1378,6 +1392,7 @@ internal static class PlayerBeatReplayRunner
             CheckpointMismatchIds = results.Where(static r => r.CheckpointMismatches > 0).Select(static r => r.BundleId).ToArray(),
             DeployReplanIds = results.Where(static r => r.DeployReplans > 0 || r.DeployChoiceMismatches > 0).Select(static r => r.BundleId).ToArray(),
             SkippedModMismatchIds = results.Where(static r => r.Status == "skipped_mod_mismatch").Select(static r => r.BundleId).ToArray(),
+            TailChoiceTruncatedIds = results.Where(static r => r.Status == "tail_choice_truncated").Select(static r => r.BundleId).ToArray(),
             ErrorIds = results.Where(static r => r.Status == "error").Select(static r => r.BundleId).ToArray(),
             Results = results.ToArray(),
         };
@@ -1394,6 +1409,7 @@ internal static class PlayerBeatReplayRunner
             $"=== --batch-bundles DONE: total={summary.Total} clean={(lockstepOnly ? summary.LockstepClean : summary.DeployClean)} " +
             $"skipped_mod_mismatch={summary.SkippedModMismatch} hot_diff_cases={summary.HotDiffCases} " +
             $"cp_mismatch_cases={summary.CheckpointMismatchCases} deploy_replan_cases={summary.DeployReplanCases} " +
+            $"tail_choice_truncated={summary.TailChoiceTruncatedCases} " +
             $"error_cases={summary.ErrorCases} actions={summary.TotalActionsReplayed} " +
             $"bootstrap={summary.BootstrapMs:F0}ms elapsed={summary.ElapsedSeconds:F2}s ===");
 
@@ -1459,13 +1475,15 @@ internal static class PlayerBeatReplayRunner
             {
                 itemSw.Stop();
                 LockstepAuditReport a = audit!;
-                string status = !string.IsNullOrEmpty(a.Error)
-                    ? "error"
-                    : a.HotDiffCount > 0
-                        ? "hot_diff"
-                        : a.CheckpointMismatchCount > 0
-                            ? "checkpoint_mismatch"
-                            : "clean";
+                string status = a.HotDiffCount > 0
+                    ? "hot_diff"
+                    : a.CheckpointMismatchCount > 0
+                        ? "checkpoint_mismatch"
+                        : !string.IsNullOrEmpty(a.Error)
+                            ? "error"
+                            : a.TailChoiceTruncated
+                                ? "tail_choice_truncated"
+                                : "clean";
                 string? firstHotDiff = ExtractFirstLockstepDiff(a);
                 string? diffPath = null;
                 if (dumpDiffDir != null && status != "clean")
@@ -1498,6 +1516,7 @@ internal static class PlayerBeatReplayRunner
                     FirstHotDiff = firstHotDiff,
                     ElapsedMs = Math.Round(itemSw.Elapsed.TotalMilliseconds, 1),
                     DiffPath = diffPath,
+                    TailChoiceReason = a.TailChoiceReason,
                     Error = a.Error,
                 };
             }
@@ -2552,6 +2571,13 @@ internal static class PlayerBeatReplayRunner
         }
     }
 
+    internal static bool IsTailChoiceTruncation(Exception root, int totalEvents)
+        => root is InvalidDataException
+           && string.Equals(
+               root.Message,
+               $"recorded_choice_missing:cursor={totalEvents}/{totalEvents}",
+               StringComparison.Ordinal);
+
     private static LockstepAuditReport RunLockstepAudit(MainLoopContext loop, PreparedBundle bundle)
     {
         List<LockstepStepDiff> stepDiffs = [];
@@ -2559,6 +2585,8 @@ internal static class PlayerBeatReplayRunner
         int checkpointMismatchCount = 0;
         int actionsReplayed = 0;
         string? auditError = null;
+        bool tailChoiceTruncated = false;
+        string? tailChoiceReason = null;
 
         try
         {
@@ -2729,7 +2757,15 @@ internal static class PlayerBeatReplayRunner
         catch (Exception ex)
         {
             Exception root = Unwrap(ex);
-            auditError = $"{root.GetType().Name}: {root.Message}";
+            if (IsTailChoiceTruncation(root, bundle.Events.Length))
+            {
+                tailChoiceTruncated = true;
+                tailChoiceReason = root.Message;
+            }
+            else
+            {
+                auditError = $"{root.GetType().Name}: {root.Message}";
+            }
         }
         finally
         {
@@ -2747,7 +2783,9 @@ internal static class PlayerBeatReplayRunner
             HotDiffCount: hotDiffCount,
             CheckpointMismatchCount: checkpointMismatchCount,
             Error: auditError,
-            Steps: stepDiffs.ToArray());
+            Steps: stepDiffs.ToArray(),
+            TailChoiceTruncated: tailChoiceTruncated,
+            TailChoiceReason: tailChoiceReason);
     }
 
     internal static CombatState RestoreBundleForBatch(
@@ -3961,6 +3999,7 @@ internal static class PlayerBeatReplayRunner
         Console.WriteLine(
             $"events={audit.TotalRecordedEvents} actions_replayed={audit.ActionsReplayed} " +
             $"hot_diffs={audit.HotDiffCount} checkpoint_mismatches={audit.CheckpointMismatchCount} " +
+            $"tail_choice_truncated={(audit.TailChoiceTruncated ? audit.TailChoiceReason : "none")} " +
             $"error={audit.Error ?? "none"}");
 
         foreach (LockstepStepDiff step in audit.Steps)

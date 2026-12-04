@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -574,8 +576,214 @@ string repoRoot = ResolveRepositoryRoot();
     Console.WriteLine($"PASS English.json localization completeness across {filesToCheck.Length} runtime files ({englishMap.Count} keys)");
 }
 
+// =========================================================================
+// 9. P1 #4: CombatBugReportExporter search_reused compaction & non-poisoning log truncation
+// =========================================================================
+{
+    string exporterPath = Path.Combine(repoRoot, "src", "Runtime", "CombatBugReportExporter.cs");
+    string exporterSrc = File.ReadAllText(exporterPath);
+    Check(exporterSrc.Contains("BuildCompactSearchResultRecord(", StringComparison.Ordinal)
+        && exporterSrc.Contains("TryAppendSearchResultRecord(", StringComparison.Ordinal)
+        && exporterSrc.Contains("searchResultsTruncated", StringComparison.Ordinal)
+        && exporterSrc.Contains("ComputePlanHash(", StringComparison.Ordinal),
+        "CombatBugReportExporter must compact search_reused records and track soft searchResultsTruncated.");
+    Check(!exporterSrc.Contains("search_result_log_limit", StringComparison.Ordinal),
+        "CombatBugReportExporter must no longer register fatal search_result_log_limit background failures that poison recording.complete.");
+    Console.WriteLine("PASS CombatBugReportExporter: search_reused compaction & soft 8 MiB truncation invariants");
+}
+
+// =========================================================================
+// 10. bundle_triage.py CLI fixes: Dread combatRules.gameMode, Rust regex, fast-path playerNote,
+//     SharpGen/SmartFormat/Vortice system filter, and Player Notes report section
+// =========================================================================
+{
+    string triageScript = Path.Combine(repoRoot, "tools", "search", "bundle_triage.py");
+    Check(File.Exists(triageScript), $"Missing bundle_triage.py at {triageScript}");
+
+    string tempRoot = Path.Combine(Path.GetTempPath(), $"combatsolver-triage-check-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempRoot);
+    try
+    {
+        string bundlesDir = Path.Combine(tempRoot, "bundles");
+        Directory.CreateDirectory(bundlesDir);
+
+        // Bundle A: Legacy 1.0.8 Dread + Rust->C# fallback + SharpGen/SmartFormat/Vortice + playerDescription
+        string zipA = Path.Combine(bundlesDir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.zip");
+        CreateSyntheticZip(zipA, new Dictionary<string, string>
+        {
+            ["report.json"] = """
+            {
+              "reportId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "createdAt": "2026-12-04T00:00:00Z",
+              "modVersion": "1.0.8",
+              "gameVersion": "v0.114.0",
+              "submitterName": "TesterA",
+              "playerDescription": "一回合过牌起防省血",
+              "combat": { "sessionId": "sess-a", "characterId": "REGENT", "encounterId": "OWL_MAGISTRATE_NORMAL", "encounterType": "Monster", "ascension": 10 },
+              "classification": { "issues": [] }
+            }
+            """,
+            ["diagnostics/combat-state.json"] = """
+            { "combatRules": { "gameMode": "Dread", "ascensionLevel": 10 } }
+            """,
+            ["diagnostics/environment.json"] = """
+            {
+              "os": "Microsoft Windows NT 10.0.26100.0",
+              "loadedAssemblies": [
+                { "name": "sts2" },
+                { "name": "CombatSolver" },
+                { "name": "STS2-RitsuLib" },
+                { "name": "SharpGen.Runtime" },
+                { "name": "SharpGen.Runtime.COM" },
+                { "name": "SmartFormat" },
+                { "name": "SmartFormat.ZString" },
+                { "name": "Vortice.DXGI" },
+                { "name": "Vortice.DirectX" },
+                { "name": "Vortice.Mathematics" }
+              ]
+            }
+            """,
+            ["diagnostics/logs/combat/000.jsonl"] =
+                "{\"time\":1,\"level\":\"Info\",\"message\":\"[CombatSolver/Test] RUST_KERNEL_INCOMBAT_SUCCEEDED turn=1\"}\n" +
+                "{\"time\":2,\"level\":\"Info\",\"message\":\"[CombatSolver/Test] RUST_KERNEL_INCOMBAT_FALLBACK turn=3 reason=excluded\"}\n",
+            ["replay/checkpoint.json"] = """
+            { "sessionId": "sess-a", "recording": { "complete": true, "eventCount": 10, "originPath": "replay/current/recording/origin.json" } }
+            """,
+            ["replay/current/recording/origin.json"] = """
+            { "modelIdHash": 3397020519, "gameVersion": "v0.114.0" }
+            """,
+        });
+
+        // Bundle B: Legacy 1.0.8 Rust-only (SUCCEEDED without FALLBACK)
+        string zipB = Path.Combine(bundlesDir, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.zip");
+        CreateSyntheticZip(zipB, new Dictionary<string, string>
+        {
+            ["report.json"] = """
+            {
+              "reportId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "createdAt": "2026-12-04T00:01:00Z",
+              "modVersion": "1.0.8",
+              "gameVersion": "v0.114.0",
+              "submitterName": "TesterB",
+              "playerDescription": "",
+              "combat": { "sessionId": "sess-b", "characterId": "IRONCLAD", "encounterId": "SOUL_NEXUS_ELITE" },
+              "classification": { "issues": [] }
+            }
+            """,
+            ["diagnostics/combat-state.json"] = """{ "combatRules": { "gameMode": "Dread" } }""",
+            ["diagnostics/logs/combat/000.jsonl"] =
+                "{\"time\":1,\"level\":\"Info\",\"message\":\"[CombatSolver/Test] RUST_KERNEL_INCOMBAT_SUCCEEDED turn=1\"}\n",
+            ["replay/checkpoint.json"] = """
+            { "sessionId": "sess-b", "recording": { "complete": true, "eventCount": 5, "originPath": "replay/current/recording/origin.json" } }
+            """,
+            ["replay/current/recording/origin.json"] = """{ "modelIdHash": 3397020519 }""",
+        });
+
+        // Bundle C: v2 triage-summary.json fast path must preserve playerNote from report.json
+        string zipC = Path.Combine(bundlesDir, "cccccccccccccccccccccccccccccccc.zip");
+        CreateSyntheticZip(zipC, new Dictionary<string, string>
+        {
+            ["triage-summary.json"] = """
+            {
+              "schemaVersion": 1,
+              "reportId": "cccccccccccccccccccccccccccccccc",
+              "createdAt": "2026-12-04T00:02:00Z",
+              "modVersion": "1.0.9",
+              "gameVersion": "v0.114.0",
+              "sessionId": "sess-c",
+              "combat": { "characterId": "DEFECT", "encounterId": "QUEEN_BOSS", "gameMode": "Dread" },
+              "environment": { "modelIdHash": 3397020519, "modelHashMatchesVanilla": true, "thirdPartyMods": [], "suspiciousEnvFlags": [] },
+              "execution": { "engineBackend": "csharp", "hasSolverDeploy": true, "eventCount": 12 },
+              "signals": { "unexpectedReplans": 0, "issueKinds": [], "playerHasNote": true }
+            }
+            """,
+            ["report.json"] = """
+            {
+              "reportId": "cccccccccccccccccccccccccccccccc",
+              "submitterName": "TesterC",
+              "playerDescription": "快路径备注不能丢失"
+            }
+            """,
+        });
+
+        string inspectOut = Path.Combine(tempRoot, "triage_inspect.json");
+        string reportOut = Path.Combine(tempRoot, "triage_report.md");
+
+        RunPython(repoRoot, [triageScript, "inspect", "--dir", bundlesDir, "--dedup", "--out", inspectOut]);
+        RunPython(repoRoot, [triageScript, "report", "--dir", tempRoot, "--inspect-json", inspectOut, "--out", reportOut]);
+
+        using JsonDocument inspDoc = JsonDocument.Parse(File.ReadAllText(inspectOut));
+        Dictionary<string, JsonElement> byId = inspDoc.RootElement.GetProperty("bundles")
+            .EnumerateArray()
+            .ToDictionary(static el => el.GetProperty("reportId").GetString()!, StringComparer.Ordinal);
+
+        JsonElement recA = byId["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"];
+        Check(recA.GetProperty("combat").GetProperty("gameMode").GetString() == "Dread",
+            "Bundle A must detect Dread from diagnostics/combat-state.json combatRules.gameMode.");
+        Check(recA.GetProperty("execution").GetProperty("engineBackend").GetString() == "rust_fallback",
+            "Bundle A with SUCCEEDED + FALLBACK must classify engineBackend=rust_fallback.");
+        Check(recA.GetProperty("environment").GetProperty("thirdPartyMods").GetArrayLength() == 0,
+            "Bundle A with SharpGen/SmartFormat/Vortice must report 0 thirdPartyMods.");
+        Check(recA.GetProperty("playerNote").GetString() == "一回合过牌起防省血",
+            "Bundle A must extract playerNote.");
+
+        JsonElement recB = byId["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"];
+        Check(recB.GetProperty("execution").GetProperty("engineBackend").GetString() == "rust",
+            "Bundle B with only RUST_KERNEL_INCOMBAT_SUCCEEDED must classify engineBackend=rust.");
+
+        JsonElement recC = byId["cccccccccccccccccccccccccccccccc"];
+        Check(recC.GetProperty("source").GetString() == "triage-summary.json",
+            "Bundle C must take the triage-summary.json fast path.");
+        Check(recC.GetProperty("playerNote").GetString() == "快路径备注不能丢失",
+            "Bundle C fast path must preserve playerNote from report.json instead of hardcoding empty string.");
+
+        string reportMd = File.ReadAllText(reportOut);
+        Check(reportMd.Contains("## Player Notes (2)", StringComparison.Ordinal)
+            && reportMd.Contains("一回合过牌起防省血", StringComparison.Ordinal)
+            && reportMd.Contains("快路径备注不能丢失", StringComparison.Ordinal),
+            "bundle_triage.py report must emit dedicated Player Notes section with both notes.");
+        Console.WriteLine("PASS bundle_triage.py: Dread combatRules, Rust/fallback regex, fast-path playerNote, system DLL filter, Player Notes section");
+    }
+    finally
+    {
+        try { Directory.Delete(tempRoot, recursive: true); }
+        catch { /* best-effort temp cleanup */ }
+    }
+}
+
 Console.WriteLine("BUNDLE_SCHEMA_V2_CHECKS_OK");
 return 0;
+
+static void CreateSyntheticZip(string path, IReadOnlyDictionary<string, string> entries)
+{
+    using FileStream fs = File.Create(path);
+    using ZipArchive archive = new(fs, ZipArchiveMode.Create);
+    foreach ((string name, string content) in entries)
+    {
+        ZipArchiveEntry entry = archive.CreateEntry(name);
+        using StreamWriter writer = new(entry.Open(), new UTF8Encoding(false));
+        writer.Write(content);
+    }
+}
+
+static void RunPython(string workingDir, IReadOnlyList<string> args)
+{
+    string py = OperatingSystem.IsWindows() ? "python" : "python3";
+    ProcessStartInfo psi = new(py)
+    {
+        WorkingDirectory = workingDir,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false,
+    };
+    foreach (string arg in args)
+        psi.ArgumentList.Add(arg);
+    using Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {py}");
+    string stdout = proc.StandardOutput.ReadToEnd();
+    string stderr = proc.StandardError.ReadToEnd();
+    proc.WaitForExit();
+    Check(proc.ExitCode == 0, $"Python exited with {proc.ExitCode}: {stdout}\n{stderr}");
+}
 
 static string ResolveRepositoryRoot()
 {

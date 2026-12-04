@@ -62,7 +62,8 @@ internal readonly record struct HotPassOutcome(
     HotTrackUpperBound ProvablePaidUpperBound = default,
     HotTrackUpperBound DroppedZeroPaidUpperBound = default,
     HotTrackUpperBound DroppedPaidUpperBound = default,
-    bool DroppedAnyUnprovenWin = false);
+    bool DroppedAnyUnprovenWin = false,
+    bool HardPotionConstraintBypassedByPrePlayVictory = false);
 
 /// <summary>Runs the bounded search prefix and deterministic portfolio under one request deadline.</summary>
 internal static class HotSearchCoordinator
@@ -749,7 +750,12 @@ internal static class HotSearchCoordinator
             EmitRolloutDiagnostics(in passRolloutStats, policy);
 
             HotRouteKey passBestKey = pass.BestKey;
-            ValidateHardPotionConstraints(in passBestKey, pass.HasBest, in hotPolicy, policy.PotionStrategy);
+            ValidateHardPotionConstraints(
+                in passBestKey,
+                pass.HasBest,
+                in hotPolicy,
+                policy.PotionStrategy,
+                allowPrePlayVictoryBypass: pass.HardPotionConstraintBypassedByPrePlayVictory);
 
             int potionHpRequired = passBestKey.OptionalPotionStrategicCost;
             HotMaterializeMetrics metrics = new(
@@ -1454,6 +1460,12 @@ internal static class HotSearchCoordinator
                     CheckEconomicOptimalityCompletion(in phaseA);
                     if (certified || practical)
                         return phaseA.StopReason;
+
+                    if (phaseA.HardPotionConstraintBypassedByPrePlayVictory)
+                    {
+                        SetCertification(phaseAExhausted, in phaseA);
+                        return phaseA.StopReason;
+                    }
 
                     paidTrackHasUpside = !staticPaidCeiling.IsDead && !IsPaidTrackRetired();
                     freeTrackHasUpside = strictZero && hasZeroCostOptionalPotions && !IsZeroPaidTrackRetired();
@@ -3820,7 +3832,17 @@ internal static class HotSearchCoordinator
                     return adoptedResult;
                 }
             }
-            ValidateHardPotionConstraints(in bestKey, bestPass.HasBest, in hotPolicy, policy.PotionStrategy);
+            ValidateHardPotionConstraints(
+                in bestKey,
+                bestPass.HasBest,
+                in hotPolicy,
+                policy.PotionStrategy,
+                allowPrePlayVictoryBypass: bestPass.HardPotionConstraintBypassedByPrePlayVictory);
+            if (bestPass.HardPotionConstraintBypassedByPrePlayVictory)
+            {
+                policy.Diagnostics.Info(
+                    $"[HotSearch] HARD_POTION_BYPASS reason=turn_setup_auto_pre_play_victory turn={hotPolicy.StartTurnNumber}");
+            }
             PreserveIncumbent();
 
             SolverResult finalResult = materializedBest!;
@@ -3893,15 +3915,18 @@ internal static class HotSearchCoordinator
         result.IsPreliminary = isPreliminary;
     }
 
-    private static void ValidateHardPotionConstraints(
+    internal static void ValidateHardPotionConstraints(
         in HotRouteKey bestKey,
         bool hasBest,
         in HotSearchPolicy hotPolicy,
-        PotionStrategySnapshot strategy)
+        PotionStrategySnapshot strategy,
+        bool allowPrePlayVictoryBypass = false)
     {
         if (!hotPolicy.HasHardPotionConstraint)
             return;
         if (hasBest && HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy))
+            return;
+        if (hasBest && allowPrePlayVictoryBypass && bestKey.Won && bestKey.Survives)
             return;
 
         if (hotPolicy.HasForcedDirectives)
@@ -4173,6 +4198,7 @@ internal static class HotSearchCoordinator
         int bestVictoryId = -1;
         HotRouteKey bestVictoryKey = default;
         bool hasVictory = false;
+        bool prePlayVictoryBypassedHardPotionConstraint = false;
 
         int bestCompletedTurnOngoingId = -1;
         HotRouteKey bestCompletedTurnOngoingKey = default;
@@ -4374,6 +4400,27 @@ internal static class HotSearchCoordinator
                     ref stopTargetReached, allowPaidOptionalPotions,
                     canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
                     ref boundLedger, ref firstRoute, in stats);
+
+                if (!hasVictory
+                    && hotPolicy.HasHardPotionConstraint
+                    && victories.Count > 0
+                    && nextStepCandidates.Count == 0
+                    && turnSetupEndedTurnNodes.Count == 0
+                    && TrySelectPrePlayAutoVictory(
+                        victories,
+                        nodeArena,
+                        in hotPolicy,
+                        ref bestVictoryId,
+                        ref bestVictoryKey,
+                        ref hasVictory))
+                {
+                    prePlayVictoryBypassedHardPotionConstraint = true;
+                    if (firstRoute != null)
+                    {
+                        firstRoute(bestVictoryId, in bestVictoryKey, in stats);
+                        firstRoute = null;
+                    }
+                }
 
                 UpdateBestOngoing(nextStepCandidates, nodeArena, in hotPolicy, ref bestMidTurnOngoingId, ref bestMidTurnOngoingKey, ref hasMidTurnOngoing);
                 UpdateBestCompletedTurnOngoing(
@@ -5901,7 +5948,8 @@ internal static class HotSearchCoordinator
             ProvablePaidUpperBound: canTrackPaidPrefix ? boundLedger.PaidUpperBound : HotTrackUpperBound.Unbounded,
             DroppedZeroPaidUpperBound: canTrackZeroPaidPrefix ? boundLedger.DroppedZeroPaidBound : HotTrackUpperBound.Unbounded,
             DroppedPaidUpperBound: canTrackPaidPrefix ? boundLedger.DroppedPaidBound : HotTrackUpperBound.Unbounded,
-            DroppedAnyUnprovenWin: boundLedger.DroppedAnyUnprovenWin);
+            DroppedAnyUnprovenWin: boundLedger.DroppedAnyUnprovenWin,
+            HardPotionConstraintBypassedByPrePlayVictory: prePlayVictoryBypassedHardPotionConstraint);
     }
 
     private static bool EvaluateRolloutBatches(
@@ -6458,18 +6506,54 @@ internal static class HotSearchCoordinator
             && (policy.EffectivePotionPolicy != SolverPotionPolicy.Smart
                 || !HotPotionPolicy.CanAnyPaidPotionImproveOn(in key, in policy, rootPotionCosts, in rootState, rules));
 
+    private static bool TrySelectPrePlayAutoVictory(
+        List<int> victories,
+        HotNodeArena nodeArena,
+        in HotSearchPolicy hotPolicy,
+        ref int bestVictoryId,
+        ref HotRouteKey bestVictoryKey,
+        ref bool hasVictory)
+    {
+        bool selected = false;
+        for (int i = 0; i < victories.Count; i++)
+        {
+            int nid = victories[i];
+            ref readonly HotSearchNode node = ref nodeArena.GetRef(nid);
+            HotRouteKey key = HotRouteQuality.Capture(in node, in hotPolicy);
+            if (!key.Won || !key.Survives)
+                continue;
+            if (!hasVictory || HotRouteQuality.IsBetter(in key, in bestVictoryKey, in hotPolicy, includeOptionalPotionCost: true))
+            {
+                hasVictory = true;
+                bestVictoryId = nid;
+                bestVictoryKey = key;
+                selected = true;
+            }
+        }
+        return selected;
+    }
+
     private static bool IsBetterPassOutcome(
         in HotPassOutcome candidate,
         in HotPassOutcome current,
         in HotSearchPolicy hotPolicy)
     {
         HotRouteKey candidateKey = candidate.BestKey;
-        if (!candidate.HasBest || !HotPotionPolicy.SatisfiesHardConstraints(in candidateKey, in hotPolicy))
+        bool candidateOk = candidate.HasBest
+            && (HotPotionPolicy.SatisfiesHardConstraints(in candidateKey, in hotPolicy)
+                || candidate.HardPotionConstraintBypassedByPrePlayVictory);
+        if (!candidateOk)
             return false;
 
         HotRouteKey currentKey = current.BestKey;
-        if (!current.HasBest || !HotPotionPolicy.SatisfiesHardConstraints(in currentKey, in hotPolicy))
+        bool currentOk = current.HasBest
+            && (HotPotionPolicy.SatisfiesHardConstraints(in currentKey, in hotPolicy)
+                || current.HardPotionConstraintBypassedByPrePlayVictory);
+        if (!currentOk)
             return true;
+
+        if (candidate.HardPotionConstraintBypassedByPrePlayVictory != current.HardPotionConstraintBypassedByPrePlayVictory)
+            return !candidate.HardPotionConstraintBypassedByPrePlayVictory;
 
         if (candidateKey.Won || currentKey.Won)
             return HotRouteQuality.IsBetterAcrossMembers(in candidateKey, in currentKey, in hotPolicy);

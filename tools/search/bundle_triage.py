@@ -42,12 +42,14 @@ MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 MAX_ZIP_ENTRY_BYTES = 4 * 1024 * 1024
 
 SYSTEM_ASSEMBLY_PREFIXES = (
-    "System", "Microsoft", "mscorlib", "netstandard", "GodotSharp", "sts2", "0Harmony",
+    "System", "Microsoft", "mscorlib", "netstandard", "WindowsBase", "GodotSharp", "sts2", "0Harmony",
     "Mono.", "MonoMod", "Newtonsoft", "Antlr4", "Sentry", "Steamworks", "YamlDotNet",
     "SkiaSharp", "FMOD", "MessagePack", "K4os", "Zstd", "Google.", "Grpc.",
     "ICSharpCode", "Harmony", "CombatSolver", "Krafs", "Anonymously", "\u211b",
     "Utf8Json", "CommunityToolkit", "Serilog", "NLog", "SharpZipLib", "SixLabors",
     "IronPython", "DynamicLanguageRuntime", "MegaCrit", "DMDASM.",
+    "SharpGen.Runtime", "SmartFormat", "Vortice.", "JetBrains.Annotations",
+    "DynamicProxyGenAssembly",
 )
 
 KNOWN_FRAMEWORK_MOD_PREFIXES = (
@@ -628,7 +630,9 @@ def parse_replan_audit(text: str | None) -> dict[str, Any]:
 def extract_first_combat_log_error(reader: BundleReader) -> tuple[dict[str, Any] | None, str | None]:
     idx_json = reader.read_json("diagnostics/logs/index.json") or {}
     last_error = str((idx_json.get("combat") or {}).get("lastError") or "").strip()
-    engine_backend: str | None = None
+    saw_rust_fallback = False
+    saw_rust_succeeded = False
+    explicit_backend: str | None = None
     first_err: dict[str, Any] | None = None
 
     for log_rel in reader.list_matching("diagnostics/logs/combat", ".jsonl")[:3]:
@@ -644,21 +648,38 @@ def extract_first_combat_log_error(reader: BundleReader) -> tuple[dict[str, Any]
                 continue
             lvl = str(ev.get("level") or ev.get("Level") or "")
             msg = str(ev.get("message") or ev.get("Message") or "")
-            if engine_backend is None:
-                m_b = re.search(r"\b(?:backend|engine)=(csharp|rust_fallback|rust)\b", msg, re.I)
-                if m_b:
-                    engine_backend = m_b.group(1).lower()
+            if not saw_rust_fallback:
+                if "RUST_KERNEL_INCOMBAT_FALLBACK" in msg:
+                    saw_rust_fallback = True
+                elif "RUST_KERNEL_INCOMBAT_SUCCEEDED" in msg:
+                    saw_rust_succeeded = True
+                else:
+                    m_b = re.search(r"\b(?:backend|engine)=(csharp|rust_fallback|rust)\b", msg, re.I)
+                    if m_b:
+                        val = m_b.group(1).lower()
+                        if val == "rust_fallback":
+                            saw_rust_fallback = True
+                        elif val == "rust":
+                            saw_rust_succeeded = True
+                        elif explicit_backend is None:
+                            explicit_backend = val
             if first_err is None and (lvl.lower() in ("error", "fatal") or "Exception" in msg):
                 first_err = {
                     "timeUtcMs": ev.get("time") or ev.get("Time"),
                     "level": lvl or "Error",
                     "message": msg[:260],
                 }
-        if first_err and engine_backend:
+        if first_err and saw_rust_fallback:
             break
 
     if first_err is None and last_error:
         first_err = {"timeUtcMs": None, "level": "Error", "message": last_error.splitlines()[0][:260]}
+    if saw_rust_fallback:
+        engine_backend: str | None = "rust_fallback"
+    elif saw_rust_succeeded:
+        engine_backend = "rust"
+    else:
+        engine_backend = explicit_backend
     return first_err, engine_backend
 
 
@@ -702,6 +723,7 @@ def inspect_single_bundle(path: pathlib.Path, expected_model_hash: int) -> dict[
     with BundleReader(path) as reader:
         triage_summary = reader.read_json("triage-summary.json")
         if triage_summary is not None:
+            report_meta = reader.read_json("report.json") or reader.read_json("combat-solver/report.json") or {}
             env = dict(triage_summary.get("environment") or {})
             if "expectedVanillaModelIdHash" not in env:
                 env["expectedVanillaModelIdHash"] = expected_model_hash
@@ -711,7 +733,31 @@ def inspect_single_bundle(path: pathlib.Path, expected_model_hash: int) -> dict[
                     for m in (env.get("installedMods") or [])
                     if not (isinstance(m, dict) and m.get("isKnownFramework"))
                 ]
-                env["thirdPartyMods"] = sorted(set(mods) | set(env.get("nonSystemThirdPartyAssemblies") or []))
+                raw_third_party = set(mods) | set(env.get("nonSystemThirdPartyAssemblies") or [])
+                env["thirdPartyMods"] = sorted(
+                    m for m in raw_third_party
+                    if m
+                    and not any(m.startswith(p) for p in SYSTEM_ASSEMBLY_PREFIXES)
+                    and not any(m.startswith(p) for p in KNOWN_FRAMEWORK_MOD_PREFIXES)
+                )
+            combat_fast = dict(triage_summary.get("combat") or {})
+            if not combat_fast.get("gameMode"):
+                combat_state_fast = reader.read_json("diagnostics/combat-state.json") or reader.read_json("combat-state.json") or {}
+                combat_fast["gameMode"] = (
+                    triage_summary.get("gameMode")
+                    or (report_meta.get("combat") or {}).get("gameMode")
+                    or (combat_state_fast.get("combatRules") or {}).get("gameMode")
+                    or "Standard"
+                )
+            player_note = str(
+                triage_summary.get("playerNote")
+                or triage_summary.get("playerDescription")
+                or report_meta.get("playerDescription")
+                or (report_meta.get("description") if "playerDescription" not in report_meta else "")
+                or ""
+            ).strip()
+            signals_fast = dict(triage_summary.get("signals") or {})
+            signals_fast["playerHasNote"] = bool(player_note) or bool(signals_fast.get("playerHasNote"))
             rec = {
                 "source": "triage-summary.json",
                 "bundlePath": str(path),
@@ -720,12 +766,13 @@ def inspect_single_bundle(path: pathlib.Path, expected_model_hash: int) -> dict[
                 "createdAt": triage_summary.get("createdAt"),
                 "modVersion": triage_summary.get("modVersion"),
                 "gameVersion": triage_summary.get("gameVersion"),
-                "sessionId": triage_summary.get("sessionId") or (triage_summary.get("combat") or {}).get("sessionId"),
-                "combat": triage_summary.get("combat") or {},
+                "sessionId": triage_summary.get("sessionId") or combat_fast.get("sessionId"),
+                "combat": combat_fast,
                 "environment": env,
                 "execution": triage_summary.get("execution") or {},
-                "signals": triage_summary.get("signals") or {},
-                "playerNote": "",
+                "signals": signals_fast,
+                "playerNote": player_note,
+                "submitterName": triage_summary.get("submitterName") or report_meta.get("submitterName"),
                 "inspectMs": round((time.monotonic() - t0) * 1000.0, 2),
             }
             bucket, bucket_reason = classify_bucket(rec)
@@ -741,6 +788,7 @@ def inspect_single_bundle(path: pathlib.Path, expected_model_hash: int) -> dict[
         origin = reader.read_json(origin_rel) or {}
         env_raw = reader.read_json("diagnostics/environment.json")
         export_ctx = reader.read_json("diagnostics/export-context.json") or {}
+        combat_state = reader.read_json("diagnostics/combat-state.json") or reader.read_json("combat-state.json") or {}
         replan_txt = reader.read_text("diagnostics/replan-audit.txt") or reader.read_text("replay/current/replan-audit.txt")
         replan = parse_replan_audit(replan_txt)
         first_err, log_backend = extract_first_combat_log_error(reader)
@@ -784,9 +832,14 @@ def inspect_single_bundle(path: pathlib.Path, expected_model_hash: int) -> dict[
                 if k:
                     issue_kinds.append(str(k))
 
-        player_desc = str(report.get("playerDescription") or "").strip()
+        player_desc = str(
+            report.get("playerDescription")
+            or (report.get("description") if "playerDescription" not in report else "")
+            or ""
+        ).strip()
         session_id = str(combat_raw.get("sessionId") or checkpoint.get("sessionId") or "")
-        game_mode = combat_raw.get("gameMode") or export_ctx.get("gameMode") or "Standard"
+        combat_rules = combat_state.get("combatRules") or {}
+        game_mode = combat_raw.get("gameMode") or combat_rules.get("gameMode") or export_ctx.get("gameMode") or "Standard"
         engine_backend = combat_raw.get("engineBackend") or replan.get("engine") or log_backend or "csharp"
 
         rec = {
@@ -1114,10 +1167,12 @@ def cmd_report(args: argparse.Namespace) -> int:
         if not sf.is_file():
             continue
         sd = json.loads(sf.read_text(encoding="utf-8-sig"))
+        tail_choice_cnt = sd.get("tail_choice_truncated")
+        tail_choice_part = f", tail_choice={tail_choice_cnt}" if tail_choice_cnt is not None else ""
         screen_meta.append(
             f"`{sf.relative_to(work_dir) if sf.is_relative_to(work_dir) else sf.name}` "
             f"(mode=`{sd.get('mode')}`, total={sd.get('total')}, hot_diff={sd.get('hot_diff_cases')}, "
-            f"deploy_replan={sd.get('deploy_replan_cases')}, err={sd.get('error_cases')}, elapsed={sd.get('elapsed_s')}s)"
+            f"deploy_replan={sd.get('deploy_replan_cases')}{tail_choice_part}, err={sd.get('error_cases')}, elapsed={sd.get('elapsed_s')}s)"
         )
         for item in sd.get("results") or []:
             bid = str(item.get("bundle_id") or "")
@@ -1181,6 +1236,8 @@ def cmd_report(args: argparse.Namespace) -> int:
                 detail = str(sc["first_hot_diff"])
             elif sc.get("error"):
                 detail = str(sc["error"])
+            elif sc.get("tail_choice_reason"):
+                detail = str(sc["tail_choice_reason"])
         elif sig.get("firstStateDiff"):
             detail = str(sig["firstStateDiff"])
         detail_esc = detail.replace("|", "\\|").replace("\n", " ")[:110]
@@ -1188,6 +1245,32 @@ def cmd_report(args: argparse.Namespace) -> int:
             f"| `{rid}` | `{rec.get('bucket')}` | {c.get('characterId') or '?'} vs {c.get('encounterId') or '?'} | "
             f"{c.get('gameMode') or '-'} | ur={sig.get('unexpectedReplans', 0)} / {issues_s} | {sc_str} | {detail_esc} |"
         )
+    lines.append("")
+
+    # Player Notes (dedicated section for all reports carrying player-written feedback)
+    noted = [rec for rec in bundles if str(rec.get("playerNote") or "").strip()]
+    lines.extend([
+        f"## Player Notes ({len(noted)})",
+        "",
+    ])
+    if noted:
+        lines.extend([
+            "| Report | Submitter | Bucket | Character vs Encounter | Mode | Engine | Player Note |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for rec in noted:
+            rid = str(rec.get("reportId") or "")[:8]
+            submitter = str(rec.get("submitterName") or "-").replace("|", "\\|").replace("\n", " ")
+            c = rec.get("combat") or {}
+            exe = rec.get("execution") or {}
+            note_esc = str(rec.get("playerNote") or "").strip().replace("|", "\\|").replace("\r\n", " ").replace("\n", " ")
+            lines.append(
+                f"| `{rid}` | {submitter} | `{rec.get('bucket')}` | "
+                f"{c.get('characterId') or '?'} vs {c.get('encounterId') or '?'} | "
+                f"{c.get('gameMode') or '-'} | `{exe.get('engineBackend') or '-'}` | {note_esc} |"
+            )
+    else:
+        lines.append("_No player notes in this batch._")
     lines.append("")
 
     # Full Inventory Table

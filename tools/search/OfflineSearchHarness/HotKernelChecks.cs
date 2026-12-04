@@ -207,6 +207,15 @@ internal static class HotKernelChecks
         VerifyIllusionRevivingEnemyRetiresPiercingWailWithoutRestoringStrength();
         Console.WriteLine("[PASS] 13. 1.0.8 P0 HotKernel regressions: melted PaperPhrog/PaperKrane, HiddenDaggers+Sly Dampen removal -> SHIV+1 (0 B alloc), IllusionPower 0-HP PiercingWail retirement without Strength restore (0 B alloc)");
 
+        VerifySearchResultLogCompactionAndTruncation();
+        Console.WriteLine("[PASS] 14. CombatBugReportExporter search_reused compaction & non-poisoning 8 MiB truncation");
+
+        VerifyPolicyChangePreviewInvalidation();
+        Console.WriteLine("[PASS] 15. Policy change immediately clears stale RenderedRouteAdoptionSeed, CurrentTurnPreview, SpeculativeRoutePreview & StoppedResult");
+
+        VerifyPrePlayVictoryHardPotionBypassAndTailChoiceTruncation();
+        Console.WriteLine("[PASS] 16. AutoPrePlay lethal bypasses hard potion constraint (while non-wins still throw) & lockstep tail-choice truncation filter");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
     }
@@ -290,6 +299,270 @@ internal static class HotKernelChecks
         SearchTakeoverRequest? completed = interaction.CompleteTakeover();
         Check(completed?.Kind == SearchTakeoverKind.AdoptRoute && !interaction.CanAcceptTakeover,
             "CompleteTakeover must return active request and close takeover window.");
+    }
+
+    private static void VerifySearchResultLogCompactionAndTruncation()
+    {
+        PlanAction[] actions = Enumerable.Range(0, 150)
+            .Select(i => new PlanAction(
+                Kind: i % 5 == 4 ? PlanActionKind.EndTurn : PlanActionKind.PlayCard,
+                Turn: (i / 5) + 1,
+                CardId: i % 5 == 4 ? string.Empty : $"STRIKE_{(i % 7) + 1}",
+                CardOccurrence: i % 2,
+                TargetIndex: i % 5 == 4 ? -1 : 0,
+                CardTitle: i % 5 == 4 ? "End Turn" : $"Strike {(i % 7) + 1}"))
+            .ToArray();
+
+        SolverResult synthetic = CreateSyntheticSolverResult(actions, startTurn: 1, combatEndedTurn: 30);
+        string planHash = CombatBugReportExporter.ComputePlanHash(synthetic.BestNode.Actions, synthetic.TurnSetupChoices);
+        Check(planHash.Length == 16, $"Expected 16-char hex planHash, got '{planHash}'.");
+        Check(planHash == CombatBugReportExporter.ComputePlanHash(actions, []),
+            "ComputePlanHash must be deterministic for identical action lists.");
+
+        object fullRecord = CombatBugReportExporter.BuildFullSearchResultRecord(
+            checkpointId: "sess:1",
+            label: "search_completed",
+            eventCursor: 0,
+            result: synthetic,
+            planHash: planHash);
+        byte[] fullBytes = JsonSerializer.SerializeToUtf8Bytes(fullRecord);
+        string fullJson = System.Text.Encoding.UTF8.GetString(fullBytes);
+        Check(fullJson.Contains("\"plannedActions\"", StringComparison.Ordinal),
+            "Full search_completed record must retain plannedActions.");
+
+        object reusedRecord = CombatBugReportExporter.BuildCompactSearchResultRecord(
+            checkpointId: "sess:2",
+            label: "search_reused",
+            eventCursor: 7,
+            result: synthetic,
+            planHash: planHash,
+            reused: true,
+            reusedCount: 12,
+            referencedCheckpointId: "sess:1");
+        byte[] reusedBytes = JsonSerializer.SerializeToUtf8Bytes(reusedRecord);
+        string reusedJson = System.Text.Encoding.UTF8.GetString(reusedBytes);
+        Check(!reusedJson.Contains("\"plannedActions\"", StringComparison.Ordinal)
+            && !reusedJson.Contains("\"turnSetupChoices\"", StringComparison.Ordinal),
+            "Compact search_reused record must NOT re-serialize plannedActions or turnSetupChoices.");
+        Check(reusedJson.Contains("\"reused\":true", StringComparison.Ordinal)
+            && reusedJson.Contains("\"reusedCount\":12", StringComparison.Ordinal)
+            && reusedJson.Contains($"\"planHash\":\"{planHash}\"", StringComparison.Ordinal)
+            && reusedJson.Contains("\"plannedActionCount\":150", StringComparison.Ordinal),
+            $"Compact search_reused record missing required reuse metadata: {reusedJson}");
+        Check(reusedBytes.Length * 10 < fullBytes.Length,
+            $"Compact search_reused record ({reusedBytes.Length} B) must be >10x smaller than full record ({fullBytes.Length} B).");
+
+        // Soft truncation at 8 MiB cap must stop appending cleanly without throwing or poisoning recording.complete
+        List<object> entries = [];
+        long totalBytes = 0;
+        bool truncated = false;
+        int droppedCount = 0;
+        byte[] largeChunk = JsonSerializer.SerializeToUtf8Bytes(new { pad = new string('x', 1024 * 1024) });
+        for (int i = 0; i < 10; i++)
+        {
+            CombatBugReportExporter.TryAppendSearchResultRecord(
+                entries,
+                ref totalBytes,
+                ref truncated,
+                ref droppedCount,
+                largeChunk,
+                maxEntries: CombatBugReportExporter.MaximumSearchResultEntries,
+                maxBytes: CombatBugReportExporter.MaximumSearchResultBytes);
+        }
+        Check(truncated, "Exceeding 8 MiB search result log cap must set searchResultsTruncated=true.");
+        Check(droppedCount >= 2, $"Expected >=2 dropped entries beyond 8 MiB cap, got {droppedCount}.");
+        Check(entries.Count > 0 && totalBytes <= CombatBugReportExporter.MaximumSearchResultBytes,
+            $"Entries must remain bounded <= 8 MiB (count={entries.Count}, bytes={totalBytes}).");
+    }
+
+    private static void VerifyPolicyChangePreviewInvalidation()
+    {
+        PlanAction[] actions = [new(PlanActionKind.PlayCard, Turn: 1, CardId: "STRIKE", TargetIndex: 0)];
+        SolverResult stoppedResult = CreateSyntheticSolverResult(actions, startTurn: 1, combatEndedTurn: 2);
+        SearchInteractionState interaction = new();
+        interaction.ResetForSearch();
+        long t0 = interaction.ProgressDisplay.StartedAtTick;
+
+        SolverCurrentTurnPreview curTurnPreview = new(
+            CandidateVersion: 7,
+            Turn: 1,
+            Actions: actions,
+            HpLost: 0,
+            HpRecovered: 0,
+            EnemyHpLost: 6,
+            EnergyLeft: 2,
+            CombatEnded: false);
+        SolverSpeculativeRoutePreview specPreview = new(
+            CandidateVersion: 7,
+            StartTurnNumber: 1,
+            ProjectedBattlePotionCount: 2,
+            ProjectedBattleHpLost: 0,
+            CombatEnded: true,
+            OnlyDeathRoutesFound: false,
+            HasRisk: false,
+            Turns: [])
+        {
+            Won = true,
+            Survives = true,
+        };
+        SolverRouteAdoptionSeed staleSeed = new(
+            candidateVersion: 7,
+            actions: actions,
+            materialize: () => stoppedResult);
+        SolverProgress progress = new(
+            StartTurnNumber: 1,
+            CurrentTurnNumber: 1,
+            CompletedTurnLayers: 1,
+            PlayDepth: 1,
+            ExpandedNodes: 500,
+            ReviewedWorldlines: 500,
+            MaxNodes: 10000,
+            FrontierNodes: 10,
+            EndedNodes: 1,
+            ElapsedMilliseconds: 100,
+            Phase: "正在搜索路线",
+            CurrentTurnPreview: curTurnPreview,
+            SpeculativeRoutePreview: specPreview,
+            RouteAdoptionSeed: staleSeed,
+            PhaseKind: SearchPhaseKind.EvaluatingPotions);
+
+        interaction.PublishProgress(progress);
+        Check(interaction.TryCreateDisplayProgress(t0 + 100, out _), "Stale progress should render before policy change.");
+        interaction.RenderedRouteAdoptionSeed = staleSeed;
+        interaction.PreserveStoppedResult(stoppedResult, new LiveCombatStamp("turn=1"), rootInputSequence: 1);
+
+        Check(interaction.RenderedRouteAdoptionSeed != null
+            && Volatile.Read(ref interaction.Progress)?.CurrentTurnPreview != null
+            && Volatile.Read(ref interaction.Progress)?.SpeculativeRoutePreview != null
+            && interaction.StoppedResult != null,
+            "Precondition failed: stale adoption seed, previews, and stopped result must be populated.");
+
+        // Simulate potion policy switch invalidation
+        SolverController.InvalidateStalePreviewForInteraction(interaction);
+
+        Check(interaction.RenderedRouteAdoptionSeed == null,
+            "Policy change must immediately clear stale RenderedRouteAdoptionSeed.");
+        Check(Volatile.Read(ref interaction.Progress) == null,
+            "Policy change must immediately clear stale Progress (CurrentTurnPreview & SpeculativeRoutePreview).");
+        Check(interaction.RenderedProgress == null,
+            "Policy change must immediately clear stale RenderedProgress.");
+        Check(interaction.StoppedResult == null,
+            "Policy change must immediately clear stale StoppedResult.");
+    }
+
+    private static void VerifyPrePlayVictoryHardPotionBypassAndTailChoiceTruncation()
+    {
+        static HotSearchPolicy MakePolicy(SolverPotionPolicy effectivePolicy, ushort forcedMask, byte forcedCount, int minRequired)
+        {
+            object boxed = default(HotSearchPolicy);
+            Type t = typeof(HotSearchPolicy);
+            t.GetField(nameof(HotSearchPolicy.ConfiguredPotionPolicy))!.SetValue(boxed, effectivePolicy);
+            t.GetField(nameof(HotSearchPolicy.EffectivePotionPolicy))!.SetValue(boxed, effectivePolicy);
+            t.GetField(nameof(HotSearchPolicy.ForcedPotionSlotMask))!.SetValue(boxed, forcedMask);
+            t.GetField(nameof(HotSearchPolicy.ForcedDirectiveCount))!.SetValue(boxed, forcedCount);
+            t.GetField(nameof(HotSearchPolicy.MinimumRequiredPotionUses))!.SetValue(boxed, minRequired);
+            return (HotSearchPolicy)boxed;
+        }
+
+        PotionStrategySnapshot forcedStrategy = new(
+            SolverPotionPolicy.Smart,
+            [
+                new PotionSlotDirective(1, "VULNERABLE_POTION", SolverPotionDirective.Force),
+                new PotionSlotDirective(2, "STRENGTH_POTION", SolverPotionDirective.Force),
+            ]);
+        HotSearchPolicy forcedHotPolicy = MakePolicy(
+            SolverPotionPolicy.Smart,
+            forcedMask: (1 << 1) | (1 << 2),
+            forcedCount: 2,
+            minRequired: 2);
+        HotSearchPolicy requireOneHotPolicy = MakePolicy(
+            SolverPotionPolicy.RequireAtLeastOne,
+            forcedMask: 0,
+            forcedCount: 0,
+            minRequired: 1);
+
+        HotRouteKey autoWinZeroPotion = new(
+            Won: true, Survives: true, DeathSaveUseCount: 0, OutstandingStolen: 0, ForfeitsGold: false,
+            StrategicHpDeficit: 0, OptionalPotionStrategicCost: 0, RawPotionStrategicCost: 0,
+            GrowthHpCredit: 0, GrowthRewardCount: 0, CombatEndedTurn: 9, ProjectedBattleHpLost: 0,
+            ProjectedBattlePotionCount: 0, ExplicitPotionCount: 0, PlayerHp: 60, EnemyHp: 0,
+            Score: 1000, PotionMask: 0, AmbergrisCount: 0);
+        HotRouteKey nonWinKey = autoWinZeroPotion with { Won = false, EnemyHp = 5 };
+        HotRouteKey deadKey = autoWinZeroPotion with { Survives = false, PlayerHp = 0 };
+
+        static bool ThrowsPotionUnsatisfied(Action action)
+        {
+            try { action(); return false; }
+            catch (PotionPolicyUnsatisfiedException) { return true; }
+        }
+
+        // Without AutoPrePlay lethal bypass, hard constraints MUST still throw
+        Check(ThrowsPotionUnsatisfied(() =>
+            HotSearchCoordinator.ValidateHardPotionConstraints(
+                in autoWinZeroPotion, hasBest: true, in forcedHotPolicy, forcedStrategy, allowPrePlayVictoryBypass: false)),
+            "Forced potion policy without AutoPrePlay bypass must still throw PotionPolicyUnsatisfiedException.");
+        Check(ThrowsPotionUnsatisfied(() =>
+            HotSearchCoordinator.ValidateHardPotionConstraints(
+                in autoWinZeroPotion, hasBest: true, in requireOneHotPolicy, new PotionStrategySnapshot(SolverPotionPolicy.RequireAtLeastOne, []), allowPrePlayVictoryBypass: false)),
+            "RequireAtLeastOne without AutoPrePlay bypass must still throw PotionPolicyUnsatisfiedException.");
+
+        // With AutoPrePlay lethal bypass (TurnSetup won before entering Play phase), surviving win MUST pass
+        HotSearchCoordinator.ValidateHardPotionConstraints(
+            in autoWinZeroPotion, hasBest: true, in forcedHotPolicy, forcedStrategy, allowPrePlayVictoryBypass: true);
+        HotSearchCoordinator.ValidateHardPotionConstraints(
+            in autoWinZeroPotion, hasBest: true, in requireOneHotPolicy, new PotionStrategySnapshot(SolverPotionPolicy.RequireAtLeastOne, []), allowPrePlayVictoryBypass: true);
+
+        // Even with bypass flag set, non-victory or death routes MUST still throw
+        Check(ThrowsPotionUnsatisfied(() =>
+            HotSearchCoordinator.ValidateHardPotionConstraints(
+                in nonWinKey, hasBest: true, in forcedHotPolicy, forcedStrategy, allowPrePlayVictoryBypass: true)),
+            "Non-victory route must never bypass hard potion constraint.");
+        Check(ThrowsPotionUnsatisfied(() =>
+            HotSearchCoordinator.ValidateHardPotionConstraints(
+                in deadKey, hasBest: true, in forcedHotPolicy, forcedStrategy, allowPrePlayVictoryBypass: true)),
+            "Non-surviving route must never bypass hard potion constraint.");
+
+        // Lockstep tail-choice truncation filter: ONLY exact end-of-stream cursor=N/N matches
+        Check(PlayerBeatReplayRunner.IsTailChoiceTruncation(
+                new InvalidDataException("recorded_choice_missing:cursor=87/87"), totalEvents: 87),
+            "Exact end-of-stream recorded_choice_missing:cursor=87/87 must classify as tail_choice_truncated.");
+        Check(PlayerBeatReplayRunner.IsTailChoiceTruncation(
+                new InvalidDataException("recorded_choice_missing:cursor=1/1"), totalEvents: 1),
+            "Exact end-of-stream cursor=1/1 (Turn 1 choice) must classify as tail_choice_truncated.");
+        Check(!PlayerBeatReplayRunner.IsTailChoiceTruncation(
+                new InvalidDataException("recorded_choice_missing:cursor=12/87"), totalEvents: 87),
+            "Mid-stream missing choice cursor=12/87 must stay hard error.");
+        Check(!PlayerBeatReplayRunner.IsTailChoiceTruncation(
+                new InvalidDataException("recorded_choice_order_mismatch:cursor=87 actual_event=GameAction"), totalEvents: 87),
+            "Choice order mismatch must stay hard error.");
+        Check(!PlayerBeatReplayRunner.IsTailChoiceTruncation(
+                new InvalidOperationException("recorded_choice_missing:cursor=87/87"), totalEvents: 87),
+            "Non-InvalidDataException must stay hard error.");
+    }
+
+    private static SolverResult CreateSyntheticSolverResult(PlanAction[] actions, int startTurn, int combatEndedTurn)
+    {
+        SolverResult r = (SolverResult)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SolverResult));
+        Type t = typeof(SolverResult);
+        void SetProp(string name, object? value)
+        {
+            var prop = t.GetProperty(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var backing = t.GetField($"<{name}>k__BackingField", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (backing != null) backing.SetValue(r, value);
+            else prop.SetValue(r, value);
+        }
+
+        SelectedSearchPlan bestNode = (SelectedSearchPlan)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SelectedSearchPlan));
+        typeof(SelectedSearchPlan).GetField("<Actions>k__BackingField", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(bestNode, actions);
+
+        SetProp(nameof(SolverResult.BestNode), bestNode);
+        SetProp(nameof(SolverResult.StartTurnNumber), startTurn);
+        SetProp(nameof(SolverResult.CombatEndedTurn), combatEndedTurn);
+        SetProp(nameof(SolverResult.TurnSetupChoices), Array.Empty<PlanCardChoice>());
+        SetProp(nameof(SolverResult.ResultScope), SolverResultScope.SearchCompletion);
+        SetProp(nameof(SolverResult.BoundaryReason), SearchBoundaryReason.None);
+        return r;
     }
 
     private static void VerifySearchRetention()

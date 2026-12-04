@@ -31,6 +31,9 @@ VerifySearchProgressGuards();
 // 5. Verify Controller, Snapshot, Overlay & WorldlineTracker regression invariants
 VerifyRuntimeAndOverlayInvariants(controllerPath, overlayPath, snapshotPath, worldlineTrackerPath, englishMap);
 
+// 6. Verify P1 #5 stale adoption seed / preview invalidation, AutoPrePlay lethal guard & lockstep tail-choice handling
+VerifyPolicyInvalidationAndAutoPrePlayInvariants(repoRoot);
+
 Console.WriteLine($"UI_LIVE_PROGRESS_CHECKS_OK english_keys={englishMap.Count} phases={Enum.GetValues<SearchPhaseKind>().Length}");
 return 0;
 
@@ -337,6 +340,33 @@ static void VerifyRuntimeAndOverlayInvariants(
         && englishMap["已查阅 {0:N0} 条世界线"] == "Checked {0:N0} worldlines"
         && englishMap["已用 {0:F1} s"] == "{0:F1}s",
         "English.json must provide concise worldlines and elapsed readouts.");
+}
+
+static void VerifyPolicyInvalidationAndAutoPrePlayInvariants(string repoRoot)
+{
+    string controller = File.ReadAllText(Path.Combine(repoRoot, "src", "Runtime", "SolverController.cs"));
+    Check(controller.Contains("InvalidateStaleRouteCandidatesForPolicyChange()", StringComparison.Ordinal)
+        && controller.Contains("PlayerTurnSetupCoordinator.InvalidateStaleSearchPreview(cancelActiveSearch: true);", StringComparison.Ordinal)
+        && controller.Contains("if (search.Cancellation.IsCancellationRequested)", StringComparison.Ordinal),
+        "SolverController must immediately clear stale adoption seed / previews and cancel stale searches on policy changes.");
+
+    string turnSetup = File.ReadAllText(Path.Combine(repoRoot, "src", "Runtime", "PlayerTurnSetupPatches.cs"));
+    Check(turnSetup.Contains("public static void InvalidateStaleSearchPreview(bool cancelActiveSearch = false)", StringComparison.Ordinal)
+        && turnSetup.Contains("active.SearchCancellation?.Cancel();", StringComparison.Ordinal)
+        && turnSetup.Contains("active.Interaction.ResetForSearch();", StringComparison.Ordinal)
+        && turnSetup.Contains("active.ManualRecalculationRequested.Task.IsCompleted", StringComparison.Ordinal),
+        "PlayerTurnSetupCoordinator must cancel stale TurnSetup searches, reset preview/adoption state, and block AdoptCurrentRoute during policy recalculation.");
+
+    string coordinator = File.ReadAllText(Path.Combine(repoRoot, "src", "HotSearch", "HotSearchCoordinator.cs"));
+    Check(coordinator.Contains("HardPotionConstraintBypassedByPrePlayVictory", StringComparison.Ordinal)
+        && coordinator.Contains("TrySelectPrePlayAutoVictory(", StringComparison.Ordinal)
+        && coordinator.Contains("allowPrePlayVictoryBypass", StringComparison.Ordinal),
+        "HotSearchCoordinator must guard TurnSetup/AutoPrePlay immediate victories against false PotionPolicyUnsatisfiedException.");
+
+    string replayRunner = File.ReadAllText(Path.Combine(repoRoot, "tools", "search", "OfflineSearchHarness", "PlayerBeatReplayRunner.cs"));
+    Check(replayRunner.Contains("IsTailChoiceTruncation(", StringComparison.Ordinal)
+        && replayRunner.Contains("\"tail_choice_truncated\"", StringComparison.Ordinal),
+        "PlayerBeatReplayRunner must classify clean tail-choice truncation separately from hard lockstep errors.");
 }
 
 static void Check(bool condition, string message)
