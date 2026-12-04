@@ -6,7 +6,8 @@ namespace Godot
 
     public static class ProjectSettings
     {
-        public static string GlobalizePath(string uri) => uri;
+        public static Func<string, string>? GlobalizePathOverride { get; set; }
+        public static string GlobalizePath(string uri) => GlobalizePathOverride?.Invoke(uri) ?? uri;
     }
 }
 

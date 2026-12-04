@@ -57,7 +57,7 @@ internal static class InCombatRustKernelEligibility
         CombatState state,
         SolverSettingsSnapshot settings)
     {
-        if (!settings.UseRustCombatKernel)
+        if (!SolverSettings.IsRustCombatKernelEnabled || !settings.UseRustCombatKernel)
         {
             return RustKernelEligibilityResult.Ineligible(
                 "user_disabled",

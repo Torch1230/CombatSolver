@@ -7,7 +7,6 @@ internal sealed partial class SolverSettingsPanel
 {
     private SpinBox _maxCombatSolveSeconds = null!;
     private OptionButton _searchParallelism = null!;
-    private CheckButton _useRustCombatKernel = null!;
 
     internal bool ExercisePerformancePresetPersistenceForTesting()
     {
@@ -18,6 +17,7 @@ internal sealed partial class SolverSettingsPanel
                 """
                 {
                   "performanceMigrationVersion": 246,
+                  "useRustCombatKernel": true,
                   "performancePreset": "VeryHigh",
                   "searchStrengthPreset": "VeryHigh",
                   "beamWidth": 320,
@@ -36,6 +36,8 @@ internal sealed partial class SolverSettingsPanel
             SolverSettingsData migrated = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(legacyLoaded);
             SolverSettings.ApplyForTesting(migrated);
             bool migrationApplied = SolverSettings.DefaultMaxCombatSolveSeconds == 300
+                && !legacyLoaded.UseRustCombatKernel
+                && !migrated.UseRustCombatKernel
                 && migrated.PerformanceMigrationVersion
                     == SolverSettings.CurrentPerformanceMigrationVersion
                 && migrated.MaxCombatSolveSeconds == 300
@@ -48,6 +50,13 @@ internal sealed partial class SolverSettingsPanel
                 && migrated.OverlayTheme == SolverOverlayTheme.Light
                 && migrated.ShowSpeedXWarning;
 
+            SolverSettingsData v248Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
+                migrated with
+                {
+                    PerformanceMigrationVersion = 248,
+                    MaxCombatSolveSeconds = 17,
+                    UseRustCombatKernel = true,
+                });
             SolverSettingsData v249Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
                 migrated with
                 {
@@ -65,29 +74,44 @@ internal sealed partial class SolverSettingsPanel
             SolverSettingsData v250Explicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
                 migrated with
                 {
+                    PerformanceMigrationVersion = 250,
+                    MaxCombatSolveSeconds = 30,
+                    UseRustCombatKernel = true,
+                });
+            SolverSettingsData currentExplicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
+                migrated with
+                {
                     PerformanceMigrationVersion = SolverSettings.CurrentPerformanceMigrationVersion,
                     MaxCombatSolveSeconds = 30,
+                    UseRustCombatKernel = true,
                 });
-            bool solveDefaultMigrationOk = v249Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
+            bool solveDefaultMigrationOk = v248Custom.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
+                && v248Custom.MaxCombatSolveSeconds == 17
+                && !v248Custom.UseRustCombatKernel
+                && v249Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
                 && v249Default.MaxCombatSolveSeconds == 300
-                && v249Default.UseRustCombatKernel
+                && !v249Default.UseRustCombatKernel
                 && v249Custom.MaxCombatSolveSeconds == 45
-                && v249Custom.UseRustCombatKernel
-                && v250Explicit30.MaxCombatSolveSeconds == 30;
+                && !v249Custom.UseRustCombatKernel
+                && v250Explicit30.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
+                && v250Explicit30.MaxCombatSolveSeconds == 30
+                && !v250Explicit30.UseRustCombatKernel
+                && currentExplicit30.MaxCombatSolveSeconds == 30
+                && !currentExplicit30.UseRustCombatKernel;
 
             SolverSettingsData customSolve = migrated with
             {
                 MaxCombatSolveSeconds = 9,
                 SearchMaxDegreeOfParallelism = null,
-                UseRustCombatKernel = false,
+                UseRustCombatKernel = true,
             };
             SolverSettingsData roundTripped = SolverSettings.RoundTripForTesting(customSolve);
             SolverSettings.ApplyForTesting(customSolve);
             Reload();
             bool controlsSynced = (int)Math.Round(_maxCombatSolveSeconds.Value) == 9
                 && _searchParallelism.GetItemId(_searchParallelism.Selected) == 0
+                && !customSolve.UseRustCombatKernel
                 && !roundTripped.UseRustCombatKernel
-                && !_useRustCombatKernel.ButtonPressed
                 && roundTripped.MaxCombatSolveSeconds == 9
                 && roundTripped.SearchMaxDegreeOfParallelism == null
                 && CommitPending()
@@ -125,24 +149,6 @@ internal sealed partial class SolverSettingsPanel
             SolverText.Get("最大并发线程数"),
             _searchParallelism,
             SolverText.Get("默认选择自动，按可用逻辑处理器决定并发上限（16 核及以上 8 线程、4–15 核 4 线程、2–3 核 2 线程，其余单线程）。关闭时使用单线程；2–16 为并行上限。遇到疑似并行问题时请先上传问题包，再切换为关闭。"));
-        _useRustCombatKernel = CreateToggle();
-        _useRustCombatKernel.Toggled += enabled =>
-        {
-            if (_loading)
-                return;
-            SolverSettings.Update(SolverSettings.Current with { UseRustCombatKernel = enabled });
-            SolverOverlay.RefreshControls();
-            SetStatus(
-                enabled
-                    ? SolverText.Get("Rust 战斗内核（实验性）已启用，下次搜索生效")
-                    : SolverText.Get("已关闭战斗内 Rust 内核，将使用 HotKernel 引擎"),
-                SolverUiTokens.Palette.Success);
-        };
-        AddBasicRow(
-            performanceGrid,
-            SolverText.Get("Rust 战斗内核（实验性）"),
-            _useRustCombatKernel,
-            SolverText.Get("实验功能，默认关闭。手动开启后，受支持的战斗会先尝试 Rust。回退时 C# 使用完整的原始预算，整次搜索可能超过单次 C# 求解的时间上限。"));
         AddSettingsSection(
             content,
             SolverText.Get("搜索性能"),
@@ -156,7 +162,6 @@ internal sealed partial class SolverSettingsPanel
         _maxCombatSolveSeconds.SetValueNoSignal(data.MaxCombatSolveSeconds);
         int parallelismId = data.SearchMaxDegreeOfParallelism ?? 0;
         _searchParallelism.Selected = _searchParallelism.GetItemIndex(parallelismId);
-        _useRustCombatKernel.ButtonPressed = data.UseRustCombatKernel;
     }
 
     private SpinBox CreateMaxCombatSolveSecondsInput()

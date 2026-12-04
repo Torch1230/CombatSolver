@@ -4053,7 +4053,7 @@ internal static partial class SolverController
         SearchPolicySnapshot searchPolicy,
         BattleDamageSnapshot battleDamage)
     {
-        if (!settings.UseRustCombatKernel)
+        if (!SolverSettings.IsRustCombatKernelEnabled || !settings.UseRustCombatKernel)
         {
             InCombatSolverBackendState.RecordExclusion(
                 generation,

@@ -77,7 +77,11 @@ internal sealed record SolverSettingsData
     public int? LegacyDeepMaxHandChoiceBranchesPerAction { get => null; init { if (!SearchMaxHandChoiceBranchesPerAction.HasValue) SearchMaxHandChoiceBranchesPerAction = value; } }
     public bool SolverDisabled { get; init; }
     public bool AutomaticCalculationEnabled { get; init; } = true;
-    public bool UseRustCombatKernel { get; init; }
+    public bool UseRustCombatKernel
+    {
+        get => false;
+        init { }
+    }
     public bool AutoEnableFullAuto { get; init; }
     public bool OnlineStatisticsEnabled { get; init; } = true;
     public bool StopFullAutoOnCombatEnd { get; init; }
@@ -170,7 +174,11 @@ internal sealed record SolverSettingsSnapshot(
     public PotionHpThresholds PotionThresholds { get; init; } = PotionHpThresholds.Default;
     public int MaxCombatSolveSeconds { get; init; } = SolverSettings.DefaultMaxCombatSolveSeconds;
     public bool AdaptiveEscalationEnabled { get; init; } = true;
-    public bool UseRustCombatKernel { get; init; }
+    public bool UseRustCombatKernel
+    {
+        get => false;
+        init { }
+    }
 }
 
 internal static class SolverSettings
@@ -182,7 +190,8 @@ internal static class SolverSettings
     public const float MinimumOverlayWidth = 400f;
     public const float MinimumOverlayHeight = 300f;
     public const float MaximumOverlaySize = 100_000f;
-    internal const int CurrentPerformanceMigrationVersion = 250;
+    internal const int CurrentPerformanceMigrationVersion = 251;
+    internal static bool IsRustCombatKernelEnabled => false;
     private static readonly SolverPerformanceValues LowPerformance = new(
         new SolverSearchProfile(
             BeamWidth: 45,
@@ -238,18 +247,18 @@ internal static class SolverSettings
     {
         string path = ProjectSettings.GlobalizePath(SettingsUri);
         bool persisted = File.Exists(path);
+        string? rawJson = persisted ? File.ReadAllText(path) : null;
         SolverSettingsData loaded = persisted
-            ? JsonSerializer.Deserialize<SolverSettingsData>(File.ReadAllText(path), JsonOptions)
+            ? JsonSerializer.Deserialize<SolverSettingsData>(rawJson!, JsonOptions)
                 ?? throw new InvalidDataException("CombatSolver settings file contained null.")
             : new SolverSettingsData();
         SolverSettingsData migrated = ApplyCurrentPerformanceMigration(loaded);
-        if (Entry.IsLiveAutoPilotMode)
-            migrated = migrated with { UseRustCombatKernel = false };
         Validate(migrated);
+        bool hadEnabledRustFlag = persisted && RawJsonHasEnabledRustCombatKernel(rawJson!);
         lock (Sync)
         {
             _current = migrated;
-            if (!persisted || migrated != loaded)
+            if (!persisted || migrated != loaded || hadEnabledRustFlag)
                 SaveLocked(migrated);
         }
         SolverSettingsSnapshot effective = Capture();
@@ -338,7 +347,7 @@ internal static class SolverSettings
             PotionThresholds = ResolvePotionThresholds(data),
             MaxCombatSolveSeconds = data.MaxCombatSolveSeconds,
             AdaptiveEscalationEnabled = true,
-            UseRustCombatKernel = data.UseRustCombatKernel,
+            UseRustCombatKernel = false,
         };
     }
 
@@ -737,11 +746,27 @@ internal static class SolverSettings
     private static SolverSettingsData CreateCurrentDefaults()
         => ApplyCurrentPerformanceMigration(new SolverSettingsData());
 
+    private static bool RawJsonHasEnabledRustCombatKernel(string rawJson)
+    {
+        using JsonDocument document = JsonDocument.Parse(rawJson);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+            return false;
+        foreach (JsonProperty property in document.RootElement.EnumerateObject())
+        {
+            if (string.Equals(property.Name, "useRustCombatKernel", StringComparison.Ordinal)
+                && property.Value.ValueKind == JsonValueKind.True)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static SolverSettingsData ApplyCurrentPerformanceMigration(SolverSettingsData data)
     {
         int initialVersion = data.PerformanceMigrationVersion;
         if (initialVersion >= CurrentPerformanceMigrationVersion)
-            return data;
+            return data with { UseRustCombatKernel = false };
 
         if (initialVersion < 248)
         {
@@ -768,15 +793,13 @@ internal static class SolverSettings
             };
         }
 
-        if (initialVersion < 249)
-            data = data with { UseRustCombatKernel = false };
-
         if (initialVersion is 248 or 249 && data.MaxCombatSolveSeconds == 30)
             data = data with { MaxCombatSolveSeconds = DefaultMaxCombatSolveSeconds };
 
         return data with
         {
             PerformanceMigrationVersion = CurrentPerformanceMigrationVersion,
+            UseRustCombatKernel = false,
         };
     }
 

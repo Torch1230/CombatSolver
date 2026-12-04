@@ -51,7 +51,7 @@ public static class LiveAutoPilotApi
         {
             SolverDisabled = false,
             AutomaticCalculationEnabled = true,
-            UseRustCombatKernel = options.UseRustCombatKernel,
+            UseRustCombatKernel = false,
             AutoEnableFullAuto = true,
             OnlineStatisticsEnabled = false,
             StopFullAutoOnCombatEnd = false,
@@ -74,7 +74,7 @@ public static class LiveAutoPilotApi
         Entry.Logger.Info(
             $"[CombatSolver/LiveAutoPilot] SESSION_CONFIGURED delay={delaySeconds:0.###} " +
             $"max_solve_sec={maxSolveSeconds} dop={dop} fast_mode={fastMode} " +
-            $"use_rust={options.UseRustCombatKernel.ToString().ToLowerInvariant()}");
+            $"use_rust={liveSettings.UseRustCombatKernel.ToString().ToLowerInvariant()}");
     }
 
     private static SolverDeploymentFastMode ResolveDeploymentSpeedMode(string? mode, bool fastAnimations)
