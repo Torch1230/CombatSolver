@@ -367,6 +367,15 @@ static void VerifyPolicyInvalidationAndAutoPrePlayInvariants(string repoRoot)
     Check(replayRunner.Contains("IsTailChoiceTruncation(", StringComparison.Ordinal)
         && replayRunner.Contains("\"tail_choice_truncated\"", StringComparison.Ordinal),
         "PlayerBeatReplayRunner must classify clean tail-choice truncation separately from hard lockstep errors.");
+
+    Check(controller.Contains("SetRetainCardRandomnessRules(", StringComparison.Ordinal)
+        && controller.Contains("ResolveRetainCardChoicePausePlanIndex(", StringComparison.Ordinal)
+        && controller.Contains("ShowFullAutoStoppedAtRetainCardChoice(", StringComparison.Ordinal)
+        && controller.Contains("pauseBeforePlanIndex:", StringComparison.Ordinal),
+        "SolverController must recalc on changed NeverPlay rules and pause at the retain card's planned choice for both full auto and manual execution.");
+    string hotEngine = File.ReadAllText(Path.Combine(repoRoot, "src", "HotKernel", "Sim", "HotCombatEngine.cs"));
+    Check(hotEngine.Contains("blockedCardPlayDefIds.IndexOf(handCard.CardDefId)", StringComparison.Ordinal),
+        "HotKernel legal-action enumeration must omit retain-card-randomness NeverPlay card definitions.");
 }
 
 static void Check(bool condition, string message)

@@ -13,5 +13,7 @@
     <Compile Include="$(CombatSolverRepositoryRoot)src/Search/SolverWeights.cs" Link="Production/SolverWeights.cs" />
     <Compile Include="$(CombatSolverRepositoryRoot)src/Search/RelicCounterPolicy.cs" Link="Production/RelicCounterPolicy.cs" />
     <Compile Include="$(CombatSolverRepositoryRoot)src/Search/PotionStrategySnapshot.cs" Link="Production/PotionStrategySnapshot.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/Search/RetainCardRandomnessPolicy.cs" Link="Production/RetainCardRandomnessPolicy.cs" />
+    <Compile Include="$(CombatSolverRepositoryRoot)src/HotKernel/Rules/HotEnums.cs" Link="Production/HotEnums.cs" />
   </ItemGroup>
 </Project>

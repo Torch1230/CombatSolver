@@ -294,6 +294,51 @@ CheckThrows<InvalidDataException>(
     () => SolverSettings.ApplyForTesting(liveDefaults with { MaxCombatSolveSeconds = 601 }),
     "MaxCombatSolveSeconds = 601 must be rejected.");
 
+// 4b. Retain-card-randomness rules: default off, mutual exclusion, unknown cards and round-trip.
+Check(fresh.RetainCardRandomnessRules.Length == 0,
+    "RetainCardRandomnessRules must default to an empty (both options off) list.");
+Check(RetainCardRandomnessPolicy.SupportedCardIds.Contains("DISCOVERY", StringComparer.Ordinal)
+    && RetainCardRandomnessPolicy.SupportedCardIds.Contains("ABUNDANCE", StringComparer.Ordinal)
+    && RetainCardRandomnessPolicy.SupportedCardIds.Contains("SPLASH", StringComparer.Ordinal)
+    && RetainCardRandomnessPolicy.ResolveHotCardId("SPLASH")
+        == CombatSolver.HotKernel.HotCustomCardId.Splash,
+    "Retain-card-randomness supported cards must include DISCOVERY, ABUNDANCE, and SPLASH.");
+SolverSettingsData retainRules = liveDefaults with
+{
+    RetainCardRandomnessRules =
+    [
+        new RetainCardRandomnessRule("DISCOVERY", PauseOnChoice: false, NeverPlay: true),
+        new RetainCardRandomnessRule("ABUNDANCE", PauseOnChoice: true, NeverPlay: false),
+    ],
+};
+SolverSettings.ApplyForTesting(retainRules);
+SolverSettingsSnapshot retainSnapshot = SolverSettings.Capture();
+SolverSettingsData retainRoundTripped = SolverSettings.RoundTripForTesting(retainRules);
+Check(retainSnapshot.RetainCardRandomnessRules.SequenceEqual(retainRules.RetainCardRandomnessRules)
+    && retainRoundTripped.RetainCardRandomnessRules.SequenceEqual(retainRules.RetainCardRandomnessRules)
+    && RetainCardRandomnessPolicy.NeverPlay(retainSnapshot.RetainCardRandomnessRules, "DISCOVERY")
+    && RetainCardRandomnessPolicy.PauseOnChoice(retainSnapshot.RetainCardRandomnessRules, "ABUNDANCE"),
+    "RetainCardRandomnessRules must survive capture and JSON round-trip.");
+CheckThrows<InvalidDataException>(
+    () => SolverSettings.ApplyForTesting(liveDefaults with
+    {
+        RetainCardRandomnessRules =
+        [
+            new RetainCardRandomnessRule("DISCOVERY", PauseOnChoice: true, NeverPlay: true),
+        ],
+    }),
+    "PauseOnChoice and NeverPlay must not both be enabled for one card.");
+CheckThrows<InvalidDataException>(
+    () => SolverSettings.ApplyForTesting(liveDefaults with
+    {
+        RetainCardRandomnessRules =
+        [
+            new RetainCardRandomnessRule("UNKNOWN_CARD", PauseOnChoice: false, NeverPlay: true),
+        ],
+    }),
+    "Unknown retain-card-randomness cards must be rejected.");
+SolverSettings.ApplyForTesting(liveDefaults);
+
 // 5. UI bilingual copy & SpinBox range wiring stay aligned with 300s default / 1..600s bounds.
 string repoRoot = ResolveRepoRoot();
 string perfPanelText = File.ReadAllText(Path.Combine(repoRoot, "src", "UI", "SolverSettingsPanel.Performance.cs"));
@@ -338,6 +383,25 @@ foreach (string retiredRustUiKey in new[]
     Check(!englishCatalog.ContainsKey(retiredRustUiKey),
         $"src/UI/English.json still contains retired Rust settings toggle key: '{retiredRustUiKey}'.");
 }
+
+// 7. Retain-card-randomness growth-panel copy is present and translated.
+string growthPanelText = File.ReadAllText(Path.Combine(repoRoot, "src", "UI", "SolverGrowthStrategyPanel.cs"));
+foreach (string key in new[]
+{
+    "保留卡牌随机数",
+    "不打出以下所有牌",
+    "选牌时暂停",
+    "不打出该卡牌",
+})
+{
+    Check(growthPanelText.Contains(key, StringComparison.Ordinal)
+        && englishCatalog.ContainsKey(key),
+        $"Retain-card-randomness UI key '{key}' must be used by SolverGrowthStrategyPanel.cs and present in English.json.");
+}
+Check(growthPanelText.Contains("OnRetainCardsNeverPlayAllToggled", StringComparison.Ordinal)
+    && growthPanelText.Contains("RetainCardNeverPlayAll", StringComparison.Ordinal)
+    && growthPanelText.Contains("RefreshRetainCardsNeverPlayAllState", StringComparison.Ordinal),
+    "SolverGrowthStrategyPanel must expose the all-cards never-play switch and keep it in sync with individual cards.");
 
 Console.WriteLine($"SOLVER_SETTINGS_DEFAULTS_CHECKS_OK assertions={passed} defaultSeconds={ExpectedDefaultSeconds}");
 

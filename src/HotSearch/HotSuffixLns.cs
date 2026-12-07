@@ -492,6 +492,12 @@ internal static class HotSuffixLns
             int beforeFilled = CountFilledPotions(in stateBefore);
             HotAction action = trace.Actions[i];
             ReadOnlySpan<HotChoiceSelection> choices = trace.Choices[i];
+            if (action.Kind == HotActionKind.PlayCard
+                && (uint)action.SlotOrHandIdx < (uint)stateBefore.HandCount
+                && hotPolicy.IsNeverPlayCardDef(stateBefore.Cards[action.SlotOrHandIdx].CardDefId))
+            {
+                return false;
+            }
 
             byte explicitDelta = 0;
             byte optionalPaidDelta = 0;
@@ -618,6 +624,12 @@ internal static class HotSuffixLns
             int beforeFilled = CountFilledPotions(in stateBefore);
             HotAction action = joinedTrace.Actions[i];
             ReadOnlySpan<HotChoiceSelection> choices = joinedTrace.Choices[i];
+            if (action.Kind == HotActionKind.PlayCard
+                && (uint)action.SlotOrHandIdx < (uint)stateBefore.HandCount
+                && hotPolicy.IsNeverPlayCardDef(stateBefore.Cards[action.SlotOrHandIdx].CardDefId))
+            {
+                return false;
+            }
 
             byte explicitDelta = 0;
             byte optionalPaidDelta = 0;

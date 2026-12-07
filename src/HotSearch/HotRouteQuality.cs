@@ -183,6 +183,11 @@ internal readonly struct HotSearchPolicy
     public readonly ulong RelicTargetMask;
     public readonly byte FeedMaxHpPerKill;
     public readonly int? BrightestFlameEffectiveMaxHpLimit;
+    /// <summary>
+    /// 「保留卡牌随机数」里被设置为不打出的卡牌定义 ID。搜索枚举出牌选项时会直接跳过它们，
+    /// 因此计划（包括全自动执行）永远不会主动打出这些牌。
+    /// </summary>
+    public readonly ushort[] NeverPlayCardDefIds;
     public readonly HotRelicTargetEntry[] RelicTargets;
     public readonly int[] RequiredGrowthCounts;
     public readonly bool CanStopAtHpTarget;
@@ -407,6 +412,17 @@ internal readonly struct HotSearchPolicy
         BrightestFlameEffectiveMaxHpLimit = policy.BrightestFlameMaxHpLossLimit.HasValue
             ? Math.Max(policy.BrightestFlameMaxHpLossLimit.Value, rootState.BrightestFlameMaxHpSpent)
             : null;
+
+        List<ushort> neverPlayCardDefIds = [];
+        foreach (RetainCardRandomnessRule rule in policy.RetainCardRandomnessRules)
+        {
+            if (!rule.NeverPlay)
+                continue;
+            ushort defId = rules.GetCardDefId(RetainCardRandomnessPolicy.ResolveHotCardId(rule.CardId));
+            if (defId != 0 && !neverPlayCardDefIds.Contains(defId))
+                neverPlayCardDefIds.Add(defId);
+        }
+        NeverPlayCardDefIds = [.. neverPlayCardDefIds];
 
         IncludeTurnSetup = policy.IncludeTurnSetup;
         IsActEndingBoss = root.IsActEndingBoss;
@@ -752,6 +768,7 @@ internal readonly struct HotSearchPolicy
         int transpositionEntryLimit = 65_536)
     {
         this = default;
+        NeverPlayCardDefIds = [];
         EffectivePotionPolicy = effectivePotionPolicy;
         ConfiguredPotionPolicy = effectivePotionPolicy;
         PotionThresholds = potionThresholds;
@@ -863,6 +880,7 @@ internal readonly struct HotSearchPolicy
         bool includeTurnSetup = false)
     {
         this = default;
+        NeverPlayCardDefIds = [];
         IncludeTurnSetup = includeTurnSetup;
         StartTurnNumber = startTurnNumber;
         InitialPlayerHp = initialPlayerHp;
@@ -1006,6 +1024,7 @@ internal readonly struct HotSearchPolicy
     internal HotSearchPolicy(in CombatHotState rootState, int transpositionEntryLimit = 16_384, int maxDegreeOfParallelism = 1)
     {
         this = default;
+        NeverPlayCardDefIds = [];
         ConfiguredPotionPolicy = SolverPotionPolicy.Disabled;
         EffectivePotionPolicy = SolverPotionPolicy.Disabled;
         StartTurnNumber = Math.Max(1, (int)rootState.PlayerTurnNumber);
@@ -1036,6 +1055,11 @@ internal readonly struct HotSearchPolicy
     public bool AllowsBrightestFlame(int spentAfterAction)
         => !BrightestFlameEffectiveMaxHpLimit.HasValue
             || spentAfterAction <= BrightestFlameEffectiveMaxHpLimit.Value;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsNeverPlayCardDef(ushort cardDefId)
+        => NeverPlayCardDefIds is { Length: > 0 }
+            && NeverPlayCardDefIds.AsSpan().IndexOf(cardDefId) >= 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool AreAllRelicTargetsSatisfied(ushort satisfiedMask)
@@ -1454,6 +1478,11 @@ internal readonly struct HotSearchPolicy
             h = (h ^ ((ulong)(uint)(BrightestFlameEffectiveMaxHpLimit ?? -1)
                 | ((ulong)(ushort)InitialUpgradedCardCount << 32)
                 | ((ulong)(ushort)InitialLiveDeckCount << 48))) * 0xBF58476D1CE4E5B9UL;
+            if (NeverPlayCardDefIds is { Length: > 0 })
+            {
+                for (int i = 0; i < NeverPlayCardDefIds.Length; i++)
+                    h = (h ^ NeverPlayCardDefIds[i]) * 0x94D049BB133111EBUL;
+            }
             h = (h ^ ((ulong)(uint)InitialEnemyCount
                 | ((ulong)WaterfallGiantDefId << 16)
                 | ((ulong)(ushort)ReplacementHpCredit << 32)

@@ -1767,7 +1767,8 @@ internal sealed class HotParallelExpander : IDisposable
             try
             {
                 actionCount = HotCombatEngine.EnumerateLegalActions(
-                    in ws.ParentState, parentCold, rules, ws.ActionBuf, includePotions: allowPotions);
+                    in ws.ParentState, parentCold, rules, ws.ActionBuf,
+                    policy.NeverPlayCardDefIds, includePotions: allowPotions);
             }
             catch (HotCapacityExceededException)
             {
@@ -2738,7 +2739,8 @@ internal sealed class HotParallelExpander : IDisposable
             firstPausedCold,
             rules,
             ws.Scratch,
-            ws.ChoiceOptBuf);
+            ws.ChoiceOptBuf,
+            policy.NeverPlayCardDefIds);
         if (rawFirstCount <= 0)
             return;
         if (rawFirstCount >= ws.ChoiceOptBuf.Length)
@@ -2963,7 +2965,8 @@ internal sealed class HotParallelExpander : IDisposable
                             branchCold,
                             rules,
                             ws.Scratch,
-                            ws.ChoiceSubOptBuf);
+                            ws.ChoiceSubOptBuf,
+                            policy.NeverPlayCardDefIds);
                     }
                     catch (HotCapacityExceededException)
                     {
@@ -3531,7 +3534,8 @@ internal sealed class HotParallelExpander : IDisposable
             else
             {
                 int subCount = HotCombatEngine.EnumerateChoiceOptions(
-                    in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf);
+                    in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf,
+                    policy.NeverPlayCardDefIds);
                 if (subCount <= 0)
                     return long.MinValue / 4;
                 pfx.Selections[pfx.Count++] = ws.ChoiceSubOptBuf[subCount - 1];
@@ -3598,7 +3602,8 @@ internal sealed class HotParallelExpander : IDisposable
                 observedGroupPicks++;
 
             int subCount = HotCombatEngine.EnumerateChoiceOptions(
-                in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf);
+                in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf,
+                policy.NeverPlayCardDefIds);
             if (subCount <= 0)
                 return false;
 
@@ -5658,7 +5663,8 @@ internal sealed class HotParallelExpander : IDisposable
                     branchCold,
                     rules,
                     ws.Scratch,
-                    ws.ChoiceSubOptBuf);
+                    ws.ChoiceSubOptBuf,
+                    policy.NeverPlayCardDefIds);
             }
             catch (HotCapacityExceededException)
             {

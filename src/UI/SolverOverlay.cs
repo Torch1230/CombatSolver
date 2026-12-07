@@ -1507,6 +1507,18 @@ internal static class SolverOverlay
         }
     }
 
+    public static void ShowFullAutoStoppedAtRetainCardChoice(int turn, string cardTitle)
+    {
+        if (Entry.IsLiveAutoPilotMode) return;
+        SetStatus(SolverText.Get("已暂停执行"), Accent, SolverText.Format($"第 {turn} 回合    等待手动选牌"));
+        if (_summaryText != null)
+        {
+            _summaryText.Visible = true;
+            _summaryText.Text = SolverText.Format(
+                $"[color={SolverUiTokens.Palette.AccentHex}]检测到“{cardTitle}”的选牌流程，自动执行已暂停；请完成本次选牌后继续。[/color]");
+        }
+    }
+
     public static void ShowFullAutoStoppedAtDeathTurn(int turn)
     {
         if (Entry.IsLiveAutoPilotMode) return;
@@ -2205,6 +2217,7 @@ internal static class SolverOverlay
         _growthStrategyPanel.CloseRequested += ToggleGrowthStrategy;
         _growthStrategyPanel.PolicyChanged += OnGrowthPolicyChanged;
         _growthStrategyPanel.BrightestFlameLimitChanged += OnBrightestFlameLimitChanged;
+        _growthStrategyPanel.RetainCardRandomnessRulesChanged += OnRetainCardRandomnessRulesChanged;
         _growthStrategyPanel.IgnoreLongTermRewardsChanged += OnIgnoreLongTermRewardsChanged;
         _layer.AddChild(_growthStrategyPanel);
         _growthStrategyPanel.Modulate = Colors.White;
@@ -4369,6 +4382,24 @@ internal static class SolverOverlay
         if (current.BrightestFlameMaxHpLossLimit == limit)
             return;
         SolverSettings.Update(current with { BrightestFlameMaxHpLossLimit = limit });
+        RefreshControls();
+    }
+
+    private static void OnRetainCardRandomnessRulesChanged(
+        IReadOnlyList<RetainCardRandomnessRule> rules)
+    {
+        NGame? host = NGame.Instance;
+        CombatState? state = CombatManager.Instance.DebugOnlyGetState();
+        if (host != null && state != null && CombatManager.Instance.IsInProgress)
+        {
+            SolverController.SetRetainCardRandomnessRules(host, state, rules);
+            return;
+        }
+        SolverSettingsData current = SolverSettings.Current;
+        RetainCardRandomnessRule[] normalized = RetainCardRandomnessPolicy.Normalize(rules);
+        if (current.RetainCardRandomnessRules.SequenceEqual(normalized))
+            return;
+        SolverSettings.Update(current with { RetainCardRandomnessRules = normalized });
         RefreshControls();
     }
 

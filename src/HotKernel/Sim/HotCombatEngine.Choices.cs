@@ -430,8 +430,10 @@ internal static partial class HotCombatEngine
         HotColdSidecar? cold,
         HotRules rules,
         HotExecScratch scratch,
-        Span<HotChoiceSelection> dst)
-        => EnumerateChoiceOptionsWithClasses(in s, cold, rules, scratch, dst, Span<byte>.Empty);
+        Span<HotChoiceSelection> dst,
+        ReadOnlySpan<ushort> blockedAutoPlayCardDefIds = default)
+        => EnumerateChoiceOptionsWithClasses(
+            in s, cold, rules, scratch, dst, Span<byte>.Empty, blockedAutoPlayCardDefIds);
 
     /// <summary>
     /// Lossless canonical choice enumerator:
@@ -448,7 +450,8 @@ internal static partial class HotCombatEngine
         HotRules rules,
         HotExecScratch scratch,
         Span<HotChoiceSelection> dst,
-        Span<byte> classMultiplicities)
+        Span<byte> classMultiplicities,
+        ReadOnlySpan<ushort> blockedAutoPlayCardDefIds = default)
     {
         if (!scratch.NeedsChoice || dst.IsEmpty)
             return 0;
@@ -551,6 +554,13 @@ internal static partial class HotCombatEngine
                 continue;
             if (!excludedUids.IsEmpty && ContainsUid(excludedUids, candidate.CardUid))
                 continue;
+            // 「不打出该卡牌」也要覆盖由选择界面直接触发的自动打出（例如 DecisionsDecisions）。
+            if (scratch.PendingChoiceIntent == HotChoiceIntent.AutoPlay
+                && !blockedAutoPlayCardDefIds.IsEmpty
+                && blockedAutoPlayCardDefIds.IndexOf(candidate.CardDefId) >= 0)
+            {
+                continue;
+            }
             if (!MatchesChoiceFilter(in s, in candidate, rules, sourceCardId))
                 continue;
 

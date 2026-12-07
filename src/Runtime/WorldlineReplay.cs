@@ -213,7 +213,7 @@ internal sealed class WorldlineReplay
             options ??= new HotChoiceSelection[256];
             multiplicities.Clear();
             int count = HotCombatEngine.EnumerateChoiceOptionsWithClasses(
-                in probe, cold, _rules, _scratch, options, multiplicities);
+                in probe, cold, _rules, _scratch, options, multiplicities, _policy.NeverPlayCardDefIds);
             if (promptIndex == choices.Count)
             {
                 if (count == 1 && options[0].Kind != HotChoiceKind.None

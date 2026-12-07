@@ -30,6 +30,9 @@ internal sealed record SearchPolicySnapshot(
         => RelicTargets.All(target => (value.SatisfiedMask & (1UL << (int)target.Id)) != 0);
 
     public int? BrightestFlameMaxHpLossLimit { get; init; }
+    public RetainCardRandomnessRule[] RetainCardRandomnessRules { get; init; } = [];
+    public bool HasNeverPlayRetainCardRules
+        => RetainCardRandomnessPolicy.HasNeverPlayRules(RetainCardRandomnessRules);
     public GrowthOpportunityTargets GrowthOpportunityTargets { get; init; } = GrowthOpportunityTargets.Empty;
     public bool HasGrowthTargets => GrowthOpportunityTargets.HasTargets;
 

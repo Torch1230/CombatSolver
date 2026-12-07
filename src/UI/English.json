@@ -477,5 +477,16 @@
   "你打出了更优世界线：省下保命触发（掉血 {0} → {1} HP）": "Better worldline: saved a death-save trigger (HP loss {0} → {1})",
   "你打出了更优世界线：预计省下保命触发（掉血 {0} → {1} HP）": "Better worldline: projected to save a death-save trigger (HP loss {0} → {1})",
   "你打出了更优世界线：综合收益 +{0:0.#} 等价 HP（掉血 {1} → {2} HP）": "Better worldline: +{0:0.#} net equiv. HP (HP loss {1} → {2})",
-  "你打出了更优世界线：预计综合收益 +{0:0.#} 等价 HP（掉血 {1} → {2} HP）": "Better worldline: projected +{0:0.#} net equiv. HP (HP loss {1} → {2})"
+  "你打出了更优世界线：预计综合收益 +{0:0.#} 等价 HP（掉血 {1} → {2} HP）": "Better worldline: projected +{0:0.#} net equiv. HP (HP loss {1} → {2})",
+  "保留卡牌随机数": "Preserve Card RNG",
+  "不打出以下所有牌": "Never play all cards below",
+  "打开后自动开启下方所有支持卡牌的「不打出该卡牌」，并关闭对应卡牌的「选牌时暂停」；手动关闭本开关会关闭所有卡牌的不打出；单独关闭某张牌时，本开关自动关闭，其他卡牌保持不变。": "Turning this on enables \"Never play this card\" for every supported card below and clears their \"Pause on card choice\" option. Turning it off disables every card's never-play option. Turning off any single card automatically turns this switch off without changing the other cards.",
+  "选牌时暂停": "Pause on card choice",
+  "不打出该卡牌": "Never play this card",
+  "随机印牌会消耗战斗内的卡牌生成随机数。开启后搜索可以跳过这些牌，或者在全自动打出后把选牌界面交还给你，让随机数留给下一场战斗。": "Random card generation consumes this combat's card-generation RNG. When enabled, the search can skip these cards, or hand the card-choice screen back to you after auto-play so the RNG is preserved for the next combat.",
+  "全自动打出这张牌、进入选牌界面后暂停全自动，把本次选牌交还给你。": "Pause full auto when this card is played and its card-choice screen opens, handing the choice back to you.",
+  "搜索不再考虑打出这张牌（包括全自动执行）；修改后立即重新计算路线。": "The search will no longer consider playing this card (including during full auto). Changing this immediately recalculates the route.",
+  "第 {0} 回合    等待手动选牌": "Turn {0}    waiting for manual card choice",
+  "卡牌选牌": "Card choice",
+  "[color={0}]检测到“{1}”的选牌流程，自动执行已暂停；请完成本次选牌后继续。[/color]": "[color={0}]Detected the card-choice flow for \"{1}\"; auto-execution is paused. Complete this choice to continue.[/color]"
 }

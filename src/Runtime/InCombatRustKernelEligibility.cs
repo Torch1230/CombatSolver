@@ -262,6 +262,13 @@ internal static class InCombatRustKernelEligibility
                 $"TheftPolicy '{searchPolicy.TheftPolicy}' routes to HotKernel for authoritative escape/theft preservation.");
         }
 
+        if (searchPolicy.HasNeverPlayRetainCardRules)
+        {
+            return RustKernelEligibilityResult.Ineligible(
+                "policy_unsupported",
+                "RetainCardRandomness NeverPlay rules are filtered by HotKernel candidate generation and are not supported by Rust combat kernel.");
+        }
+
         return RustKernelEligibilityResult.Eligible();
     }
 
