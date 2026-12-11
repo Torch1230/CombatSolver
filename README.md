@@ -25,7 +25,7 @@ Combat Solver 是面向《杀戮尖塔 2》单人模式（标准 / 恐惧 / 极�
 
 运行要求（声明值以 [CombatSolver.json](CombatSolver.json) 为准）：
 
-- 《杀戮尖塔 2》最低 `0.114.0`（已完整适配 `0.114.0` 单人标准、恐惧与极速模式）
+- 《杀戮尖塔 2》最低 `0.115.0`（已完整适配 `0.115.0` 单人标准、恐惧与极速模式）
 - [RitsuLib](https://steamcommunity.com/sharedfiles/filedetails/?id=3747602295) `0.6.16` 或更高版本
 - 仅支持单人战斗，不支持多人模式
 
