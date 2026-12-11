@@ -1372,14 +1372,8 @@ internal static partial class HotRootBuilder
                 aux0 = encore.GetInternalData<EncorePower.Data>().numberOfCardsPlayedSinceApplied;
                 break;
 
-            case YahPower yah:
-                if (yah.GetInternalData<YahPower.Data>().triggeredThisTurn)
-                    pFlags |= HotPowerFlags.BoolAux;
-                break;
-
             case LullabyPower lullaby:
-                if (lullaby._proccdThisTurn)
-                    pFlags |= HotPowerFlags.BoolAux;
+                aux0 = PackMelodyCompletionMask(lullaby.GetInternalData<LullabyPower.Data>().paidCompletions);
                 break;
 
             case TenderPower tender:
@@ -2067,6 +2061,7 @@ internal static partial class HotRootBuilder
         int[] melodyStarted = new int[3];
         int[] melodyFinished = new int[3];
         int melodyCardsFinished = 0;
+        int melodyResets = 0;
         CardTag[] melodyTags = HotImportSupport.MelodyTags;
 
         foreach (CombatHistoryEntry entry in history.Entries)
@@ -2113,6 +2108,13 @@ internal static partial class HotRootBuilder
                             if (started.CardPlay.Card.Tags.Contains(melodyTags[m]))
                                 melodyStarted[m]++;
                     }
+                    break;
+
+                case MelodiesLostEntry lost when thisTurn && ReferenceEquals(lost.Actor, player.Creature):
+                    melodyStarted[0] = 0;
+                    melodyStarted[1] = 0;
+                    melodyStarted[2] = 0;
+                    melodyResets++;
                     break;
 
                 case CardPlayFinishedEntry finished:
@@ -2228,12 +2230,22 @@ internal static partial class HotRootBuilder
             hot.Fool.MelodyFinished[m] = (byte)Math.Clamp(melodyFinished[m], 0, byte.MaxValue);
         }
         hot.Fool.MelodyCardsFinished = (byte)Math.Clamp(melodyCardsFinished, 0, byte.MaxValue);
+        HotFoolState.EnsureMelodyResetSupported(melodyResets);
+        hot.Fool.MelodyResets = (byte)melodyResets;
+    }
+
+    private static int PackMelodyCompletionMask(HashSet<int> completions)
+    {
+        int mask = 0;
+        foreach (int completion in completions)
+            mask |= HotFoolState.GetMelodyCompletionBit(completion);
+        return mask;
     }
 
     private static HotRelicState CaptureLiveRelicState(RelicModel relic, HotRelicSpecialKind kind)
         => relic switch
         {
-            ConductorsBaton baton => new HotRelicState { Current = baton._triggeredThisTurn ? 1 : 0 },
+            ConductorsBaton baton => new HotRelicState { Current = PackMelodyCompletionMask(baton._triggeredCompletions) },
             MegaCrit.Sts2.Core.Models.Relics.Wuppy wuppy => new HotRelicState { Current = wuppy.CurrentHp, PreviousOrAux = wuppy.MaxHp },
             Byrdpip byrd => new HotRelicState { Current = byrd.SwoopsPlayed },
             ArtOfWar art => new HotRelicState

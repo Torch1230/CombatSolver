@@ -637,6 +637,7 @@ internal static partial class HotCombatEngine
             if (cardDef.CardId == HotCustomCardId.BrightestFlame && curPlayIdx >= 0)
                 s.BrightestFlameMaxHpSpent += GetNamedVarInt(in s.Cards[curPlayIdx], cardDef, "MaxHp", 2);
 
+            byte playGainedMelodyMask = 0;
             if (cardDef.MelodyTagMask != 0)
             {
                 if (playCardUid == 0)
@@ -646,13 +647,26 @@ internal static partial class HotCombatEngine
                 }
                 for (int m = 0; m < 3; m++)
                 {
-                    if ((cardDef.MelodyTagMask & (1 << m)) != 0)
+                    byte melodyBit = (byte)(1 << m);
+                    if ((cardDef.MelodyTagMask & melodyBit) != 0)
                     {
                         if (s.Fool.MelodyStarted[m] == 0)
+                        {
+                            playGainedMelodyMask |= melodyBit;
                             s.Fool.FirstPlayCardUid[m] = playCardUid;
-                        s.Fool.MelodyStarted[m]++;
+                        }
+                        if (s.Fool.MelodyStarted[m] < byte.MaxValue)
+                            s.Fool.MelodyStarted[m]++;
                     }
                 }
+            }
+            // STS2 0.115.0 MelodyCmd.AllMelodiesCompletion(cardPlay): immutable snapshot at CardPlayStarted
+            // counting this play's own melody tags (-1 when fewer than 3 melodies are held).
+            short playAllMelodiesCompletion = -1;
+            if (HotFoolTarot.CountMelodies(in s) >= 3)
+            {
+                HotFoolState.EnsureMelodyResetSupported(s.Fool.MelodyResets);
+                playAllMelodiesCompletion = s.Fool.MelodyResets;
             }
 
             // Card-level BeforeCardPlayed (Stomp cost reduction when Attack played)
@@ -817,16 +831,18 @@ internal static partial class HotCombatEngine
                     PlayIndex = playIndex,
                     PlayCount = playCount,
                     IsAutoPlay = isAutoPlay,
+                    GainedMelodyMask = playGainedMelodyMask,
+                    AllMelodiesCompletion = playAllMelodiesCompletion,
                 };
                 DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.AfterCardPlayed, ref afterArgs);
                 if (scratch.NeedsChoice)
                     return true;
             }
 
-            // Clear FirstPlayCardUid once the first melody play's AfterCardPlayed phase has completed
-            // (!scratch.NeedsChoice), so replaying the same card later this turn cannot re-trigger
-            // identity-based melody hooks (ViolentChordPower / SongPathPower).
-            if (cardDef.MelodyTagMask != 0 && playIndex == 0)
+            // Clear FirstPlayCardUid once the melody play's AfterCardPlayed phase has completed
+            // (!scratch.NeedsChoice) across any playIndex (including replays after a mid-series MelodyCmd.LoseAll);
+            // AfterCardPlayed melody listeners consume the immutable HotHookArgs snapshot fields instead.
+            if (cardDef.MelodyTagMask != 0)
             {
                 for (int m = 0; m < 3; m++)
                 {
@@ -1399,14 +1415,15 @@ internal static partial class HotCombatEngine
             case HotCustomCardId.Hotfix:
             case HotCustomCardId.Ignition:
             case HotCustomCardId.KnowThyPlace:
+            case HotCustomCardId.LockedIn:
             case HotCustomCardId.Mimic:
             case HotCustomCardId.Mirage:
-            case HotCustomCardId.Optimism:
             case HotCustomCardId.Prolong:
             case HotCustomCardId.Rainbow:
             case HotCustomCardId.Recall:
             case HotCustomCardId.SecretTechnique:
             case HotCustomCardId.SecretWeapon:
+            case HotCustomCardId.SteadyCadence:
             case HotCustomCardId.ThinkingAhead:
             case HotCustomCardId.Transfigure:
             case HotCustomCardId.Underworld:

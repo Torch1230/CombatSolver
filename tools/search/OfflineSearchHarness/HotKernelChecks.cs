@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CombatSolver;
+using CombatSolver.Engine.Common;
 using CombatSolver.HotKernel;
 using CombatSolver.HotSearch;
 using MegaCrit.Sts2.Core.Combat;
@@ -65,6 +66,9 @@ internal static class HotKernelChecks
         int hotStructSize = System.Runtime.CompilerServices.Unsafe.SizeOf<CombatHotState>();
         Check(hotStructSize == 17_256,
             $"Expected sizeof(CombatHotState)=17256, got {hotStructSize}.");
+        int foolStructSize = Unsafe.SizeOf<HotFoolState>();
+        Check(foolStructSize == 80,
+            $"Expected sizeof(HotFoolState)=80, got {foolStructSize}.");
         int potionMaskOffset = (int)System.Runtime.InteropServices.Marshal.OffsetOf<CombatHotState>(
             nameof(CombatHotState.CombatGeneratedPotionMask));
         Check(potionMaskOffset == 182,
@@ -104,6 +108,20 @@ internal static class HotKernelChecks
             "Pack -> Unpack -> Pack hash/PackedEquals mismatch.");
         Check(unpacked.CombatGeneratedPotionMask == 0b0000_0101,
             $"CombatGeneratedPotionMask did not survive Pack/Unpack: expected 0x0005, got 0x{unpacked.CombatGeneratedPotionMask:X4}.");
+        Check(unpacked.Fool.MelodyResets == 1,
+            $"HotFoolState.MelodyResets did not survive Pack/Unpack: expected 1, got {unpacked.Fool.MelodyResets}.");
+
+        CombatHotState mutatedReset = unpacked;
+        mutatedReset.Fool.MelodyResets = 2;
+        HotColdSidecar? mutatedResetCold = cold2;
+        byte[] mutatedResetPacked = new byte[expectedSize];
+        int mutatedResetLen = HotStatePacker.Pack(ref mutatedReset, ref mutatedResetCold, mutatedResetPacked, canonicalize: true);
+        HotHash128 mutatedResetHash = HotHash.ComputeHash(mutatedResetPacked.AsSpan(0, mutatedResetLen), mutatedResetCold);
+        Check(mutatedResetLen == packedLen1
+            && !packed1.AsSpan().SequenceEqual(mutatedResetPacked.AsSpan(0, mutatedResetLen))
+            && mutatedResetHash != hash1
+            && !HotHash.PackedEquals(packed1, cold, mutatedResetPacked.AsSpan(0, mutatedResetLen), mutatedResetCold),
+            "HotFoolState.MelodyResets mutation was NOT detected by Pack/HotHash/PackedEquals.");
 
         // Verify CombatGeneratedPotionMask is an active non-padding field (mutating an active slot bit changes packed bytes + hash)
         CombatHotState mutatedMask = unpacked;
@@ -225,6 +243,9 @@ internal static class HotKernelChecks
 
         VerifyTurnSetupStratifiedRetention();
         Console.WriteLine("[PASS] 19. Depth-0 TurnSetup stratified beam protection (skewed branch retention, post-horizon release, determinism, 0 B alloc)");
+
+        VerifyV0115Semantics();
+        Console.WriteLine("[PASS] 20. v0.115.0 HotKernel semantic regressions (MelodyResets, melody multi-trigger & LostLute nesting, HarmonicShield+Stretch, SteadyCadence, ViolentChord, Tune, UpgradeCard/Optimism, Yah, KiVerse, ShowOff, DislikeYou, Compost, Fear, SuckPower, BeforeDamageReceived recompute, TaintedPower, prevented-death cleanup, SculptingStrike+)");
 
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
@@ -1920,10 +1941,10 @@ internal static class HotKernelChecks
         s.Fool.MelodyStarted[0] = 1;
         s.Fool.MelodyFinished[1] = 2;
         s.Fool.MelodyCardsFinished = 3;
+        s.Fool.MelodyResets = 1;
         if (dirtyPadding)
         {
             s.Fool.Arrows[10] = 0xFFFF;
-            s.Fool.Pad0 = 0xAA;
             s.Fool.Pad1 = 0xBBBB;
         }
 
@@ -2046,7 +2067,7 @@ internal static class HotKernelChecks
             AddRange(904 + i * 8, 8);
         for (int i = s.ArrowCount; i < HotLimits.MaxArrows; i++)
             AddRange(984 + i * 2, 2);
-        AddRange(984 + 71, 1);
+        // Offset 984 + 71 is HotFoolState.MelodyResets (active non-padding field).
         AddRange(984 + 78, 2);
         for (int i = s.RosterCount; i < HotLimits.MaxEnemies; i++)
             AddRange(1064 + i, 1);
@@ -10051,6 +10072,1093 @@ internal static class HotKernelChecks
             long allocAfter = GC.GetAllocatedBytesForCurrentThread();
             Check(allocAfter - allocBefore == 0,
                 $"12E HotEvaluator.EvaluateState allocated {allocAfter - allocBefore} bytes (expected 0).");
+        }
+    }
+
+    private static void VerifyV0115Semantics()
+    {
+        static HotCardDef MakeCard(
+            ushort defId,
+            string entry,
+            CardType type,
+            TargetType target,
+            sbyte baseCost,
+            short baseDamage = 0,
+            short upgradedDamage = 0,
+            short baseBlock = 0,
+            short upgradedBlock = 0,
+            short baseMagic = 0,
+            short upgradedMagic = 0,
+            HotCardKeywordMask baseKeywords = HotCardKeywordMask.None,
+            byte melodyTagMask = 0,
+            bool gainsBlock = false,
+            HotCustomCardId cardId = HotCustomCardId.None,
+            HotCustomCardId? customCardId = null,
+            HotCardDomain domain = HotCardDomain.None,
+            int opStart = 0,
+            byte opCount = 0,
+            string[]? varNames = null,
+            decimal[]? baseVars = null,
+            decimal[]? upgradedVars = null,
+            byte var0Index = 0xFF,
+            byte var1Index = 0xFF)
+        {
+            HotCustomCardId resolvedCustom = customCardId ?? cardId;
+            return new HotCardDef
+            {
+                DefId = defId,
+                CanonicalDefId = defId,
+                CardId = cardId,
+                CustomCardId = resolvedCustom,
+                Domain = domain,
+                Entry = entry,
+                Type = type,
+                Target = target,
+                BaseCost = baseCost,
+                UpgradedCost = baseCost,
+                BaseStarCost = -1,
+                BaseKeywords = (byte)baseKeywords,
+                BaseDamage = baseDamage,
+                UpgradedDamage = upgradedDamage != 0 ? upgradedDamage : baseDamage,
+                BaseBlock = baseBlock,
+                UpgradedBlock = upgradedBlock != 0 ? upgradedBlock : baseBlock,
+                BaseMagic = baseMagic,
+                UpgradedMagic = upgradedMagic != 0 ? upgradedMagic : baseMagic,
+                BaseHits = 1,
+                UpgradedHits = 1,
+                HookMask = HotHookMask.None,
+                CanHealPlayer = false,
+                CanGenerateUnknown = false,
+                SetupWeight = 0,
+                OpStart = opStart,
+                OpCount = opCount,
+                CalcVarKind = 0,
+                CustomHandlerId = (ushort)resolvedCustom,
+                OrderedVarNames = varNames ?? [],
+                BaseVarValues = baseVars ?? [],
+                UpgradedVarValues = upgradedVars ?? baseVars ?? [],
+                Var0Index = var0Index,
+                Var1Index = var1Index,
+                IsAllowedInBlitz = true,
+                GainsBlock = gainsBlock,
+                MelodyTagMask = melodyTagMask,
+            };
+        }
+
+        static HotPowerDef MakeCatalogPower(ushort defId, HotPowerId powerId, HotPowerSpecialKind specialKind = HotPowerSpecialKind.None)
+        {
+            HotPowerCatalogEntry cat = HotPowerCatalog.Get(powerId);
+            return new HotPowerDef
+            {
+                DefId = defId,
+                PowerId = powerId,
+                Domain = cat.Domain,
+                Entry = cat.Entry,
+                Type = cat.Type,
+                HookMask = cat.HookMask,
+                CanHealPlayer = cat.CanHealPlayer,
+                HasRelevantTurnStartAmount = cat.HasRelevantTurnStartAmount,
+                HasRelevantSkipDurationTick = cat.HasRelevantSkipDurationTick,
+                SetupWeight = cat.SetupWeight,
+                OrderedVarNames = [],
+                DefaultVarValues = [],
+                SpecialKind = specialKind,
+                InstanceType = cat.InstanceType,
+                StackType = cat.StackType,
+            };
+        }
+
+        static HotMonsterMachine MakeIdleMachine(ushort monsterDefId = 1, string entry = "SYNTH_IDLE")
+            => new()
+            {
+                MonsterDefId = monsterDefId,
+                MonsterEntry = entry,
+                InitialNode = 0,
+                Nodes = [MakeLinearMoveNode(0, "IDLE_MOVE", damage: 0, repeats: 0, nextNode: 0)],
+                NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["IDLE_MOVE"] = 0 },
+            };
+
+        static HotRules BuildRules(
+            HotCardDef[] cards,
+            HotPowerDef[] powers,
+            HotRelicId[]? activeRelicIds = null,
+            HotCardEffectOp[]? effectOps = null,
+            HotMonsterDef[]? monsters = null,
+            HotMonsterMachine[]? machines = null,
+            int enemyCount = 1)
+        {
+            int maxCardEnum = Enum.GetValues<HotCustomCardId>().Max(static x => (int)x);
+            ushort[] cardDefIdByCardId = new ushort[maxCardEnum + 1];
+            Dictionary<string, ushort> cardByEntry = new(StringComparer.Ordinal);
+            for (int i = 1; i < cards.Length; i++)
+            {
+                HotCardDef c = cards[i];
+                if (c.CardId != HotCustomCardId.None)
+                    cardDefIdByCardId[(int)c.CardId] = c.DefId;
+                cardByEntry[c.Entry] = c.DefId;
+            }
+
+            int maxPowerEnum = Enum.GetValues<HotPowerId>().Max(static x => (int)x);
+            ushort[] powerDefIdByPowerId = new ushort[maxPowerEnum + 1];
+            Dictionary<string, ushort> powerByEntry = new(StringComparer.Ordinal);
+            for (int i = 1; i < powers.Length; i++)
+            {
+                HotPowerDef p = powers[i];
+                if (p.PowerId != HotPowerId.None)
+                    powerDefIdByPowerId[(int)p.PowerId] = p.DefId;
+                powerByEntry[p.Entry] = p.DefId;
+            }
+
+            HotRelicId[] relicIds = activeRelicIds ?? [];
+            HotRelicDef[] relics = new HotRelicDef[relicIds.Length + 1];
+            ushort[] activeRelicDefIds = new ushort[relicIds.Length];
+            HotActiveRelic[] activeRelics = new HotActiveRelic[relicIds.Length];
+            Dictionary<ushort, byte> relicDefIdToStateSlot = new();
+            Dictionary<string, ushort> relicByEntry = new(StringComparer.Ordinal);
+            int maxRelicEnum = (int)HotRelicId.Count;
+            ushort[] relicDefIdByRelicId = new ushort[maxRelicEnum];
+            byte[] relicStateSlotByRelicId = new byte[maxRelicEnum];
+            Array.Fill(relicStateSlotByRelicId, (byte)0xFF);
+            bool[] hasActiveRelicByRelicId = new bool[maxRelicEnum];
+            List<byte> statefulOrder = [];
+            List<byte> trackedOrder = [];
+            byte nextStateSlot = 0;
+
+            for (int i = 0; i < relicIds.Length; i++)
+            {
+                HotRelicId rid = relicIds[i];
+                HotRelicCatalogEntry cat = HotRelicCatalog.Get(rid);
+                ushort defId = (ushort)(i + 1);
+                byte stateSlot = (cat.IsStateful || cat.IsTracked) ? nextStateSlot++ : (byte)0xFF;
+                HotRelicSpecialKind special = rid switch
+                {
+                    HotRelicId.ConductorsBaton => HotRelicSpecialKind.ConductorsBaton,
+                    HotRelicId.LizardTail => HotRelicSpecialKind.LizardTail,
+                    _ => HotRelicSpecialKind.None,
+                };
+                relics[defId] = new HotRelicDef
+                {
+                    DefId = defId,
+                    RelicId = rid,
+                    Entry = cat.Entry,
+                    HookMask = cat.HookMask,
+                    IsStateful = cat.IsStateful,
+                    IsTracked = cat.IsTracked,
+                    CanHealPlayer = cat.CanHealPlayer,
+                    CanGenerateUnknown = cat.CanGenerateUnknown,
+                    SpecialKind = special,
+                };
+                activeRelicDefIds[i] = defId;
+                activeRelics[i] = new HotActiveRelic(defId, stateSlot);
+                if (stateSlot != 0xFF)
+                    relicDefIdToStateSlot[defId] = stateSlot;
+                relicByEntry[cat.Entry] = defId;
+                relicDefIdByRelicId[(int)rid] = defId;
+                relicStateSlotByRelicId[(int)rid] = stateSlot;
+                hasActiveRelicByRelicId[(int)rid] = true;
+                if (cat.IsStateful)
+                    statefulOrder.Add((byte)i);
+                if (cat.IsTracked)
+                    trackedOrder.Add((byte)i);
+            }
+
+            byte[][] relicHooksByBit = new byte[64][];
+            ulong staticRelicHookMask = 0UL;
+            for (int b = 0; b < 64; b++)
+            {
+                ulong bit = 1UL << b;
+                List<byte> subs = [];
+                for (int i = 0; i < activeRelicDefIds.Length; i++)
+                {
+                    if (((ulong)relics[activeRelicDefIds[i]].HookMask & bit) != 0)
+                    {
+                        subs.Add((byte)i);
+                        staticRelicHookMask |= bit;
+                    }
+                }
+                relicHooksByBit[b] = subs.ToArray();
+            }
+
+            HotMonsterMachine[] resolvedMachines = machines ?? [MakeIdleMachine()];
+            HotMonsterDef[] resolvedMonsters;
+            if (monsters != null)
+            {
+                resolvedMonsters = monsters;
+            }
+            else
+            {
+                resolvedMonsters = new HotMonsterDef[resolvedMachines.Length + 1];
+                for (int i = 0; i < resolvedMachines.Length; i++)
+                {
+                    ushort defId = (ushort)(i + 1);
+                    resolvedMonsters[defId] = new HotMonsterDef
+                    {
+                        DefId = defId,
+                        MonsterId = HotMonsterId.None,
+                        Entry = resolvedMachines[i].MonsterEntry,
+                        TypeName = resolvedMachines[i].MonsterEntry,
+                        StateKind = HotMonsterStateKind.None,
+                        MachineIndex = i,
+                    };
+                }
+            }
+
+            Dictionary<string, ushort> monsterByEntry = new(StringComparer.Ordinal);
+            for (int i = 1; i < resolvedMonsters.Length; i++)
+                monsterByEntry[resolvedMonsters[i].Entry] = resolvedMonsters[i].DefId;
+
+            string[] slotNames = new string[enemyCount];
+            string[] monsterEntries = new string[enemyCount];
+            for (int e = 0; e < enemyCount; e++)
+            {
+                slotNames[e] = $"E{e}";
+                monsterEntries[e] = resolvedMachines[0].MonsterEntry;
+            }
+
+            bool[] supCards = new bool[cards.Length];
+            Array.Fill(supCards, true);
+            bool[] supPowers = new bool[powers.Length];
+            Array.Fill(supPowers, true);
+            bool[] supRelics = new bool[relics.Length];
+            Array.Fill(supRelics, true);
+            bool[] supMonsters = new bool[resolvedMonsters.Length];
+            Array.Fill(supMonsters, true);
+
+            return new HotRules
+            {
+                Cards = cards,
+                Powers = powers,
+                Relics = relics,
+                Potions = [null!],
+                Orbs = [null!],
+                Enchantments = [null!],
+                Afflictions = [null!],
+                Monsters = resolvedMonsters,
+                EffectOps = effectOps ?? [],
+                MonsterMachines = resolvedMachines,
+                CardDefIdByCardId = cardDefIdByCardId,
+                PowerDefIdByPowerId = powerDefIdByPowerId,
+                RelicDefIdByRelicId = relicDefIdByRelicId,
+                RelicStateSlotByRelicId = relicStateSlotByRelicId,
+                HasActiveRelicByRelicId = hasActiveRelicByRelicId,
+                ActiveRelicDefIds = activeRelicDefIds,
+                ActiveRelics = activeRelics,
+                StatefulRelicOrder = statefulOrder.ToArray(),
+                TrackedRelicOrder = trackedOrder.ToArray(),
+                RelicHooksByBit = relicHooksByBit,
+                RelicDefIdToStateSlot = relicDefIdToStateSlot,
+                StaticRelicHookMask = staticRelicHookMask,
+                RulesSnapshot = new HotCombatRulesSnapshot(GameMode.Standard, 0, 0, null),
+                MaxHandSize = 10,
+                EncounterGoldForfeited = false,
+                BaseMaxEnergy = 5,
+                BaseHandDraw = 5,
+                EnemySlotNames = slotNames,
+                EnemyMonsterEntries = monsterEntries,
+                RootPets = [],
+                RootAllyOwnerSlots = [],
+                CoverageManifest = new HotCoverageManifest
+                {
+                    SupportedCardDefs = supCards,
+                    SupportedPowerDefs = supPowers,
+                    SupportedRelicDefs = supRelics,
+                    SupportedMonsterDefs = supMonsters,
+                    IsRootFullySupported = true,
+                    UnsupportedReasons = [],
+                },
+                CardDefIdByEntry = cardByEntry,
+                PowerDefIdByEntry = powerByEntry,
+                RelicDefIdByEntry = relicByEntry,
+                MonsterDefIdByEntry = monsterByEntry,
+                VulnerablePowerDefId = powerDefIdByPowerId[(int)HotPowerId.VulnerablePower],
+                WeakPowerDefId = powerDefIdByPowerId[(int)HotPowerId.WeakPower],
+                FrailPowerDefId = powerDefIdByPowerId[(int)HotPowerId.FrailPower],
+                StrengthPowerDefId = powerDefIdByPowerId[(int)HotPowerId.StrengthPower],
+                DexterityPowerDefId = powerDefIdByPowerId[(int)HotPowerId.DexterityPower],
+                ThornsPowerDefId = powerDefIdByPowerId[(int)HotPowerId.ThornsPower],
+            };
+        }
+
+        static CombatHotState MakeState(int enemyHp, int enemyCount = 1, ushort monsterDefId = 1, byte relicStateCount = 0)
+        {
+            CombatHotState s = CreateSyntheticPlayerTurnState(enemyHp);
+            s.Energy = 10;
+            s.RelicStateCount = relicStateCount;
+            s.EnemyCount = (byte)enemyCount;
+            s.RosterCount = (byte)enemyCount;
+            for (int e = 0; e < enemyCount; e++)
+            {
+                s.ActiveEnemyRoster[e] = (byte)e;
+                s.Enemies[e] = new HotEnemy
+                {
+                    Vital = new HotCreature
+                    {
+                        CombatId = (uint)(10 + e),
+                        CurrentHp = enemyHp,
+                        MaxHp = Math.Max(enemyHp, 100),
+                        Flags = HotCreatureFlags.Alive | HotCreatureFlags.ActiveInRoster,
+                        SlotIdx = (byte)(3 + e),
+                    },
+                    MonsterDefId = monsterDefId,
+                    CurrentMoveNode = 0,
+                    DeathPhase = HotDeathPhase.None,
+                    Flags = HotEnemyFlags.Awake,
+                };
+            }
+            return s;
+        }
+
+        static int FindHandDef(in CombatHotState s, ushort defId)
+        {
+            for (int i = 0; i < s.HandCount; i++)
+            {
+                if (s.Cards[i].CardDefId == defId)
+                    return i;
+            }
+            return -1;
+        }
+
+        static HotCard MakeInst(ushort defId, ushort uid, sbyte cost = 0, byte upgradeLevel = 0, HotCardKeywordMask localKeywords = HotCardKeywordMask.None, HotCardFlags flags = HotCardFlags.None)
+            => new()
+            {
+                CardDefId = defId,
+                CardUid = uid,
+                UpgradeLevel = upgradeLevel,
+                BaseEnergyCost = cost,
+                BaseStarCost = -1,
+                LocalKeywordsMask = localKeywords,
+                Flags = flags,
+            };
+
+        static void CheckThrowsUnsupported(Action action, string label)
+        {
+            bool threw = false;
+            try
+            {
+                action();
+            }
+            catch (PredictionUnsupportedException)
+            {
+                threw = true;
+            }
+            Check(threw, $"v0.115.0 expected PredictionUnsupportedException for {label}.");
+        }
+
+        HotExecScratch scratch = new();
+
+        // A. MelodyResets fail-closed bounds + Stage 2A power catalog hook masks
+        Check(HotFoolState.MaxMelodyResets == 32, $"Expected MaxMelodyResets=32, got {HotFoolState.MaxMelodyResets}.");
+        HotFoolState.EnsureMelodyResetSupported(0);
+        HotFoolState.EnsureMelodyResetSupported(31);
+        Check(HotFoolState.GetMelodyCompletionBit(0) == 1 && HotFoolState.GetMelodyCompletionBit(31) == (1 << 31),
+            "HotFoolState.GetMelodyCompletionBit returned unexpected bitmask.");
+        CheckThrowsUnsupported(() => HotFoolState.EnsureMelodyResetSupported(32), "EnsureMelodyResetSupported(32)");
+        CheckThrowsUnsupported(() => HotFoolState.EnsureMelodyResetSupported(255), "EnsureMelodyResetSupported(255)");
+        CheckThrowsUnsupported(() => HotFoolState.EnsureMelodyResetSupported(-1), "EnsureMelodyResetSupported(-1)");
+        CheckThrowsUnsupported(() => _ = HotFoolState.GetMelodyCompletionBit(32), "GetMelodyCompletionBit(32)");
+        Check(HotPowerCatalog.Get(HotPowerId.DislikeYouPower).HookMask
+            == (HotHookMask.ModifyDamageMultiplicative | HotHookMask.BeforeAttack | HotHookMask.AfterAttack),
+            "DislikeYouPower hook mask mismatch.");
+        Check(HotPowerCatalog.Get(HotPowerId.KiVersePower).HookMask == HotHookMask.ModifyCardPlayCount,
+            "KiVersePower hook mask mismatch.");
+        HotPowerCatalogEntry showOffCat = HotPowerCatalog.Get(HotPowerId.ShowOffPower);
+        Check(showOffCat.HookMask == (HotHookMask.BeforeAttack | HotHookMask.AfterDeath | HotHookMask.AfterAttack | HotHookMask.AfterCardPlayed)
+            && showOffCat.InstanceType == PowerInstanceType.Instanced,
+            "ShowOffPower hook mask or InstanceType mismatch.");
+        Check(HotPowerCatalog.Get(HotPowerId.TaintedPower).HookMask
+            == (HotHookMask.ModifyDamageAdditive | HotHookMask.BeforeSideTurnStart),
+            "TaintedPower hook mask mismatch.");
+        Check(HotPowerCatalog.Get(HotPowerId.YahPower).HookMask == HotHookMask.BeforeAttack,
+            "YahPower hook mask mismatch.");
+
+        // B. SteadyCadence (fallback 0 + unconditional LoseAll + >=32 fail-closed), melody multi-trigger,
+        //    TunePower (Aim without CombatCardSelection RNG), ViolentChordPower (single-target + CombatTargets RNG),
+        //    and nested LostLutePower auto-playing SteadyCadence.
+        {
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "SYNTH_WAH", CardType.Skill, TargetType.Self, 0, melodyTagMask: 1 << 0),
+                MakeCard(2, "SYNTH_CHO", CardType.Skill, TargetType.Self, 0, melodyTagMask: 1 << 1),
+                MakeCard(3, "SYNTH_KI", CardType.Skill, TargetType.Self, 0, melodyTagMask: 1 << 2),
+                MakeCard(4, "STEADY_CADENCE", CardType.Skill, TargetType.Self, 0,
+                    baseKeywords: HotCardKeywordMask.Exhaust, cardId: HotCustomCardId.SteadyCadence, domain: HotCardDomain.Fool),
+                MakeCard(5, "DUMMY", CardType.Skill, TargetType.Self, 0),
+            ];
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.LostLutePower),
+                MakeCatalogPower(2, HotPowerId.LullabyPower, HotPowerSpecialKind.Lullaby),
+                MakeCatalogPower(3, HotPowerId.MotifPower),
+                MakeCatalogPower(4, HotPowerId.SongPathPower),
+                MakeCatalogPower(5, HotPowerId.TunePower),
+                MakeCatalogPower(6, HotPowerId.ViolentChordPower),
+                MakeCatalogPower(7, HotPowerId.AimPower, HotPowerSpecialKind.Aim),
+                MakeCatalogPower(8, HotPowerId.ConductorsBatonPower),
+            ];
+            HotRules rules = BuildRules(cards, powers, activeRelicIds: [HotRelicId.ConductorsBaton], enemyCount: 2);
+            byte batonSlot = rules.GetRelicStateSlot(HotRelicId.ConductorsBaton);
+
+            // B1: SteadyCadence with empty var table uses CalculationBase fallback 0 and still records LoseAll.
+            CombatHotState sZero = MakeState(enemyHp: 100, enemyCount: 2, relicStateCount: 1);
+            HotColdSidecar? cZero = null;
+            HotPiles.AddCard(ref sZero, MakeInst(4, 1, localKeywords: HotCardKeywordMask.Exhaust), HotPileKind.Hand, sZero.HandCount);
+            HotPiles.AddCard(ref sZero, MakeInst(5, 2), HotPileKind.Draw, sZero.DrawCount);
+            HotPiles.AddCard(ref sZero, MakeInst(5, 3), HotPileKind.Draw, sZero.DrawCount);
+            HotStepResult rZero = HotCombatEngine.Step(ref sZero, ref cZero, rules, scratch, HotAction.PlayCard(0, -1));
+            Check(rZero.Executed && !rZero.NeedsChoice && sZero.HandCount == 0 && sZero.DrawCount == 2
+                && sZero.ExhaustCount == 1 && sZero.Fool.MelodyResets == 1,
+                $"B1 SteadyCadence 0-melody mismatch: hand={sZero.HandCount}, draw={sZero.DrawCount}, exh={sZero.ExhaustCount}, resets={sZero.Fool.MelodyResets}.");
+
+            // B1b: Resetting from 31 -> 32 fails closed with PredictionUnsupportedException.
+            CombatHotState sLimit = MakeState(enemyHp: 100, enemyCount: 2, relicStateCount: 1);
+            HotColdSidecar? cLimit = null;
+            sLimit.Fool.MelodyResets = HotFoolState.MaxMelodyResets - 1;
+            HotPiles.AddCard(ref sLimit, MakeInst(4, 1, localKeywords: HotCardKeywordMask.Exhaust), HotPileKind.Hand, sLimit.HandCount);
+            bool limitThrew = false;
+            try
+            {
+                _ = HotCombatEngine.Step(ref sLimit, ref cLimit, rules, scratch, HotAction.PlayCard(0, -1));
+            }
+            catch (PredictionUnsupportedException)
+            {
+                limitThrew = true;
+            }
+            Check(limitThrew, "B1b SteadyCadence resetting MelodyResets 31 -> 32 must throw PredictionUnsupportedException.");
+
+            // B2: Wah -> Cho -> Ki -> Dummy -> SteadyCadence -> Wah -> Cho -> Ki
+            CombatHotState s = MakeState(enemyHp: 100, enemyCount: 2, relicStateCount: 1);
+            HotColdSidecar? cold = null;
+            s.Rng[(int)HotRngStream.CombatTargets] = HotRng.CreateFromSeed(12_345UL);
+            s.Rng[(int)HotRngStream.CombatCardSelection] = HotRng.CreateFromSeed(67_890UL);
+            HotRngState selRng0 = s.Rng[(int)HotRngStream.CombatCardSelection];
+            int tgtCounter0 = s.Rng[(int)HotRngStream.CombatTargets].Counter;
+
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.LullabyPower, 16);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.MotifPower, 1);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.SongPathPower, 5);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.TunePower, 8);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.ViolentChordPower, 7);
+
+            ushort[] handSeq = [1, 2, 3, 5, 4, 1, 2, 3];
+            for (int i = 0; i < handSeq.Length; i++)
+            {
+                HotCardKeywordMask kw = handSeq[i] == 4 ? HotCardKeywordMask.Exhaust : HotCardKeywordMask.None;
+                HotPiles.AddCard(ref s, MakeInst(handSeq[i], (ushort)(i + 1), localKeywords: kw), HotPileKind.Hand, s.HandCount);
+            }
+            for (int i = 0; i < 12; i++)
+                HotPiles.AddCard(ref s, MakeInst(5, (ushort)(20 + i)), HotPileKind.Draw, s.DrawCount);
+
+            void PlayDef(ushort defId)
+            {
+                int idx = FindHandDef(in s, defId);
+                Check(idx >= 0, $"B2 missing card defId={defId} in hand.");
+                HotStepResult step = HotCombatEngine.Step(ref s, ref cold, rules, scratch, HotAction.PlayCard(idx, -1));
+                Check(step.Executed && !step.NeedsChoice, $"B2 PlayCard defId={defId} failed.");
+            }
+
+            PlayDef(1); // Wah #1
+            int d0 = 100 - s.Enemies[0].Vital.CurrentHp;
+            int d1 = 100 - s.Enemies[1].Vital.CurrentHp;
+            int tgtCounter1 = s.Rng[(int)HotRngStream.CombatTargets].Counter;
+            Check((d0 == 7 && d1 == 0) || (d0 == 0 && d1 == 7),
+                $"B2 ViolentChord #1 expected single-target 7 dmg, got ({d0}, {d1}).");
+            Check(tgtCounter1 > tgtCounter0, $"B2 ViolentChord #1 must advance CombatTargets RNG ({tgtCounter0} -> {tgtCounter1}).");
+
+            PlayDef(2); // Cho #1
+            Check(s.Player.Block == 5, $"B2 SongPath #1 expected Block=5, got {s.Player.Block}.");
+
+            PlayDef(3); // Ki #1
+            HotRngState selRng1 = s.Rng[(int)HotRngStream.CombatCardSelection];
+            Check(selRng1.Counter == selRng0.Counter && selRng1.S0 == selRng0.S0 && selRng1.S1 == selRng0.S1,
+                "B2 TunePower #1 must not advance CombatCardSelection RNG.");
+            Check(HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.AimPower) == 8,
+                "B2 TunePower #1 expected AimPower=8.");
+            Check(s.Player.Block == 21, $"B2 Lullaby #1 expected Block=21 (5+16), got {s.Player.Block}.");
+            Check(s.RelicStates[batonSlot].Current == 0b01
+                && HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.ConductorsBatonPower) == 1,
+                $"B2 ConductorsBaton #1 mismatch: mask=0x{s.RelicStates[batonSlot].Current:X}.");
+
+            // Clear baton buff and confirm non-resetting play does not re-trigger completion bit 0.
+            HotCombatEngine.SetPowerAmount(ref s, rules, 0, rules.GetPowerDefId(HotPowerId.ConductorsBatonPower), 0);
+            PlayDef(5); // Dummy
+            Check(s.Player.Block == 21 && HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.ConductorsBatonPower) == 0,
+                "B2 completion bit 0 unexpectedly re-triggered before SteadyCadence reset.");
+
+            PlayDef(4); // SteadyCadence resets melodies (draws 3)
+            Check(s.Fool.MelodyResets == 1
+                && s.Fool.MelodyStarted[0] == 0 && s.Fool.MelodyStarted[1] == 0 && s.Fool.MelodyStarted[2] == 0
+                && s.DrawCount == 6,
+                $"B2 SteadyCadence reset mismatch: resets={s.Fool.MelodyResets}, draw={s.DrawCount}.");
+
+            PlayDef(1); // Wah #2
+            int totalDmg2 = (100 - s.Enemies[0].Vital.CurrentHp) + (100 - s.Enemies[1].Vital.CurrentHp);
+            Check(totalDmg2 == 14 && s.Rng[(int)HotRngStream.CombatTargets].Counter > tgtCounter1,
+                $"B2 ViolentChord #2 mismatch: totalDmg={totalDmg2}.");
+
+            PlayDef(2); // Cho #2
+            Check(s.Player.Block == 26, $"B2 SongPath #2 expected Block=26, got {s.Player.Block}.");
+
+            PlayDef(3); // Ki #2
+            HotRngState selRng2 = s.Rng[(int)HotRngStream.CombatCardSelection];
+            Check(selRng2.Counter == selRng0.Counter && selRng2.S0 == selRng0.S0 && selRng2.S1 == selRng0.S1,
+                "B2 TunePower #2 must not advance CombatCardSelection RNG.");
+            Check(HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.AimPower) == 16
+                && s.Player.Block == 42
+                && s.RelicStates[batonSlot].Current == 0b11
+                && HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.ConductorsBatonPower) == 1
+                && s.DrawCount == 3,
+                $"B2 second cycle mismatch: aim={HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.AimPower)}, blk={s.Player.Block}, baton=0x{s.RelicStates[batonSlot].Current:X}, draw={s.DrawCount}.");
+
+            HotStepResult endRes = HotCombatEngine.Step(ref s, ref cold, rules, scratch, HotAction.EndTurn());
+            Check(endRes.Executed && !endRes.NeedsChoice && s.Fool.MelodyResets == 0,
+                $"B2 EndTurn expected MelodyResets=0, got {s.Fool.MelodyResets}.");
+
+            // B3: Nested LostLute auto-play of SteadyCadence preserves outer Ki play's CardPlayStarted snapshot.
+            CombatHotState sNest = MakeState(enemyHp: 100, enemyCount: 2, relicStateCount: 1);
+            HotColdSidecar? cNest = null;
+            sNest.Fool.MelodyStarted[0] = 1;
+            sNest.Fool.MelodyStarted[1] = 1;
+            HotCombatEngine.ApplyPowerById(ref sNest, ref cNest, rules, scratch, 0, 0, HotPowerId.LostLutePower, 1);
+            HotCombatEngine.ApplyPowerById(ref sNest, ref cNest, rules, scratch, 0, 0, HotPowerId.TunePower, 8);
+            HotCombatEngine.ApplyPowerById(ref sNest, ref cNest, rules, scratch, 0, 0, HotPowerId.LullabyPower, 16);
+            HotPiles.AddCard(ref sNest, MakeInst(3, 1), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sNest, MakeInst(4, 2, localKeywords: HotCardKeywordMask.Exhaust), HotPileKind.Draw, 0);
+            HotStepResult rNest = HotCombatEngine.Step(ref sNest, ref cNest, rules, scratch, HotAction.PlayCard(0, -1));
+            Check(rNest.Executed && !rNest.NeedsChoice
+                && sNest.Fool.MelodyResets == 1
+                && sNest.Fool.MelodyStarted[2] == 0
+                && HotCombatEngine.GetPowerAmountById(in sNest, rules, 0, HotPowerId.AimPower) == 8
+                && sNest.Player.Block == 16,
+                $"B3 nested LostLute+SteadyCadence mismatch: resets={sNest.Fool.MelodyResets}, aim={HotCombatEngine.GetPowerAmountById(in sNest, rules, 0, HotPowerId.AimPower)}, blk={sNest.Player.Block}.");
+        }
+
+        // C. HarmonicShield independent per-hit block gains synergize with StretchPower
+        {
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "HARMONIC_SHIELD", CardType.Skill, TargetType.Self, 1,
+                    baseBlock: 5, upgradedBlock: 7, gainsBlock: true,
+                    cardId: HotCustomCardId.HarmonicShield, domain: HotCardDomain.Fool,
+                    varNames: ["Block", "CalculationBase", "CalculationExtra"],
+                    baseVars: [5m, 1m, 1m], upgradedVars: [7m, 1m, 1m], var0Index: 1, var1Index: 0),
+            ];
+            HotPowerDef[] powers = [null!, MakeCatalogPower(1, HotPowerId.StretchPower)];
+            HotRules rules = BuildRules(cards, powers);
+            CombatHotState s = MakeState(enemyHp: 50);
+            HotColdSidecar? cold = null;
+            s.Fool.MelodyStarted[0] = 1;
+            s.Fool.MelodyStarted[1] = 1; // 1 + 2 = 3 independent gains of (5 + 4 Stretch) = 27 Block
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.StretchPower, 4);
+            HotPiles.AddCard(ref s, MakeInst(1, 1, cost: 1), HotPileKind.Hand, 0);
+            HotStepResult r = HotCombatEngine.Step(ref s, ref cold, rules, scratch, HotAction.PlayCard(0, -1));
+            Check(r.Executed && !r.NeedsChoice && s.Player.Block == 27
+                && HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.StretchPower) == 0,
+                $"C HarmonicShield+Stretch expected Block=27 and Stretch=0, got Block={s.Player.Block}.");
+        }
+
+        // D. UpgradeCard Exhaust keyword updates (LockedIn, SteadyCadence, Optimism) + Optimism(+) draw scaling
+        {
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "LOCKED_IN", CardType.Skill, TargetType.Self, 0, baseKeywords: HotCardKeywordMask.Exhaust,
+                    cardId: HotCustomCardId.LockedIn, domain: HotCardDomain.Fool),
+                MakeCard(2, "STEADY_CADENCE", CardType.Skill, TargetType.Self, 0, baseKeywords: HotCardKeywordMask.Exhaust,
+                    cardId: HotCustomCardId.SteadyCadence, domain: HotCardDomain.Fool),
+                MakeCard(3, "OPTIMISM", CardType.Skill, TargetType.Self, 1,
+                    cardId: HotCustomCardId.Optimism, domain: HotCardDomain.Fool,
+                    varNames: ["Cards"], baseVars: [1m], upgradedVars: [2m]),
+                MakeCard(4, "SADNESS", CardType.Status, TargetType.None, -2,
+                    cardId: HotCustomCardId.Sadness, domain: HotCardDomain.Status),
+                MakeCard(5, "DUMMY", CardType.Skill, TargetType.Self, 0),
+            ];
+            HotRules rules = BuildRules(cards, [null!]);
+            CombatHotState sUpg = MakeState(enemyHp: 50);
+            HotPiles.AddCard(ref sUpg, MakeInst(1, 1, localKeywords: HotCardKeywordMask.Exhaust), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sUpg, MakeInst(2, 2, localKeywords: HotCardKeywordMask.Exhaust), HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref sUpg, MakeInst(3, 3, cost: 1, localKeywords: HotCardKeywordMask.Exhaust), HotPileKind.Hand, 2);
+            HotCombatEngine.UpgradeCard(ref sUpg, rules, 0);
+            HotCombatEngine.UpgradeCard(ref sUpg, rules, 1);
+            HotCombatEngine.UpgradeCard(ref sUpg, rules, 2);
+            Check((sUpg.Cards[0].LocalKeywordsMask & HotCardKeywordMask.Exhaust) == 0, "D LockedIn upgrade must remove Exhaust.");
+            Check((sUpg.Cards[1].LocalKeywordsMask & HotCardKeywordMask.Exhaust) == 0, "D SteadyCadence upgrade must remove Exhaust.");
+            Check((sUpg.Cards[2].LocalKeywordsMask & HotCardKeywordMask.Exhaust) != 0, "D Optimism upgrade must preserve external Exhaust.");
+
+            for (byte upg = 0; upg <= 1; upg++)
+            {
+                CombatHotState sOpt = MakeState(enemyHp: 50);
+                HotColdSidecar? cOpt = null;
+                HotPiles.AddCard(ref sOpt, MakeInst(3, 1, cost: 1, upgradeLevel: upg), HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref sOpt, MakeInst(4, 2, cost: -2), HotPileKind.Hand, 1);
+                HotPiles.AddCard(ref sOpt, MakeInst(4, 3, cost: -2), HotPileKind.Hand, 2);
+                for (int i = 0; i < 5; i++)
+                    HotPiles.AddCard(ref sOpt, MakeInst(5, (ushort)(10 + i)), HotPileKind.Draw, sOpt.DrawCount);
+                HotStepResult rOpt = HotCombatEngine.Step(ref sOpt, ref cOpt, rules, scratch, HotAction.PlayCard(0, -1));
+                int expectedDraw = upg == 0 ? 2 : 4;
+                Check(rOpt.Executed && !rOpt.NeedsChoice && sOpt.ExhaustCount == 2 && sOpt.HandCount == expectedDraw,
+                    $"D Optimism+{upg} expected draw={expectedDraw}, got hand={sOpt.HandCount}, exh={sOpt.ExhaustCount}.");
+            }
+        }
+
+        // E. YahPower multi-trigger per turn on arrow dislodge + KiVersePower persists across turn end
+        {
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.YahPower, HotPowerSpecialKind.Yah),
+                MakeCatalogPower(2, HotPowerId.KiVersePower),
+            ];
+            HotRules rules = BuildRules([null!], powers);
+            CombatHotState s = MakeState(enemyHp: 50);
+            HotColdSidecar? cold = null;
+            s.Energy = 0;
+            s.ArrowCount = 2;
+            s.Fool.Arrows[0] = 0x0021; // Away, impaled on enemySlot 0
+            s.Fool.Arrows[1] = 0x0021;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.YahPower, 1);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.KiVersePower, 1);
+            scratch.BeginAction(ReadOnlySpan<HotChoiceSelection>.Empty);
+            HotFoolTarot.DislodgeAllArrows(ref s, ref cold, rules, scratch);
+            Check(s.Energy == 2, $"E YahPower expected 2 Energy from 2 dislodged arrows in one turn, got {s.Energy}.");
+            HotStepResult rEnd = HotCombatEngine.Step(ref s, ref cold, rules, scratch, HotAction.EndTurn());
+            Check(rEnd.Executed && !rEnd.NeedsChoice
+                && HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.KiVersePower) == 1,
+                "E KiVersePower must persist across turn end.");
+        }
+
+        // F. ShowOffPower: persists across turn end, grows on MinionPower kill, excludes IllusionPower, removes on non-lethal shot
+        {
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "SHOW_OFF", CardType.Skill, TargetType.Self, 0,
+                    cardId: HotCustomCardId.ShowOff, domain: HotCardDomain.Fool,
+                    varNames: ["AimPower", "BaseAim", "ShowOffPower"],
+                    baseVars: [5m, 5m, 3m], upgradedVars: [5m, 5m, 4m], var0Index: 0),
+                MakeCard(2, "FOOLISH_SHOT", CardType.Attack, TargetType.AnyEnemy, 0,
+                    baseDamage: 10, cardId: HotCustomCardId.FoolishShot, domain: HotCardDomain.Fool),
+            ];
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.AimPower, HotPowerSpecialKind.Aim),
+                MakeCatalogPower(2, HotPowerId.ShowOffPower, HotPowerSpecialKind.ShowOff),
+                MakeCatalogPower(3, HotPowerId.ImpaledPower, HotPowerSpecialKind.Impaled),
+                MakeCatalogPower(4, HotPowerId.MinionPower),
+                MakeCatalogPower(5, HotPowerId.IllusionPower),
+            ];
+            HotRules rules = BuildRules(cards, powers, enemyCount: 2);
+
+            CombatHotState SetupShowOff(int e0Hp, bool minion, bool illusion)
+            {
+                CombatHotState st = MakeState(enemyHp: 100, enemyCount: 2);
+                HotColdSidecar? c = null;
+                st.ArrowCount = 2;
+                st.Enemies[0].Vital.CurrentHp = e0Hp;
+                if (minion)
+                    HotCombatEngine.ApplyPowerById(ref st, ref c, rules, scratch, 3, 3, HotPowerId.MinionPower, 1);
+                if (illusion)
+                    HotCombatEngine.ApplyPowerById(ref st, ref c, rules, scratch, 3, 3, HotPowerId.IllusionPower, 1);
+                HotPiles.AddCard(ref st, MakeInst(1, 10, flags: HotCardFlags.HasDeckVersion), HotPileKind.Hand, 0);
+                HotPiles.AddCard(ref st, MakeInst(2, 11), HotPileKind.Hand, 1);
+                HotStepResult rPlay = HotCombatEngine.Step(ref st, ref c, rules, scratch, HotAction.PlayCard(0, -1));
+                Check(rPlay.Executed && !rPlay.NeedsChoice
+                    && HotCombatEngine.GetPowerAmountById(in st, rules, 0, HotPowerId.ShowOffPower) == 3,
+                    "F ShowOff failed to apply ShowOffPower(3).");
+                return st;
+            }
+
+            CombatHotState sTurn = SetupShowOff(100, minion: false, illusion: false);
+            HotColdSidecar? cTurn = null;
+            int roundBeforeF1 = sTurn.RoundNumber;
+            int playerTurnBeforeF1 = sTurn.PlayerTurnNumber;
+            HotStepResult rTurnF1 = HotCombatEngine.Step(ref sTurn, ref cTurn, rules, scratch, HotAction.EndTurn());
+            Check(rTurnF1.Executed && !rTurnF1.NeedsChoice
+                && sTurn.RoundNumber == roundBeforeF1 + 1
+                && sTurn.PlayerTurnNumber == playerTurnBeforeF1 + 1
+                && HotCombatEngine.GetPowerAmountById(in sTurn, rules, 0, HotPowerId.ShowOffPower) == 3,
+                $"F1 ShowOffPower must persist across turn end when no arrow was shot (executed={rTurnF1.Executed}, needsChoice={rTurnF1.NeedsChoice}, round={roundBeforeF1}->{sTurn.RoundNumber}, turn={playerTurnBeforeF1}->{sTurn.PlayerTurnNumber}).");
+
+            CombatHotState sMinion = SetupShowOff(10, minion: true, illusion: false);
+            HotColdSidecar? cMinion = null;
+            _ = HotCombatEngine.Step(ref sMinion, ref cMinion, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(sMinion.ShowOffRewards == 3
+                && HotCombatEngine.GetPowerAmountById(in sMinion, rules, 0, HotPowerId.ShowOffPower) == 0,
+                $"F2 ShowOffPower minion kill expected rewards=3 and power removed, got rewards={sMinion.ShowOffRewards}.");
+
+            CombatHotState sIllusion = SetupShowOff(10, minion: true, illusion: true);
+            HotColdSidecar? cIllusion = null;
+            _ = HotCombatEngine.Step(ref sIllusion, ref cIllusion, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(sIllusion.ShowOffRewards == 0
+                && HotCombatEngine.GetPowerAmountById(in sIllusion, rules, 0, HotPowerId.ShowOffPower) == 0,
+                $"F3 ShowOffPower illusion kill must not grow and must be removed, got rewards={sIllusion.ShowOffRewards}.");
+
+            CombatHotState sNonLethal = SetupShowOff(100, minion: false, illusion: false);
+            HotColdSidecar? cNonLethal = null;
+            _ = HotCombatEngine.Step(ref sNonLethal, ref cNonLethal, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(sNonLethal.ShowOffRewards == 0
+                && HotCombatEngine.GetPowerAmountById(in sNonLethal, rules, 0, HotPowerId.ShowOffPower) == 0,
+                "F4 ShowOffPower must be removed in AfterAttack after a non-lethal shot.");
+        }
+
+        // G. DislikeYouPower: ignores non-arrow attacks, persists across turn end, locks single-target FromArrow, removed on RainShot primary hit
+        {
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "STRIKE", CardType.Attack, TargetType.AnyEnemy, 1, baseDamage: 10),
+                MakeCard(2, "FOOLISH_SHOT", CardType.Attack, TargetType.AnyEnemy, 0,
+                    baseDamage: 10, cardId: HotCustomCardId.FoolishShot, domain: HotCardDomain.Fool),
+                MakeCard(3, "RAIN_SHOT", CardType.Attack, TargetType.AnyEnemy, 0,
+                    baseDamage: 10, cardId: HotCustomCardId.RainShot, domain: HotCardDomain.Fool),
+            ];
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.DislikeYouPower),
+                MakeCatalogPower(2, HotPowerId.ImpaledPower, HotPowerSpecialKind.Impaled),
+            ];
+            HotRules rules = BuildRules(cards, powers, enemyCount: 2);
+            CombatHotState baseDislike = MakeState(enemyHp: 100, enemyCount: 2);
+            HotColdSidecar? baseCold = null;
+            baseDislike.ArrowCount = 2;
+            HotCombatEngine.ApplyPowerById(ref baseDislike, ref baseCold, rules, scratch, 3, 0, HotPowerId.DislikeYouPower, 50);
+            HotCombatEngine.ApplyPowerById(ref baseDislike, ref baseCold, rules, scratch, 4, 0, HotPowerId.DislikeYouPower, 50);
+
+            CombatHotState sMelee = baseDislike;
+            HotColdSidecar? cMelee = null;
+            scratch.BeginAction(ReadOnlySpan<HotChoiceSelection>.Empty);
+            HotCombatEngine.ExecuteDealerSingleTargetAttack(ref sMelee, ref cMelee, rules, scratch, 0, -1, 1, 0, 10, 1, powered: true);
+            Check(sMelee.Enemies[0].Vital.CurrentHp == 90
+                && HotCombatEngine.GetPowerAmountById(in sMelee, rules, 3, HotPowerId.DislikeYouPower) == 50,
+                "G1 DislikeYouPower must ignore and survive non-arrow attacks.");
+
+            int roundBeforeG2 = sMelee.RoundNumber;
+            int playerTurnBeforeG2 = sMelee.PlayerTurnNumber;
+            HotStepResult rTurnG2 = HotCombatEngine.Step(ref sMelee, ref cMelee, rules, scratch, HotAction.EndTurn());
+            Check(rTurnG2.Executed && !rTurnG2.NeedsChoice
+                && sMelee.RoundNumber == roundBeforeG2 + 1
+                && sMelee.PlayerTurnNumber == playerTurnBeforeG2 + 1
+                && HotCombatEngine.GetPowerAmountById(in sMelee, rules, 3, HotPowerId.DislikeYouPower) == 50,
+                $"G2 DislikeYouPower must persist across turn end (executed={rTurnG2.Executed}, needsChoice={rTurnG2.NeedsChoice}, round={roundBeforeG2}->{sMelee.RoundNumber}, turn={playerTurnBeforeG2}->{sMelee.PlayerTurnNumber}).");
+
+            CombatHotState sArrow = baseDislike;
+            HotColdSidecar? cArrow = null;
+            HotPiles.AddCard(ref sArrow, MakeInst(2, 1), HotPileKind.Hand, 0);
+            _ = HotCombatEngine.Step(ref sArrow, ref cArrow, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(sArrow.Enemies[0].Vital.CurrentHp == 85
+                && HotCombatEngine.GetPowerAmountById(in sArrow, rules, 3, HotPowerId.DislikeYouPower) == 0
+                && HotCombatEngine.GetPowerAmountById(in sArrow, rules, 4, HotPowerId.DislikeYouPower) == 50,
+                $"G3 single-target FromArrow mismatch: hp0={sArrow.Enemies[0].Vital.CurrentHp}.");
+
+            CombatHotState sRain = baseDislike;
+            HotColdSidecar? cRain = null;
+            HotPiles.AddCard(ref sRain, MakeInst(3, 2), HotPileKind.Hand, 0);
+            _ = HotCombatEngine.Step(ref sRain, ref cRain, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(sRain.Enemies[0].Vital.CurrentHp == 85
+                && HotCombatEngine.GetPowerAmountById(in sRain, rules, 3, HotPowerId.DislikeYouPower) == 0
+                && HotCombatEngine.GetPowerAmountById(in sRain, rules, 4, HotPowerId.DislikeYouPower) == 50,
+                $"G4 RainShot primary target DislikeYouPower mismatch: hp0={sRain.Enemies[0].Vital.CurrentHp}.");
+        }
+
+        // H. CompostPower: triggers on Osty, Wuppy, and enemy death; skipped when ShouldDie prevents death (LizardTail)
+        {
+            HotPowerDef[] powers = [null!, MakeCatalogPower(1, HotPowerId.CompostPower)];
+            HotRules rules = BuildRules([null!], powers, activeRelicIds: [HotRelicId.LizardTail], enemyCount: 2);
+            CombatHotState s = MakeState(enemyHp: 100, enemyCount: 2, relicStateCount: 1);
+            HotColdSidecar? cold = null;
+            s.Energy = 0;
+            s.CombatFlags |= HotCombatFlags.HasOsty | HotCombatFlags.HasWuppy;
+            s.Osty = new HotCreature { CurrentHp = 5, MaxHp = 5, Flags = HotCreatureFlags.Alive, SlotIdx = 1 };
+            s.Wuppy = new HotCreature { CurrentHp = 5, MaxHp = 5, Flags = HotCreatureFlags.Alive, SlotIdx = 2 };
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.CompostPower, 2);
+
+            scratch.BeginAction(ReadOnlySpan<HotChoiceSelection>.Empty);
+            HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, targetSlot: 1);
+            Check(s.Energy == 2, $"H Osty death expected Energy=2, got {s.Energy}.");
+            HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, targetSlot: 2);
+            Check(s.Energy == 4, $"H Wuppy death expected Energy=4, got {s.Energy}.");
+            HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, targetSlot: 3);
+            Check(s.Energy == 6, $"H enemy death expected Energy=6, got {s.Energy}.");
+            HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, targetSlot: 0);
+            Check((s.Player.Flags & HotCreatureFlags.Alive) != 0 && s.Energy == 6,
+                $"H prevented player death (LizardTail) must not grant Compost energy, got alive={(s.Player.Flags & HotCreatureFlags.Alive) != 0}, energy={s.Energy}.");
+        }
+
+        // I. Fear bytecode: Skill applying Vulnerable only (no Attack op / 0 damage)
+        {
+            List<HotCardEffectOp> ops = [];
+            HotCardCatalog.CompileCardBytecode(HotCustomCardId.Fear, 1, static id => id == HotPowerId.VulnerablePower ? (ushort)1 : (ushort)0,
+                ops, out int opStart, out byte opCount, out HotCustomCardId customId);
+            Check(customId == HotCustomCardId.None && opCount == 1 && ops[opStart].Op == HotCardOpKind.ApplyPowerTarget,
+                $"I Fear bytecode expected single ApplyPowerTarget op, got count={opCount}, custom={customId}.");
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "FEAR", CardType.Skill, TargetType.AnyEnemy, 1, baseDamage: 7, baseMagic: 2, upgradedMagic: 3,
+                    cardId: HotCustomCardId.Fear, customCardId: customId, domain: HotCardDomain.Necrobinder,
+                    opStart: opStart, opCount: opCount),
+            ];
+            HotPowerDef[] powers = [null!, MakeCatalogPower(1, HotPowerId.VulnerablePower)];
+            HotRules rules = BuildRules(cards, powers, effectOps: ops.ToArray());
+            CombatHotState s = MakeState(enemyHp: 50);
+            HotColdSidecar? cold = null;
+            HotPiles.AddCard(ref s, MakeInst(1, 1, cost: 1), HotPileKind.Hand, 0);
+            HotStepResult r = HotCombatEngine.Step(ref s, ref cold, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(r.Executed && !r.NeedsChoice && s.Enemies[0].Vital.CurrentHp == 50
+                && HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.VulnerablePower) == 2,
+                $"I Fear expected HP=50 and Vulnerable=2, got HP={s.Enemies[0].Vital.CurrentHp}, vuln={HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.VulnerablePower)}.");
+        }
+
+        // J. SuckPower: pet-only damage grants 0 Strength; overflow into player body grants Strength
+        {
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.SuckPower),
+                MakeCatalogPower(2, HotPowerId.StrengthPower),
+            ];
+            HotMonsterMachine attacker = new()
+            {
+                MonsterDefId = 1,
+                MonsterEntry = "SYNTH_SUCKER",
+                InitialNode = 0,
+                Nodes = [MakeLinearMoveNode(0, "CHOMP_MOVE", damage: 8, repeats: 1, nextNode: 0)],
+                NodeById = new Dictionary<string, short>(StringComparer.Ordinal) { ["CHOMP_MOVE"] = 0 },
+            };
+            HotRules rules = BuildRules([null!], powers, machines: [attacker]);
+
+            CombatHotState sPetOnly = MakeState(enemyHp: 50);
+            HotColdSidecar? cPetOnly = null;
+            sPetOnly.CombatFlags |= HotCombatFlags.HasOsty;
+            sPetOnly.Osty = new HotCreature { CurrentHp = 10, MaxHp = 10, Flags = HotCreatureFlags.Alive, SlotIdx = 1 };
+            HotCombatEngine.ApplyPowerById(ref sPetOnly, ref cPetOnly, rules, scratch, 3, 3, HotPowerId.SuckPower, 2);
+            _ = HotCombatEngine.StepEndTurnBeforePlayerStart(ref sPetOnly, ref cPetOnly, rules, scratch);
+            Check(sPetOnly.Osty.CurrentHp == 2 && sPetOnly.Player.CurrentHp == 80
+                && HotCombatEngine.GetPowerAmountById(in sPetOnly, rules, 3, HotPowerId.StrengthPower) == 0,
+                $"J1 SuckPower pet-only hit must grant 0 Strength, got str={HotCombatEngine.GetPowerAmountById(in sPetOnly, rules, 3, HotPowerId.StrengthPower)}.");
+
+            CombatHotState sOverflow = MakeState(enemyHp: 50);
+            HotColdSidecar? cOverflow = null;
+            sOverflow.CombatFlags |= HotCombatFlags.HasOsty;
+            sOverflow.Osty = new HotCreature { CurrentHp = 5, MaxHp = 5, Flags = HotCreatureFlags.Alive, SlotIdx = 1 };
+            HotCombatEngine.ApplyPowerById(ref sOverflow, ref cOverflow, rules, scratch, 3, 3, HotPowerId.SuckPower, 2);
+            _ = HotCombatEngine.StepEndTurnBeforePlayerStart(ref sOverflow, ref cOverflow, rules, scratch);
+            Check((sOverflow.Osty.Flags & HotCreatureFlags.Alive) == 0 && sOverflow.Player.CurrentHp == 77
+                && HotCombatEngine.GetPowerAmountById(in sOverflow, rules, 3, HotPowerId.StrengthPower) == 2,
+                $"J2 SuckPower pet overflow expected player HP=77 and Strength=2, got HP={sOverflow.Player.CurrentHp}, str={HotCombatEngine.GetPowerAmountById(in sOverflow, rules, 3, HotPowerId.StrengthPower)}.");
+        }
+
+        // K. DealDamage recomputes damage preview after BeforeDamageReceived (Thorns kills impaled enemy -> Twine +4 Block absorbs hit)
+        {
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.ThornsPower),
+                MakeCatalogPower(2, HotPowerId.ImpaledPower, HotPowerSpecialKind.Impaled),
+            ];
+            HotRules rules = BuildRules([null!], powers, activeRelicIds: [HotRelicId.Twine], enemyCount: 2);
+            CombatHotState s = MakeState(enemyHp: 100, enemyCount: 2);
+            HotColdSidecar? cold = null;
+            s.Enemies[0].Vital.CurrentHp = 5;
+            s.ArrowCount = 1;
+            s.Fool.Arrows[0] = 0x0021; // Away, impaled on enemySlot 0
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.ThornsPower, 5);
+            s.Powers[s.PowerCount++] = new HotPower
+            {
+                OwnerSlot = 3,
+                ApplierSlot = 0,
+                PowerDefId = rules.GetPowerDefId(HotPowerId.ImpaledPower),
+                Amount = 1,
+                Aux0 = 3,
+                Aux1 = 0,
+            };
+            s.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in s, rules);
+            scratch.BeginAction(ReadOnlySpan<HotChoiceSelection>.Empty);
+            int unblocked = HotCombatEngine.DealDamage(ref s, ref cold, rules, scratch, dealerSlot: 3, targetSlot: 0, baseDamage: 10, isPoweredAttack: true);
+            Check(unblocked == 6 && s.Player.Block == 0 && s.Player.CurrentHp == 74,
+                $"K BeforeDamageReceived recompute expected unblocked=6, Block=0, HP=74, got unblocked={unblocked}, Block={s.Player.Block}, HP={s.Player.CurrentHp}.");
+        }
+
+        // L. TaintedPower survives enemy turn end and clears on owner's BeforeSideTurnStart (including extra turn)
+        {
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.TaintedPower),
+                MakeCatalogPower(2, HotPowerId.ExtraTurnPower),
+            ];
+            HotRules rules = BuildRules([null!], powers);
+            CombatHotState s = MakeState(enemyHp: 50);
+            HotColdSidecar? cold = null;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 3, HotPowerId.TaintedPower, 3);
+            _ = HotCombatEngine.StepEndTurnBeforePlayerStart(ref s, ref cold, rules, scratch);
+            Check(HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.TaintedPower) == 3,
+                "L1 TaintedPower must survive enemy turn end until owner's BeforeSideTurnStart.");
+            _ = HotCombatEngine.StepStartPlayerTurn(ref s, ref cold, rules, scratch);
+            Check(HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.TaintedPower) == 0,
+                "L1 TaintedPower must clear at owner's BeforeSideTurnStart.");
+
+            CombatHotState sExtra = MakeState(enemyHp: 50);
+            HotColdSidecar? cExtra = null;
+            HotCombatEngine.ApplyPowerById(ref sExtra, ref cExtra, rules, scratch, 0, 3, HotPowerId.TaintedPower, 3);
+            HotCombatEngine.ApplyPowerById(ref sExtra, ref cExtra, rules, scratch, 0, 0, HotPowerId.ExtraTurnPower, 1);
+            _ = HotCombatEngine.Step(ref sExtra, ref cExtra, rules, scratch, HotAction.EndTurn());
+            Check(HotCombatEngine.GetPowerAmountById(in sExtra, rules, 0, HotPowerId.TaintedPower) == 0,
+                "L2 TaintedPower must clear at extra-turn owner BeforeSideTurnStart.");
+        }
+
+        // M. KillCreature prevented-death (WaterfallGiant SteamEruptionPower) immediately clears death-removable powers while attacking
+        {
+            HotPowerDef[] powers =
+            [
+                null!,
+                MakeCatalogPower(1, HotPowerId.SteamEruptionPower),
+                MakeCatalogPower(2, HotPowerId.StrengthPower),
+            ];
+            HotMonsterDef wfDef = new()
+            {
+                DefId = 1,
+                MonsterId = HotMonsterId.WaterfallGiant,
+                Entry = "WATERFALL_GIANT",
+                TypeName = "WaterfallGiant",
+                StateKind = HotMonsterStateKind.None,
+                MachineIndex = 0,
+            };
+            HotMonsterMachine wfMachine = new()
+            {
+                MonsterDefId = 1,
+                MonsterEntry = "WATERFALL_GIANT",
+                InitialNode = 0,
+                Nodes =
+                [
+                    MakeLinearMoveNode(0, "IDLE_MOVE", damage: 0, repeats: 0, nextNode: 0),
+                    MakeLinearMoveNode(1, "ABOUT_TO_BLOW_MOVE", damage: 0, repeats: 0, nextNode: 1),
+                ],
+                NodeById = new Dictionary<string, short>(StringComparer.Ordinal)
+                {
+                    ["IDLE_MOVE"] = 0,
+                    ["ABOUT_TO_BLOW_MOVE"] = 1,
+                },
+            };
+            HotRules rules = BuildRules([null!], powers, monsters: [null!, wfDef], machines: [wfMachine]);
+            CombatHotState s = MakeState(enemyHp: 10);
+            HotColdSidecar? cold = null;
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 3, 3, HotPowerId.SteamEruptionPower, 1);
+            HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 3, 3, HotPowerId.StrengthPower, 4);
+            scratch.BeginAction(ReadOnlySpan<HotChoiceSelection>.Empty);
+            HotCombatEngine.HotAttackCommandScope atkScope = HotCombatEngine.EnterAttackCommand(scratch, dealerSlot: 3);
+            try
+            {
+                HotCombatEngine.KillCreature(ref s, ref cold, rules, scratch, targetSlot: 3);
+                Check((s.Enemies[0].Vital.Flags & HotCreatureFlags.Alive) != 0,
+                    "M WaterfallGiant SteamEruptionPower should revive enemy to Alive.");
+                Check(HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.StrengthPower) == 0,
+                    "M prevented-death KillCreature must remove StrengthPower immediately without deferring until ExitAttackCommand.");
+                Check(HotCombatEngine.GetPowerAmountById(in s, rules, 3, HotPowerId.SteamEruptionPower) == 1,
+                    "M SteamEruptionPower itself must remain after prevented-death cleanup.");
+            }
+            finally
+            {
+                HotCombatEngine.ExitAttackCommand(ref s, rules, scratch, in atkScope);
+            }
+        }
+
+        // N. SculptingStrike+ picks 2 non-local-Ethereal cards (auto-apply when <= 2, choice pause when > 2)
+        {
+            HotCardDef[] cards =
+            [
+                null!,
+                MakeCard(1, "SCULPTING_STRIKE", CardType.Attack, TargetType.AnyEnemy, 1,
+                    baseDamage: 8, upgradedDamage: 10,
+                    cardId: HotCustomCardId.SculptingStrike, domain: HotCardDomain.Necrobinder,
+                    varNames: ["Cards"], baseVars: [1m], upgradedVars: [2m]),
+                MakeCard(2, "DUMMY", CardType.Skill, TargetType.Self, 0),
+            ];
+            HotRules rules = BuildRules(cards, [null!]);
+
+            CombatHotState sAuto = MakeState(enemyHp: 50);
+            HotColdSidecar? cAuto = null;
+            HotPiles.AddCard(ref sAuto, MakeInst(1, 1, cost: 1, upgradeLevel: 1), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sAuto, MakeInst(2, 2), HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref sAuto, MakeInst(2, 3), HotPileKind.Hand, 2);
+            HotStepResult rAuto = HotCombatEngine.Step(ref sAuto, ref cAuto, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(rAuto.Executed && !rAuto.NeedsChoice && sAuto.HandCount == 2
+                && (sAuto.Cards[0].LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0
+                && (sAuto.Cards[1].LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0,
+                "N1 SculptingStrike+ with 2 eligible cards must auto-apply Ethereal to both.");
+
+            CombatHotState sPickInit = MakeState(enemyHp: 50);
+            HotPiles.AddCard(ref sPickInit, MakeInst(1, 1, cost: 1, upgradeLevel: 1), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sPickInit, MakeInst(2, 2, cost: 0), HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref sPickInit, MakeInst(2, 3, cost: 1), HotPileKind.Hand, 2);
+            HotPiles.AddCard(ref sPickInit, MakeInst(2, 4, cost: 2), HotPileKind.Hand, 3);
+            HotPiles.AddCard(ref sPickInit, MakeInst(2, 5, cost: 0, localKeywords: HotCardKeywordMask.Ethereal), HotPileKind.Hand, 4);
+
+            static int CollectOptionUidMask(ReadOnlySpan<HotChoiceSelection> opts)
+            {
+                int mask = 0;
+                for (int i = 0; i < opts.Length; i++)
+                {
+                    Check(opts[i].Kind == HotChoiceKind.HandCard && opts[i].CardUidOrIndex < 16,
+                        $"N2 SculptingStrike+ unexpected option kind={opts[i].Kind}, uid={opts[i].CardUidOrIndex}.");
+                    mask |= 1 << opts[i].CardUidOrIndex;
+                }
+                return mask;
+            }
+
+            HotChoiceSelection[] pickOpts = new HotChoiceSelection[8];
+            CombatHotState sPick1 = sPickInit;
+            HotColdSidecar? cPick1 = null;
+            HotStepResult rPick1 = HotCombatEngine.Step(ref sPick1, ref cPick1, rules, scratch, HotAction.PlayCard(0, 0));
+            Check(rPick1.NeedsChoice && scratch.PendingChoiceKind == HotChoiceKind.HandCard
+                && scratch.PendingChoiceIntent == HotChoiceIntent.MakeEthereal,
+                $"N2 SculptingStrike+ pick 1 expected MakeEthereal HandCard choice, got needs={rPick1.NeedsChoice}, kind={scratch.PendingChoiceKind}, intent={scratch.PendingChoiceIntent}.");
+            int optCount1 = HotCombatEngine.EnumerateChoiceOptions(in sPick1, cPick1, rules, scratch, pickOpts);
+            int optMask1 = CollectOptionUidMask(pickOpts.AsSpan(0, optCount1));
+            const int expectedPick1Mask = (1 << 2) | (1 << 3) | (1 << 4);
+            Check(optCount1 == 3 && optMask1 == expectedPick1Mask,
+                $"N2 SculptingStrike+ pick 1 must offer only non-local-Ethereal uids {{2,3,4}}, got count={optCount1}, mask=0x{optMask1:X}.");
+
+            HotChoiceSelection pick1 = new(HotChoiceKind.HandCard, 2, 2);
+            CombatHotState sPick2 = sPickInit;
+            HotColdSidecar? cPick2 = null;
+            HotStepResult rPick2 = HotCombatEngine.Step(ref sPick2, ref cPick2, rules, scratch, HotAction.PlayCard(0, 0), [pick1]);
+            Check(rPick2.NeedsChoice && scratch.PendingChoiceKind == HotChoiceKind.HandCard
+                && scratch.PendingChoiceIntent == HotChoiceIntent.MakeEthereal,
+                $"N2 SculptingStrike+ pick 2 expected MakeEthereal HandCard choice, got needs={rPick2.NeedsChoice}, kind={scratch.PendingChoiceKind}, intent={scratch.PendingChoiceIntent}.");
+            int optCount2 = HotCombatEngine.EnumerateChoiceOptions(in sPick2, cPick2, rules, scratch, pickOpts);
+            int optMask2 = CollectOptionUidMask(pickOpts.AsSpan(0, optCount2));
+            const int expectedPick2Mask = (1 << 3) | (1 << 4);
+            Check(optCount2 == 2 && optMask2 == expectedPick2Mask,
+                $"N2 SculptingStrike+ pick 2 must exclude picked uid 2 and local-Ethereal uid 5, got count={optCount2}, mask=0x{optMask2:X}.");
+
+            HotChoiceSelection pick2 = new(HotChoiceKind.HandCard, 4, 2);
+            CombatHotState sPickDone = sPickInit;
+            HotColdSidecar? cPickDone = null;
+            HotStepResult rPickDone = HotCombatEngine.Step(ref sPickDone, ref cPickDone, rules, scratch, HotAction.PlayCard(0, 0), [pick1, pick2]);
+            Check(rPickDone.Executed && !rPickDone.NeedsChoice && sPickDone.HandCount == 4,
+                $"N2 SculptingStrike+ replay expected completion with 4 hand cards, got executed={rPickDone.Executed}, needs={rPickDone.NeedsChoice}, hand={sPickDone.HandCount}.");
+            int pickHandStart = HotPiles.ZoneStart(in sPickDone, HotPileKind.Hand);
+            int seenUidMask = 0;
+            int etherealUidMask = 0;
+            for (int i = 0; i < sPickDone.HandCount; i++)
+            {
+                ref readonly HotCard handCard = ref sPickDone.Cards[pickHandStart + i];
+                Check(handCard.CardUid is >= 2 and <= 5,
+                    $"N2 SculptingStrike+ unexpected hand card uid={handCard.CardUid}.");
+                int uidBit = 1 << handCard.CardUid;
+                seenUidMask |= uidBit;
+                if ((handCard.LocalKeywordsMask & HotCardKeywordMask.Ethereal) != 0)
+                    etherealUidMask |= uidBit;
+            }
+            const int expectedFinalHandMask = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
+            const int expectedFinalEtherealMask = (1 << 2) | (1 << 4) | (1 << 5);
+            Check(seenUidMask == expectedFinalHandMask && etherealUidMask == expectedFinalEtherealMask,
+                $"N2 SculptingStrike+ final hand Ethereal mismatch: seen=0x{seenUidMask:X}, ethereal=0x{etherealUidMask:X}.");
         }
     }
 

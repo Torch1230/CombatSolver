@@ -1709,6 +1709,7 @@ internal static partial class HotCombatEngine
             s.Fool.FirstPlayCardUid[m] = 0;
         }
         s.Fool.MelodyCardsFinished = 0;
+        s.Fool.MelodyResets = 0;
 
         for (int e = 0; e < s.EnemyCount; e++)
             s.Enemies[e].PoweredHitsFromPlayer = 0;

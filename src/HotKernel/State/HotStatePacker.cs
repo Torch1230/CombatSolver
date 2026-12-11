@@ -53,7 +53,6 @@ internal static unsafe class HotStatePacker
         else
             s.Wuppy.Pad = 0;
 
-        s.Fool.Pad0 = 0;
         s.Fool.Pad1 = 0;
 
         for (int i = 0; i < HotLimits.MaxRngStreams; i++)

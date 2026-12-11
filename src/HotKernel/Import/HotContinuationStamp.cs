@@ -219,7 +219,8 @@ internal static class HotContinuationStamp
             .Append(state.Fool.MelodyFinished[0]).Append(',')
             .Append(state.Fool.MelodyFinished[1]).Append(',')
             .Append(state.Fool.MelodyFinished[2]).Append('/')
-            .Append(state.Fool.MelodyCardsFinished);
+            .Append(state.Fool.MelodyCardsFinished)
+            .Append("/r").Append(state.Fool.MelodyResets);
 
         // 15. ShowOff (;showOff=)
         text.Append(";showOff=");
@@ -273,11 +274,8 @@ internal static class HotContinuationStamp
                 case HotPowerSpecialKind.Encore:
                     text.Append("Encore:").Append(p.Aux0).Append('/');
                     break;
-                case HotPowerSpecialKind.Yah:
-                    text.Append("Yah:").Append((p.Flags & HotPowerFlags.BoolAux) != 0 ? 1 : 0).Append('/');
-                    break;
                 case HotPowerSpecialKind.Lullaby:
-                    text.Append("Lullaby:").Append((p.Flags & HotPowerFlags.BoolAux) != 0 ? 1 : 0).Append('/');
+                    text.Append("Lullaby:").Append(p.Aux0).Append('/');
                     break;
             }
         }

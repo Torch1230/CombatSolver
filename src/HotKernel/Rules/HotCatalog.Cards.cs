@@ -1138,7 +1138,6 @@ internal static class HotCardCatalog
                 ops.Add(new HotCardEffectOp(HotCardOpKind.ApplyPowerSelf, HotCardOpFlags.UseCardMagic, (short)ensurePowerDefId(HotPowerId.FastenPower)));
                 break;
             case HotCustomCardId.Fear:
-                ops.Add(new HotCardEffectOp(HotCardOpKind.Attack, HotCardOpFlags.UseCardDamage, 0));
                 ops.Add(new HotCardEffectOp(HotCardOpKind.ApplyPowerTarget, HotCardOpFlags.UseCardMagic, (short)ensurePowerDefId(HotPowerId.VulnerablePower)));
                 break;
             case HotCustomCardId.FeelNoPain:

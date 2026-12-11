@@ -340,6 +340,27 @@ internal static partial class HotCombatEngine
             targetSlot, baseDamage, source.Powered, cardIdx, source.CardDefId, source.CapOnlyModifiers);
         decimal modifiedAmount = PreviewDamageCap(ref s, ref cold, rules, scratch, in source,
             targetSlot, amount, preBlock: true, phase: 0, out _);
+        // STS2 0.115.0 CreatureCmd.cs:334-336: recompute GetDamageResults after BeforeDamageReceived
+        // while keeping modifiedAmount fixed (the earlier pre-hook preview only drives hit VFX).
+        if ((s.ActiveHookMask & (ulong)HotHookMask.BeforeDamageReceived) != 0)
+        {
+            HotHookArgs args = new()
+            {
+                ActorSlot = source.DealerSlot,
+                TargetSlot = targetSlot,
+                CardIdx = RefreshCardIdxByUid(in s, cardIdx, source.CardUid),
+                CardUid = source.CardUid,
+                CardDefId = source.CardDefId,
+                IsPoweredAttack = source.Powered,
+                IsUnblockable = source.Unblockable,
+                Amount = (int)Math.Clamp(modifiedAmount, 0m, SettlementCeilingDecimal),
+            };
+            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.BeforeDamageReceived, ref args);
+            if (scratch.NeedsChoice)
+                return 0;
+            target = ref GetCreatureRef(ref s, targetSlot);
+        }
+
         decimal remaining = modifiedAmount;
 
         bool redirectToWuppy = targetSlot == 0 && source.Powered && remaining > 0m
@@ -380,25 +401,7 @@ internal static partial class HotCombatEngine
                 && decimal.Truncate(redirectToOsty ? redirectedAmount : remaining) == 0m,
         };
 
-        if ((s.ActiveHookMask & (ulong)HotHookMask.BeforeDamageReceived) != 0)
-        {
-            HotHookArgs args = new()
-            {
-                ActorSlot = source.DealerSlot,
-                TargetSlot = targetSlot,
-                CardIdx = RefreshCardIdxByUid(in s, cardIdx, source.CardUid),
-                CardUid = source.CardUid,
-                CardDefId = source.CardDefId,
-                IsPoweredAttack = source.Powered,
-                IsUnblockable = source.Unblockable,
-                Amount = (int)Math.Clamp(modifiedAmount, 0m, SettlementCeilingDecimal),
-            };
-            DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.BeforeDamageReceived, ref args);
-            if (scratch.NeedsChoice)
-                return 0;
-        }
-
-        // Apply the preview's amounts to the live receivers. Block gained during the hook remains available.
+        // Apply the post-BeforeDamageReceived damage calculation to the live receivers.
         if (redirectToWuppy)
             s.Wuppy.CurrentHp = Math.Max(0, s.Wuppy.CurrentHp - wuppy.Unblocked);
         blockTarget.Block = Math.Max(0, blockTarget.Block - original.Blocked);
@@ -704,7 +707,7 @@ internal static partial class HotCombatEngine
         scratch.ActiveAttackCommandSeq = scope.PrevAttackCommandSeq;
         if (scope.SetIsAttacking && !scope.WasAttacking && scope.DealerSlot < 32)
             scratch.AttackingCreatureSlotMask &= ~(1u << scope.DealerSlot);
-        if (scope.SetIsAttacking && !scratch.NeedsChoice)
+        if (scope.SetIsAttacking && !scope.WasAttacking && !scratch.NeedsChoice)
             FlushDeferredDeathCleanup(ref s, rules, scratch, scope.DealerSlot);
     }
 
@@ -839,7 +842,7 @@ internal static partial class HotCombatEngine
         HotAttackCommandScope scope = EnterAttackCommand(scratch, dealerSlot);
         try
         {
-            BeginAttackHooks(ref s, ref cold, rules, scratch, dealerSlot, cardIdx, cardDefId, powered);
+            BeginAttackHooks(ref s, ref cold, rules, scratch, dealerSlot, cardIdx, cardDefId, powered, singleTargetSlot: targetCreatureSlot);
             scratch.AttackActive = true;
             for (int h = 0; h < hits; h++)
             {
@@ -1565,11 +1568,8 @@ internal static partial class HotCombatEngine
             if (pid == HotPowerId.PanachePower)
                 flags |= HotPowerFlags.BoolAux;
 
-            // LullabyPower.AfterApplied (LullabyPower.cs:44-51): if Cho, Wah, and Ki were all already
-            // played this turn when Lullaby is applied, ProccdThisTurn starts true.
-            if (pid == HotPowerId.LullabyPower && ownerSlot == 0 && newAmount > 0 && HotFoolTarot.CountMelodies(in s) >= 3)
-                flags |= HotPowerFlags.BoolAux;
-
+            // LullabyPower.AfterApplied (v0.115.0 LullabyPower.cs:39-47): if Cho, Wah, and Ki are all already
+            // active when a new Lullaby instance is applied, record the current melody reset round bit in Aux0.
             // Note: InfernoPower and EnnuiPower start at CanonicalVar 0 (SelfDamage=0 / Cards=0) and
             // are incremented by Inferno/Ennui OnPlay in HotCombatEngine.Bytecode.cs:197-202.
             int initAux0 = pid switch
@@ -1583,6 +1583,7 @@ internal static partial class HotCombatEngine
                 HotPowerId.JugglingPower => s.Counters[(int)HotCounterSlot.AttackPlayStartsThisTurn],
                 HotPowerId.FeralPower => s.Counters[(int)HotCounterSlot.ZeroCostAttackStartsThisTurn],
                 HotPowerId.PhantomBladesPower when ownerSlot == 0 && s.Counters[(int)HotCounterSlot.ShivPlaysFinishedThisTurn] > 0 => 1,
+                HotPowerId.LullabyPower when ownerSlot == 0 && newAmount > 0 && HotFoolTarot.CountMelodies(in s) >= 3 => HotFoolState.GetMelodyCompletionBit(s.Fool.MelodyResets),
                 _ => 0,
             };
 
@@ -1905,6 +1906,8 @@ internal static partial class HotCombatEngine
                 };
                 DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.AfterHpLost, ref ostyHpArgs);
             }
+            if (!scratch.NeedsChoice && (s.ActiveHookMask & (ulong)HotHookMask.AfterDeath) != 0)
+                HotFoolTarot.TriggerCompostOnPetDeath(ref s, rules);
             if (!deferOstyCleanup)
                 RemoveDeadPetPowers(ref s, rules, ownerSlot: 1, keepPowerId: HotPowerId.DieForYouPower);
             else
@@ -1929,6 +1932,8 @@ internal static partial class HotCombatEngine
                 };
                 DispatchHooks(ref s, ref cold, rules, scratch, HotHookMask.AfterHpLost, ref wuppyHpArgs);
             }
+            if (!scratch.NeedsChoice && (s.ActiveHookMask & (ulong)HotHookMask.AfterDeath) != 0)
+                HotFoolTarot.TriggerCompostOnPetDeath(ref s, rules);
             if (!deferWuppyCleanup)
                 RemoveDeadPetPowers(ref s, rules, ownerSlot: 2, keepPowerId: HotPowerId.WuppysLoyaltyPower);
             else
@@ -2007,15 +2012,9 @@ internal static partial class HotCombatEngine
 
         if (deathPrevented)
         {
-            if (deferEnemyCleanup)
-            {
-                if (targetSlot < 32)
-                    scratch.DeferredDeathCleanupSlotMask |= 1u << targetSlot;
-            }
-            else
-            {
-                HotMonsters.RemovePowersAfterDeath(ref s, rules, targetSlot, removeAllBecauseDeparted: false);
-            }
+            // STS2 0.115.0 CreatureCmd.cs:765 (if (!flag || creature.IsAlive)): clear post-death powers
+            // immediately when revived into Alive instead of deferring across an active attack/move.
+            HotMonsters.RemovePowersAfterDeath(ref s, rules, targetSlot, removeAllBecauseDeparted: false);
             s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
             return;
         }

@@ -456,8 +456,9 @@ internal static class HotImportRegressionChecks
 
         RealCombatDriver.CleanupActiveRun();
 
-        // Also verify HarmonicShield (Fool calculated block): modified CalculationBase (Var0Delta=+3)
-        // and CalculationExtra (Var1Delta=+2) with 0 melodies -> exact 7 Block (not 9 via Var1Delta double-count).
+        // Also verify HarmonicShield (v0.115.0 Fool BlockVar(5) + CalculatedBlockGains = 1 + MelodyCount):
+        // modified Block (5 -> 7, Var1Delta=+2) and CalculationBase (1 -> 2, Var0Delta=+1) with 0 melodies
+        // -> 2 independent gains of 7 Block = exact 14 Block.
         CombatState foolCombat = RealCombatDriver.StartCombat(
             loop,
             new CombatSetupSpec
@@ -475,8 +476,8 @@ internal static class HotImportRegressionChecks
 
         Player foolPlayer = LocalContext.GetMe(foolCombat)!;
         HarmonicShield liveShield = foolPlayer.PlayerCombatState!.Hand.Cards.OfType<HarmonicShield>().Single();
-        liveShield.DynamicVars.CalculationBase.UpgradeValueBy(3m);  // 4m -> 7m (Var0Delta = +3)
-        liveShield.DynamicVars.CalculationExtra.UpgradeValueBy(2m); // 4m -> 6m (Var1Delta = +2)
+        liveShield.DynamicVars.Block.UpgradeValueBy(2m);           // 5m -> 7m (Var1Delta = +2)
+        liveShield.DynamicVars.CalculationBase.UpgradeValueBy(1m); // 1m -> 2m (Var0Delta = +1)
 
         HotRootBundle foolRoot = HotRootBuilder.BuildFromLive(foolCombat);
         CombatHotState fs = foolRoot.RootState;
@@ -485,16 +486,16 @@ internal static class HotImportRegressionChecks
         int shieldIdx = FindHandCardByEntry(in fs, foolRoot.Rules, "HARMONIC_SHIELD");
         HotCard shieldCard = fs.Cards[shieldIdx];
         HotCardDef shieldDef = foolRoot.Rules.Cards[shieldCard.CardDefId];
-        Check(shieldDef.DefId == shieldDef.CanonicalDefId && shieldCard.Var0Delta == 3 && shieldCard.Var1Delta == 2,
-            $"HarmonicShield expected canonical reuse with Var0Delta=3 Var1Delta=2, got DefId={shieldDef.DefId}/{shieldDef.CanonicalDefId} d0={shieldCard.Var0Delta} d1={shieldCard.Var1Delta}.");
+        Check(shieldDef.DefId == shieldDef.CanonicalDefId && shieldCard.Var0Delta == 1 && shieldCard.Var1Delta == 2,
+            $"HarmonicShield expected canonical reuse with Var0Delta=1 Var1Delta=2, got DefId={shieldDef.DefId}/{shieldDef.CanonicalDefId} d0={shieldCard.Var0Delta} d1={shieldCard.Var1Delta}.");
 
         HotStepResult shieldStep = HotCombatEngine.Step(ref fs, ref fCold, foolRoot.Rules, scratch, HotAction.PlayCard(shieldIdx, -1));
         Check(shieldStep.Executed && !shieldStep.NeedsChoice, "HarmonicShield PlayCard failed in HotKernel.");
-        Check(fs.Player.Block == 7, $"HarmonicShield expected Block=7 (calcBase=7 + 6*0, no Var1Delta double-count), got {fs.Player.Block}.");
+        Check(fs.Player.Block == 14, $"HarmonicShield expected Block=14 (2 independent gains of 7 Block at 0 melodies), got {fs.Player.Block}.");
 
         Check(RealCombatDriver.RunRealCombatAction(loop, foolCombat, RealCombatAction.PlayCard(liveShield)) == HotCombatOutcome.Ongoing,
             "HarmonicShield live PlayCard failed.");
-        Check(foolPlayer.Creature.Block == 7, $"HarmonicShield live STS2 mismatch: expected Block=7, got {foolPlayer.Creature.Block}.");
+        Check(foolPlayer.Creature.Block == 14, $"HarmonicShield live STS2 mismatch: expected Block=14, got {foolPlayer.Creature.Block}.");
     }
 
     // =========================================================================
