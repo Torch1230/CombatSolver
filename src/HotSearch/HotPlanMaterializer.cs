@@ -836,7 +836,7 @@ internal static class HotPlanMaterializer
             }
 
             // Check if this pick continues an open multi-select prompt (e.g. GamblingChip, GamblersBrew,
-            // Ashwater, Purity, NeowsFury, Guards, Prepared+, HiddenDaggers, Dredge,
+            // Ashwater, Purity, NeowsFury, Guards, Prepared+, HiddenDaggers, Dredge, SculptingStrike+,
             // Charge, Seance, PhotonCut, ToolsOfTheTrade, Tyranny, Entropy, ForegoneConclusion, Stratagem).
             if (openPrompt != null
                 && pendingKind != HotChoiceKind.GeneratedCard
@@ -1158,6 +1158,25 @@ internal static class HotPlanMaterializer
                     bool hasCard = TryFindSourceCard(in stateBefore, in probeState, action, sourceCardDefId, out HotCard played);
                     int count = hasCard ? GetCardVarInt(in played, cardDef, "Cards", 1) : 1;
                     maxSelect = Math.Max(1, Math.Min(count, (int)probeState.DrawCount));
+                    break;
+                }
+
+                case HotCustomCardId.SculptingStrike:
+                {
+                    bool hasCard = TryFindSourceCard(in stateBefore, in probeState, action, sourceCardDefId, out HotCard played);
+                    byte upg = hasCard ? played.UpgradeLevel : (byte)0;
+                    int count = hasCard
+                        ? GetCardVarInt(in played, cardDef, "Cards", upg > 0 ? 2 : 1)
+                        : (upg > 0 ? 2 : 1);
+                    int eligibleCount = 0;
+                    int handStart = HotPiles.ZoneStart(in probeState, HotPileKind.Hand);
+                    int handEnd = handStart + HotPiles.ZoneCount(in probeState, HotPileKind.Hand);
+                    for (int i = handStart; i < handEnd; i++)
+                    {
+                        if (HotCombatEngine.MatchesChoiceFilter(in probeState, in probeState.Cards[i], rules, HotCustomCardId.SculptingStrike))
+                            eligibleCount++;
+                    }
+                    maxSelect = Math.Max(1, Math.Min(count, Math.Min(eligibleCount, HotLimits.MaxChoicesPerAction)));
                     break;
                 }
 

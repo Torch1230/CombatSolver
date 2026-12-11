@@ -11073,7 +11073,7 @@ internal static class HotKernelChecks
             [
                 null!,
                 MakeCard(1, "SCULPTING_STRIKE", CardType.Attack, TargetType.AnyEnemy, 1,
-                    baseDamage: 8, upgradedDamage: 10,
+                    baseDamage: 9, upgradedDamage: 12,
                     cardId: HotCustomCardId.SculptingStrike, domain: HotCardDomain.Necrobinder,
                     varNames: ["Cards"], baseVars: [1m], upgradedVars: [2m]),
                 MakeCard(2, "DUMMY", CardType.Skill, TargetType.Self, 0),
@@ -11159,6 +11159,111 @@ internal static class HotKernelChecks
             const int expectedFinalEtherealMask = (1 << 2) | (1 << 4) | (1 << 5);
             Check(seenUidMask == expectedFinalHandMask && etherealUidMask == expectedFinalEtherealMask,
                 $"N2 SculptingStrike+ final hand Ethereal mismatch: seen=0x{seenUidMask:X}, ethereal=0x{etherealUidMask:X}.");
+
+            PlanAction MaterializeSculptingPlay(CombatHotState rootState, HotChoiceSelection[] picks)
+            {
+                HotRootBundle bundle = new(rules, rootState, null);
+                CombatRootSnapshot root = CombatRootSnapshot.CreateSyntheticForTest(bundle);
+                BattleDamageSnapshot zeroDmg = new(0, 0, 0, []);
+                SearchPolicySnapshot policy = new(
+                    Profile: SolverSearchProfile.Default,
+                    PotionPolicy: SolverPotionPolicy.Disabled,
+                    PotionStrategy: new PotionStrategySnapshot(SolverPotionPolicy.Disabled, []),
+                    DetailedDiagnostics: false,
+                    VerifyIncrementalSearch: false,
+                    FixedBudget: false,
+                    MeasurePhasePerformance: false,
+                    MaxDegreeOfParallelism: 1,
+                    BudgetOverrideMilliseconds: 10_000,
+                    IncludeTurnSetup: false,
+                    TheftPolicy: null,
+                    ActTransitionBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
+                    FinalBossHpStrategy: BossHpStrategy.MinimizeHpLoss,
+                    AcceptableBattleHpLoss: 0,
+                    Diagnostics: new SearchDiagnosticsSink(static _ => { }, static _ => { }));
+                short[] potionCosts = HotPotionPolicy.BuildRootSlotCosts(root, in rootState, rules);
+                HotSearchPolicy hotPolicy = new(root, zeroDmg, policy, rules, in rootState, potionCosts);
+                HotRouteKey key = default;
+                HotMaterializeMetrics metrics = default;
+                SolverResult mat = HotPlanMaterializer.MaterializeFromSteps(
+                    root,
+                    SolverDisplayNames.CreateEmptyForTest(),
+                    zeroDmg,
+                    policy,
+                    bundle,
+                    in hotPolicy,
+                    potionCosts,
+                    [HotAction.PlayCard(0, 0)],
+                    [picks],
+                    in key,
+                    in metrics);
+                Check(mat.BestNode.Actions.Count == 1,
+                    $"N3 SculptingStrike materialization expected 1 action, got {mat.BestNode.Actions.Count}.");
+                return mat.BestNode.Actions[0];
+            }
+
+            // N3. SculptingStrike+ with 1 excluded local-Ethereal card + 3 duplicate eligible hand cards merges into one 2-card PlanCardChoice.
+            CombatHotState sMatPlus = MakeState(enemyHp: 50);
+            HotPiles.AddCard(ref sMatPlus, MakeInst(1, 1, cost: 1, upgradeLevel: 1), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sMatPlus, MakeInst(2, 2, cost: 0, localKeywords: HotCardKeywordMask.Ethereal), HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref sMatPlus, MakeInst(2, 3, cost: 0), HotPileKind.Hand, 2);
+            HotPiles.AddCard(ref sMatPlus, MakeInst(2, 4, cost: 0), HotPileKind.Hand, 3);
+            HotPiles.AddCard(ref sMatPlus, MakeInst(2, 5, cost: 0), HotPileKind.Hand, 4);
+            HotColdSidecar? cMatPlus = null;
+            HotStatePacker.CanonicalizeForPack(ref sMatPlus, ref cMatPlus);
+            HotParallelExpander.AssignDeterministicCardUids(ref sMatPlus);
+            PlanAction actPlus = MaterializeSculptingPlay(sMatPlus,
+            [
+                new(HotChoiceKind.HandCard, sMatPlus.Cards[2].CardUid, 2),
+                new(HotChoiceKind.HandCard, sMatPlus.Cards[4].CardUid, 2),
+            ]);
+            Check(actPlus.Choice is { } plusChoice
+                && plusChoice.SourceId == "SCULPTING_STRIKE"
+                && plusChoice.Effect == PlanChoiceEffect.ApplyEthereal
+                && plusChoice.ContextId == HotPlanMaterializer.RequiresSurfaceContextId
+                && plusChoice.Cards.Count == 2
+                && plusChoice.Cards[0].CardId == "DUMMY"
+                && plusChoice.Cards[1].CardId == "DUMMY"
+                && plusChoice.Cards[0].OptionOccurrence == 0
+                && plusChoice.Cards[1].OptionOccurrence == 2
+                && actPlus.NestedChoices is null or { Count: 0 },
+                $"N3 SculptingStrike+ must materialize as one 2-card ApplyEthereal choice with distinct option occurrences (0,2), got source={actPlus.Choice?.SourceId}, effect={actPlus.Choice?.Effect}, ctx={actPlus.Choice?.ContextId}, cards={actPlus.Choice?.Cards.Count}, occ=({(actPlus.Choice?.Cards.Count > 0 ? actPlus.Choice.Cards[0].OptionOccurrence : -1)},{(actPlus.Choice?.Cards.Count > 1 ? actPlus.Choice.Cards[1].OptionOccurrence : -1)}), nested={actPlus.NestedChoices?.Count ?? 0}.");
+
+            // N4. Unupgraded SculptingStrike emits a single 1-card PlanCardChoice.
+            CombatHotState sMatBase = MakeState(enemyHp: 50);
+            HotPiles.AddCard(ref sMatBase, MakeInst(1, 1, cost: 1, upgradeLevel: 0), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sMatBase, MakeInst(2, 2, cost: 0, localKeywords: HotCardKeywordMask.Ethereal), HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref sMatBase, MakeInst(2, 3, cost: 0), HotPileKind.Hand, 2);
+            HotPiles.AddCard(ref sMatBase, MakeInst(2, 4, cost: 0), HotPileKind.Hand, 3);
+            HotPiles.AddCard(ref sMatBase, MakeInst(2, 5, cost: 0), HotPileKind.Hand, 4);
+            HotColdSidecar? cMatBase = null;
+            HotStatePacker.CanonicalizeForPack(ref sMatBase, ref cMatBase);
+            HotParallelExpander.AssignDeterministicCardUids(ref sMatBase);
+            PlanAction actBase = MaterializeSculptingPlay(sMatBase,
+            [
+                new(HotChoiceKind.HandCard, sMatBase.Cards[3].CardUid, 2),
+            ]);
+            Check(actBase.Choice is { } baseChoice
+                && baseChoice.SourceId == "SCULPTING_STRIKE"
+                && baseChoice.Effect == PlanChoiceEffect.ApplyEthereal
+                && baseChoice.ContextId == HotPlanMaterializer.RequiresSurfaceContextId
+                && baseChoice.Cards.Count == 1
+                && baseChoice.Cards[0].OptionOccurrence == 1
+                && actBase.NestedChoices is null or { Count: 0 },
+                $"N4 SculptingStrike unupgraded must materialize as one 1-card ApplyEthereal choice (occ=1), got source={actBase.Choice?.SourceId}, cards={actBase.Choice?.Cards.Count}, ctx={actBase.Choice?.ContextId}, nested={actBase.NestedChoices?.Count ?? 0}.");
+
+            // N5. SculptingStrike+ with <= 2 eligible hand cards (plus 1 excluded local-Ethereal card) auto-applies with no materialized choice.
+            CombatHotState sMatAuto = MakeState(enemyHp: 50);
+            HotPiles.AddCard(ref sMatAuto, MakeInst(1, 1, cost: 1, upgradeLevel: 1), HotPileKind.Hand, 0);
+            HotPiles.AddCard(ref sMatAuto, MakeInst(2, 2, cost: 0, localKeywords: HotCardKeywordMask.Ethereal), HotPileKind.Hand, 1);
+            HotPiles.AddCard(ref sMatAuto, MakeInst(2, 3, cost: 0), HotPileKind.Hand, 2);
+            HotPiles.AddCard(ref sMatAuto, MakeInst(2, 4, cost: 0), HotPileKind.Hand, 3);
+            HotColdSidecar? cMatAuto = null;
+            HotStatePacker.CanonicalizeForPack(ref sMatAuto, ref cMatAuto);
+            HotParallelExpander.AssignDeterministicCardUids(ref sMatAuto);
+            PlanAction actAuto = MaterializeSculptingPlay(sMatAuto, []);
+            Check(actAuto.Choice is null && actAuto.NestedChoices is null or { Count: 0 },
+                $"N5 SculptingStrike+ with 2 eligible cards must materialize with null Choice and empty NestedChoices, got choice={actAuto.Choice?.SourceId}, nested={actAuto.NestedChoices?.Count ?? 0}.");
         }
     }
 

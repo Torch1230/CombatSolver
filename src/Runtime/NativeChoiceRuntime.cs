@@ -959,6 +959,7 @@ internal sealed class NativeChoiceSession : IDisposable
             or "CHARGE"
             or "DREDGE"
             or "SEANCE"
+            or "SCULPTING_STRIKE"
             or "ASHWATER"
             or "GAMBLERS_BREW"
             or "GUARDS"
