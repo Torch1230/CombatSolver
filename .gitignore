@@ -1,8 +1,7 @@
-# Godot / .NET / Rust build output
+# Godot / .NET build output
 .godot/
 bin/
 obj/
-rust/target/
 
 # Machine-local dependency paths
 local.props

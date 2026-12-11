@@ -122,10 +122,7 @@ internal sealed class SolvedRouteCache
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         bool? EnableAnytimePortfolio = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        long? PortfolioMaxTotalExpandedNodes = null)
-    {
-        public InCombatBackendKind Backend => InCombatBackendKind.HotKernel;
-    }
+        long? PortfolioMaxTotalExpandedNodes = null);
 
     private static CacheIdentityPayload BuildIdentityPayload(
         Guid solverMvid,

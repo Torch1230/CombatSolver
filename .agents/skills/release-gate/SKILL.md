@@ -39,7 +39,7 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
    pwsh -NoProfile -File tools\build\build-local-stack.ps1 -ForPublication -SkipCopyMod
    dotnet build tools\search\OfflineSearchHarness\OfflineSearchHarness.csproj -c Release -m:2
    ```
-   （脚本内置 `Assert-ReleaseConnectionMetadata` 核验 Release DLL 的连接端点与证书固定元数据，并校验 Rust 原生内核构建要求。）
+   （脚本内置 `Assert-ReleaseConnectionMetadata` 核验 Release DLL 的连接端点与证书固定元数据。）
 2. **本地静态与独立检查**：
    ```powershell
    OfflineSearchHarness.exe --check-hot-layout
@@ -63,7 +63,6 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
   2. `CombatSolver.json`（`"has_pck": false`，Mod 无 `.pck` 文件）
   3. `LICENSE`
   4. `THIRD_PARTY_NOTICES.md`
-  5. 可选 `rust-kernel/` 目录（若本次构建包含原生 Rust 内核库，例如 `sts2_combat_rs.dll`）
 - 如需同步本地游戏目录，先检查 `SlayTheSpire2.exe` 未占用目标 DLL（绝不强杀游戏进程）。
 - 确认 `git status --short` 无意外脏文件或遗留临时目录后，提交 `main`（如 `release: prepare v<ver>`）。
 
@@ -83,7 +82,7 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
    - **BBCode 严格格式**：`workshop.json` 的 `changeNote` **必须严格使用 Steam BBCode**（`[h1]`、`[h2]`、`[list]`、`[*]`、`[b]`、`[url]`），**严禁出现原始 Markdown 语法**（如 `#`、`**`、`- ` 列表或 `[text](url)`），且严格遵守上方**玩家文案禁内部术语红线**。
    - > **红线 ②：Steam 同内容重传不会刷新或新增 Change Note**
      > Steam 创意工坊在 `content/` 文件内容无变化时重复执行 `ModUploader.exe upload -w`，**不会刷新或新增页面上的变更说明**！此外，`tools/release/WorkshopMetadata` 调用 `SubmitItemUpdate(handle, null)` 只改标题与简介，**不会写入或修复 Change Note**。
-     > 因此**必须**在首次上传前即写准纯净中英双语 BBCode `workshop.json` `changeNote`，并确保 `content/` 已更新为新版 4 文件（+ 可选 `rust-kernel/`）产生真实版本/字节变化后再一次传准；上传完成后务必实查创意工坊「变更说明」页核验已生效。
+     > 因此**必须**在首次上传前即写准纯净中英双语 BBCode `workshop.json` `changeNote`，并确保 `content/` 已更新为新版 4 文件产生真实版本/字节变化后再一次传准；上传完成后务必实查创意工坊「变更说明」页核验已生效。
    - **保留预览图**：确认工作区 `previews/` 与既有截图一致（`01-cn1.jpg`–`04-en3.jpg`），不覆盖丢失媒体资源。
    - **双语标题/简介维护**：若修改了工坊标题或长简介，另行调用 `tools/release/WorkshopMetadata`（见 [tools/release/WorkshopMetadata/README.md](../../../tools/release/WorkshopMetadata/README.md) 与 [docs/workshop/README.md](../../../docs/workshop/README.md)）成对提交 `schinese` 与 `english`。
 4. **GitHub 推送与 Release**：

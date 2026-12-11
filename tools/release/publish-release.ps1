@@ -193,7 +193,54 @@ function Select-UniqueQuarkFolder {
     return $matches[0]
 }
 
+$expectedWorkshopEntries = @('CombatSolver.dll', 'CombatSolver.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
+
+function Assert-WorkshopContentEntries {
+    param(
+        [string]$ContentDirectory,
+        [switch]$RequireComplete
+    )
+
+    $directoryItem = Get-Item -LiteralPath $ContentDirectory -Force -ErrorAction SilentlyContinue
+    if ($null -eq $directoryItem) {
+        if ($RequireComplete) {
+            throw "创意工坊 content 目录不存在，停止上传：$ContentDirectory"
+        }
+        return
+    }
+    if (-not $directoryItem.PSIsContainer -or ($directoryItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "创意工坊 content 目录必须是普通目录且不能为重解析点：$ContentDirectory"
+    }
+
+    $entries = @(Get-ChildItem -LiteralPath $ContentDirectory -Force)
+    $invalidEntries = @(
+        foreach ($entry in $entries) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                "$($entry.Name) (reparse point)"
+            }
+            elseif ($entry.PSIsContainer) {
+                "$($entry.Name) (directory)"
+            }
+            elseif ($entry.Name -cnotin $expectedWorkshopEntries) {
+                $entry.Name
+            }
+        }
+    )
+    if ($invalidEntries.Count -gt 0) {
+        throw "创意工坊 content 目录包含预期外或非法条目，停止上传：$($invalidEntries -join ', ')"
+    }
+
+    if ($RequireComplete) {
+        $presentNames = @($entries | ForEach-Object { $_.Name })
+        $missingEntries = @($expectedWorkshopEntries | Where-Object { $_ -cnotin $presentNames })
+        if ($entries.Count -ne $expectedWorkshopEntries.Count -or $missingEntries.Count -gt 0) {
+            throw "创意工坊 content 目录条目不完整（期望 $($expectedWorkshopEntries.Count) 项，实际 $($entries.Count) 项，缺少：$($missingEntries -join ', ')），停止上传。"
+        }
+    }
+}
+
 if ($ValidateOnly) {
+    Assert-WorkshopContentEntries -ContentDirectory $workshopContentDirectory
     [pscustomobject]@{
         version = $Version
         sourceCommit = $sourceCommit
@@ -215,18 +262,12 @@ if ($ValidateOnly) {
 }
 
 if (-not $state.workshop) {
+    Assert-WorkshopContentEntries -ContentDirectory $workshopContentDirectory
     Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $workshopContentDirectory 'CombatSolver.json') -Force
     Copy-Item -LiteralPath $solverDllPath -Destination (Join-Path $workshopContentDirectory 'CombatSolver.dll') -Force
     Copy-Item -LiteralPath $licensePath -Destination (Join-Path $workshopContentDirectory 'LICENSE') -Force
     Copy-Item -LiteralPath $noticesPath -Destination (Join-Path $workshopContentDirectory 'THIRD_PARTY_NOTICES.md') -Force
-    $releaseRustKernelDirectory = Join-Path (Split-Path -Parent $solverDllPath) 'rust-kernel'
-    $workshopRustKernelDirectory = Join-Path $workshopContentDirectory 'rust-kernel'
-    if (Test-Path -LiteralPath $workshopRustKernelDirectory) {
-        Remove-Item -LiteralPath $workshopRustKernelDirectory -Recurse -Force
-    }
-    if (Test-Path -LiteralPath $releaseRustKernelDirectory -PathType Container) {
-        Copy-Item -LiteralPath $releaseRustKernelDirectory -Destination $workshopRustKernelDirectory -Recurse -Force
-    }
+    Assert-WorkshopContentEntries -ContentDirectory $workshopContentDirectory -RequireComplete
     & $resolvedModUploaderPath upload -w $resolvedWorkshopDirectory
     Assert-ExitCode $LASTEXITCODE '上传 Steam 创意工坊'
     $state.workshop = $true

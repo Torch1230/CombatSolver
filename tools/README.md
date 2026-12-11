@@ -4,7 +4,7 @@
 
 | 目录 | 用途与入口 |
 | --- | --- |
-| [build](build/) | `build-local-stack.ps1` / `.sh`：构建本地依赖与 Mod；`RustCombatKernel.targets`：构建并发布 `rust-kernel/` 原生库 |
+| [build](build/) | `build-local-stack.ps1` / `.sh`：构建本地依赖与 Mod |
 | [release](release/) | `publish-release.ps1`：渠道发布；[WorkshopMetadata](release/WorkshopMetadata/README.md)：工坊标题与介绍成对维护；连接元数据与夸克包检查 |
 | [testing](testing/) | 无人启动、实例所有权、矩阵及 `checks/` 中的生产回归检查 |
 | [replay](replay/) | 检查点批量恢复、CheckpointTool、常驻会话及开发监控 |
@@ -12,7 +12,6 @@
 | [performance](performance/) | trace 分析、录制、固定条件 A/B、GC 启动配置 |
 | [inspection](inspection/) | 覆盖目录、原版调用扫描、本地化、代码审计及结构检查 |
 | [community](community/) | 问题归类、代表包导出与清理、认领同步 |
-| [runtime](runtime/) | 随 Mod 部署的 Windows MemoryCleaner |
 
 在线监控由独立私有仓库 [combatsolver-presence-service](https://github.com/Torch1230/combatsolver-presence-service) 维护。历史结果见 [文档归档](../docs/archive/README.md)，不从旧实验代码判断当前行为。
 

@@ -36,8 +36,6 @@ internal sealed partial class SolverSettingsPanel
             SolverSettingsData migrated = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(legacyLoaded);
             SolverSettings.ApplyForTesting(migrated);
             bool migrationApplied = SolverSettings.DefaultMaxCombatSolveSeconds == 300
-                && !legacyLoaded.UseRustCombatKernel
-                && !migrated.UseRustCombatKernel
                 && migrated.PerformanceMigrationVersion
                     == SolverSettings.CurrentPerformanceMigrationVersion
                 && migrated.MaxCombatSolveSeconds == 300
@@ -55,68 +53,53 @@ internal sealed partial class SolverSettingsPanel
                 {
                     PerformanceMigrationVersion = 248,
                     MaxCombatSolveSeconds = 17,
-                    UseRustCombatKernel = true,
                 });
             SolverSettingsData v249Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
                 migrated with
                 {
                     PerformanceMigrationVersion = 249,
                     MaxCombatSolveSeconds = 30,
-                    UseRustCombatKernel = true,
                 });
             SolverSettingsData v249Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
                 migrated with
                 {
                     PerformanceMigrationVersion = 249,
                     MaxCombatSolveSeconds = 45,
-                    UseRustCombatKernel = true,
                 });
             SolverSettingsData v250Explicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
                 migrated with
                 {
                     PerformanceMigrationVersion = 250,
                     MaxCombatSolveSeconds = 30,
-                    UseRustCombatKernel = true,
                 });
             SolverSettingsData currentExplicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
                 migrated with
                 {
                     PerformanceMigrationVersion = SolverSettings.CurrentPerformanceMigrationVersion,
                     MaxCombatSolveSeconds = 30,
-                    UseRustCombatKernel = true,
                 });
             bool solveDefaultMigrationOk = v248Custom.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
                 && v248Custom.MaxCombatSolveSeconds == 17
-                && !v248Custom.UseRustCombatKernel
                 && v249Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
                 && v249Default.MaxCombatSolveSeconds == 300
-                && !v249Default.UseRustCombatKernel
                 && v249Custom.MaxCombatSolveSeconds == 45
-                && !v249Custom.UseRustCombatKernel
                 && v250Explicit30.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
                 && v250Explicit30.MaxCombatSolveSeconds == 30
-                && !v250Explicit30.UseRustCombatKernel
-                && currentExplicit30.MaxCombatSolveSeconds == 30
-                && !currentExplicit30.UseRustCombatKernel;
+                && currentExplicit30.MaxCombatSolveSeconds == 30;
 
             SolverSettingsData customSolve = migrated with
             {
                 MaxCombatSolveSeconds = 9,
                 SearchMaxDegreeOfParallelism = null,
-                UseRustCombatKernel = true,
             };
             SolverSettingsData roundTripped = SolverSettings.RoundTripForTesting(customSolve);
             SolverSettings.ApplyForTesting(customSolve);
             Reload();
             bool controlsSynced = (int)Math.Round(_maxCombatSolveSeconds.Value) == 9
                 && _searchParallelism.GetItemId(_searchParallelism.Selected) == 0
-                && !customSolve.UseRustCombatKernel
-                && !roundTripped.UseRustCombatKernel
                 && roundTripped.MaxCombatSolveSeconds == 9
                 && roundTripped.SearchMaxDegreeOfParallelism == null
                 && CommitPending()
-                && !SolverSettings.Current.UseRustCombatKernel
-                && !SolverSettings.Capture().UseRustCombatKernel
                 && SolverSettings.Current.MaxCombatSolveSeconds == 9
                 && SolverSettings.Capture().MaxCombatSolveSeconds == 9;
 

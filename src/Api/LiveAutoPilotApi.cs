@@ -9,7 +9,6 @@ public sealed record LiveAutoPilotCombatOptions(
     bool FastAnimations = false,
     string? DeploymentSpeedMode = null)
 {
-    public bool UseRustCombatKernel { get; init; } = false;
     public int? NormalMaxCombatSolveSeconds { get; init; }
     public int? EliteMaxCombatSolveSeconds { get; init; }
     public int? BossMaxCombatSolveSeconds { get; init; }
@@ -317,7 +316,6 @@ public static class LiveAutoPilotApi
         {
             SolverDisabled = false,
             AutomaticCalculationEnabled = true,
-            UseRustCombatKernel = false,
             AutoEnableFullAuto = true,
             OnlineStatisticsEnabled = false,
             StopFullAutoOnCombatEnd = false,
@@ -364,8 +362,7 @@ public static class LiveAutoPilotApi
             $"elite_stag_sec={eliteWinStagnationSeconds:0.###} " +
             $"boss_stag_sec={bossWinStagnationSeconds:0.###} " +
             $"paid_stag_mult={paidPotionStagnationMultiplier:0.###} " +
-            $"dop={dop} fast_mode={fastMode} " +
-            $"use_rust={liveSettings.UseRustCombatKernel.ToString().ToLowerInvariant()}");
+            $"dop={dop} fast_mode={fastMode}");
     }
 
     private static double ClampFinite(double value, double min, double max, double fallback)

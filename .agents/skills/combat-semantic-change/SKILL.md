@@ -7,7 +7,7 @@ description: Modify card, power, relic, potion, orb, monster, death/summon, choi
 
 修改战斗数值、结算顺序、选牌、随机源或跨回合机制时使用本指南。**先查 `.local/decompiled/` 核对原版行为，再改 C# `HotKernel`，并按“本地秒级轻检 → Vast.ai 分片门禁”验证。**
 
-- **C# 唯一真值原则**：日常机制修复、硬错误/重算修复与新游戏版本适配只修改 C# `HotKernel` / `HotSearch`，**除非用户明确要求，日常修复不双写 `rust/`**；待稳定版定稿后由社区按版本跟进 PR 再审计合入，运行期版本或语义分歧由 C# 逐动作回放校验与 `SupportedGameVersion` 门禁自动 fail-closed 回退至 `HotKernel`。
+- **单一 C# 内核真值**：战斗机制修复、硬错误/重算修复与新游戏版本适配统一在 C# `HotKernel` / `HotSearch` 内完成。
 
 ## 1. 模块定位（HotKernel v2 + Runtime 交接）
 

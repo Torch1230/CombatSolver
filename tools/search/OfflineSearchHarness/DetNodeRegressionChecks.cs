@@ -97,7 +97,6 @@ internal static class DetNodeRegressionChecks
                 "BudgetOverrideMilliseconds",
                 "AdaptiveEscalationEnabled",
                 "MaxCombatSolveSeconds",
-                "Backend",
             ];
             string[] allProps = doc.RootElement.EnumerateObject().Select(static p => p.Name).ToArray();
             Check(allProps.Length >= expectedTail.Length

@@ -41,7 +41,7 @@ replay/current/recording/events.jsonl 原生输入事件流（Sequence/Origin/Pa
 
 - `schemaVersion=2`、`reportId`（32 位小写 GUID）、`createdAt`（UTC）、`modVersion`（三段版本）、`gameVersion`（游戏发布版本；无法获取为 `null`）。
 - `playerDescription` 只包含玩家文字，最多 4000 字符。联系方式只在表单 `contact` 中传输，最多 64 字符；不写入问题包设置或 `report.json`。
-- `combat`：`sessionId`、`encounterId`/`encounterName`/`encounterType`、`characterId`/`characterName`、`gameMode`、`engineBackend`（`csharp` / `rust` / `rust_fallback`）、`monsters`（去重的 `id`/`name`）、`ascension`、`act`（从 1 开始）、`floor`、`controlMode`。主线程随取证冻结，怪物集合保留这场战斗已观察到的种类；战后导出使用这场战斗的缓存。没有战斗为 `null`。
+- `combat`：`sessionId`、`encounterId`/`encounterName`/`encounterType`、`characterId`/`characterName`、`gameMode`、`engineBackend`（当前仅产出 `csharp`；`rust` / `rust_fallback` 仅见于 1.0.4–1.0.8 历史问题包）、`monsters`（去重的 `id`/`name`）、`ascension`、`act`（从 1 开始）、`floor`、`controlMode`。主线程随取证冻结，怪物集合保留这场战斗已观察到的种类；战后导出使用这场战斗的缓存。没有战斗为 `null`。
 - `triage`（顶层可选预筛标量块，<1 KiB，向后兼容 `schemaVersion=2`）：包含 `modelIdHash`、`modelHashMatchesVanilla`、`vanillaContentGatePassed`、`nonSystemModCount`、`thirdPartyMods`、`suspiciousEnvFlags`、`platformOs`、`isMobile`、`solverDeployCount`、`solverActionCount`、`playerActionCount`、`recordingComplete`，供服务端与 Agent 在不下载 ZIP 的前提下直接分流。
 - `classification`：状态不一致、执行漂移、续接缺失、计划耗尽、手操偏离的重算次数，以及带 `kind`/`count`/`detail` 的异常列表。计划外重算 = 状态不一致 + 执行漂移。纯 `continuation_missing` 且 `unexpectedReplans == 0 && issues == []` 不触发自动异常上传横幅。
 - 失败入口确认模型来自尚未适配的内容 Mod 时，分类只记 `IncompatibleGameplayMod`，`detail` 保存 Mod 名称及 ID；弹窗显示暂未适配并停止求解，这个类别不触发上传提醒。其他异常保留真实主类别与派生诊断；本场实际存在第三方内容、修改器或移动端非原版环境时统一省去自动上传引导并在手动反馈弹窗顶部温和提示。原版内容场景的未支持效果、运行库与平台错误继续保留上传提醒。

@@ -77,11 +77,6 @@ internal sealed record SolverSettingsData
     public int? LegacyDeepMaxHandChoiceBranchesPerAction { get => null; init { if (!SearchMaxHandChoiceBranchesPerAction.HasValue) SearchMaxHandChoiceBranchesPerAction = value; } }
     public bool SolverDisabled { get; init; }
     public bool AutomaticCalculationEnabled { get; init; } = true;
-    public bool UseRustCombatKernel
-    {
-        get => false;
-        init { }
-    }
     public bool AutoEnableFullAuto { get; init; }
     public bool OnlineStatisticsEnabled { get; init; } = true;
     public bool StopFullAutoOnCombatEnd { get; init; }
@@ -210,11 +205,6 @@ internal sealed record SolverSettingsSnapshot(
     public double LiveBossWinStagnationSeconds { get; init; }
     public double LivePaidPotionStagnationMultiplier { get; init; } = 1.5d;
     public bool AdaptiveEscalationEnabled { get; init; } = true;
-    public bool UseRustCombatKernel
-    {
-        get => false;
-        init { }
-    }
 }
 
 internal static class SolverSettings
@@ -227,7 +217,6 @@ internal static class SolverSettings
     public const float MinimumOverlayHeight = 300f;
     public const float MaximumOverlaySize = 100_000f;
     internal const int CurrentPerformanceMigrationVersion = 251;
-    internal static bool IsRustCombatKernelEnabled => false;
     private static readonly SolverPerformanceValues LowPerformance = new(
         new SolverSearchProfile(
             BeamWidth: 45,
@@ -290,11 +279,10 @@ internal static class SolverSettings
             : new SolverSettingsData();
         SolverSettingsData migrated = ApplyCurrentPerformanceMigration(loaded);
         Validate(migrated);
-        bool hadEnabledRustFlag = persisted && RawJsonHasEnabledRustCombatKernel(rawJson!);
         lock (Sync)
         {
             _current = migrated;
-            if (!persisted || migrated != loaded || hadEnabledRustFlag)
+            if (!persisted || migrated != loaded)
                 SaveLocked(migrated);
         }
         SolverSettingsSnapshot effective = Capture();
@@ -324,7 +312,6 @@ internal static class SolverSettings
             $"ignore_long_term_rewards={migrated.IgnoreLongTermRewards.ToString().ToLowerInvariant()} " +
             $"brightest_flame_max_hp_loss_limit={migrated.BrightestFlameMaxHpLossLimit?.ToString() ?? "-"} " +
             $"max_combat_solve_seconds={effective.MaxCombatSolveSeconds} " +
-            $"use_rust_combat_kernel={migrated.UseRustCombatKernel} " +
             $"max_dop={effective.SearchMaxDegreeOfParallelism} " +
             $"search_budget_ms={effective.Profile.SoftTimeBudgetMilliseconds} " +
             $"deployment_fast_mode={migrated.DeploymentFastMode} " +
@@ -395,7 +382,6 @@ internal static class SolverSettings
             LiveBossWinStagnationSeconds = data.LiveBossWinStagnationSeconds,
             LivePaidPotionStagnationMultiplier = data.LivePaidPotionStagnationMultiplier,
             AdaptiveEscalationEnabled = true,
-            UseRustCombatKernel = false,
         };
     }
 
@@ -849,27 +835,11 @@ internal static class SolverSettings
     private static SolverSettingsData CreateCurrentDefaults()
         => ApplyCurrentPerformanceMigration(new SolverSettingsData());
 
-    private static bool RawJsonHasEnabledRustCombatKernel(string rawJson)
-    {
-        using JsonDocument document = JsonDocument.Parse(rawJson);
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
-            return false;
-        foreach (JsonProperty property in document.RootElement.EnumerateObject())
-        {
-            if (string.Equals(property.Name, "useRustCombatKernel", StringComparison.Ordinal)
-                && property.Value.ValueKind == JsonValueKind.True)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static SolverSettingsData ApplyCurrentPerformanceMigration(SolverSettingsData data)
     {
         int initialVersion = data.PerformanceMigrationVersion;
         if (initialVersion >= CurrentPerformanceMigrationVersion)
-            return data with { UseRustCombatKernel = false };
+            return data;
 
         if (initialVersion < 248)
         {
@@ -902,7 +872,6 @@ internal static class SolverSettings
         return data with
         {
             PerformanceMigrationVersion = CurrentPerformanceMigrationVersion,
-            UseRustCombatKernel = false,
         };
     }
 

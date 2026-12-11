@@ -57,8 +57,6 @@ internal static partial class SolverController
     private static int _combatSolverActionCount;
     private static int _combatPlayerActionCount;
     private static int _combatSystemActionCount;
-    private static bool _combatSawRustSuccess;
-    private static bool _combatSawRustFallback;
     private static bool _combatSawCSharpSearch;
     private static int _nextSearchGeneration;
     private static int _combatLifecycleGeneration;
@@ -226,20 +224,9 @@ internal static partial class SolverController
             : "solver_only";
     internal static int? LastSolverDeployedTurnForBugReport => _combat.LastSolverDeployedTurn;
     internal static string? EngineBackendForBugReport
-    {
-        get
-        {
-            if (_combatSawRustFallback || InCombatSolverBackendState.LastFallbackCodeForTesting != null)
-                return "rust_fallback";
-            InCombatBackendKind active = InCombatSolverBackendState.ActiveBackendForTesting;
-            InCombatBackendKind last = InCombatSolverBackendState.LastUsedBackendForTesting;
-            if (_combatSawRustSuccess || active == InCombatBackendKind.RustKernel || last == InCombatBackendKind.RustKernel)
-                return "rust";
-            if (_combatSawCSharpSearch || active == InCombatBackendKind.HotKernel || last == InCombatBackendKind.HotKernel || _combat.SearchesStarted > 0)
-                return "csharp";
-            return null;
-        }
-    }
+        => (_combatSawCSharpSearch || _combat.SearchesStarted > 0)
+            ? "csharp"
+            : null;
     internal static CombatExecutionStatsForBugReport CaptureCombatExecutionStatsForExport()
         => CombatManager.Instance.IsInProgress || _lastCombatExecutionStats == null
             ? CaptureCombatExecutionStats()
@@ -1309,13 +1296,6 @@ internal static partial class SolverController
 
             setupStage = "worker_schedule";
             SolvedRouteCache? routeCache = SolvedRouteCache.CaptureHotKernel(state, rootSnapshot, searchPolicy, battleDamage);
-            PreparedInCombatRustKernelSearch? preparedRust = PrepareInCombatRustKernel(
-                generation,
-                state,
-                rootSnapshot.HotRoot.Rules.InitialEncounterMonsterCount,
-                settings,
-                searchPolicy,
-                battleDamage);
             search.LiveProgress = BeginLiveSearchProgress(
                 state,
                 player,
@@ -1325,8 +1305,7 @@ internal static partial class SolverController
                 battleDamage);
             Task<SolverResult> solveTask = Task.Run(() =>
             {
-                if (preparedRust is null
-                    && reason is SearchReason.AutoTurnStart or SearchReason.Deploy or SearchReason.FullAuto
+                if (reason is SearchReason.AutoTurnStart or SearchReason.Deploy or SearchReason.FullAuto
                     && routeCache?.Read(rootSnapshot.Forecast) is { } cached)
                 {
                     token.ThrowIfCancellationRequested();
@@ -1339,47 +1318,15 @@ internal static partial class SolverController
                 worker.Priority = ThreadPriority.BelowNormal;
                 try
                 {
-                    if (preparedRust is not null
-                        && TrySolveWithRustKernel(
-                            generation,
-                            search,
-                            rootSnapshot,
-                            displayNames,
-                            battleDamage,
-                            searchPolicy,
-                            preparedRust,
-                            token,
-                            out SolverResult? rustResult)
-                        && rustResult is not null)
-                    {
-                        SolverResult finalizedRust = search.Interaction.FinalizeWorkerResult(rustResult);
-                        if (!search.StoppedByUser)
-                            token.ThrowIfCancellationRequested();
-                        return finalizedRust;
-                    }
-
                     token.ThrowIfCancellationRequested();
-                    InCombatSolverBackendState.BeginActiveHotKernel(generation, searchPolicy.MaxDegreeOfParallelism);
-                    SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-                    SolverResult result;
-                    try
-                    {
-                        BeforeHotKernelSearchForTesting?.Invoke(searchPolicy);
-                        result = HotSearchCoordinator.Solve(
-                            rootSnapshot,
-                            displayNames,
-                            battleDamage,
-                            searchPolicy,
-                            token,
-                            progress => PublishSearchProgress(search, progress));
-                    }
-                    catch
-                    {
-                        InCombatSolverBackendState.ClearActive(generation);
-                        throw;
-                    }
-                    InCombatSolverBackendState.RecordHotKernelCompleted(generation, searchPolicy.MaxDegreeOfParallelism);
-                    SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
+                    BeforeHotKernelSearchForTesting?.Invoke(searchPolicy);
+                    SolverResult result = HotSearchCoordinator.Solve(
+                        rootSnapshot,
+                        displayNames,
+                        battleDamage,
+                        searchPolicy,
+                        token,
+                        progress => PublishSearchProgress(search, progress));
                     SolverResult finalizedResult = search.Interaction.FinalizeWorkerResult(result);
                     token.ThrowIfCancellationRequested();
                     search.CompletedCSharpSearch = true;
@@ -1802,38 +1749,28 @@ internal static partial class SolverController
         bool stoppingSetupAtCandidate = _search == null
             && PlayerTurnSetupCoordinator.TryStopSearchAtCurrentRoute();
         bool stoppingAtCandidate = stoppingControllerAtCandidate || stoppingSetupAtCandidate;
-        bool stoppingRustForBest = false;
         if (!stoppingAtCandidate)
         {
-            if (_search is { } activeRustSearch && activeRustSearch.IsRustKernelActive)
+            if (_search is { PreliminaryResult: { } preliminary, Stamp: var stamp, Interaction: var interaction } stoppedSearch)
             {
-                activeRustSearch.MarkStoppedByUser();
-                activeRustSearch.Cancellation.Cancel();
-                stoppingRustForBest = true;
+                interaction.PreserveStoppedResult(
+                    preliminary,
+                    stamp,
+                    stoppedSearch.RootCaptureInputSequence);
+                _combat.StoppedSearch = interaction;
             }
-            else
-            {
-                if (_search is { PreliminaryResult: { } preliminary, Stamp: var stamp, Interaction: var interaction } stoppedSearch)
-                {
-                    interaction.PreserveStoppedResult(
-                        preliminary,
-                        stamp,
-                        stoppedSearch.RootCaptureInputSequence);
-                    _combat.StoppedSearch = interaction;
-                }
-                CancelSearch();
-            }
+            CancelSearch();
         }
         bool stoppedTurnSetupSearch = stoppingSetupAtCandidate
-            || (!stoppingAtCandidate && !stoppingRustForBest && PlayerTurnSetupCoordinator.StopSearchByUser());
-        if (!stoppingAtCandidate && !stoppingRustForBest && (controllerSearchCanceled || stoppedTurnSetupSearch))
+            || (!stoppingAtCandidate && PlayerTurnSetupCoordinator.StopSearchByUser());
+        if (!stoppingAtCandidate && (controllerSearchCanceled || stoppedTurnSetupSearch))
             SearchCompletionNotifier.Notify(SearchCompletionNotificationKind.Canceled);
         _combat.PendingCompleteProjectionBaseline = null;
         SolverOverlay.ShowSearchStopped(host);
         Entry.Logger.Info(
             $"[CombatSolver/Test] SEARCH_STOPPED_BY_USER generation={generation?.ToString() ?? "-"} " +
             $"turn_setup={stoppedTurnSetupSearch.ToString().ToLowerInvariant()} " +
-            $"candidate_preserved={(stoppingAtCandidate || stoppingRustForBest).ToString().ToLowerInvariant()} automatic_search_paused=true");
+            $"candidate_preserved={stoppingAtCandidate.ToString().ToLowerInvariant()} automatic_search_paused=true");
     }
 
     public static void ApplyCurrentTurn()
@@ -2343,8 +2280,6 @@ internal static partial class SolverController
         _combatSolverActionCount = 0;
         _combatPlayerActionCount = 0;
         _combatSystemActionCount = 0;
-        _combatSawRustSuccess = false;
-        _combatSawRustFallback = false;
         _combatSawCSharpSearch = false;
         _liveLastStopReason = null;
         if (ShouldEmitLiveSearchProgress()
@@ -2360,7 +2295,6 @@ internal static partial class SolverController
         LastFullAutoPausedForConsecutiveDriftForTesting = false;
         LastSearchFailureForTesting = null;
         BattleDamageTracker.Reset();
-        InCombatSolverBackendState.ResetForCombat(_nextSearchGeneration + 1);
         SolverOverlay.Hide();
         // 战斗重置隐藏界面，并登记下一个可操作边界的初始化请求。
         SolverOverlay.MarkInitializationPending();
@@ -2789,7 +2723,8 @@ internal static partial class SolverController
         if (!ReferenceEquals(_search, search))
             return;
         _combat.UploadPolicy.Observe(search.State);
-        ObserveBackendTelemetryForBugReport();
+        if (search.CompletedCSharpSearch)
+            _combatSawCSharpSearch = true;
         _search = null;
         search.PreliminaryResult = null;
         Volatile.Write(ref search.Interaction.Progress, null);
@@ -2862,7 +2797,7 @@ internal static partial class SolverController
                 _combat.ReplanCounts[search.ReplanCause]--;
             Entry.Logger.Info($"[CombatSolver/Test] ROUTE_CACHE_HIT turn={result.StartTurnNumber} validation=exact_root");
         }
-        bool stopped = search.Interaction.StopRequested || search.StoppedByUser;
+        bool stopped = search.Interaction.StopRequested;
         bool currentTurnAdopted = result.ResultScope == SolverResultScope.CurrentTurnAdoption;
         bool routeAdopted = result.ResultScope == SolverResultScope.RouteAdoption;
         if (stopped || currentTurnAdopted)
@@ -3933,12 +3868,8 @@ internal static partial class SolverController
     {
         SolverSearchSession? search = _search;
         if (search == null)
-        {
-            InCombatSolverBackendState.ClearActive(null);
             return;
-        }
         Volatile.Write(ref _search, null);
-        InCombatSolverBackendState.ClearActive(search.Generation);
         PublishLiveSearchTerminal(search.LiveProgress, "Canceled", "计算已取消");
         search.PreliminaryResult = null;
         search.Interaction.RenderedRouteAdoptionSeed = null;
@@ -3984,17 +3915,6 @@ internal static partial class SolverController
         }
         string envNotice = _combat.UploadPolicy.FormatNonVanillaUploadNoticeRichText();
         return string.IsNullOrEmpty(envNotice) ? string.Empty : "\n" + envNotice;
-    }
-
-    private static void ObserveBackendTelemetryForBugReport()
-    {
-        if (InCombatSolverBackendState.LastFallbackCodeForTesting != null)
-            _combatSawRustFallback = true;
-        InCombatBackendKind last = InCombatSolverBackendState.LastUsedBackendForTesting;
-        if (last == InCombatBackendKind.RustKernel)
-            _combatSawRustSuccess = true;
-        else if (last == InCombatBackendKind.HotKernel)
-            _combatSawCSharpSearch = true;
     }
 
     private static CombatExecutionStatsForBugReport CaptureCombatExecutionStats()
@@ -4359,380 +4279,5 @@ internal static partial class SolverController
     {
         if (!NGame.IsMainThread())
             throw new InvalidOperationException("CombatSolver 的主线程控制器被后台线程调用。");
-    }
-
-    private sealed record PreparedInCombatRustKernelSearch(
-        RustKernelLiveStateDto LiveState,
-        int PriorBattleHpLost,
-        InCombatRustHostMetadata HostMetadata,
-        RustKernelPolicyDto Policy,
-        int SearchBudgetMilliseconds);
-
-    private static PreparedInCombatRustKernelSearch? PrepareInCombatRustKernel(
-        int generation,
-        CombatState state,
-        int initialEncounterMonsterCount,
-        SolverSettingsSnapshot settings,
-        SearchPolicySnapshot searchPolicy,
-        BattleDamageSnapshot battleDamage)
-    {
-        if (!SolverSettings.IsRustCombatKernelEnabled || !settings.UseRustCombatKernel)
-        {
-            InCombatSolverBackendState.RecordExclusion(
-                generation,
-                "user_disabled",
-                "In-combat Rust combat kernel is disabled in settings.");
-            Entry.Logger.Info(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_EXCLUDED generation={generation} " +
-                "code=user_disabled detail=In-combat Rust combat kernel is disabled in settings.");
-            return null;
-        }
-
-        RustKernelEligibilityResult hostResult = InCombatRustKernelEligibility.AssessHostEligibility(state);
-        InCombatSolverBackendState.RecordHostEligibility(state, hostResult);
-        if (!hostResult.IsEligible)
-        {
-            string code = hostResult.FailureCode ?? "ineligible";
-            InCombatSolverBackendState.RecordExclusion(generation, code, hostResult.Detail);
-            Entry.Logger.Info(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_EXCLUDED generation={generation} " +
-                $"code={code} detail={hostResult.Detail}");
-            return null;
-        }
-
-        if (!InCombatRustKernelBridge.HasInstalledBackendArtifact())
-        {
-            InCombatSolverBackendState.RecordExclusion(generation, "rust_kernel_absent", "Installed rust-kernel library was not found.");
-            Entry.Logger.Info(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_EXCLUDED generation={generation} " +
-                "code=rust_kernel_absent detail=Installed rust-kernel library was not found.");
-            return null;
-        }
-
-        if (InCombatRustKernelBridge.IsCorrupt)
-        {
-            InCombatSolverBackendState.RecordFallback(generation, "rust_kernel_corrupt", "Installed rust-kernel previously failed activation.");
-            Entry.Logger.Warn(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                "code=rust_kernel_corrupt detail=Installed rust-kernel previously failed activation.");
-            return null;
-        }
-
-        RustKernelEligibilityResult policyResult = InCombatRustKernelEligibility.AssessSearchPolicy(searchPolicy);
-        if (!policyResult.IsEligible)
-        {
-            string code = policyResult.FailureCode ?? "policy_unsupported";
-            InCombatSolverBackendState.RecordExclusion(generation, code, policyResult.Detail);
-            Entry.Logger.Info(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_EXCLUDED generation={generation} " +
-                $"code={code} detail={policyResult.Detail}");
-            return null;
-        }
-
-        Player player = LocalContext.GetMe(state)
-            ?? throw new InvalidOperationException("找不到本地玩家。");
-        IReadOnlyList<(int Slot, string PotionId)> effectivePotions =
-            InCombatRustKernelPolicyMapper.CaptureEffectivePotions(player);
-
-        try
-        {
-            if (!InCombatRustKernelPolicyMapper.TryBuildPolicy(
-                    SolverSettings.Current,
-                    settings,
-                    searchPolicy,
-                    effectivePotions,
-                    battleDamage.PotionsUsedSoFar,
-                    out RustKernelPolicyDto? policyDto,
-                    out int searchBudgetMs,
-                    out string? policyReason)
-                || policyDto is null)
-            {
-                InCombatSolverBackendState.RecordFallback(generation, "policy_unsupported", policyReason);
-                Entry.Logger.Info(
-                    $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                    $"code=policy_unsupported detail={policyReason}");
-                return null;
-            }
-
-            (RustKernelLiveStateDto liveState, int priorBattleHpLost) =
-                InCombatLiveStateCapturer.Capture(state, battleDamage);
-            InCombatRustHostMetadata hostMeta =
-                InCombatLiveStateCapturer.CaptureHostMetadata(state, initialEncounterMonsterCount);
-            InCombatSolverBackendState.ClearExclusion(generation);
-            return new PreparedInCombatRustKernelSearch(
-                liveState,
-                priorBattleHpLost,
-                hostMeta,
-                policyDto,
-                searchBudgetMs);
-        }
-        catch (InCombatLiveCaptureUnsupportedException ex)
-        {
-            InCombatSolverBackendState.RecordFallback(generation, ex.FailureCode, ex.Message);
-            Entry.Logger.Info(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code={ex.FailureCode} field={ex.FieldPath ?? "-"} detail={ex.Message}");
-            return null;
-        }
-        catch (Exception ex) when (ex is MissingFieldException or KeyNotFoundException or InvalidDataException or InvalidOperationException or OverflowException)
-        {
-            string detail = ex.GetBaseException().Message;
-            InCombatSolverBackendState.RecordFallback(generation, "live_capture_error", detail);
-            Entry.Logger.Warn(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code=live_capture_error detail={detail}");
-            return null;
-        }
-    }
-
-    private static bool TrySolveWithRustKernel(
-        int generation,
-        SolverSearchSession search,
-        CombatRootSnapshot rootSnapshot,
-        SolverDisplayNames displayNames,
-        BattleDamageSnapshot battleDamage,
-        SearchPolicySnapshot searchPolicy,
-        PreparedInCombatRustKernelSearch prepared,
-        CancellationToken token,
-        out SolverResult? finalizedResult)
-    {
-        finalizedResult = null;
-        Stopwatch rustClock = Stopwatch.StartNew();
-
-        RustKernelAvailability availability =
-            InCombatRustKernelBridge.EnsureActivated(out string? activationError);
-        if (availability != RustKernelAvailability.Ready)
-        {
-            if (availability == RustKernelAvailability.CorruptOrIncompatible)
-            {
-                InCombatSolverBackendState.RecordFallback(generation, "rust_kernel_corrupt", activationError);
-                Entry.Logger.Warn(
-                    $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                    $"code=rust_kernel_corrupt detail={activationError}");
-                SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-            }
-            return false;
-        }
-
-        int overallTimeoutMs = Math.Clamp(prepared.SearchBudgetMilliseconds + 5_000, 5_000, 620_000);
-        InCombatRustHostMetadata meta = prepared.HostMetadata;
-        var request = new RustKernelRequestDto(
-            AbiVersion: RustKernelAbi.Version,
-            RequestId: $"rust-incombat-{generation}-{Guid.NewGuid():N}",
-            LiveState: prepared.LiveState,
-            CharacterId: meta.CharacterId,
-            Ascension: meta.Ascension,
-            GameMode: meta.GameMode,
-            DominionId: meta.DominionId,
-            RunModelIds: meta.RunModelIds,
-            EncounterIsWeak: meta.EncounterIsWeak,
-            InitialEncounterMonsterCount: meta.InitialEncounterMonsterCount,
-            TotalFloor: meta.TotalFloor,
-            ActIndex: meta.ActIndex,
-            MapCol: meta.MapCol,
-            MapRow: meta.MapRow,
-            PriorBattleHpLost: prepared.PriorBattleHpLost,
-            SearchBudgetMilliseconds: prepared.SearchBudgetMilliseconds,
-            OverallTimeoutMilliseconds: overallTimeoutMs,
-            MaxDegreeOfParallelism: searchPolicy.MaxDegreeOfParallelism,
-            Policy: prepared.Policy,
-            PotionRewardReplacementHpCredit: searchPolicy.PredictPotionReward
-                ? rootSnapshot.PotionRewardOutlook.ReplacementHpCredit
-                : 0,
-            IsNonFinalAct3Boss: rootSnapshot.EncounterRoomType == MegaCrit.Sts2.Core.Rooms.RoomType.Boss
-                && meta.ActIndex >= 2
-                && rootSnapshot.BossHpRelief == BossHpRelief.None,
-            InitialBrightestFlameMaxHpSpent: rootSnapshot.InitialBrightestFlameMaxHpSpent,
-            HasMurderousModifier: meta.HasMurderousModifier);
-
-        InCombatSolverBackendState.BeginActiveRustKernel(generation, request.MaxDegreeOfParallelism);
-        SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-
-        using var rustTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-        rustTimeoutCts.CancelAfter(overallTimeoutMs);
-
-        RustKernelResponseDto response;
-        search.SetRustKernelActive(true);
-        try
-        {
-            response = InCombatRustKernelBridge.RunInCombatAsync(
-                request,
-                p =>
-                {
-                    PublishSearchProgress(search, new SolverProgress(
-                        StartTurnNumber: rootSnapshot.StartTurnNumber,
-                        CurrentTurnNumber: Math.Max(rootSnapshot.StartTurnNumber, p.MaxTurnReached),
-                        CompletedTurnLayers: Math.Max(0, p.MaxTurnReached - rootSnapshot.StartTurnNumber),
-                        PlayDepth: 0,
-                        ExpandedNodes: (int)Math.Clamp(p.ExpandedNodes, 0L, int.MaxValue),
-                        ReviewedWorldlines: p.TransitionCount ?? p.ExpandedNodes,
-                        MaxNodes: prepared.Policy.MaxExpandedNodes,
-                        FrontierNodes: 0,
-                        EndedNodes: 0,
-                        ElapsedMilliseconds: (long)Math.Max(0d, p.ElapsedMilliseconds),
-                        Phase: p.ActivePhaseLabel ?? "RustKernel",
-                        RequestBudgetMilliseconds: prepared.SearchBudgetMilliseconds));
-                },
-                rustTimeoutCts.Token).GetAwaiter().GetResult();
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            InCombatSolverBackendState.ClearActive(generation);
-            throw new OperationCanceledException(token);
-        }
-        catch (OperationCanceledException) when (rustTimeoutCts.IsCancellationRequested)
-        {
-            string detail = $"Rust combat kernel exceeded overall timeout ({overallTimeoutMs} ms).";
-            InCombatSolverBackendState.RecordFallback(generation, "rust_kernel_timeout", detail);
-            Entry.Logger.Warn(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code=rust_kernel_timeout detail={detail}");
-            SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-            return false;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException
-            or InvalidDataException
-            or System.Text.Json.JsonException
-            or OverflowException
-            or FormatException
-            or NotSupportedException
-            or ArgumentException)
-        {
-            string detail = ex.GetBaseException().Message;
-            InCombatSolverBackendState.RecordFallback(generation, "rust_kernel_bridge_error", detail);
-            Entry.Logger.Warn(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code=rust_kernel_bridge_error detail={detail}");
-            SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-            return false;
-        }
-        finally
-        {
-            search.SetRustKernelActive(false);
-        }
-
-        if (!token.IsCancellationRequested
-            && (rustTimeoutCts.IsCancellationRequested || response.Outcome == "TimedOut"))
-        {
-            string detail = response.Error ?? $"Rust combat kernel exceeded overall timeout ({overallTimeoutMs} ms).";
-            InCombatSolverBackendState.RecordFallback(generation, "rust_kernel_timeout", detail);
-            Entry.Logger.Warn(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code=rust_kernel_timeout detail={detail}");
-            SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-            return false;
-        }
-
-        if (response.Outcome == "Cancelled" || token.IsCancellationRequested)
-        {
-            RustKernelResultDto? stoppedCandidate = response.Result ?? response.BestSoFar;
-            if (search.StoppedByUser && stoppedCandidate is not null)
-            {
-                if (TryMaterializeRustResultSafe(
-                        rootSnapshot,
-                        displayNames,
-                        battleDamage,
-                        searchPolicy,
-                        stoppedCandidate,
-                        response.EffectiveDegreeOfParallelism,
-                        rustClock.Elapsed,
-                        out SolverResult? stoppedResult,
-                        out string? stopFailCode,
-                        out string? stopFailDetail)
-                    && stoppedResult is not null)
-                {
-                    InCombatSolverBackendState.RecordRustKernelSuccess(generation, response.EffectiveDegreeOfParallelism);
-                    SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-                    Entry.Logger.Info(
-                        $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_STOPPED_BEST_ADOPTED generation={generation} " +
-                        $"dop={response.EffectiveDegreeOfParallelism} nodes={stoppedResult.ExpandedNodes}");
-                    finalizedResult = stoppedResult;
-                    return true;
-                }
-                Entry.Logger.Info(
-                    $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_STOPPED_BEST_REJECTED generation={generation} " +
-                    $"code={stopFailCode ?? "rust_kernel_replay_mismatch"} detail={stopFailDetail}");
-            }
-            InCombatSolverBackendState.ClearActive(generation);
-            throw new OperationCanceledException(token);
-        }
-
-        if (response.Outcome != "Succeeded" || response.Result is null)
-        {
-            string code = response.FailureCode ?? $"rust_kernel_{response.Outcome.ToLowerInvariant()}";
-            string detail = response.Error ?? $"RustKernel ended with outcome {response.Outcome}.";
-            InCombatSolverBackendState.RecordFallback(generation, code, detail);
-            Entry.Logger.Info(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code={code} field={response.FieldPath ?? "-"} detail={detail}");
-            SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-            return false;
-        }
-
-        if (!TryMaterializeRustResultSafe(
-                rootSnapshot,
-                displayNames,
-                battleDamage,
-                searchPolicy,
-                response.Result,
-                response.EffectiveDegreeOfParallelism,
-                rustClock.Elapsed,
-                out SolverResult? materialized,
-                out string? failCode,
-                out string? failDetail)
-            || materialized is null)
-        {
-            string code = failCode ?? "rust_kernel_replay_mismatch";
-            InCombatSolverBackendState.RecordFallback(generation, code, failDetail);
-            Entry.Logger.Warn(
-                $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_FALLBACK generation={generation} " +
-                $"code={code} detail={failDetail}");
-            SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-            return false;
-        }
-
-        InCombatSolverBackendState.RecordRustKernelSuccess(generation, response.EffectiveDegreeOfParallelism);
-        SolverDispatcher.Post(static () => SolverOverlay.RefreshControls());
-        Entry.Logger.Info(
-            $"[CombatSolver/InCombatRustKernel] RUST_KERNEL_INCOMBAT_SUCCEEDED generation={generation} " +
-            $"dop={response.EffectiveDegreeOfParallelism} nodes={materialized.ExpandedNodes} " +
-            $"elapsed_ms={response.TotalElapsedMilliseconds:F1}");
-        finalizedResult = materialized;
-        return true;
-    }
-
-    private static bool TryMaterializeRustResultSafe(
-        CombatRootSnapshot rootSnapshot,
-        SolverDisplayNames displayNames,
-        BattleDamageSnapshot battleDamage,
-        SearchPolicySnapshot searchPolicy,
-        RustKernelResultDto rustResult,
-        int effectiveDegreeOfParallelism,
-        TimeSpan totalElapsed,
-        out SolverResult? materialized,
-        out string? failCode,
-        out string? failDetail)
-    {
-        try
-        {
-            return InCombatRustKernelResultMaterializer.TryMaterialize(
-                rootSnapshot,
-                displayNames,
-                battleDamage,
-                searchPolicy,
-                rustResult,
-                effectiveDegreeOfParallelism,
-                totalElapsed,
-                out materialized,
-                out failCode,
-                out failDetail);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            materialized = null;
-            failCode = "rust_kernel_materialize_error";
-            failDetail = ex.GetBaseException().Message;
-            return false;
-        }
     }
 }

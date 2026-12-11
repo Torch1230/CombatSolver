@@ -122,7 +122,6 @@ param(
     [switch]$VerifyForkBoundaries,
     [switch]$VerifyCombatRootSnapshot,
     [switch]$VerifyPreCombatForecastApi,
-    [switch]$VerifyInCombatRustKernelContract,
     [switch]$VerifyBaseLibCardModifierBoundary,
     [switch]$StopAfterCombatRootSnapshotAssertion,
     [switch]$VerifyIncrementalSearch,
@@ -392,9 +391,6 @@ $combatSolverDll = Join-Path $buildDirectory 'CombatSolver.dll'
 $combatSolverManifest = if ([string]::IsNullOrWhiteSpace($CombatSolverBuildDir)) {
     Join-Path $repositoryRoot 'CombatSolver.json'
 } else { Join-Path $buildDirectory 'CombatSolver.json' }
-$memoryCleaner = if ([string]::IsNullOrWhiteSpace($CombatSolverBuildDir)) {
-    Join-Path $repositoryRoot '.local\tool-build\CombatSolver.MemoryCleaner\bin\Release\net48\CombatSolver.MemoryCleaner.exe'
-} else { Join-Path $buildDirectory 'CombatSolver.MemoryCleaner.exe' }
 $resolvedRitsuWorkshopRoot = [IO.Path]::GetFullPath($RitsuWorkshopRoot)
 $gameVersion = ''
 if (-not $StopInstance -and -not $ReuseOnly) {
@@ -435,9 +431,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $sourceGameRoot 'SlayTheSpire2.exe')
     throw "Source game executable not found: $sourceGameRoot"
 }
 if (-not (Test-Path -LiteralPath $combatSolverDll -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $combatSolverManifest -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $memoryCleaner -PathType Leaf)) {
-    throw "Built CombatSolver DLL/manifest/MemoryCleaner not found: $combatSolverDll ; $combatSolverManifest ; $memoryCleaner"
+    -not (Test-Path -LiteralPath $combatSolverManifest -PathType Leaf)) {
+    throw "Built CombatSolver DLL/manifest not found: $combatSolverDll ; $combatSolverManifest"
 }
 $hasLegacyRitsu = Test-Path -LiteralPath $ritsuLegacyDll -PathType Leaf
 $hasBundledRitsu = (Test-Path -LiteralPath $ritsuBundleDll -PathType Leaf) -and
@@ -869,7 +864,6 @@ $request = [ordered]@{
     verifyForkBoundaries = $VerifyForkBoundaries.IsPresent
     verifyCombatRootSnapshot = $VerifyCombatRootSnapshot.IsPresent
     verifyPreCombatForecastApi = $VerifyPreCombatForecastApi.IsPresent
-    verifyInCombatRustKernelContract = $VerifyInCombatRustKernelContract.IsPresent
     verifyBaseLibCardModifierBoundary = $VerifyBaseLibCardModifierBoundary.IsPresent
     stopAfterCombatRootSnapshotAssertion = $StopAfterCombatRootSnapshotAssertion.IsPresent
     verifyIncrementalSearch = $VerifyIncrementalSearch.IsPresent
@@ -1137,9 +1131,7 @@ if ($ReuseOnly) {
     }
     Write-Host "UNATTENDED_REUSE_ONLY instance=$($runtimeContext.Instance) snapshot_scan=skipped"
 } else {
-    $rustKernelDir = Join-Path $buildDirectory 'rust-kernel'
-    $effectiveRustKernelDir = if (Test-Path -LiteralPath $rustKernelDir -PathType Container) { $rustKernelDir } else { "" }
-    $snapshotPlan = Get-HeadlessSnapshotPlan $runtimeContext $combatSolverDll $combatSolverManifest $memoryCleaner $resolvedRitsuWorkshopRoot $ritsuManifestSource $effectiveRustKernelDir
+    $snapshotPlan = Get-HeadlessSnapshotPlan $runtimeContext $combatSolverDll $combatSolverManifest $resolvedRitsuWorkshopRoot $ritsuManifestSource
     Write-Host "UNATTENDED_SNAPSHOT_PLAN cache_hits=$($snapshotPlan.cacheHits) hashed=$($snapshotPlan.hashedFiles) elapsed_ms=$($snapshotPlan.elapsedMilliseconds)"
     $runtimeContext.ArtifactId = $snapshotPlan.id
     $combatSolverDllSha256 = @($snapshotPlan.files | Where-Object { $_.relative -eq 'mods\CombatSolver\CombatSolver.dll' })[0].sha256

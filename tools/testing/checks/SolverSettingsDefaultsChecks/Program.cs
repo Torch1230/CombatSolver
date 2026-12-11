@@ -45,39 +45,24 @@ Check(SolverSettings.MaximumMaxCombatSolveSeconds == 600
 Check(SolverSearchProfile.Default.SoftTimeBudgetMilliseconds == ExpectedDefaultMilliseconds,
     $"SolverSearchProfile.Default.SoftTimeBudgetMilliseconds expected {ExpectedDefaultMilliseconds}, got {SolverSearchProfile.Default.SoftTimeBudgetMilliseconds}.");
 
-// 2. Fresh defaults resolve to 300s everywhere (data, live defaults, snapshot, profile, SearchPolicySnapshot)
-//    and Rust combat kernel entry is unconditionally disabled.
+// 2. Fresh defaults resolve to 300s everywhere (data, live defaults, snapshot, profile, SearchPolicySnapshot).
 Check(SolverSettings.CurrentPerformanceMigrationVersion == 251,
     $"CurrentPerformanceMigrationVersion expected 251, got {SolverSettings.CurrentPerformanceMigrationVersion}.");
-Check(!SolverSettings.IsRustCombatKernelEnabled,
-    "SolverSettings.IsRustCombatKernelEnabled must be false.");
 
 SolverSettingsData fresh = new();
-Check(fresh.MaxCombatSolveSeconds == ExpectedDefaultSeconds && !fresh.UseRustCombatKernel,
-    $"new SolverSettingsData() unexpected: solve={fresh.MaxCombatSolveSeconds}, rust={fresh.UseRustCombatKernel}.");
-SolverSettingsData directAssignedRust = new() { UseRustCombatKernel = true, MaxCombatSolveSeconds = 42 };
-Check(!directAssignedRust.UseRustCombatKernel && directAssignedRust.MaxCombatSolveSeconds == 42,
-    $"Direct assignment must keep UseRustCombatKernel=false and preserve MaxCombatSolveSeconds=42, got rust={directAssignedRust.UseRustCombatKernel}, solve={directAssignedRust.MaxCombatSolveSeconds}.");
-SolverSettingsData withAssignedRust = fresh with { UseRustCombatKernel = true, MaxCombatSolveSeconds = 77 };
-Check(!withAssignedRust.UseRustCombatKernel && withAssignedRust.MaxCombatSolveSeconds == 77,
-    $"Record with-expression must keep UseRustCombatKernel=false and preserve MaxCombatSolveSeconds=77, got rust={withAssignedRust.UseRustCombatKernel}, solve={withAssignedRust.MaxCombatSolveSeconds}.");
+Check(fresh.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
+    $"new SolverSettingsData() unexpected: solve={fresh.MaxCombatSolveSeconds}.");
 
 SolverSettingsData liveDefaults = SolverSettings.CreateLiveDefaults();
 Check(liveDefaults.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && liveDefaults.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && !liveDefaults.UseRustCombatKernel,
-    $"CreateLiveDefaults unexpected: solve={liveDefaults.MaxCombatSolveSeconds}, ver={liveDefaults.PerformanceMigrationVersion}, rust={liveDefaults.UseRustCombatKernel}.");
+    && liveDefaults.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion,
+    $"CreateLiveDefaults unexpected: solve={liveDefaults.MaxCombatSolveSeconds}, ver={liveDefaults.PerformanceMigrationVersion}.");
 
-SolverSettings.ApplyForTesting(liveDefaults with { UseRustCombatKernel = true });
+SolverSettings.ApplyForTesting(liveDefaults);
 SolverSettingsSnapshot capturedDefaults = SolverSettings.Capture();
 Check(capturedDefaults.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && capturedDefaults.Profile.SoftTimeBudgetMilliseconds == ExpectedDefaultMilliseconds
-    && !SolverSettings.Current.UseRustCombatKernel
-    && !capturedDefaults.UseRustCombatKernel,
-    $"Captured default settings unexpected: solve={capturedDefaults.MaxCombatSolveSeconds}, budgetMs={capturedDefaults.Profile.SoftTimeBudgetMilliseconds}, rust={capturedDefaults.UseRustCombatKernel}.");
-SolverSettingsSnapshot snapshotDirectRust = capturedDefaults with { UseRustCombatKernel = true };
-Check(!snapshotDirectRust.UseRustCombatKernel,
-    "SolverSettingsSnapshot.UseRustCombatKernel must remain false even when assigned true.");
+    && capturedDefaults.Profile.SoftTimeBudgetMilliseconds == ExpectedDefaultMilliseconds,
+    $"Captured default settings unexpected: solve={capturedDefaults.MaxCombatSolveSeconds}, budgetMs={capturedDefaults.Profile.SoftTimeBudgetMilliseconds}.");
 
 SearchPolicySnapshot defaultPolicy = new(
     Profile: SolverSearchProfile.Default,
@@ -116,73 +101,62 @@ Check(migratedV246.PerformanceMigrationVersion == SolverSettings.CurrentPerforma
     && migratedV246.MaxCombatSolveSeconds == ExpectedDefaultSeconds
     && migratedV246.PerformancePreset == null
     && migratedV246.SearchTimeLimitSeconds == null
-    && !migratedV246.UseRustCombatKernel
     && migratedV246.AcceptableBattleHpLoss == 11,
     $"v246 migration failed: solve={migratedV246.MaxCombatSolveSeconds}, ver={migratedV246.PerformanceMigrationVersion}.");
 
 SolverSettingsData migratedV247Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 4, UseRustCombatKernel = true });
-Check(migratedV247Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && !migratedV247Default.UseRustCombatKernel,
+    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 4 });
+Check(migratedV247Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
     $"v247 default 4s should migrate to {ExpectedDefaultSeconds}s, got {migratedV247Default.MaxCombatSolveSeconds}s.");
 
 SolverSettingsData migratedV247Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 9, UseRustCombatKernel = true });
-Check(migratedV247Custom.MaxCombatSolveSeconds == 9
-    && !migratedV247Custom.UseRustCombatKernel,
+    fresh with { PerformanceMigrationVersion = 247, MaxCombatSolveSeconds = 9 });
+Check(migratedV247Custom.MaxCombatSolveSeconds == 9,
     $"v247 custom 9s should be preserved, got {migratedV247Custom.MaxCombatSolveSeconds}s.");
 
 SolverSettingsData migratedV248Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 30, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 30 });
 Check(migratedV248Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV248Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && !migratedV248Default.UseRustCombatKernel,
-    $"v248 default 30s should migrate to {ExpectedDefaultSeconds}s and disable Rust, got solve={migratedV248Default.MaxCombatSolveSeconds}, rust={migratedV248Default.UseRustCombatKernel}.");
+    && migratedV248Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
+    $"v248 default 30s should migrate to {ExpectedDefaultSeconds}s, got solve={migratedV248Default.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV248Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 17, UseRustCombatKernel = true });
-Check(migratedV248Custom.MaxCombatSolveSeconds == 17
-    && !migratedV248Custom.UseRustCombatKernel,
-    $"v248 custom 17s should be preserved and disable Rust, got solve={migratedV248Custom.MaxCombatSolveSeconds}, rust={migratedV248Custom.UseRustCombatKernel}.");
+    fresh with { PerformanceMigrationVersion = 248, MaxCombatSolveSeconds = 17 });
+Check(migratedV248Custom.MaxCombatSolveSeconds == 17,
+    $"v248 custom 17s should be preserved, got solve={migratedV248Custom.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV249Default = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 30, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 30 });
 Check(migratedV249Default.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV249Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds
-    && !migratedV249Default.UseRustCombatKernel,
-    $"v249 default 30s should migrate to {ExpectedDefaultSeconds}s and force-disable Rust, got solve={migratedV249Default.MaxCombatSolveSeconds}, rust={migratedV249Default.UseRustCombatKernel}.");
+    && migratedV249Default.MaxCombatSolveSeconds == ExpectedDefaultSeconds,
+    $"v249 default 30s should migrate to {ExpectedDefaultSeconds}s, got solve={migratedV249Default.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV249Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 60, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 249, MaxCombatSolveSeconds = 60 });
 Check(migratedV249Custom.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV249Custom.MaxCombatSolveSeconds == 60
-    && !migratedV249Custom.UseRustCombatKernel,
-    $"v249 custom 60s should be preserved while force-disabling Rust, got solve={migratedV249Custom.MaxCombatSolveSeconds}, rust={migratedV249Custom.UseRustCombatKernel}.");
+    && migratedV249Custom.MaxCombatSolveSeconds == 60,
+    $"v249 custom 60s should be preserved, got solve={migratedV249Custom.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV250Explicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 250, MaxCombatSolveSeconds = 30, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 250, MaxCombatSolveSeconds = 30 });
 Check(migratedV250Explicit30.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV250Explicit30.MaxCombatSolveSeconds == 30
-    && !migratedV250Explicit30.UseRustCombatKernel,
-    $"v250 explicit 30s should be preserved while force-disabling Rust, got solve={migratedV250Explicit30.MaxCombatSolveSeconds}, rust={migratedV250Explicit30.UseRustCombatKernel}.");
+    && migratedV250Explicit30.MaxCombatSolveSeconds == 30,
+    $"v250 explicit 30s should be preserved, got solve={migratedV250Explicit30.MaxCombatSolveSeconds}.");
 
 SolverSettingsData migratedV250Custom = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(
-    fresh with { PerformanceMigrationVersion = 250, MaxCombatSolveSeconds = 120, UseRustCombatKernel = true });
+    fresh with { PerformanceMigrationVersion = 250, MaxCombatSolveSeconds = 120 });
 Check(migratedV250Custom.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
-    && migratedV250Custom.MaxCombatSolveSeconds == 120
-    && !migratedV250Custom.UseRustCombatKernel,
-    $"v250 custom 120s should be preserved while force-disabling Rust, got solve={migratedV250Custom.MaxCombatSolveSeconds}, rust={migratedV250Custom.UseRustCombatKernel}.");
+    && migratedV250Custom.MaxCombatSolveSeconds == 120,
+    $"v250 custom 120s should be preserved, got solve={migratedV250Custom.MaxCombatSolveSeconds}.");
 
-SolverSettingsData explicitCurrent30 = liveDefaults with { MaxCombatSolveSeconds = 30, UseRustCombatKernel = true };
+SolverSettingsData explicitCurrent30 = liveDefaults with { MaxCombatSolveSeconds = 30 };
 SolverSettingsData reMigratedExplicit30 = SolverSettings.ApplyCurrentPerformanceMigrationForTesting(explicitCurrent30);
 Check(reMigratedExplicit30 == explicitCurrent30
-    && reMigratedExplicit30.MaxCombatSolveSeconds == 30
-    && !explicitCurrent30.UseRustCombatKernel
-    && !reMigratedExplicit30.UseRustCombatKernel,
-    "Current migration version must preserve an explicit player choice of 30s while keeping UseRustCombatKernel=false.");
+    && reMigratedExplicit30.MaxCombatSolveSeconds == 30,
+    "Current migration version must preserve an explicit player choice of 30s.");
 
-// 3b. JSON deserialization & Load() normalization matrix across v248/v249/v250/v251 with "useRustCombatKernel": true.
-(int Version, int InputSeconds, int ExpectedSeconds)[] rustJsonCases =
+// 3b. Legacy JSON compatibility matrix across v248/v249/v250/v251 with removed "useRustCombatKernel": true key.
+(int Version, int InputSeconds, int ExpectedSeconds)[] legacyUnknownKeyJsonCases =
 [
     (248, 30, ExpectedDefaultSeconds),
     (248, 17, 17),
@@ -193,7 +167,7 @@ Check(reMigratedExplicit30 == explicitCurrent30
     (251, 30, 30),
     (251, 45, 45),
 ];
-foreach (var testCase in rustJsonCases)
+foreach (var testCase in legacyUnknownKeyJsonCases)
 {
     string json =
         $$"""
@@ -208,17 +182,13 @@ foreach (var testCase in rustJsonCases)
     SolverSettings.ApplyForTesting(migrated);
     SolverSettingsSnapshot captured = SolverSettings.Capture();
     SolverSettingsData roundTripped = SolverSettings.RoundTripForTesting(migrated);
-    Check(!deserialized.UseRustCombatKernel
-        && !migrated.UseRustCombatKernel
-        && !SolverSettings.Current.UseRustCombatKernel
-        && !captured.UseRustCombatKernel
-        && !roundTripped.UseRustCombatKernel
+    using JsonDocument serializedDoc = JsonDocument.Parse(SolverSettings.CaptureSerializedSettings());
+    Check(!serializedDoc.RootElement.TryGetProperty("useRustCombatKernel", out _)
         && migrated.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
         && migrated.MaxCombatSolveSeconds == testCase.ExpectedSeconds
         && captured.MaxCombatSolveSeconds == testCase.ExpectedSeconds
         && roundTripped.MaxCombatSolveSeconds == testCase.ExpectedSeconds,
-        $"JSON rust-disabled matrix failed for v{testCase.Version}/{testCase.InputSeconds}s: " +
-        $"deserRust={deserialized.UseRustCombatKernel}, migRust={migrated.UseRustCombatKernel}, " +
+        $"Legacy JSON unknown-key matrix failed for v{testCase.Version}/{testCase.InputSeconds}s: " +
         $"solve={migrated.MaxCombatSolveSeconds} (expected {testCase.ExpectedSeconds}), ver={migrated.PerformanceMigrationVersion}.");
 }
 
@@ -249,17 +219,21 @@ try
             """);
         SolverSettings.Load();
         SolverSettingsSnapshot loadedSnapshot = SolverSettings.Capture();
-        Check(!SolverSettings.Current.UseRustCombatKernel
-            && !loadedSnapshot.UseRustCombatKernel
-            && SolverSettings.Current.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
+        Check(SolverSettings.Current.PerformanceMigrationVersion == SolverSettings.CurrentPerformanceMigrationVersion
             && SolverSettings.Current.MaxCombatSolveSeconds == loadCase.ExpectedSeconds
             && loadedSnapshot.MaxCombatSolveSeconds == loadCase.ExpectedSeconds,
             $"SolverSettings.Load() failed for v{loadCase.Version}/{loadCase.InputSeconds}s.");
 
+        using JsonDocument serializedDoc = JsonDocument.Parse(SolverSettings.CaptureSerializedSettings());
+        Check(!serializedDoc.RootElement.TryGetProperty("useRustCombatKernel", out _),
+            $"Serialized settings must omit removed useRustCombatKernel key for v{loadCase.Version}.");
+
         using JsonDocument persistedDoc = JsonDocument.Parse(File.ReadAllText(tempSettingsPath));
-        Check(persistedDoc.RootElement.TryGetProperty("useRustCombatKernel", out JsonElement rustProp)
-            && rustProp.ValueKind == JsonValueKind.False,
-            $"SolverSettings.Load() must persist useRustCombatKernel=false for v{loadCase.Version}.");
+        if (loadCase.Version < SolverSettings.CurrentPerformanceMigrationVersion)
+        {
+            Check(!persistedDoc.RootElement.TryGetProperty("useRustCombatKernel", out _),
+                $"SolverSettings.Load() must drop removed useRustCombatKernel key when migrating v{loadCase.Version}.");
+        }
         Check(persistedDoc.RootElement.TryGetProperty("maxCombatSolveSeconds", out JsonElement solveProp)
             && solveProp.GetInt32() == loadCase.ExpectedSeconds,
             $"SolverSettings.Load() must preserve maxCombatSolveSeconds={loadCase.ExpectedSeconds} for v{loadCase.Version}.");
@@ -333,10 +307,16 @@ foreach (string retiredRustUiKey in new[]
     "实验功能，默认关闭。手动开启后，受支持的战斗会先尝试 Rust。回退时 C# 使用完整的原始预算，整次搜索可能超过单次 C# 求解的时间上限。",
     "Rust 战斗内核（实验性）已启用，下次搜索生效",
     "已关闭战斗内 Rust 内核，将使用 HotKernel 引擎",
+    "引擎：Rust 内核",
+    "引擎：HotKernel",
+    "组件状态：rust-kernel 已安装",
+    "组件状态：rust-kernel 未安装",
+    "组件状态：rust-kernel 校验异常",
+    "回退原因：{0}",
 })
 {
     Check(!englishCatalog.ContainsKey(retiredRustUiKey),
-        $"src/UI/English.json still contains retired Rust settings toggle key: '{retiredRustUiKey}'.");
+        $"src/UI/English.json still contains retired Rust localization key: '{retiredRustUiKey}'.");
 }
 
 Console.WriteLine($"SOLVER_SETTINGS_DEFAULTS_CHECKS_OK assertions={passed} defaultSeconds={ExpectedDefaultSeconds}");

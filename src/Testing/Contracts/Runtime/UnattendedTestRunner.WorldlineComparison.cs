@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
 using CombatSolver.HotKernel;
@@ -31,7 +32,6 @@ internal sealed partial class UnattendedTestRunner
                 AutomaticCalculationEnabled = false,
                 AutoEnableFullAuto = false,
                 StopAtAcceptableBattleHpLoss = false,
-                UseRustCombatKernel = false,
                 PerformancePreset = SolverPerformancePreset.High,
             });
 
@@ -187,5 +187,23 @@ internal sealed partial class UnattendedTestRunner
             SolverSettings.ApplyForTesting(saved);
             _protocolHost.SetAutomaticTurnSearchEnabledForTesting(automaticTurnSearch);
         }
+    }
+
+    private static async Task<SolverResult> WaitForManualSearchResultAsync(NGame host, TimeSpan timeout)
+    {
+        Stopwatch watch = Stopwatch.StartNew();
+        while (watch.Elapsed < timeout)
+        {
+            if (SolverController.LastSearchFailureForTesting is { } failure)
+                throw new InvalidOperationException($"战斗内搜索失败：{failure}");
+            if (!SolverController.IsSearching)
+            {
+                if (SolverController.LastCompletedResultForTesting is { } result)
+                    return result;
+                throw new InvalidOperationException("战斗内搜索提前结束但未产生结果。");
+            }
+            await host.ToSignal(host.GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
+        throw new TimeoutException($"等待战斗内搜索完成超时（{timeout.TotalSeconds:0.#} 秒）。");
     }
 }
