@@ -2157,6 +2157,42 @@ internal static class StrategyPolicyVerifier
                     action.Kind == PlanActionKind.PlayCard && action.CardId == "SPLASH"),
                 $"G6: SPLASH MUST NEVER be planned when NeverPlay is set; actions=[{FormatActions(result)}].");
         });
+
+        RunCheck(outcomes, SuiteGName, "G7/RouteCacheIdentityTracksNeverPlay", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG7");
+            SolverSettingsData previous = SolverSettings.Current;
+            try
+            {
+                SolverSettings.ApplyForTesting(previous with { RetainCardRandomnessRules = [] });
+                SearchPolicySnapshot offPolicy = SolverController.CaptureSearchPolicy(
+                    SolverSettings.Capture(), combat, includeTurnSetup: false, theftPolicy: null);
+                SolverSettings.ApplyForTesting(previous with
+                {
+                    RetainCardRandomnessRules =
+                    [
+                        new RetainCardRandomnessRule(
+                            RetainCardRandomnessPolicy.DiscoveryCardId,
+                            PauseOnChoice: false,
+                            NeverPlay: true),
+                    ],
+                });
+                SearchPolicySnapshot onPolicy = SolverController.CaptureSearchPolicy(
+                    SolverSettings.Capture(), combat, includeTurnSetup: false, theftPolicy: null);
+
+                Guid solverMvid = typeof(SolvedRouteCache).Module.ModuleVersionId;
+                Guid gameMvid = typeof(CombatState).Module.ModuleVersionId;
+                byte[] offBytes = SolvedRouteCache.SerializeFixedIdentityForTest(solverMvid, gameMvid, offPolicy);
+                byte[] onBytes = SolvedRouteCache.SerializeFixedIdentityForTest(solverMvid, gameMvid, onPolicy);
+                Check(!offBytes.AsSpan().SequenceEqual(onBytes),
+                    "G7: the solved-route cache identity must change when NeverPlay rules change, " +
+                    "otherwise a cached route computed while the card was still playable is replayed.");
+            }
+            finally
+            {
+                SolverSettings.ApplyForTesting(previous);
+            }
+        });
     }
 
     private static SolverResult SolveWithPolicy(
