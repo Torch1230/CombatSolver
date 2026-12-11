@@ -185,6 +185,11 @@ internal sealed record SolverInterimResult(
     public int DeathSaveUseCount { get; init; }
     public int GrowthHpCredit { get; init; }
     public int GrowthRewardCount { get; init; }
+    public int OptionalPaidPotionCount { get; init; }
+    public int PlayerHp { get; init; }
+    public int EndPlayerMaxHp { get; init; }
+    public int RouteTurn { get; init; }
+    public bool OnlyDeathRoutesFound { get; init; }
 }
 
 internal sealed record SolverFrontierTurn(
@@ -356,4 +361,14 @@ internal sealed record SolverProgress(
     SolverRouteAdoptionSeed? RouteAdoptionSeed = null,
     int RequestBudgetMilliseconds = 0,
     SearchPhaseKind PhaseKind = SearchPhaseKind.None,
-    int PhaseFocusTurn = 0);
+    int PhaseFocusTurn = 0)
+{
+    public int PassIndex { get; init; }
+    public long BaseBudgetMilliseconds { get; init; }
+    public long MaxExtendedBudgetMilliseconds { get; init; }
+    public long EffectiveBudgetMilliseconds { get; init; }
+    public bool IsExtended { get; init; }
+    public int EffectiveDop { get; init; }
+    public long TranspositionPrunes { get; init; }
+    public int ActiveTranspositionEntries { get; init; }
+}

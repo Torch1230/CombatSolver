@@ -15,6 +15,7 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Powers;
@@ -45,6 +46,505 @@ internal static class SpecBatchEvaluator
 
     private static bool _damageObserverPatched;
     private static Action<ICombatState, Creature?, DamageResult, CardModel?>? _activeDamageObserver;
+
+    private const string TurnSetupHarmonyId = "combatsolver.offline.specbatch.turnsetup";
+    private static readonly Type CombatTurnStateType = typeof(CombatManager).Assembly.GetType(
+        "MegaCrit.Sts2.Core.Combat.CombatTurnState",
+        throwOnError: true)!;
+    private static readonly MethodInfo SetupPlayerTurnMethod = typeof(CombatManager).GetMethod(
+        "SetupPlayerTurn",
+        BindingFlags.Instance | BindingFlags.NonPublic,
+        binder: null,
+        [CombatTurnStateType, typeof(Player), typeof(HookPlayerChoiceContext)],
+        modifiers: null)
+        ?? throw new MissingMethodException(typeof(CombatManager).FullName, "SetupPlayerTurn");
+    private static readonly MethodInfo RunAutoPrePlayPhaseMethod = typeof(CombatManager).GetMethod(
+        "RunAutoPrePlayPhase",
+        BindingFlags.Instance | BindingFlags.NonPublic,
+        binder: null,
+        [CombatTurnStateType, typeof(HookPlayerChoiceContext), typeof(Task), typeof(Player)],
+        modifiers: null)
+        ?? throw new MissingMethodException(typeof(CombatManager).FullName, "RunAutoPrePlayPhase");
+    private static bool _turnSetupPatched;
+    [ThreadStatic]
+    private static bool _invokingOriginalSetup;
+    [ThreadStatic]
+    private static bool _invokingOriginalAutoPrePlay;
+    private static TurnSetupHookContext? _activeTurnSetupHook;
+
+    internal sealed record DeterministicBudgetConfig
+    {
+        public static readonly DeterministicBudgetConfig DefaultOff = new();
+
+        public bool Enabled { get; init; } = false;
+        public bool EnableStagnation { get; init; } = false;
+        public int WinStagnationPasses { get; init; } = 0;
+        public int PaidPotionStagnationPasses { get; init; } = 0;
+        public long WinStagnationNodes { get; init; } = 0L;
+        public long PaidPotionStagnationNodes { get; init; } = 0L;
+        public long MinNodesBeforeEarlyStop { get; init; } = 0L;
+        public int? HallwayEarlyStopMaxHpLoss { get; init; } = null;
+        public long BaseTotalNodes { get; init; } = 0L;
+        public long UnwonExtendTotalNodes { get; init; } = 0L;
+        public int MaxExtendSolvesPerFight { get; init; } = 1;
+        public int WidthCeilingOverride { get; init; } = 0;
+        public int UnwonMemberNodeCeiling { get; init; } = 0;
+        public bool WidenUnwonOnHorizonStop { get; init; } = false;
+        public int? SafetyWatchdogMilliseconds { get; init; } = null;
+        public bool CaptureBoundaryTrace { get; init; } = false;
+    }
+
+    internal sealed class FightExtensionAllowance(int maxExtendSolves)
+    {
+        private int _remaining = Math.Max(0, maxExtendSolves);
+
+        public int MaxExtendSolves { get; } = Math.Max(0, maxExtendSolves);
+        public int Remaining => _remaining;
+        public int ConsumedSolves { get; private set; }
+        public bool CanExtend => _remaining > 0;
+
+        /// <summary>
+        /// Consumes one extension slot strictly on actual extension (<c>wasBudgetExtended == true</c>),
+        /// never on mere eligibility. Shared across both turn-setup and play-state solves in a fight.
+        /// </summary>
+        public bool RecordSolveOutcome(bool wasBudgetExtended)
+        {
+            if (!wasBudgetExtended)
+                return false;
+            ConsumedSolves++;
+            if (_remaining > 0)
+                _remaining--;
+            return true;
+        }
+    }
+
+    internal sealed class FightWatchdogLatch
+    {
+        private int _triggered;
+
+        public bool Triggered => Volatile.Read(ref _triggered) != 0;
+
+        public void Record(bool watchdogHit)
+        {
+            if (watchdogHit)
+                Volatile.Write(ref _triggered, 1);
+        }
+    }
+
+    private static double SampleProcessPeakWorkingSetMb()
+    {
+        using Process memProc = Process.GetCurrentProcess();
+        return Math.Round(memProc.PeakWorkingSet64 / (1024.0 * 1024.0), 2);
+    }
+
+    private static double SampleCurrentWorkingSetMb()
+    {
+        using Process memProc = Process.GetCurrentProcess();
+        return Math.Round(memProc.WorkingSet64 / (1024.0 * 1024.0), 2);
+    }
+
+    internal static SearchPolicySnapshot ApplyDeterministicPolicy(
+        SearchPolicySnapshot basePolicy,
+        DeterministicBudgetConfig config,
+        FightExtensionAllowance allowance,
+        out bool extensionAllowedForSolve)
+    {
+        if (!config.Enabled)
+        {
+            extensionAllowedForSolve = false;
+            return basePolicy;
+        }
+
+        long baseNodes = Math.Max(0L, config.BaseTotalNodes);
+        bool canOfferExtend = baseNodes > 0L
+            && config.UnwonExtendTotalNodes > baseNodes
+            && allowance.CanExtend;
+        extensionAllowedForSolve = canOfferExtend;
+        return basePolicy with
+        {
+            DeterministicNodeBudgetEnabled = true,
+            EnableDetNodeStagnation = config.EnableStagnation,
+            DeterministicWinStagnationPasses = Math.Max(0, config.WinStagnationPasses),
+            DeterministicPaidPotionStagnationPasses = Math.Max(0, config.PaidPotionStagnationPasses),
+            DeterministicWinStagnationNodes = Math.Max(0L, config.WinStagnationNodes),
+            DeterministicPaidPotionStagnationNodes = Math.Max(0L, config.PaidPotionStagnationNodes),
+            DeterministicMinNodesBeforeEarlyStop = Math.Max(0L, config.MinNodesBeforeEarlyStop),
+            DeterministicHallwayEarlyStopMaxHpLoss = config.HallwayEarlyStopMaxHpLoss,
+            DeterministicBaseTotalNodes = baseNodes,
+            DeterministicUnwonExtendTotalNodes = canOfferExtend ? config.UnwonExtendTotalNodes : 0L,
+            DeterministicWidthCeilingOverride = Math.Max(0, config.WidthCeilingOverride),
+            DeterministicUnwonMemberNodeCeiling = Math.Max(0, config.UnwonMemberNodeCeiling),
+            DeterministicWidenUnwonOnHorizonStop = config.WidenUnwonOnHorizonStop,
+            DeterministicSafetyWatchdogMilliseconds = config.SafetyWatchdogMilliseconds is int wd && wd > 0 ? wd : null,
+            CaptureDeterministicBoundaryTrace = config.CaptureBoundaryTrace,
+        };
+    }
+
+    private static bool TryParseDeterministicCliArg(
+        string key,
+        Func<string> nextVal,
+        ref DeterministicBudgetConfig config)
+    {
+        switch (key)
+        {
+            case "--det-node-v1":
+                config = config with { Enabled = true };
+                return true;
+            case "--det-enable-stagnation":
+                config = config with { EnableStagnation = true };
+                return true;
+            case "--det-stagnation-passes":
+                config = config with { WinStagnationPasses = Math.Max(0, int.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-paid-stagnation-passes":
+                config = config with { PaidPotionStagnationPasses = Math.Max(0, int.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-stagnation-nodes":
+                config = config with { WinStagnationNodes = Math.Max(0L, long.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-paid-stagnation-nodes":
+                config = config with { PaidPotionStagnationNodes = Math.Max(0L, long.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-min-early-stop-nodes":
+                config = config with { MinNodesBeforeEarlyStop = Math.Max(0L, long.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-hallway-max-hp-loss":
+            {
+                int hpLoss = int.Parse(nextVal(), CultureInfo.InvariantCulture);
+                config = config with { HallwayEarlyStopMaxHpLoss = hpLoss >= 0 ? hpLoss : null };
+                return true;
+            }
+            case "--det-base-nodes":
+                config = config with { BaseTotalNodes = Math.Max(0L, long.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-unwon-extend-nodes":
+                config = config with { UnwonExtendTotalNodes = Math.Max(0L, long.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-max-extend-solves":
+                config = config with { MaxExtendSolvesPerFight = Math.Max(0, int.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-width-ceiling":
+                config = config with { WidthCeilingOverride = Math.Max(0, int.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-unwon-member-node-ceiling":
+            case "--det-max-nodes":
+                config = config with { UnwonMemberNodeCeiling = Math.Max(0, int.Parse(nextVal(), CultureInfo.InvariantCulture)) };
+                return true;
+            case "--det-widen-unwon-horizon":
+                config = config with { WidenUnwonOnHorizonStop = true };
+                return true;
+            case "--safety-timeout-ms":
+            {
+                int ms = int.Parse(nextVal(), CultureInfo.InvariantCulture);
+                config = config with { SafetyWatchdogMilliseconds = ms > 0 ? ms : null };
+                return true;
+            }
+            case "--det-boundary-trace":
+                config = config with { CaptureBoundaryTrace = true };
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static DeterministicBudgetConfig ResolveDeterministicConfig(
+        DeterministicBudgetConfig defaults,
+        EvalSpecInput input)
+    {
+        int? hallwayLoss = input.DetHallwayMaxHpLoss.HasValue
+            ? (input.DetHallwayMaxHpLoss.Value >= 0 ? input.DetHallwayMaxHpLoss.Value : null)
+            : defaults.HallwayEarlyStopMaxHpLoss;
+        int? memberNodeCeiling = input.DetUnwonMemberNodeCeiling ?? input.DetMaxNodes;
+        int? safetyTimeout = input.SafetyTimeoutMs.HasValue
+            ? (input.SafetyTimeoutMs.Value > 0 ? input.SafetyTimeoutMs.Value : null)
+            : defaults.SafetyWatchdogMilliseconds;
+        return new DeterministicBudgetConfig
+        {
+            Enabled = input.DetNodeV1 ?? defaults.Enabled,
+            EnableStagnation = input.DetEnableStagnation ?? defaults.EnableStagnation,
+            WinStagnationPasses = Math.Max(0, input.DetStagnationPasses ?? defaults.WinStagnationPasses),
+            PaidPotionStagnationPasses = Math.Max(0, input.DetPaidStagnationPasses ?? defaults.PaidPotionStagnationPasses),
+            WinStagnationNodes = Math.Max(0L, input.DetStagnationNodes ?? defaults.WinStagnationNodes),
+            PaidPotionStagnationNodes = Math.Max(0L, input.DetPaidStagnationNodes ?? defaults.PaidPotionStagnationNodes),
+            MinNodesBeforeEarlyStop = Math.Max(0L, input.DetMinEarlyStopNodes ?? defaults.MinNodesBeforeEarlyStop),
+            HallwayEarlyStopMaxHpLoss = hallwayLoss,
+            BaseTotalNodes = Math.Max(0L, input.DetBaseNodes ?? defaults.BaseTotalNodes),
+            UnwonExtendTotalNodes = Math.Max(0L, input.DetUnwonExtendNodes ?? defaults.UnwonExtendTotalNodes),
+            MaxExtendSolvesPerFight = Math.Max(0, input.DetMaxExtendSolves ?? defaults.MaxExtendSolvesPerFight),
+            WidthCeilingOverride = Math.Max(0, input.DetWidthCeiling ?? defaults.WidthCeilingOverride),
+            UnwonMemberNodeCeiling = Math.Max(0, memberNodeCeiling ?? defaults.UnwonMemberNodeCeiling),
+            WidenUnwonOnHorizonStop = input.DetWidenUnwonHorizon ?? defaults.WidenUnwonOnHorizonStop,
+            SafetyWatchdogMilliseconds = safetyTimeout,
+            CaptureBoundaryTrace = input.DetBoundaryTrace ?? defaults.CaptureBoundaryTrace,
+        };
+    }
+
+    private sealed class PendingTurnSetupSolve(
+        int turn,
+        CombatState combat,
+        Player player,
+        SolverResult solvedResult,
+        CombatRootSnapshot rootSnapshot,
+        SearchPolicySnapshot searchPolicy,
+        BattleDamageSnapshot damageSnapshot,
+        SolverTheftPolicy? theftPolicy,
+        double solveMs,
+        PlanDrivenCardSelector selector,
+        bool extensionAllowed,
+        int extensionAllowanceRemaining,
+        double processPeakWorkingSetMb)
+    {
+        public int Turn { get; } = turn;
+        public CombatState Combat { get; } = combat;
+        public Player Player { get; } = player;
+        public SolverResult SolvedResult { get; } = solvedResult;
+        public CombatRootSnapshot RootSnapshot { get; } = rootSnapshot;
+        public SearchPolicySnapshot SearchPolicy { get; } = searchPolicy;
+        public BattleDamageSnapshot DamageSnapshot { get; } = damageSnapshot;
+        public SolverTheftPolicy? TheftPolicy { get; } = theftPolicy;
+        public double SolveMs { get; } = solveMs;
+        public PlanDrivenCardSelector Selector { get; } = selector;
+        public bool ExtensionAllowed { get; } = extensionAllowed;
+        public int ExtensionAllowanceRemaining { get; } = extensionAllowanceRemaining;
+        public double ProcessPeakWorkingSetMb { get; } = processPeakWorkingSetMb;
+    }
+
+    private sealed class TurnSetupHookContext(
+        SolverSearchProfile profile,
+        SolverPotionPolicy potionPolicy,
+        int dop,
+        int budgetMs,
+        DeterministicBudgetConfig detConfig,
+        FightExtensionAllowance extensionAllowance,
+        FightWatchdogLatch watchdogLatch)
+    {
+        public SolverSearchProfile Profile { get; } = profile;
+        public SolverPotionPolicy PotionPolicy { get; } = potionPolicy;
+        public int Dop { get; } = dop;
+        public int BudgetMs { get; } = budgetMs;
+        public DeterministicBudgetConfig DetConfig { get; } = detConfig;
+        public FightExtensionAllowance ExtensionAllowance { get; } = extensionAllowance;
+        public FightWatchdogLatch WatchdogLatch { get; } = watchdogLatch;
+        public int LastInterceptedTurn { get; set; }
+        public int PlannedNextTurnSetup { get; set; }
+        public PendingTurnSetupSolve? PendingForAutoPrePlay { get; set; }
+        public PendingTurnSetupSolve? CompletedSolve { get; set; }
+        public Exception? Error { get; set; }
+
+        public double PeekSolveMsForTurn(int turn)
+            => CompletedSolve is { } solve && solve.Turn == turn ? solve.SolveMs : 0.0;
+
+        public PendingTurnSetupSolve? TakeCompletedSolve(int turn)
+        {
+            if (CompletedSolve is not { } solve || solve.Turn != turn)
+                return null;
+            CompletedSolve = null;
+            return solve;
+        }
+
+        public PendingTurnSetupSolve? TakeAnyCompletedSolve()
+        {
+            PendingTurnSetupSolve? solve = CompletedSolve;
+            CompletedSolve = null;
+            return solve;
+        }
+    }
+
+    private static void EnsureTurnSetupPatchesInstalled()
+    {
+        if (_turnSetupPatched)
+            return;
+        MethodInfo setupPrefix = typeof(SpecBatchEvaluator).GetMethod(
+            nameof(SetupPlayerTurnPrefix),
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo autoPrePlayPrefix = typeof(SpecBatchEvaluator).GetMethod(
+            nameof(RunAutoPrePlayPhasePrefix),
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Harmony harmony = new(TurnSetupHarmonyId);
+        harmony.Patch(
+            SetupPlayerTurnMethod,
+            prefix: new HarmonyMethod(setupPrefix) { priority = Priority.First });
+        harmony.Patch(
+            RunAutoPrePlayPhaseMethod,
+            prefix: new HarmonyMethod(autoPrePlayPrefix) { priority = Priority.First });
+        _turnSetupPatched = true;
+    }
+
+    private static bool SetupPlayerTurnPrefix(
+        CombatManager __instance,
+        object __0,
+        Player __1,
+        HookPlayerChoiceContext __2,
+        ref Task __result)
+    {
+        TurnSetupHookContext? hook = _activeTurnSetupHook;
+        if (_invokingOriginalSetup
+            || hook == null
+            || __1.PlayerCombatState is not { Phase: PlayerTurnPhase.Start } pcs)
+        {
+            return true;
+        }
+
+        CombatState? combat = __instance.DebugOnlyGetState();
+        if (combat == null || !ReferenceEquals(LocalContext.GetMe(combat), __1))
+            return true;
+
+        int turn = pcs.TurnNumber;
+        if (turn == hook.LastInterceptedTurn)
+            return true;
+        if (turn > 1 && hook.PlannedNextTurnSetup == turn)
+            return true;
+        if (!PlayerTurnSetupCoordinator.RequiresSolverChoice(__1))
+            return true;
+
+        hook.LastInterceptedTurn = turn;
+        __result = RunInterceptedTurnSetupAsync(__instance, __0, __1, __2, combat, turn, hook);
+        return false;
+    }
+
+    private static async Task RunInterceptedTurnSetupAsync(
+        CombatManager manager,
+        object turnState,
+        Player player,
+        HookPlayerChoiceContext choiceContext,
+        CombatState combat,
+        int turn,
+        TurnSetupHookContext hook)
+    {
+        try
+        {
+            BattleDamageSnapshot damage = BattleDamageTracker.Observe(combat);
+            CombatRootSnapshot root = CombatRootSnapshot.Capture(combat);
+            SolverDisplayNames names = SolverDisplayNames.Capture(combat);
+            SolverSettingsSnapshot settings = SolverSettings.Capture() with { PotionPolicy = hook.PotionPolicy };
+            SolverTheftPolicy? theftPolicy = SolverController.ResolveTheftPolicy(combat);
+            SearchPolicySnapshot policy = ApplyDeterministicPolicy(
+                SolverController.CaptureSearchPolicy(
+                    settings, combat, includeTurnSetup: true, theftPolicy: theftPolicy) with
+                {
+                    Profile = hook.Profile,
+                    FixedBudget = true,
+                    BudgetOverrideMilliseconds = hook.BudgetMs,
+                    MaxDegreeOfParallelism = hook.Dop,
+                    PotionPolicy = hook.PotionPolicy,
+                    EnableTurnBoundaryRollouts = !ModRuntime.DisableTurnBoundaryRolloutsOverride,
+                },
+                hook.DetConfig,
+                hook.ExtensionAllowance,
+                out bool extensionAllowed);
+
+            Stopwatch sw = Stopwatch.StartNew();
+            SolverResult solved = HotSearchCoordinator.Solve(
+                root, names, damage, policy, CancellationToken.None, null);
+            sw.Stop();
+            // Consume shared per-fight allowance and latch watchdog immediately (before stamp validation / selector execution).
+            hook.ExtensionAllowance.RecordSolveOutcome(solved.WasBudgetExtended);
+            hook.WatchdogLatch.Record(solved.SafetyWatchdogTriggered);
+            double processPeakWorkingSetMb = hook.DetConfig.Enabled
+                ? SampleProcessPeakWorkingSetMb()
+                : 0.0;
+
+            PlanDrivenCardSelector selector = new(solved.TurnSetupChoices);
+            PendingTurnSetupSolve pending = new(
+                turn, combat, player, solved, root, policy, damage, theftPolicy,
+                sw.Elapsed.TotalMilliseconds, selector,
+                extensionAllowed, hook.ExtensionAllowance.Remaining, processPeakWorkingSetMb);
+            hook.CompletedSolve = pending;
+            hook.PendingForAutoPrePlay = pending;
+
+            using (RunManager.Instance.CardSelectorStack.PushSelector(player, selector))
+            {
+                Task originalTask;
+                _invokingOriginalSetup = true;
+                try
+                {
+                    originalTask = (Task)(SetupPlayerTurnMethod.Invoke(manager, [turnState, player, choiceContext])
+                        ?? throw new InvalidOperationException("SetupPlayerTurn 没有返回任务。"));
+                }
+                finally
+                {
+                    _invokingOriginalSetup = false;
+                }
+                await originalTask;
+            }
+
+            if (selector.LastError != null)
+                throw selector.LastError;
+        }
+        catch (Exception ex)
+        {
+            hook.PendingForAutoPrePlay = null;
+            hook.Error ??= ex;
+            throw;
+        }
+    }
+
+    private static bool RunAutoPrePlayPhasePrefix(
+        CombatManager __instance,
+        object __0,
+        HookPlayerChoiceContext __1,
+        Task __2,
+        Player __3,
+        ref Task __result)
+    {
+        TurnSetupHookContext? hook = _activeTurnSetupHook;
+        if (_invokingOriginalAutoPrePlay
+            || hook?.PendingForAutoPrePlay is not { } pending
+            || !ReferenceEquals(pending.Player, __3)
+            || !ReferenceEquals(pending.Combat, __instance.DebugOnlyGetState()))
+        {
+            return true;
+        }
+
+        hook.PendingForAutoPrePlay = null;
+        __result = RunInterceptedAutoPrePlayAsync(__instance, __0, __1, __2, __3, pending, hook);
+        return false;
+    }
+
+    private static async Task RunInterceptedAutoPrePlayAsync(
+        CombatManager manager,
+        object turnState,
+        HookPlayerChoiceContext choiceContext,
+        Task setupTask,
+        Player player,
+        PendingTurnSetupSolve pending,
+        TurnSetupHookContext hook)
+    {
+        try
+        {
+            using (RunManager.Instance.CardSelectorStack.PushSelector(player, pending.Selector))
+            {
+                Task originalTask;
+                _invokingOriginalAutoPrePlay = true;
+                try
+                {
+                    originalTask = (Task)(RunAutoPrePlayPhaseMethod.Invoke(
+                        manager, [turnState, choiceContext, setupTask, player])
+                        ?? throw new InvalidOperationException("RunAutoPrePlayPhase 没有返回任务。"));
+                }
+                finally
+                {
+                    _invokingOriginalAutoPrePlay = false;
+                }
+                await originalTask;
+            }
+
+            if (pending.Selector.LastError != null)
+                throw pending.Selector.LastError;
+        }
+        catch (Exception ex)
+        {
+            hook.Error ??= ex;
+            throw;
+        }
+    }
+
+    private static bool HasPostStartInjections(CombatSetupSpec spec)
+        => spec.InitialOrbs.Length > 0
+           || spec.InitialPowers.Length > 0
+           || spec.ExtraEnergy > 0
+           || spec.ExtraStars > 0
+           || spec.Cards.Any(static c => !string.IsNullOrWhiteSpace(c.AfflictionId));
 
     private static void EnsureLethalDamageObserverPatched()
     {
@@ -119,6 +619,57 @@ internal static class SpecBatchEvaluator
 
         [JsonPropertyName("include_per_turn")]
         public bool? IncludePerTurn { get; init; }
+
+        [JsonPropertyName("det_node_v1")]
+        public bool? DetNodeV1 { get; init; }
+
+        [JsonPropertyName("det_enable_stagnation")]
+        public bool? DetEnableStagnation { get; init; }
+
+        [JsonPropertyName("det_stagnation_passes")]
+        public int? DetStagnationPasses { get; init; }
+
+        [JsonPropertyName("det_paid_stagnation_passes")]
+        public int? DetPaidStagnationPasses { get; init; }
+
+        [JsonPropertyName("det_stagnation_nodes")]
+        public long? DetStagnationNodes { get; init; }
+
+        [JsonPropertyName("det_paid_stagnation_nodes")]
+        public long? DetPaidStagnationNodes { get; init; }
+
+        [JsonPropertyName("det_min_early_stop_nodes")]
+        public long? DetMinEarlyStopNodes { get; init; }
+
+        [JsonPropertyName("det_hallway_max_hp_loss")]
+        public int? DetHallwayMaxHpLoss { get; init; }
+
+        [JsonPropertyName("det_base_nodes")]
+        public long? DetBaseNodes { get; init; }
+
+        [JsonPropertyName("det_unwon_extend_nodes")]
+        public long? DetUnwonExtendNodes { get; init; }
+
+        [JsonPropertyName("det_max_extend_solves")]
+        public int? DetMaxExtendSolves { get; init; }
+
+        [JsonPropertyName("det_width_ceiling")]
+        public int? DetWidthCeiling { get; init; }
+
+        [JsonPropertyName("det_unwon_member_node_ceiling")]
+        public int? DetUnwonMemberNodeCeiling { get; init; }
+
+        [JsonPropertyName("det_max_nodes")]
+        public int? DetMaxNodes { get; init; }
+
+        [JsonPropertyName("det_widen_unwon_horizon")]
+        public bool? DetWidenUnwonHorizon { get; init; }
+
+        [JsonPropertyName("safety_timeout_ms")]
+        public int? SafetyTimeoutMs { get; init; }
+
+        [JsonPropertyName("det_boundary_trace")]
+        public bool? DetBoundaryTrace { get; init; }
     }
 
     private sealed record EvalResolvedCard(
@@ -271,6 +822,34 @@ internal static class SpecBatchEvaluator
         [property: JsonPropertyName("extra_card_rewards")] int ExtraCardRewards,
         [property: JsonPropertyName("extra_card_removal_rewards")] int ExtraCardRemovalRewards);
 
+    private sealed record EvalDetSolveTelemetry(
+        [property: JsonPropertyName("solve_index")] int SolveIndex,
+        [property: JsonPropertyName("turn")] int Turn,
+        [property: JsonPropertyName("is_turn_setup")] bool IsTurnSetup,
+        [property: JsonPropertyName("stop_reason")] string StopReason,
+        [property: JsonPropertyName("boundary")] string Boundary,
+        [property: JsonPropertyName("det_stop_kind")] string? DetStopKind,
+        [property: JsonPropertyName("early_stop_triggered")] bool EarlyStopTriggered,
+        [property: JsonPropertyName("stagnation_early_stop_triggered")] bool StagnationEarlyStopTriggered,
+        [property: JsonPropertyName("was_budget_extended")] bool WasBudgetExtended,
+        [property: JsonPropertyName("extension_allowed")] bool ExtensionAllowed,
+        [property: JsonPropertyName("extension_allowance_remaining")] int ExtensionAllowanceRemaining,
+        [property: JsonPropertyName("watchdog_hit")] bool WatchdogHit,
+        [property: JsonPropertyName("completed_pass_count")] int CompletedPassCount,
+        [property: JsonPropertyName("completed_full_pass_count")] int CompletedFullPassCount,
+        [property: JsonPropertyName("expanded_nodes")] long ExpandedNodes,
+        [property: JsonPropertyName("committed_parents")] long CommittedParents,
+        [property: JsonPropertyName("committed_children")] long CommittedChildren,
+        [property: JsonPropertyName("retired_modes_mask")] int RetiredModesMask,
+        [property: JsonPropertyName("peak_node_arena_count")] int PeakNodeArenaCount,
+        [property: JsonPropertyName("peak_choice_arena_count")] int PeakChoiceArenaCount,
+        [property: JsonPropertyName("peak_packed_state_bytes")] long PeakPackedStateBytes,
+        [property: JsonPropertyName("peak_compaction_combined_packed_bytes")] long PeakCompactionCombinedPackedBytes,
+        [property: JsonPropertyName("peak_transposition_count")] int PeakTranspositionCount,
+        [property: JsonPropertyName("process_peak_working_set_mb")] double ProcessPeakWorkingSetMb,
+        [property: JsonPropertyName("solve_ms")] double SolveMs,
+        [property: JsonPropertyName("boundary_trace")] string[]? BoundaryTrace = null);
+
     private sealed record EvalSpecResultRecord
     {
         [JsonPropertyName("type")]
@@ -341,6 +920,15 @@ internal static class SpecBatchEvaluator
 
         [JsonPropertyName("timing")]
         public required EvalTimingTelemetry Timing { get; init; }
+
+        [JsonPropertyName("solver_budget_schema")]
+        public string? SolverBudgetSchema { get; init; }
+
+        [JsonPropertyName("watchdog_hit")]
+        public bool? WatchdogHit { get; init; }
+
+        [JsonPropertyName("det_solves")]
+        public EvalDetSolveTelemetry[]? DetSolves { get; init; }
     }
 
     public static int Run(string[] args)
@@ -355,7 +943,9 @@ internal static class SpecBatchEvaluator
         int dop = 1;
         int maxTurns = 40;
         bool resume = false;
+        bool includeTurnSetup = false;
         string? logDir = null;
+        DeterministicBudgetConfig detDefaults = DeterministicBudgetConfig.DefaultOff;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -363,6 +953,8 @@ internal static class SpecBatchEvaluator
             string NextVal() => i + 1 < args.Length
                 ? args[++i]
                 : throw new ArgumentException($"--eval-specs 选项 {key} 缺少参数。");
+            if (TryParseDeterministicCliArg(key, NextVal, ref detDefaults))
+                continue;
             switch (key)
             {
                 case "--specs": specsPath = Path.GetFullPath(NextVal()); break;
@@ -375,6 +967,7 @@ internal static class SpecBatchEvaluator
                 case "--dop": dop = Math.Max(1, int.Parse(NextVal(), CultureInfo.InvariantCulture)); break;
                 case "--max-turns": maxTurns = Math.Max(1, int.Parse(NextVal(), CultureInfo.InvariantCulture)); break;
                 case "--resume": resume = true; break;
+                case "--include-turn-setup": includeTurnSetup = true; break;
                 case "--log-dir": logDir = Path.GetFullPath(NextVal()); break;
                 default:
                     if (!key.StartsWith("--", StringComparison.Ordinal) && specsPath == null)
@@ -469,7 +1062,9 @@ internal static class SpecBatchEvaluator
 
                 EvalSpecResultRecord result = EvaluateSingleSpec(
                     loop, spec, outDir, resolvedLogDir,
-                    profile, beamOverride, nodesOverride, defaultPotionPolicy, budgetMs, dop, maxTurns);
+                    profile, beamOverride, nodesOverride, defaultPotionPolicy, budgetMs, dop, maxTurns,
+                    includeTurnSetup: includeTurnSetup,
+                    defaultDetConfig: detDefaults);
 
                 writer.WriteLine(JsonSerializer.Serialize(result, WriteJsonLineOptions));
                 writer.Flush();
@@ -515,8 +1110,10 @@ internal static class SpecBatchEvaluator
         int budgetMs = 600_000;
         int dop = 1;
         int maxTurns = 40;
+        bool includeTurnSetup = false;
         string? logDir = null;
         string? workspaceDir = null;
+        DeterministicBudgetConfig detDefaults = DeterministicBudgetConfig.DefaultOff;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -524,6 +1121,8 @@ internal static class SpecBatchEvaluator
             string NextVal() => i + 1 < args.Length
                 ? args[++i]
                 : throw new ArgumentException($"--eval-stdio 选项 {key} 缺少参数。");
+            if (TryParseDeterministicCliArg(key, NextVal, ref detDefaults))
+                continue;
             switch (key)
             {
                 case "--profile": profile = NextVal(); break;
@@ -533,6 +1132,7 @@ internal static class SpecBatchEvaluator
                 case "--budget-ms": budgetMs = Math.Max(500, int.Parse(NextVal(), CultureInfo.InvariantCulture)); break;
                 case "--dop": dop = Math.Max(1, int.Parse(NextVal(), CultureInfo.InvariantCulture)); break;
                 case "--max-turns": maxTurns = Math.Max(1, int.Parse(NextVal(), CultureInfo.InvariantCulture)); break;
+                case "--include-turn-setup": includeTurnSetup = true; break;
                 case "--log-dir": logDir = Path.GetFullPath(NextVal()); break;
                 case "--workspace": workspaceDir = Path.GetFullPath(NextVal()); break;
                 default:
@@ -670,7 +1270,9 @@ internal static class SpecBatchEvaluator
                     profile, beamOverride, nodesOverride, defaultPotionPolicy, budgetMs, dop, maxTurns,
                     emitPostState: spec.EmitPostState,
                     includePerTurn: spec.IncludePerTurn ?? true,
-                    resultType: "eval_result");
+                    resultType: "eval_result",
+                    includeTurnSetup: includeTurnSetup,
+                    defaultDetConfig: detDefaults);
                 fightsServed++;
                 WriteFrame(result);
             }
@@ -806,8 +1408,16 @@ internal static class SpecBatchEvaluator
         int maxTurns,
         bool emitPostState = false,
         bool includePerTurn = true,
-        string? resultType = null)
+        string? resultType = null,
+        bool includeTurnSetup = false,
+        DeterministicBudgetConfig? defaultDetConfig = null)
     {
+        DeterministicBudgetConfig effectiveDetConfig = ResolveDeterministicConfig(
+            defaultDetConfig ?? DeterministicBudgetConfig.DefaultOff, input);
+        FightExtensionAllowance extensionAllowance = new(
+            effectiveDetConfig.Enabled ? effectiveDetConfig.MaxExtendSolvesPerFight : 0);
+        FightWatchdogLatch fightWatchdogLatch = new();
+        List<EvalDetSolveTelemetry>? detSolves = effectiveDetConfig.Enabled ? [] : null;
         string effectiveProfile = input.Profile ?? defaultProfile;
         int? effectiveBeam = input.Beam ?? defaultBeam;
         int? effectiveNodes = input.Nodes ?? defaultNodes;
@@ -842,6 +1452,8 @@ internal static class SpecBatchEvaluator
         string? bossHpRelief = null;
         IDisposable? choiceScope = null;
         IDisposable? bundleHandle = null;
+        TurnSetupHookContext? turnSetupHook = null;
+        bool hasPostStartInjections = false;
         Process proc = Process.GetCurrentProcess();
         TimeSpan cpuBefore = proc.TotalProcessorTime;
         int gen2Before = GC.CollectionCount(2);
@@ -853,7 +1465,18 @@ internal static class SpecBatchEvaluator
             CombatState combat;
             if (input.Setup != null)
             {
+                if (includeTurnSetup)
+                {
+                    EnsureTurnSetupPatchesInstalled();
+                    turnSetupHook = new TurnSetupHookContext(
+                        resolvedProfile, effectivePotionPolicy, effectiveDop, effectiveBudgetMs,
+                        effectiveDetConfig, extensionAllowance, fightWatchdogLatch);
+                    _activeTurnSetupHook = turnSetupHook;
+                    hasPostStartInjections = HasPostStartInjections(input.Setup);
+                }
                 combat = RealCombatDriver.StartCombat(loop, input.Setup, out PreEntryCombatBoundary capturedBoundary);
+                if (turnSetupHook?.Error != null)
+                    throw turnSetupHook.Error;
                 preEntryBoundary = capturedBoundary;
             }
             else if (!string.IsNullOrWhiteSpace(input.BundlePath))
@@ -885,7 +1508,8 @@ internal static class SpecBatchEvaluator
             }
 
             bossHpRelief = ActEndingBossPolicy.ResolveHpRelief(combat).ToString();
-            double setupMs = Math.Round(totalSw.Elapsed.TotalMilliseconds, 2);
+            double t1SetupSolveMs = turnSetupHook?.PeekSolveMsForTurn(1) ?? 0.0;
+            double setupMs = Math.Round(Math.Max(0.0, totalSw.Elapsed.TotalMilliseconds - t1SetupSolveMs), 2);
 
             Player player = LocalContext.GetMe(combat)
                 ?? throw new InvalidOperationException($"Spec '{input.SpecId}' 缺少本地玩家。");
@@ -945,7 +1569,13 @@ internal static class SpecBatchEvaluator
                 out bool turn1Exhausted, out bool allSolvesExhausted,
                 out bool onlyDeathRoutes, out int? deathTurn,
                 activePotionsUsed,
-                preEntryBoundary);
+                preEntryBoundary,
+                turnSetupHook,
+                hasPostStartInjections,
+                effectiveDetConfig,
+                extensionAllowance,
+                detSolves,
+                fightWatchdogLatch);
 
             EvalPostCombatState? postCombatState = emitPostState
                 ? CapturePostCombatState(
@@ -991,6 +1621,9 @@ internal static class SpecBatchEvaluator
                     CpuTimeMs: cpuTimeMs,
                     WorkingSetMb: workingSetMb,
                     GcGen2Delta: gcGen2Delta),
+                SolverBudgetSchema = effectiveDetConfig.Enabled ? "det_node_v1" : null,
+                WatchdogHit = effectiveDetConfig.Enabled ? (fightWatchdogLatch.Triggered || (outcome.WatchdogHit ?? false)) : null,
+                DetSolves = detSolves?.ToArray(),
             };
         }
         catch (Exception ex)
@@ -1023,6 +1656,7 @@ internal static class SpecBatchEvaluator
                     Boundary = "Error",
                     HardErrors = 1,
                     HardError = $"{ex.GetType().Name}: {ex.Message}",
+                    WatchdogHit = effectiveDetConfig.Enabled ? fightWatchdogLatch.Triggered : null,
                 },
                 Timing = new EvalTimingTelemetry(
                     SetupMs: totalWallMs,
@@ -1032,10 +1666,16 @@ internal static class SpecBatchEvaluator
                     CpuTimeMs: cpuTimeMs,
                     WorkingSetMb: workingSetMb,
                     GcGen2Delta: gcGen2Delta),
+                SolverBudgetSchema = effectiveDetConfig.Enabled ? "det_node_v1" : null,
+                WatchdogHit = effectiveDetConfig.Enabled ? fightWatchdogLatch.Triggered : null,
+                DetSolves = detSolves?.ToArray(),
             };
         }
         finally
         {
+            _activeTurnSetupHook = null;
+            _invokingOriginalSetup = false;
+            _invokingOriginalAutoPrePlay = false;
             choiceScope?.Dispose();
             bundleHandle?.Dispose();
             RealCombatDriver.CleanupActiveRun();
@@ -1349,8 +1989,18 @@ internal static class SpecBatchEvaluator
         out bool lastOnlyDeathRoutesFound,
         out int? lastDeathTurn,
         List<(int Slot, string PotionId)>? activePotionsUsed = null,
-        PreEntryCombatBoundary? preEntryBoundary = null)
+        PreEntryCombatBoundary? preEntryBoundary = null,
+        TurnSetupHookContext? turnSetupHook = null,
+        bool hasPostStartInjections = false,
+        DeterministicBudgetConfig? detConfig = null,
+        FightExtensionAllowance? extensionAllowance = null,
+        List<EvalDetSolveTelemetry>? detSolves = null,
+        FightWatchdogLatch? watchdogLatch = null)
     {
+        DeterministicBudgetConfig effectiveDet = detConfig ?? DeterministicBudgetConfig.DefaultOff;
+        FightExtensionAllowance effectiveAllowance = extensionAllowance ?? new FightExtensionAllowance(
+            effectiveDet.Enabled ? effectiveDet.MaxExtendSolvesPerFight : 0);
+        FightWatchdogLatch effectiveWatchdogLatch = watchdogLatch ?? new FightWatchdogLatch();
         Player player = LocalContext.GetMe(combat)!;
         int rootHp = player.Creature.CurrentHp;
         int rootMaxHp = player.Creature.MaxHp;
@@ -1377,7 +2027,26 @@ internal static class SpecBatchEvaluator
         double fightSolveMs = 0.0;
         int fightSolveCount = 0;
         long fightExpandedNodes = 0;
+        long fightCommittedParents = 0;
+        long fightCommittedChildren = 0;
         long fightTransitions = 0;
+        int fightCompletedPasses = 0;
+        int fightCompletedFullPasses = 0;
+        int fightRetiredModesMask = 0;
+        bool fightEarlyStopTriggered = false;
+        bool fightStagnationEarlyStopTriggered = false;
+        bool fightWasBudgetExtended = false;
+        int fightExtendedSolveCount = 0;
+        bool fightWatchdogHit = false;
+        int fightPeakNodeArenaCount = 0;
+        int fightPeakChoiceArenaCount = 0;
+        long fightPeakPackedStateBytes = 0;
+        long fightPeakCompactionCombinedPackedBytes = 0;
+        int fightPeakTranspositionCount = 0;
+        double fightProcessPeakWorkingSetMb = 0.0;
+        string? fightLastStopReason = null;
+        string? fightLastDetStopKind = null;
+        List<string>? fightBoundaryTrace = effectiveDet.Enabled && effectiveDet.CaptureBoundaryTrace ? [] : null;
         string fightLastBoundary = "None";
         int unplannedReplans = 0;
         int choiceMismatches = 0;
@@ -1827,6 +2496,98 @@ internal static class SpecBatchEvaluator
                 Events: events));
         }
 
+        void RecordTurnSetupSolveMetrics(
+            PendingTurnSetupSolve setupSolve,
+            ref bool t1Exhausted,
+            ref bool allExhausted,
+            ref bool onlyDeath,
+            ref int? deathTurn)
+        {
+            if (!hasRootHotPolicy)
+            {
+                CombatHotState rootHotState = setupSolve.RootSnapshot.HotRoot.RootState;
+                rootContext = PlayerBeatReplayRunner.CaptureRootCanonicalContext(
+                    setupSolve.RootSnapshot, setupSolve.DamageSnapshot, setupSolve.SearchPolicy);
+                rootSlotCosts = rootContext.RootSlotCosts;
+                rootHotPolicy = rootContext.Policy;
+                int slotCount = Math.Min((int)rootHotState.PotionSlotCount, HotLimits.MaxPotions);
+                for (int s = 0; s < slotCount; s++)
+                {
+                    if (rootHotState.Potions[s] != 0)
+                        rootOccupiedMask |= (ushort)(1 << s);
+                }
+                fightTheftPolicy = setupSolve.TheftPolicy;
+                hasRootHotPolicy = true;
+            }
+
+            SolverResult solved = setupSolve.SolvedResult;
+            fightSolveMs += setupSolve.SolveMs;
+            fightSolveCount++;
+            if (fightSolveCount == 1)
+                t1Exhausted = solved.WasLosslesslyExhausted;
+            if (!solved.WasLosslesslyExhausted)
+                allExhausted = false;
+            onlyDeath = solved.OnlyDeathRoutesFound;
+            deathTurn = solved.DeathTurn;
+            long solveExpanded = solved.TotalExpandedNodes > 0 ? solved.TotalExpandedNodes : solved.ExpandedNodes;
+            fightExpandedNodes += solveExpanded;
+            fightCommittedParents += solved.TotalCommittedParents;
+            fightCommittedChildren += solved.TotalCommittedChildren;
+            fightTransitions += solved.TotalTransitionCount > 0 ? solved.TotalTransitionCount : solved.TransitionCount;
+            fightCompletedPasses += solved.CompletedPassCount;
+            fightCompletedFullPasses += solved.CompletedFullPassCount;
+            fightRetiredModesMask |= solved.RetiredPortfolioModesMask;
+            fightEarlyStopTriggered |= solved.EarlyStopTriggered;
+            fightStagnationEarlyStopTriggered |= solved.StagnationEarlyStopTriggered;
+            fightWasBudgetExtended |= solved.WasBudgetExtended;
+            if (solved.WasBudgetExtended)
+                fightExtendedSolveCount++;
+            fightWatchdogHit |= solved.SafetyWatchdogTriggered;
+            effectiveWatchdogLatch.Record(solved.SafetyWatchdogTriggered);
+            fightPeakNodeArenaCount = Math.Max(fightPeakNodeArenaCount, solved.PeakNodeArenaCount);
+            fightPeakChoiceArenaCount = Math.Max(fightPeakChoiceArenaCount, solved.PeakChoiceArenaCount);
+            fightPeakPackedStateBytes = Math.Max(fightPeakPackedStateBytes, solved.PeakPackedStateBytes);
+            fightPeakCompactionCombinedPackedBytes = Math.Max(fightPeakCompactionCombinedPackedBytes, solved.PeakCompactionCombinedPackedBytes);
+            fightPeakTranspositionCount = Math.Max(fightPeakTranspositionCount, solved.PeakTranspositionCount);
+            fightProcessPeakWorkingSetMb = Math.Max(fightProcessPeakWorkingSetMb, setupSolve.ProcessPeakWorkingSetMb);
+            fightLastStopReason = solved.StopReason.ToString();
+            fightLastDetStopKind = solved.DeterministicStopKind;
+            fightLastBoundary = solved.BoundaryReason.ToString();
+            if (fightBoundaryTrace != null && solved.DeterministicBoundaryTrace is { Count: > 0 } setupTrace)
+            {
+                foreach (string entry in setupTrace)
+                    fightBoundaryTrace.Add($"SOLVE{fightSolveCount}:T{setupSolve.Turn}:setup:{entry}");
+            }
+            detSolves?.Add(new EvalDetSolveTelemetry(
+                SolveIndex: fightSolveCount,
+                Turn: setupSolve.Turn,
+                IsTurnSetup: true,
+                StopReason: solved.StopReason.ToString(),
+                Boundary: solved.BoundaryReason.ToString(),
+                DetStopKind: solved.DeterministicStopKind,
+                EarlyStopTriggered: solved.EarlyStopTriggered,
+                StagnationEarlyStopTriggered: solved.StagnationEarlyStopTriggered,
+                WasBudgetExtended: solved.WasBudgetExtended,
+                ExtensionAllowed: setupSolve.ExtensionAllowed,
+                ExtensionAllowanceRemaining: setupSolve.ExtensionAllowanceRemaining,
+                WatchdogHit: solved.SafetyWatchdogTriggered,
+                CompletedPassCount: solved.CompletedPassCount,
+                CompletedFullPassCount: solved.CompletedFullPassCount,
+                ExpandedNodes: solveExpanded,
+                CommittedParents: solved.TotalCommittedParents,
+                CommittedChildren: solved.TotalCommittedChildren,
+                RetiredModesMask: solved.RetiredPortfolioModesMask,
+                PeakNodeArenaCount: solved.PeakNodeArenaCount,
+                PeakChoiceArenaCount: solved.PeakChoiceArenaCount,
+                PeakPackedStateBytes: solved.PeakPackedStateBytes,
+                PeakCompactionCombinedPackedBytes: solved.PeakCompactionCombinedPackedBytes,
+                PeakTranspositionCount: solved.PeakTranspositionCount,
+                ProcessPeakWorkingSetMb: setupSolve.ProcessPeakWorkingSetMb,
+                SolveMs: Math.Round(setupSolve.SolveMs, 2),
+                BoundaryTrace: solved.DeterministicBoundaryTrace?.ToArray()));
+            firstRouteSignature ??= BenchmarkOutcomeHelper.BuildRouteSignature(solved);
+        }
+
         DrainLiveHistoryToBuffer();
         _activeDamageObserver = ObserveMissedDamage;
         combatHistory.Changed += DrainLiveHistoryToBuffer;
@@ -1860,7 +2621,46 @@ internal static class SpecBatchEvaluator
                 BattleDamageSnapshot damage = BattleDamageTracker.Observe(combat);
                 ContinuationStamp liveStamp = ContinuationStamp.CaptureLive(combat);
 
-                if (activePlan != null)
+                if (turnSetupHook?.TakeCompletedSolve(currentTurn) is { } setupSolve)
+                {
+                    activeTurnAcc.ReplannedOnTurn = true;
+                    RecordTurnSetupSolveMetrics(
+                        setupSolve,
+                        ref turn1WasLosslesslyExhausted,
+                        ref allSolvesLosslesslyExhausted,
+                        ref lastOnlyDeathRoutesFound,
+                        ref lastDeathTurn);
+                    if (setupSolve.SolvedResult.TurnSetupPlayState is { } expectedPlayState)
+                    {
+                        if (expectedPlayState == liveStamp)
+                        {
+                            activePlan = setupSolve.SolvedResult;
+                            BattleDamageTracker.RegisterPlan(combat, activePlan);
+                        }
+                        else
+                        {
+                            if (!(currentTurn == 1 && hasPostStartInjections))
+                            {
+                                string[] diffs = expectedPlayState.DescribeDifferences(liveStamp, maximumDifferences: 8).ToArray();
+                                unplannedReplans++;
+                                replanDiffs.Add(new PlayerBeatReplayRunner.DeployReplanDiff(
+                                    currentTurn, "TurnSetupPlayStateMismatch", diffs.FirstOrDefault() ?? "mismatch", diffs));
+                            }
+                            activePlan = null;
+                        }
+                    }
+                    else
+                    {
+                        if (!(currentTurn == 1 && hasPostStartInjections))
+                        {
+                            unplannedReplans++;
+                            replanDiffs.Add(new PlayerBeatReplayRunner.DeployReplanDiff(
+                                currentTurn, "TurnSetupPlayStateMissing", "TurnSetupPlayState == null", []));
+                        }
+                        activePlan = null;
+                    }
+                }
+                else if (activePlan != null)
                 {
                     if (activePlan.TryCreateContinuation(liveStamp, player.Creature.CurrentHp, damage, out SolverResult? reused)
                         && reused != null)
@@ -1897,16 +2697,20 @@ internal static class SpecBatchEvaluator
                     SolverDisplayNames names = SolverDisplayNames.Capture(combat);
                     SolverSettingsSnapshot settings = SolverSettings.Capture() with { PotionPolicy = potionPolicy };
                     SolverTheftPolicy? theftPolicy = SolverController.ResolveTheftPolicy(combat);
-                    SearchPolicySnapshot policy = SolverController.CaptureSearchPolicy(
-                        settings, combat, includeTurnSetup: false, theftPolicy: theftPolicy) with
-                    {
-                        Profile = resolvedProfile,
-                        FixedBudget = true,
-                        BudgetOverrideMilliseconds = budgetMs,
-                        MaxDegreeOfParallelism = dop,
-                        PotionPolicy = potionPolicy,
-                        EnableTurnBoundaryRollouts = !ModRuntime.DisableTurnBoundaryRolloutsOverride,
-                    };
+                    SearchPolicySnapshot policy = ApplyDeterministicPolicy(
+                        SolverController.CaptureSearchPolicy(
+                            settings, combat, includeTurnSetup: false, theftPolicy: theftPolicy) with
+                        {
+                            Profile = resolvedProfile,
+                            FixedBudget = true,
+                            BudgetOverrideMilliseconds = budgetMs,
+                            MaxDegreeOfParallelism = dop,
+                            PotionPolicy = potionPolicy,
+                            EnableTurnBoundaryRollouts = !ModRuntime.DisableTurnBoundaryRolloutsOverride,
+                        },
+                        effectiveDet,
+                        effectiveAllowance,
+                        out bool extensionAllowed);
 
                     if (!hasRootHotPolicy)
                     {
@@ -1928,6 +2732,11 @@ internal static class SpecBatchEvaluator
                     SolverResult solved = HotSearchCoordinator.Solve(
                         root, names, damage, policy, CancellationToken.None, null);
                     sw.Stop();
+                    effectiveAllowance.RecordSolveOutcome(solved.WasBudgetExtended);
+                    effectiveWatchdogLatch.Record(solved.SafetyWatchdogTriggered);
+                    double solveProcessPeakWorkingSetMb = effectiveDet.Enabled
+                        ? SampleProcessPeakWorkingSetMb()
+                        : 0.0;
 
                     fightSolveMs += sw.Elapsed.TotalMilliseconds;
                     fightSolveCount++;
@@ -1938,9 +2747,61 @@ internal static class SpecBatchEvaluator
                     lastOnlyDeathRoutesFound = solved.OnlyDeathRoutesFound;
                     lastDeathTurn = solved.DeathTurn;
 
-                    fightExpandedNodes += solved.TotalExpandedNodes > 0 ? solved.TotalExpandedNodes : solved.ExpandedNodes;
+                    long solveExpanded = solved.TotalExpandedNodes > 0 ? solved.TotalExpandedNodes : solved.ExpandedNodes;
+                    fightExpandedNodes += solveExpanded;
+                    fightCommittedParents += solved.TotalCommittedParents;
+                    fightCommittedChildren += solved.TotalCommittedChildren;
                     fightTransitions += solved.TotalTransitionCount > 0 ? solved.TotalTransitionCount : solved.TransitionCount;
+                    fightCompletedPasses += solved.CompletedPassCount;
+                    fightCompletedFullPasses += solved.CompletedFullPassCount;
+                    fightRetiredModesMask |= solved.RetiredPortfolioModesMask;
+                    fightEarlyStopTriggered |= solved.EarlyStopTriggered;
+                    fightStagnationEarlyStopTriggered |= solved.StagnationEarlyStopTriggered;
+                    fightWasBudgetExtended |= solved.WasBudgetExtended;
+                    if (solved.WasBudgetExtended)
+                        fightExtendedSolveCount++;
+                    fightWatchdogHit |= solved.SafetyWatchdogTriggered;
+                    fightPeakNodeArenaCount = Math.Max(fightPeakNodeArenaCount, solved.PeakNodeArenaCount);
+                    fightPeakChoiceArenaCount = Math.Max(fightPeakChoiceArenaCount, solved.PeakChoiceArenaCount);
+                    fightPeakPackedStateBytes = Math.Max(fightPeakPackedStateBytes, solved.PeakPackedStateBytes);
+                    fightPeakCompactionCombinedPackedBytes = Math.Max(fightPeakCompactionCombinedPackedBytes, solved.PeakCompactionCombinedPackedBytes);
+                    fightPeakTranspositionCount = Math.Max(fightPeakTranspositionCount, solved.PeakTranspositionCount);
+                    fightProcessPeakWorkingSetMb = Math.Max(fightProcessPeakWorkingSetMb, solveProcessPeakWorkingSetMb);
+                    fightLastStopReason = solved.StopReason.ToString();
+                    fightLastDetStopKind = solved.DeterministicStopKind;
                     fightLastBoundary = solved.BoundaryReason.ToString();
+                    if (fightBoundaryTrace != null && solved.DeterministicBoundaryTrace is { Count: > 0 } playTrace)
+                    {
+                        foreach (string entry in playTrace)
+                            fightBoundaryTrace.Add($"SOLVE{fightSolveCount}:T{currentTurn}:play:{entry}");
+                    }
+                    detSolves?.Add(new EvalDetSolveTelemetry(
+                        SolveIndex: fightSolveCount,
+                        Turn: currentTurn,
+                        IsTurnSetup: false,
+                        StopReason: solved.StopReason.ToString(),
+                        Boundary: solved.BoundaryReason.ToString(),
+                        DetStopKind: solved.DeterministicStopKind,
+                        EarlyStopTriggered: solved.EarlyStopTriggered,
+                        StagnationEarlyStopTriggered: solved.StagnationEarlyStopTriggered,
+                        WasBudgetExtended: solved.WasBudgetExtended,
+                        ExtensionAllowed: extensionAllowed,
+                        ExtensionAllowanceRemaining: effectiveAllowance.Remaining,
+                        WatchdogHit: solved.SafetyWatchdogTriggered,
+                        CompletedPassCount: solved.CompletedPassCount,
+                        CompletedFullPassCount: solved.CompletedFullPassCount,
+                        ExpandedNodes: solveExpanded,
+                        CommittedParents: solved.TotalCommittedParents,
+                        CommittedChildren: solved.TotalCommittedChildren,
+                        RetiredModesMask: solved.RetiredPortfolioModesMask,
+                        PeakNodeArenaCount: solved.PeakNodeArenaCount,
+                        PeakChoiceArenaCount: solved.PeakChoiceArenaCount,
+                        PeakPackedStateBytes: solved.PeakPackedStateBytes,
+                        PeakCompactionCombinedPackedBytes: solved.PeakCompactionCombinedPackedBytes,
+                        PeakTranspositionCount: solved.PeakTranspositionCount,
+                        ProcessPeakWorkingSetMb: solveProcessPeakWorkingSetMb,
+                        SolveMs: Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                        BoundaryTrace: solved.DeterministicBoundaryTrace?.ToArray()));
                     firstRouteSignature ??= BenchmarkOutcomeHelper.BuildRouteSignature(solved);
                     activePlan = solved;
                     BattleDamageTracker.RegisterPlan(combat, activePlan);
@@ -2137,24 +2998,48 @@ internal static class SpecBatchEvaluator
                     CapturePlayerTurnEndSnapshot(activeTurnAcc, combat, player);
 
                     IReadOnlyList<PlanCardChoice> endTurnChoices = plannedEndTurn.TurnStartChoices ?? [];
+                    if (turnSetupHook != null)
+                    {
+                        bool hasPlannedNextTurnSetup = currentPlan.Continuations.Any(c => c.StartTurnNumber == planTurn + 1)
+                            || endTurnChoices.Any(static c => c.Timing == PlanChoiceTiming.PlayerTurnStart);
+                        turnSetupHook.PlannedNextTurnSetup = hasPlannedNextTurnSetup ? planTurn + 1 : 0;
+                    }
                     PlanDrivenCardSelector endTurnSelector = new(endTurnChoices);
                     try
                     {
                         using (RunManager.Instance.CardSelectorStack.PushSelector(player, endTurnSelector))
                         {
                             _ = RealCombatDriver.RunRealCombatAction(
-                                loop, combat, RealCombatAction.EndTurn(), externalErrorProbe: () => endTurnSelector.LastError);
+                                loop, combat, RealCombatAction.EndTurn(),
+                                externalErrorProbe: () => endTurnSelector.LastError ?? turnSetupHook?.Error);
                         }
+                        if (turnSetupHook?.Error != null)
+                            throw turnSetupHook.Error;
                     }
                     catch (Exception ex) when (PlayerBeatReplayRunner.FindInner<NativeChoicePlanMismatchException>(ex) != null)
                     {
                         choiceMismatches++;
                         throw;
                     }
+                    finally
+                    {
+                        if (turnSetupHook != null)
+                            turnSetupHook.PlannedNextTurnSetup = 0;
+                    }
 
                     CommitTurnAccumulator(activeTurnAcc, combat, player, perTurn);
                     activeTurnAcc = null;
                 }
+            }
+
+            if (turnSetupHook?.TakeAnyCompletedSolve() is { } terminalSetupSolve)
+            {
+                RecordTurnSetupSolveMetrics(
+                    terminalSetupSolve,
+                    ref turn1WasLosslesslyExhausted,
+                    ref allSolvesLosslesslyExhausted,
+                    ref lastOnlyDeathRoutesFound,
+                    ref lastDeathTurn);
             }
 
             if (activeTurnAcc != null)
@@ -2257,6 +3142,26 @@ internal static class SpecBatchEvaluator
             TheftPolicy = fightTheftPolicy?.ToString(),
             HardError = null,
             RouteSignature = firstRouteSignature,
+            StopReason = effectiveDet.Enabled ? fightLastStopReason : null,
+            DetStopKind = effectiveDet.Enabled ? fightLastDetStopKind : null,
+            EarlyStopTriggered = effectiveDet.Enabled && fightSolveCount > 0 ? fightEarlyStopTriggered : null,
+            StagnationEarlyStopTriggered = effectiveDet.Enabled && fightSolveCount > 0 ? fightStagnationEarlyStopTriggered : null,
+            WasBudgetExtended = effectiveDet.Enabled && fightSolveCount > 0 ? fightWasBudgetExtended : null,
+            ExtendedSolveCount = effectiveDet.Enabled ? fightExtendedSolveCount : null,
+            CompletedPassCount = effectiveDet.Enabled && fightSolveCount > 0 ? fightCompletedPasses : null,
+            CompletedFullPassCount = effectiveDet.Enabled ? fightCompletedFullPasses : null,
+            CommittedParents = effectiveDet.Enabled ? fightCommittedParents : null,
+            CommittedChildren = effectiveDet.Enabled ? fightCommittedChildren : null,
+            RetiredModesMask = effectiveDet.Enabled && fightSolveCount > 0 ? fightRetiredModesMask : null,
+            WatchdogHit = effectiveDet.Enabled ? (fightWatchdogHit || effectiveWatchdogLatch.Triggered) : null,
+            PeakNodeArenaCount = effectiveDet.Enabled ? fightPeakNodeArenaCount : null,
+            PeakChoiceArenaCount = effectiveDet.Enabled ? fightPeakChoiceArenaCount : null,
+            PeakPackedStateBytes = effectiveDet.Enabled ? fightPeakPackedStateBytes : null,
+            PeakCompactionCombinedPackedBytes = effectiveDet.Enabled ? fightPeakCompactionCombinedPackedBytes : null,
+            PeakTranspositionCount = effectiveDet.Enabled ? fightPeakTranspositionCount : null,
+            ProcessPeakWorkingSetMb = effectiveDet.Enabled ? fightProcessPeakWorkingSetMb : null,
+            EndWorkingSetMb = effectiveDet.Enabled ? SampleCurrentWorkingSetMb() : null,
+            DetBoundaryTrace = fightBoundaryTrace?.ToArray(),
         };
     }
 }

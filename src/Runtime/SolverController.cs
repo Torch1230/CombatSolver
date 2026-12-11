@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
@@ -88,6 +89,7 @@ internal static partial class SolverController
     private static CancellationTokenSource _combatDeferredOperationCancellation = new();
     private static volatile string? _liveLastStopReason;
     private static long _liveLastActionUtcMs;
+    private static long _nextLiveSearchId;
 
     public static bool IsSearching
         => _search != null
@@ -496,7 +498,70 @@ internal static partial class SolverController
                 $"搜索并行度必须在 1..{SolverWeights.MaximumSearchMaxDegreeOfParallelism} 之间，" +
                 $"实际为 {maxDegreeOfParallelism}。");
         }
-        SolverSearchProfile profile = UnattendedTestRunner.CheckpointProfileOverride ?? settings.Profile;
+        RoomType? encounterRoomType = ResolveEffectiveCombatRoomType(state);
+        int baseSolveSeconds = Math.Clamp(
+            encounterRoomType switch
+            {
+                RoomType.Boss => settings.LiveBossMaxCombatSolveSeconds ?? settings.MaxCombatSolveSeconds,
+                RoomType.Elite => settings.LiveEliteMaxCombatSolveSeconds ?? settings.MaxCombatSolveSeconds,
+                RoomType.Monster => settings.LiveNormalMaxCombatSolveSeconds ?? settings.MaxCombatSolveSeconds,
+                _ => settings.LiveNormalMaxCombatSolveSeconds ?? settings.MaxCombatSolveSeconds,
+            },
+            SolverSettings.MinimumMaxCombatSolveSeconds,
+            SolverSettings.MaximumMaxCombatSolveSeconds);
+        double unwonExtendMaxSeconds = encounterRoomType switch
+        {
+            RoomType.Boss when settings.LiveBossUnwonExtendMaxSeconds > baseSolveSeconds
+                => Math.Clamp(settings.LiveBossUnwonExtendMaxSeconds, 0, SolverSettings.MaximumMaxCombatSolveSeconds),
+            RoomType.Elite when settings.LiveEliteUnwonExtendMaxSeconds > baseSolveSeconds
+                => Math.Clamp(settings.LiveEliteUnwonExtendMaxSeconds, 0, SolverSettings.MaximumMaxCombatSolveSeconds),
+            _ => 0d,
+        };
+        int? postPassEarlyStopMaxHpLoss = encounterRoomType == RoomType.Monster && settings.LiveHallwayEarlyStopEnabled
+            ? Math.Clamp(settings.LiveNormalEarlyStopHpLoss, 0, 100)
+            : null;
+        double postPassEarlyStopMinSeconds = postPassEarlyStopMaxHpLoss.HasValue
+            && double.IsFinite(settings.LiveNormalEarlyStopMinSeconds)
+            ? Math.Clamp(settings.LiveNormalEarlyStopMinSeconds, 0d, 60d)
+            : 0d;
+        double stagnationMultiplier = double.IsFinite(settings.LivePaidPotionStagnationMultiplier)
+            ? Math.Clamp(settings.LivePaidPotionStagnationMultiplier, 1.0d, 3.0d)
+            : 1.5d;
+        double winStagnationStopSeconds = 0d;
+        double paidPotionStagnationStopSeconds = 0d;
+        double winStagnationMinSeconds = 0d;
+        if (encounterRoomType == RoomType.Monster
+            && double.IsFinite(settings.LiveNormalWinStagnationSeconds)
+            && settings.LiveNormalWinStagnationSeconds > 0d)
+        {
+            winStagnationStopSeconds = Math.Clamp(settings.LiveNormalWinStagnationSeconds, 0d, 60d);
+            paidPotionStagnationStopSeconds = winStagnationStopSeconds * stagnationMultiplier;
+            double normalEarlyMin = double.IsFinite(settings.LiveNormalEarlyStopMinSeconds)
+                ? Math.Clamp(settings.LiveNormalEarlyStopMinSeconds, 0d, 60d)
+                : 0d;
+            winStagnationMinSeconds = Math.Min(winStagnationStopSeconds, Math.Max(2.0d, normalEarlyMin));
+        }
+        else if (encounterRoomType == RoomType.Elite
+            && double.IsFinite(settings.LiveEliteWinStagnationSeconds)
+            && settings.LiveEliteWinStagnationSeconds > 0d)
+        {
+            winStagnationStopSeconds = Math.Clamp(settings.LiveEliteWinStagnationSeconds, 0d, 120d);
+            paidPotionStagnationStopSeconds = winStagnationStopSeconds * stagnationMultiplier;
+            winStagnationMinSeconds = Math.Min(winStagnationStopSeconds, 3.0d);
+        }
+        else if (encounterRoomType == RoomType.Boss
+            && double.IsFinite(settings.LiveBossWinStagnationSeconds)
+            && settings.LiveBossWinStagnationSeconds > 0d)
+        {
+            winStagnationStopSeconds = Math.Clamp(settings.LiveBossWinStagnationSeconds, 0d, 300d);
+            paidPotionStagnationStopSeconds = winStagnationStopSeconds * stagnationMultiplier;
+            winStagnationMinSeconds = Math.Min(winStagnationStopSeconds, 10.0d);
+        }
+
+        SolverSearchProfile profile = UnattendedTestRunner.CheckpointProfileOverride
+            ?? (baseSolveSeconds != settings.MaxCombatSolveSeconds
+                ? settings.Profile with { SoftTimeBudgetMilliseconds = checked(baseSolveSeconds * 1000) }
+                : settings.Profile);
         SearchPolicySnapshot policy = new(
             profile,
             settings.PotionPolicy,
@@ -533,7 +598,13 @@ internal static partial class SolverController
             GrowthOpportunityTargets = GrowthOpportunityPolicy.Capture(state),
             IgnoreLongTermRewards = settings.IgnoreLongTermRewards,
             AdaptiveEscalationEnabled = settings.AdaptiveEscalationEnabled,
-            MaxCombatSolveSeconds = settings.MaxCombatSolveSeconds,
+            MaxCombatSolveSeconds = baseSolveSeconds,
+            UnwonExtendMaxSeconds = unwonExtendMaxSeconds,
+            PostPassEarlyStopMaxHpLoss = postPassEarlyStopMaxHpLoss,
+            PostPassEarlyStopMinSeconds = postPassEarlyStopMinSeconds,
+            WinStagnationStopSeconds = winStagnationStopSeconds,
+            PaidPotionStagnationStopSeconds = paidPotionStagnationStopSeconds,
+            WinStagnationMinSeconds = winStagnationMinSeconds,
         };
         CombatBugReportExporter.RecordSearchPolicy(state, policy);
         return policy;
@@ -1210,14 +1281,23 @@ internal static partial class SolverController
                 _combat.ReviewedWorldlinesTotal,
                 rootSnapshot.PotionRewardOutlook,
                 battleDamage);
+            string roomTypeLabel = FormatLiveRoomType(ResolveEffectiveCombatRoomType(state));
             Entry.Logger.Info(
                 $"[CombatSolver/Test] SEARCH_REQUEST generation={generation} reason={reason} " +
                 $"cause={CauseToken(replanCause)} previous_boundary={previousBoundary?.ToString() ?? "-"} " +
+                $"room_type={roomTypeLabel} " +
                 $"turn={turn} deploy_when_ready={deployWhenReady} " +
                 $"theft_policy={theftPolicy?.ToString() ?? "-"} " +
                 $"act_transition_boss_hp_strategy={searchPolicy.ActTransitionBossHpStrategy} " +
                 $"final_boss_hp_strategy={searchPolicy.FinalBossHpStrategy} " +
                 $"max_combat_solve_seconds={searchPolicy.MaxCombatSolveSeconds:0.###} " +
+                $"max_solve_sec={searchPolicy.MaxCombatSolveSeconds:0.###} " +
+                $"extend_max_sec={searchPolicy.UnwonExtendMaxSeconds:0.###} " +
+                $"early_stop_hp={searchPolicy.PostPassEarlyStopMaxHpLoss?.ToString() ?? "-"} " +
+                $"early_stop_min_sec={searchPolicy.PostPassEarlyStopMinSeconds:0.###} " +
+                $"win_stag_sec={searchPolicy.WinStagnationStopSeconds:0.###} " +
+                $"paid_stag_sec={searchPolicy.PaidPotionStagnationStopSeconds:0.###} " +
+                $"stag_min_sec={searchPolicy.WinStagnationMinSeconds:0.###} " +
                 $"max_dop={searchPolicy.MaxDegreeOfParallelism} " +
                 $"relic_targets={FormatRelicTargetsSummary(searchPolicy.RelicTargets)} " +
                 $"growth_targets={FormatGrowthTargetsSummary(searchPolicy.GrowthOpportunityTargets, searchPolicy.GrowthBudgets)} " +
@@ -1225,7 +1305,7 @@ internal static partial class SolverController
                 $"brightest_flame_limit={searchPolicy.BrightestFlameMaxHpLossLimit?.ToString() ?? "-"}");
             Entry.Logger.Info(SolverDiagnostics.DescribeStart(
                 state,
-                settings.Profile));
+                searchPolicy.Profile));
 
             setupStage = "worker_schedule";
             SolvedRouteCache? routeCache = SolvedRouteCache.CaptureHotKernel(state, rootSnapshot, searchPolicy, battleDamage);
@@ -1234,6 +1314,13 @@ internal static partial class SolverController
                 state,
                 rootSnapshot.HotRoot.Rules.InitialEncounterMonsterCount,
                 settings,
+                searchPolicy,
+                battleDamage);
+            search.LiveProgress = BeginLiveSearchProgress(
+                state,
+                player,
+                displayNames,
+                turn,
                 searchPolicy,
                 battleDamage);
             Task<SolverResult> solveTask = Task.Run(() =>
@@ -2260,6 +2347,13 @@ internal static partial class SolverController
         _combatSawRustFallback = false;
         _combatSawCSharpSearch = false;
         _liveLastStopReason = null;
+        if (ShouldEmitLiveSearchProgress()
+            || !string.Equals(CombatSolver.Api.LiveAutoPilotApi.CaptureLiveSearchProgress().State, "idle", StringComparison.Ordinal))
+        {
+            CombatSolver.Api.LiveAutoPilotApi.PublishLiveSearchProgress(
+                CombatSolver.Api.LiveAutoPilotApi.CreateIdleSnapshot(
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
         ResetFullAutoDriftReplanState();
         LastFullAutoStoppedForWorseRecalculationForTesting = false;
         LastFullAutoStoppedAtLiveRiskForTesting = false;
@@ -2525,8 +2619,20 @@ internal static partial class SolverController
     }
     private static void PublishSearchProgress(SolverSearchSession search, SolverProgress progress)
     {
-        if (ReferenceEquals(_search, search))
-            search.Interaction.PublishProgress(progress);
+        if (!ReferenceEquals(Volatile.Read(ref _search), search))
+            return;
+        search.Interaction.PublishProgress(progress);
+        PublishTurnSetupProgress(search.LiveProgress, progress);
+    }
+
+    internal static void PublishTurnSetupProgress(LiveSearchProgressTracker? tracker, SolverProgress progress)
+    {
+        if (tracker != null
+            && ShouldEmitLiveSearchProgress()
+            && tracker.TryBuildProgressSnapshot(progress, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out long sequence) is { } snapshot)
+        {
+            CombatSolver.Api.LiveAutoPilotApi.PublishLiveSearchProgress(snapshot, sequence);
+        }
     }
 
     internal static SolverProgress? CaptureDevelopmentMonitorProgress()
@@ -2698,6 +2804,7 @@ internal static partial class SolverController
         if (task.IsCanceled)
         {
             _combat.PendingCompleteProjectionBaseline = null;
+            PublishLiveSearchTerminal(search.LiveProgress, "Canceled", "计算已取消");
             SearchCompletionNotifier.Notify(SearchCompletionNotificationKind.Canceled);
             Entry.Logger.Info($"[CombatSolver/Test] SEARCH_CANCELED generation={generation}");
             return;
@@ -2705,6 +2812,7 @@ internal static partial class SolverController
         if (task.IsFaulted)
         {
             _combat.PendingCompleteProjectionBaseline = null;
+            PublishLiveSearchTerminal(search.LiveProgress, "Failed", "计算失败");
             Exception ex = task.Exception?.GetBaseException() ?? new InvalidOperationException("后台搜索失败但没有异常对象。");
             _combat.BugReportIssues.RecordFailure(CombatBugReportIssueKind.SearchFailure, ex);
             LastSearchFailureForTesting = ex;
@@ -2736,6 +2844,7 @@ internal static partial class SolverController
             _combat.PendingCompleteProjectionBaseline = null;
             _combat.LatestResult = null;
             _combat.LatestStamp = null;
+            PublishLiveSearchTerminal(search.LiveProgress, "Stale", "状态已变化");
             SolverOverlay.Show(
                 host,
                 FormatSearchResultStale(search.PlayerInputObserved));
@@ -2766,6 +2875,7 @@ internal static partial class SolverController
         }
         ApplySearchFrameMetrics(result, search);
         RecordReviewedWorldlines(result);
+        PublishLiveSearchDone(search.LiveProgress, result);
 
         if (stopped)
         {
@@ -3822,10 +3932,14 @@ internal static partial class SolverController
     private static void CancelSearch()
     {
         SolverSearchSession? search = _search;
-        _search = null;
-        InCombatSolverBackendState.ClearActive(search?.Generation);
         if (search == null)
+        {
+            InCombatSolverBackendState.ClearActive(null);
             return;
+        }
+        Volatile.Write(ref _search, null);
+        InCombatSolverBackendState.ClearActive(search.Generation);
+        PublishLiveSearchTerminal(search.LiveProgress, "Canceled", "计算已取消");
         search.PreliminaryResult = null;
         search.Interaction.RenderedRouteAdoptionSeed = null;
         Volatile.Write(ref search.Interaction.Progress, null);
@@ -4084,6 +4198,151 @@ internal static partial class SolverController
         Entry.Logger.Info($"[CombatSolver/LiveAutoPilot] RESUME_FULL_AUTO reason={reason}");
         SetFullAuto(host, state, enabled: true);
         return _combat.FullAutoEnabled || IsSearching || IsDeploying;
+    }
+
+    private static bool ShouldEmitLiveSearchProgress()
+        => Entry.IsLiveAutoPilotMode || CombatSolver.Api.LiveAutoPilotApi.HasSearchProgressSubscribers;
+
+    private static RoomType? ResolveEffectiveCombatRoomType(CombatState state)
+    {
+        RoomType? encounterRoomType = state.Encounter?.RoomType;
+        if (encounterRoomType == RoomType.Event)
+            return RoomType.Event;
+        if (state.RunState?.CurrentRoom is CombatRoom { ParentEventId: not null })
+            return RoomType.Event;
+        return encounterRoomType;
+    }
+
+    private static string FormatLiveRoomType(RoomType? roomType)
+        => roomType switch
+        {
+            RoomType.Monster => "Monster",
+            RoomType.Elite => "Elite",
+            RoomType.Boss => "Boss",
+            RoomType.Event => "Event",
+            _ => "Unknown",
+        };
+
+    private static string ResolveEncounterTitleZh(CombatState state)
+    {
+        string? entry = state.Encounter?.Id.Entry;
+        if (!string.IsNullOrWhiteSpace(entry))
+        {
+            string? loc = LocString.GetIfExists("encounters", entry + ".title")?.GetFormattedText();
+            if (!string.IsNullOrWhiteSpace(loc))
+                return loc;
+        }
+        string? title = state.Encounter?.Title.GetFormattedText();
+        if (!string.IsNullOrWhiteSpace(title))
+            return title;
+        return entry ?? string.Empty;
+    }
+
+    private static IReadOnlyDictionary<string, string> PreResolvePotionNamesZh(
+        Player player,
+        SolverDisplayNames displayNames)
+    {
+        Dictionary<string, string> names = new(StringComparer.Ordinal);
+        foreach (PotionModel potion in player.Potions)
+        {
+            string id = potion.Id.Entry;
+            if (names.ContainsKey(id))
+                continue;
+            string? loc = LocString.GetIfExists("potions", id + ".title")?.GetFormattedText();
+            names[id] = !string.IsNullOrWhiteSpace(loc)
+                ? loc
+                : displayNames.Potion(id);
+        }
+        return names;
+    }
+
+    internal static LiveSearchProgressTracker? BeginLiveSearchProgress(
+        CombatState state,
+        Player player,
+        SolverDisplayNames displayNames,
+        int turnNumber,
+        SearchPolicySnapshot policy,
+        BattleDamageSnapshot battleDamage)
+    {
+        if (!ShouldEmitLiveSearchProgress())
+            return null;
+
+        long liveSolveCeilingMs = (long)Math.Round(
+            Math.Clamp(
+                policy.MaxCombatSolveSeconds > 0d
+                    ? policy.MaxCombatSolveSeconds
+                    : SearchPolicySnapshot.DefaultMaxCombatSolveSeconds,
+                SearchPolicySnapshot.MinMaxCombatSolveSeconds,
+                SearchPolicySnapshot.MaxMaxCombatSolveSeconds) * 1000d);
+        long baseBudgetMs = policy.BudgetOverrideMilliseconds is { } overrideMs
+            ? Math.Max(1L, overrideMs)
+            : (!policy.FixedBudget && policy.AdaptiveEscalationEnabled
+                ? liveSolveCeilingMs
+                : Math.Max(1L, policy.Profile.SoftTimeBudgetMilliseconds));
+        long extendedBudgetMs = (!policy.FixedBudget
+            && !policy.BudgetOverrideMilliseconds.HasValue
+            && double.IsFinite(policy.UnwonExtendMaxSeconds)
+            && policy.UnwonExtendMaxSeconds > 0d)
+            ? Math.Max(baseBudgetMs, (long)Math.Round(
+                Math.Clamp(policy.UnwonExtendMaxSeconds, 0d, SearchPolicySnapshot.MaxMaxCombatSolveSeconds) * 1000d))
+            : baseBudgetMs;
+        bool earlyStopEligible = policy.PostPassEarlyStopMaxHpLoss.HasValue
+            || (!policy.FixedBudget
+                && !policy.BudgetOverrideMilliseconds.HasValue
+                && double.IsFinite(policy.WinStagnationStopSeconds)
+                && policy.WinStagnationStopSeconds > 0d);
+
+        LiveSearchProgressTracker tracker = new(
+            searchId: Interlocked.Increment(ref _nextLiveSearchId),
+            encounterId: state.Encounter?.Id.Entry ?? string.Empty,
+            encounterTitleZh: ResolveEncounterTitleZh(state),
+            roomType: FormatLiveRoomType(ResolveEffectiveCombatRoomType(state)),
+            turnNumber: turnNumber,
+            baseBudgetMs: baseBudgetMs,
+            extendedBudgetMs: extendedBudgetMs,
+            earlyStopEligible: earlyStopEligible,
+            configuredDop: policy.MaxDegreeOfParallelism,
+            priorBattleReviewedWorldlines: _combat.ReviewedWorldlinesTotal,
+            battleHpLostSoFar: battleDamage.HpLostSoFar,
+            rootPlayerMaxHp: player.Creature.MaxHp,
+            potionNamesZh: PreResolvePotionNamesZh(player, displayNames));
+        CombatSolver.Api.LiveSearchProgressSnapshot startSnapshot = tracker.BuildStartSnapshot(
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            out long startSequence);
+        CombatSolver.Api.LiveAutoPilotApi.PublishLiveSearchProgress(startSnapshot, startSequence);
+        return tracker;
+    }
+
+    internal static void PublishLiveSearchDone(LiveSearchProgressTracker? tracker, SolverResult result)
+    {
+        if (tracker == null)
+            return;
+        if (tracker.TryBuildDoneSnapshot(
+                result,
+                _combat.ReviewedWorldlinesTotal,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                out long sequence) is { } snapshot)
+        {
+            CombatSolver.Api.LiveAutoPilotApi.PublishLiveSearchProgress(snapshot, sequence);
+        }
+    }
+
+    internal static void PublishLiveSearchTerminal(
+        LiveSearchProgressTracker? tracker,
+        string stopReason,
+        string phaseTextZh)
+    {
+        if (tracker == null)
+            return;
+        if (tracker.TryBuildTerminalSnapshot(
+                stopReason,
+                phaseTextZh,
+                _combat.ReviewedWorldlinesTotal,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                out long sequence) is { } snapshot)
+        {
+            CombatSolver.Api.LiveAutoPilotApi.PublishLiveSearchProgress(snapshot, sequence);
+        }
     }
 
     private static string FormatLiveActionSummary(PlanAction action)

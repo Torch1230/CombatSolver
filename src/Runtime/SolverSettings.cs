@@ -118,6 +118,30 @@ internal sealed record SolverSettingsData
     public bool StopAtAcceptableBattleHpLoss { get; init; } = true;
     public int PerformanceMigrationVersion { get; init; }
     public int MaxCombatSolveSeconds { get; init; } = SolverSettings.DefaultMaxCombatSolveSeconds;
+    [JsonIgnore]
+    public int? LiveNormalMaxCombatSolveSeconds { get; init; }
+    [JsonIgnore]
+    public int? LiveEliteMaxCombatSolveSeconds { get; init; }
+    [JsonIgnore]
+    public int? LiveBossMaxCombatSolveSeconds { get; init; }
+    [JsonIgnore]
+    public int LiveBossUnwonExtendMaxSeconds { get; init; }
+    [JsonIgnore]
+    public int LiveEliteUnwonExtendMaxSeconds { get; init; }
+    [JsonIgnore]
+    public bool LiveHallwayEarlyStopEnabled { get; init; }
+    [JsonIgnore]
+    public int LiveNormalEarlyStopHpLoss { get; init; }
+    [JsonIgnore]
+    public double LiveNormalEarlyStopMinSeconds { get; init; }
+    [JsonIgnore]
+    public double LiveNormalWinStagnationSeconds { get; init; }
+    [JsonIgnore]
+    public double LiveEliteWinStagnationSeconds { get; init; }
+    [JsonIgnore]
+    public double LiveBossWinStagnationSeconds { get; init; }
+    [JsonIgnore]
+    public double LivePaidPotionStagnationMultiplier { get; init; } = 1.5d;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SolverPerformancePreset? PerformancePreset { get; init; }
     public int? SearchMaxDegreeOfParallelism { get; init; }
@@ -173,6 +197,18 @@ internal sealed record SolverSettingsSnapshot(
     public bool PredictPotionReward { get; init; }
     public PotionHpThresholds PotionThresholds { get; init; } = PotionHpThresholds.Default;
     public int MaxCombatSolveSeconds { get; init; } = SolverSettings.DefaultMaxCombatSolveSeconds;
+    public int? LiveNormalMaxCombatSolveSeconds { get; init; }
+    public int? LiveEliteMaxCombatSolveSeconds { get; init; }
+    public int? LiveBossMaxCombatSolveSeconds { get; init; }
+    public int LiveBossUnwonExtendMaxSeconds { get; init; }
+    public int LiveEliteUnwonExtendMaxSeconds { get; init; }
+    public bool LiveHallwayEarlyStopEnabled { get; init; }
+    public int LiveNormalEarlyStopHpLoss { get; init; }
+    public double LiveNormalEarlyStopMinSeconds { get; init; }
+    public double LiveNormalWinStagnationSeconds { get; init; }
+    public double LiveEliteWinStagnationSeconds { get; init; }
+    public double LiveBossWinStagnationSeconds { get; init; }
+    public double LivePaidPotionStagnationMultiplier { get; init; } = 1.5d;
     public bool AdaptiveEscalationEnabled { get; init; } = true;
     public bool UseRustCombatKernel
     {
@@ -346,6 +382,18 @@ internal static class SolverSettings
             PredictPotionReward = data.PredictPotionReward,
             PotionThresholds = ResolvePotionThresholds(data),
             MaxCombatSolveSeconds = data.MaxCombatSolveSeconds,
+            LiveNormalMaxCombatSolveSeconds = data.LiveNormalMaxCombatSolveSeconds,
+            LiveEliteMaxCombatSolveSeconds = data.LiveEliteMaxCombatSolveSeconds,
+            LiveBossMaxCombatSolveSeconds = data.LiveBossMaxCombatSolveSeconds,
+            LiveBossUnwonExtendMaxSeconds = data.LiveBossUnwonExtendMaxSeconds,
+            LiveEliteUnwonExtendMaxSeconds = data.LiveEliteUnwonExtendMaxSeconds,
+            LiveHallwayEarlyStopEnabled = data.LiveHallwayEarlyStopEnabled,
+            LiveNormalEarlyStopHpLoss = data.LiveNormalEarlyStopHpLoss,
+            LiveNormalEarlyStopMinSeconds = data.LiveNormalEarlyStopMinSeconds,
+            LiveNormalWinStagnationSeconds = data.LiveNormalWinStagnationSeconds,
+            LiveEliteWinStagnationSeconds = data.LiveEliteWinStagnationSeconds,
+            LiveBossWinStagnationSeconds = data.LiveBossWinStagnationSeconds,
+            LivePaidPotionStagnationMultiplier = data.LivePaidPotionStagnationMultiplier,
             AdaptiveEscalationEnabled = true,
             UseRustCombatKernel = false,
         };
@@ -619,6 +667,61 @@ internal static class SolverSettings
             MinimumMaxCombatSolveSeconds,
             MaximumMaxCombatSolveSeconds,
             nameof(data.MaxCombatSolveSeconds));
+        ValidateRange(
+            data.LiveNormalMaxCombatSolveSeconds,
+            MinimumMaxCombatSolveSeconds,
+            MaximumMaxCombatSolveSeconds,
+            nameof(data.LiveNormalMaxCombatSolveSeconds));
+        ValidateRange(
+            data.LiveEliteMaxCombatSolveSeconds,
+            MinimumMaxCombatSolveSeconds,
+            MaximumMaxCombatSolveSeconds,
+            nameof(data.LiveEliteMaxCombatSolveSeconds));
+        ValidateRange(
+            data.LiveBossMaxCombatSolveSeconds,
+            MinimumMaxCombatSolveSeconds,
+            MaximumMaxCombatSolveSeconds,
+            nameof(data.LiveBossMaxCombatSolveSeconds));
+        ValidateRange(
+            data.LiveBossUnwonExtendMaxSeconds,
+            0,
+            MaximumMaxCombatSolveSeconds,
+            nameof(data.LiveBossUnwonExtendMaxSeconds));
+        ValidateRange(
+            data.LiveEliteUnwonExtendMaxSeconds,
+            0,
+            MaximumMaxCombatSolveSeconds,
+            nameof(data.LiveEliteUnwonExtendMaxSeconds));
+        ValidateRange(
+            data.LiveNormalEarlyStopHpLoss,
+            0,
+            100,
+            nameof(data.LiveNormalEarlyStopHpLoss));
+        ValidateRange(
+            data.LiveNormalEarlyStopMinSeconds,
+            0d,
+            60d,
+            nameof(data.LiveNormalEarlyStopMinSeconds));
+        ValidateRange(
+            data.LiveNormalWinStagnationSeconds,
+            0d,
+            60d,
+            nameof(data.LiveNormalWinStagnationSeconds));
+        ValidateRange(
+            data.LiveEliteWinStagnationSeconds,
+            0d,
+            120d,
+            nameof(data.LiveEliteWinStagnationSeconds));
+        ValidateRange(
+            data.LiveBossWinStagnationSeconds,
+            0d,
+            300d,
+            nameof(data.LiveBossWinStagnationSeconds));
+        ValidateRange(
+            data.LivePaidPotionStagnationMultiplier,
+            1.0d,
+            3.0d,
+            nameof(data.LivePaidPotionStagnationMultiplier));
         ValidateRange(data.SearchTimeLimitSeconds, 0.1d, 600d, nameof(data.SearchTimeLimitSeconds));
         ValidateRange(
             data.SearchMaxDegreeOfParallelism,
@@ -704,7 +807,7 @@ internal static class SolverSettings
 
     private static void ValidateRange(double? value, double minimum, double maximum, string name)
     {
-        if (value is { } actual && (actual < minimum || actual > maximum || double.IsNaN(actual)))
+        if (value is { } actual && (!double.IsFinite(actual) || actual < minimum || actual > maximum))
             throw new InvalidDataException($"{name} must be between {minimum} and {maximum}.");
     }
 

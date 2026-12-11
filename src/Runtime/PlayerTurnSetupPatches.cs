@@ -1021,6 +1021,13 @@ internal static class PlayerTurnSetupCoordinator
         SolverOverlay.ShowSearching(host, turn, active.DeployAfterSetup, SolverController.ReviewedWorldlinesTotal,
             context.RootSnapshot.PotionRewardOutlook, context.BattleDamage);
         if (manual) Entry.Logger.Info($"[CombatSolver/Test] TURN_SETUP_MANUAL_RECALCULATE_START turn={turn} native_choice_pending=true");
+        LiveSearchProgressTracker? liveTracker = SolverController.BeginLiveSearchProgress(
+            active.Combat,
+            active.Player,
+            context.DisplayNames,
+            turn,
+            context.SearchPolicy,
+            context.BattleDamage);
         Task<SolverResult> solveTask = Task.Run(() =>
         {
             BeforeChoiceSearchForTesting?.Invoke(searchToken);
@@ -1036,7 +1043,12 @@ internal static class PlayerTurnSetupCoordinator
             try
             {
                 SolverResult result = HotSearchCoordinator.Solve(context.RootSnapshot, context.DisplayNames,
-                    context.BattleDamage, context.SearchPolicy, searchToken, active.Interaction.PublishProgress);
+                    context.BattleDamage, context.SearchPolicy, searchToken, progress =>
+                    {
+                        active.Interaction.PublishProgress(progress);
+                        if (ReferenceEquals(Volatile.Read(ref _active), active))
+                            SolverController.PublishTurnSetupProgress(liveTracker, progress);
+                    });
                 SolverResult finalized = active.Interaction.FinalizeWorkerResult(result);
                 searchToken.ThrowIfCancellationRequested();
                 if (SearchProgressGuards.ShouldStoreInRouteCache(
@@ -1058,9 +1070,13 @@ internal static class PlayerTurnSetupCoordinator
             }
             SolverResult result = await solveTask;
             if (!IsCurrentActivePlan(active) || ObservePlayerChoiceProgress(active, phaseTask))
+            {
+                SolverController.PublishLiveSearchTerminal(liveTracker, "Stale", "状态已变化");
                 return false;
+            }
             if (searchToken.IsCancellationRequested)
             {
+                SolverController.PublishLiveSearchTerminal(liveTracker, "Canceled", "计算已取消");
                 active.Result = null;
                 return true;
             }
@@ -1087,6 +1103,7 @@ internal static class PlayerTurnSetupCoordinator
             }
             active.Choices.RecordPlanReady();
             SolverController.ShowTurnSetupResultPreview(host, result);
+            SolverController.PublishLiveSearchDone(liveTracker, result);
             if (completed?.StopAfterResult == true)
             {
                 active.TakeoverRequested = false;
@@ -1104,11 +1121,16 @@ internal static class PlayerTurnSetupCoordinator
         }
         catch (OperationCanceledException) when (searchToken.IsCancellationRequested)
         {
+            if (active.PlayerAdvancedChoice)
+                SolverController.PublishLiveSearchTerminal(liveTracker, "Stale", "状态已变化");
+            else
+                SolverController.PublishLiveSearchTerminal(liveTracker, "Canceled", "计算已取消");
             active.Result = null;
             return IsCurrentActivePlan(active) && !active.PlayerAdvancedChoice;
         }
         catch
         {
+            SolverController.PublishLiveSearchTerminal(liveTracker, "Failed", "计算失败");
             if (CanPublishForPlan(active)) SearchCompletionNotifier.Notify(SearchCompletionNotificationKind.Failed);
             throw;
         }
@@ -1156,7 +1178,7 @@ internal static class PlayerTurnSetupCoordinator
         return true;
     }
 
-    private static bool RequiresSolverChoice(Player player)
+    internal static bool RequiresSolverChoice(Player player)
     {
         int turn = player.PlayerCombatState?.TurnNumber ?? 0;
         if (turn <= 1 && player.Creature.CombatState is CombatState
@@ -1164,7 +1186,8 @@ internal static class PlayerTurnSetupCoordinator
             return true;
         if (player.Relics.Any(relic => !relic.IsMelted
                 && (relic is ToastyMittens
-                    || turn <= 1 && relic is Toolbox or ChoicesParadox or GamblingChip)))
+                    || turn <= 1 && relic is Toolbox or ChoicesParadox or GamblingChip
+                    || turn > 1 && relic is HistoryCourse)))
         {
             return true;
         }
@@ -1174,10 +1197,13 @@ internal static class PlayerTurnSetupCoordinator
                     or ToolsOfTheTradePower
                     or TyrannyPower
                     or MayhemPower
-                    or StratagemPower))
+                    or StratagemPower
+                    or HellraiserPower))
         {
             return true;
         }
+        if (turn > 1)
+            return false;
         PlayerCombatState state = player.PlayerCombatState
             ?? throw new InvalidOperationException("回合准备选牌检测时玩家没有战斗牌堆。");
         return state.Hand.Cards

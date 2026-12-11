@@ -6,10 +6,55 @@ using CombatSolver.HotKernel;
 
 namespace CombatSolver.HotSearch;
 
+internal enum DeterministicStopKind
+{
+    None = 0,
+    BaseNodeLimit = 1,
+    ExtendedNodeLimit = 2,
+    ExtendedFirstWin = 3,
+    Stagnation = 4,
+    HallwayEarlyStop = 5,
+    SafetyWatchdog = 6,
+}
+
 internal sealed class HotSearchBudget
 {
     private readonly Stopwatch _clock;
-    public readonly long SoftTimeBudgetMilliseconds;
+    private readonly long _baseSoftBudgetMs;
+    private readonly long _maxExtendedBudgetMs;
+    private readonly long _winStagnationMs;
+    private readonly long _paidPotionStagnationMs;
+    private readonly long _winStagnationMinMs;
+    private readonly bool _detMode;
+    private readonly long _safetyWatchdogMs;
+    private readonly bool _detStagnationEnabled;
+    private readonly int _detWinStagPasses;
+    private readonly int _detPaidStagPasses;
+    private readonly long _detWinStagNodes;
+    private readonly long _detPaidStagNodes;
+    private readonly long _detMinEarlyStopNodes;
+    private readonly long _detBaseTotalNodes;
+    private readonly long _detUnwonExtendTotalNodes;
+    private readonly List<string>? _boundaryTrace;
+    private long _softTimeBudgetMilliseconds;
+    private long _detEffectiveTotalNodes;
+    private long _detCommittedParents;
+    private int _detFullPassCount;
+    private int _detActiveFullPassOrdinal;
+    private bool _detStagnationArmed;
+    private bool _detHasSafeWin;
+    private bool _detSafeWinUsedPaidPotion;
+    private int _detLastSafeWinImproveFullPass;
+    private long _detLastSafeWinImproveCommittedParents;
+    private DeterministicStopKind _detStopKind;
+    private int _watchdogHit;
+    private int _hasVictory;
+    private int _extended;
+    private int _stagnationArmed;
+    private int _hasSafeWinForStagnation;
+    private int _safeWinUsedPaidPotion;
+    private long _lastSafeWinImproveMs;
+    private int _stagnationTriggered;
     public readonly CancellationToken CancellationToken;
     public readonly SearchInteractionState? Interaction;
 
@@ -17,19 +62,332 @@ internal sealed class HotSearchBudget
         Stopwatch clock,
         long softTimeBudgetMilliseconds,
         CancellationToken cancellationToken,
-        SearchInteractionState? interaction = null)
+        SearchInteractionState? interaction = null,
+        long maxExtendedBudgetMilliseconds = 0,
+        long winStagnationMilliseconds = 0,
+        long paidPotionStagnationMilliseconds = 0,
+        long winStagnationMinMilliseconds = 0,
+        bool deterministicNodeMode = false,
+        long safetyWatchdogMilliseconds = 0,
+        bool deterministicStagnationEnabled = false,
+        int deterministicWinStagnationPasses = 0,
+        int deterministicPaidPotionStagnationPasses = 0,
+        long deterministicWinStagnationNodes = 0,
+        long deterministicPaidPotionStagnationNodes = 0,
+        long deterministicMinNodesBeforeEarlyStop = 0,
+        long deterministicBaseTotalNodes = 0,
+        long deterministicUnwonExtendTotalNodes = 0,
+        bool captureBoundaryTrace = false)
     {
         _clock = clock;
-        SoftTimeBudgetMilliseconds = Math.Max(1L, softTimeBudgetMilliseconds);
+        _detMode = deterministicNodeMode;
+        _baseSoftBudgetMs = Math.Max(1L, softTimeBudgetMilliseconds);
+        _maxExtendedBudgetMs = _detMode ? _baseSoftBudgetMs : Math.Max(_baseSoftBudgetMs, maxExtendedBudgetMilliseconds);
+        _softTimeBudgetMilliseconds = _baseSoftBudgetMs;
+        _winStagnationMs = _detMode ? 0L : Math.Max(0L, winStagnationMilliseconds);
+        _paidPotionStagnationMs = _detMode ? 0L : Math.Max(_winStagnationMs, paidPotionStagnationMilliseconds);
+        _winStagnationMinMs = _detMode ? 0L : Math.Max(0L, winStagnationMinMilliseconds);
+        _safetyWatchdogMs = _detMode ? Math.Max(0L, safetyWatchdogMilliseconds) : 0L;
+        _detWinStagPasses = _detMode ? Math.Max(0, deterministicWinStagnationPasses) : 0;
+        _detPaidStagPasses = _detMode
+            ? (deterministicPaidPotionStagnationPasses > 0
+                ? Math.Max(_detWinStagPasses, deterministicPaidPotionStagnationPasses)
+                : _detWinStagPasses)
+            : 0;
+        _detWinStagNodes = _detMode ? Math.Max(0L, deterministicWinStagnationNodes) : 0L;
+        _detPaidStagNodes = _detMode
+            ? (deterministicPaidPotionStagnationNodes > 0
+                ? Math.Max(_detWinStagNodes, deterministicPaidPotionStagnationNodes)
+                : _detWinStagNodes)
+            : 0L;
+        _detStagnationEnabled = _detMode && deterministicStagnationEnabled
+            && (_detWinStagPasses > 0 || _detWinStagNodes > 0 || _detPaidStagPasses > 0 || _detPaidStagNodes > 0);
+        _detMinEarlyStopNodes = _detMode ? Math.Max(0L, deterministicMinNodesBeforeEarlyStop) : 0L;
+        _detBaseTotalNodes = _detMode ? Math.Max(0L, deterministicBaseTotalNodes) : 0L;
+        _detUnwonExtendTotalNodes = _detMode && _detBaseTotalNodes > 0L && deterministicUnwonExtendTotalNodes > _detBaseTotalNodes
+            ? deterministicUnwonExtendTotalNodes
+            : _detBaseTotalNodes;
+        _detEffectiveTotalNodes = _detBaseTotalNodes;
+        _boundaryTrace = _detMode && captureBoundaryTrace ? new List<string>(32) : null;
         CancellationToken = cancellationToken;
         Interaction = interaction;
     }
 
+    public bool IsDeterministicNodeMode => _detMode;
+    public bool IsDeterministicStagnationActive => _detStagnationEnabled;
+    public DeterministicStopKind DetStopKind => _detStopKind;
+    public bool IsDeterministicStopTriggered => _detMode && _detStopKind != DeterministicStopKind.None;
+    public bool IsSafetyWatchdogTriggered => Volatile.Read(ref _watchdogHit) != 0;
+    public long DeterministicCommittedParents => _detCommittedParents;
+    public long DeterministicBaseTotalNodes => _detBaseTotalNodes;
+    public long DeterministicEffectiveTotalNodes => _detEffectiveTotalNodes;
+    public bool IsSafetyWatchdogExpired
+    {
+        get
+        {
+            if (!_detMode || _safetyWatchdogMs <= 0L)
+                return false;
+            if (Volatile.Read(ref _watchdogHit) != 0)
+                return true;
+            if (_clock.ElapsedMilliseconds >= _safetyWatchdogMs)
+            {
+                Volatile.Write(ref _watchdogHit, 1);
+                if (_detStopKind == DeterministicStopKind.None)
+                    _detStopKind = DeterministicStopKind.SafetyWatchdog;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public long BaseSoftBudgetMilliseconds => _baseSoftBudgetMs;
+    public long MaxExtendedBudgetMilliseconds => _maxExtendedBudgetMs;
+    // Strictly legacy wall-clock dynamic stop gate: never set under det_node_v1 so ParentBatchSize=32
+    // mid-wave ProcessVictories cannot alter canonical wave boundaries or Plan B default-OFF parity.
+    public bool HasDynamicStopConditions => !_detMode && (_maxExtendedBudgetMs > _baseSoftBudgetMs || _winStagnationMs > 0L);
+    public long EffectiveSoftBudgetMilliseconds => Volatile.Read(ref _softTimeBudgetMilliseconds);
+    public long SoftTimeBudgetMilliseconds => Volatile.Read(ref _softTimeBudgetMilliseconds);
+    public bool IsExtended => Volatile.Read(ref _extended) != 0;
+    public bool IsExtendedAndWon =>
+        !_detMode
+        && Volatile.Read(ref _extended) != 0
+        && Volatile.Read(ref _hasVictory) != 0
+        && _clock.ElapsedMilliseconds >= _baseSoftBudgetMs;
+    public bool IsStagnationTriggered => Volatile.Read(ref _stagnationTriggered) != 0;
     public long ElapsedMilliseconds => _clock.ElapsedMilliseconds;
     public TimeSpan Elapsed => _clock.Elapsed;
-    public bool IsTimeExpired => _clock.ElapsedMilliseconds >= SoftTimeBudgetMilliseconds;
     public bool IsCanceled => CancellationToken.IsCancellationRequested;
     public bool IsTakeoverRequested => Interaction?.CurrentTakeoverRequest != null;
+
+    public void RecordBoundaryTrace(string entry)
+        => _boundaryTrace?.Add(entry);
+
+    public IReadOnlyList<string>? SnapshotBoundaryTrace()
+        => _boundaryTrace == null ? null : _boundaryTrace.ToArray();
+
+    public void BeginDeterministicPass(bool isFullPass)
+    {
+        if (!_detMode)
+            return;
+        _detActiveFullPassOrdinal = isFullPass ? _detFullPassCount + 1 : _detFullPassCount;
+    }
+
+    public void SyncDeterministicCommittedParents(long cumulativeCommittedParents)
+    {
+        if (!_detMode)
+            return;
+        _detCommittedParents = cumulativeCommittedParents;
+    }
+
+    public void CompleteDeterministicFullPass(long cumulativeCommittedParents, int completedFullPasses)
+    {
+        if (!_detMode)
+            return;
+        _detCommittedParents = cumulativeCommittedParents;
+        _detFullPassCount = completedFullPasses;
+        _detActiveFullPassOrdinal = completedFullPasses;
+        if (_detStagnationEnabled && completedFullPasses >= 1)
+            _detStagnationArmed = true;
+    }
+
+    public void MarkDeterministicHallwayEarlyStop()
+    {
+        if (_detMode && _detStopKind == DeterministicStopKind.None)
+            _detStopKind = DeterministicStopKind.HallwayEarlyStop;
+    }
+
+    public DeterministicStopKind EvaluateDeterministicBoundary(
+        bool allowStagnation,
+        bool allowExtendedFirstWin,
+        out bool justExtended,
+        bool allowExtension = true)
+    {
+        justExtended = false;
+        if (!_detMode)
+            return DeterministicStopKind.None;
+        if (IsSafetyWatchdogExpired)
+        {
+            _detStopKind = DeterministicStopKind.SafetyWatchdog;
+            return _detStopKind;
+        }
+        if (_detStopKind != DeterministicStopKind.None)
+            return _detStopKind;
+
+        if (allowExtendedFirstWin
+            && Volatile.Read(ref _extended) != 0
+            && Volatile.Read(ref _hasVictory) != 0)
+        {
+            _detStopKind = DeterministicStopKind.ExtendedFirstWin;
+            return _detStopKind;
+        }
+
+        if (_detEffectiveTotalNodes > 0L && _detCommittedParents >= _detEffectiveTotalNodes)
+        {
+            bool canExtend = _detUnwonExtendTotalNodes > _detEffectiveTotalNodes
+                && _detCommittedParents < _detUnwonExtendTotalNodes
+                && Volatile.Read(ref _hasVictory) == 0;
+            if (canExtend)
+            {
+                if (!allowExtension)
+                    return DeterministicStopKind.None;
+                _detEffectiveTotalNodes = _detUnwonExtendTotalNodes;
+                Volatile.Write(ref _extended, 1);
+                justExtended = true;
+            }
+            else
+            {
+                _detStopKind = Volatile.Read(ref _extended) != 0
+                    ? DeterministicStopKind.ExtendedNodeLimit
+                    : DeterministicStopKind.BaseNodeLimit;
+                return _detStopKind;
+            }
+        }
+
+        if (allowStagnation && _detStagnationEnabled && _detStagnationArmed && _detHasSafeWin)
+        {
+            int reqPasses = _detSafeWinUsedPaidPotion ? _detPaidStagPasses : _detWinStagPasses;
+            long reqNodes = _detSafeWinUsedPaidPotion ? _detPaidStagNodes : _detWinStagNodes;
+            // Explicit positive-threshold guard: (0 && 0) can never trigger stopping.
+            if ((reqPasses > 0 || reqNodes > 0)
+                && _detCommittedParents >= _detMinEarlyStopNodes
+                && (reqPasses <= 0 || (_detFullPassCount - _detLastSafeWinImproveFullPass) >= reqPasses)
+                && (reqNodes <= 0 || (_detCommittedParents - _detLastSafeWinImproveCommittedParents) >= reqNodes))
+            {
+                Volatile.Write(ref _stagnationTriggered, 1);
+                _detStopKind = DeterministicStopKind.Stagnation;
+                return _detStopKind;
+            }
+        }
+
+        return DeterministicStopKind.None;
+    }
+
+    public void NotifyVictory()
+        => Volatile.Write(ref _hasVictory, 1);
+
+    public void ArmStagnationAfterPass()
+    {
+        if (!_detMode && _winStagnationMs > 0L)
+            Volatile.Write(ref _stagnationArmed, 1);
+    }
+
+    public void NotifySafeWinImprovement(bool usedPaidPotion)
+    {
+        if (_detMode)
+        {
+            if (!_detStagnationEnabled)
+                return;
+            _detLastSafeWinImproveFullPass = _detActiveFullPassOrdinal;
+            _detLastSafeWinImproveCommittedParents = _detCommittedParents;
+            _detSafeWinUsedPaidPotion = usedPaidPotion;
+            _detHasSafeWin = true;
+            Volatile.Write(ref _stagnationTriggered, 0);
+            if (_detStopKind == DeterministicStopKind.Stagnation)
+                _detStopKind = DeterministicStopKind.None;
+            return;
+        }
+        if (_winStagnationMs <= 0L)
+            return;
+        // Write timestamp and paid-potion flag before arming _hasSafeWinForStagnation,
+        // and advance timestamp before clearing paid-potion so a paid->unpaid drop cannot
+        // momentarily compare a stale timestamp against the shorter threshold.
+        Volatile.Write(ref _lastSafeWinImproveMs, _clock.ElapsedMilliseconds);
+        Volatile.Write(ref _safeWinUsedPaidPotion, usedPaidPotion ? 1 : 0);
+        Volatile.Write(ref _hasSafeWinForStagnation, 1);
+        Volatile.Write(ref _stagnationTriggered, 0);
+    }
+
+    public bool CheckStagnationExpired()
+    {
+        if (_detMode)
+            return _detStopKind == DeterministicStopKind.Stagnation;
+        if (_winStagnationMs <= 0L)
+            return false;
+        if (Volatile.Read(ref _stagnationTriggered) != 0)
+            return true;
+        if (Volatile.Read(ref _stagnationArmed) == 0
+            || Volatile.Read(ref _hasSafeWinForStagnation) == 0)
+        {
+            return false;
+        }
+        long requiredMs = Volatile.Read(ref _safeWinUsedPaidPotion) != 0
+            ? _paidPotionStagnationMs
+            : _winStagnationMs;
+        if (requiredMs <= 0L)
+            return false;
+        long elapsed = _clock.ElapsedMilliseconds;
+        if (elapsed < _winStagnationMinMs)
+            return false;
+        if (elapsed - Volatile.Read(ref _lastSafeWinImproveMs) < requiredMs)
+            return false;
+        Volatile.Write(ref _stagnationTriggered, 1);
+        return true;
+    }
+
+    public bool IsTimeExpired
+    {
+        get
+        {
+            // Under det_node_v1, BudgetOverrideMilliseconds never trips wall-clock expiry;
+            // only the separate safety watchdog aborts runaway hangs.
+            if (_detMode)
+                return IsSafetyWatchdogExpired;
+            if (IsExtendedAndWon)
+                return true;
+            if (CheckStagnationExpired())
+                return true;
+            long elapsed = _clock.ElapsedMilliseconds;
+            long current = Volatile.Read(ref _softTimeBudgetMilliseconds);
+            if (elapsed < current)
+                return false;
+            if (_maxExtendedBudgetMs > current && Volatile.Read(ref _hasVictory) == 0)
+            {
+                long prev = Interlocked.CompareExchange(
+                    ref _softTimeBudgetMilliseconds,
+                    _maxExtendedBudgetMs,
+                    current);
+                if (prev == current || Volatile.Read(ref _softTimeBudgetMilliseconds) > current)
+                {
+                    Volatile.Write(ref _extended, 1);
+                    if (Volatile.Read(ref _hasVictory) != 0)
+                        return true;
+                    return elapsed >= _maxExtendedBudgetMs;
+                }
+            }
+            return elapsed >= Volatile.Read(ref _softTimeBudgetMilliseconds);
+        }
+    }
+}
+
+internal sealed class HotSafeWinTracker(in HotSearchPolicy rootPolicy, HotSearchBudget budget)
+{
+    private readonly HotSearchPolicy _rootPolicy = rootPolicy;
+    private readonly HotSearchBudget _budget = budget;
+    private bool _hasBest;
+    private HotRouteKey _bestKey;
+
+    public void ObserveKey(in HotRouteKey globalKey)
+    {
+        if (!globalKey.Won || !globalKey.Survives || globalKey.DeathSaveUseCount != 0)
+            return;
+        if (!HotPotionPolicy.SatisfiesHardConstraints(in globalKey, in _rootPolicy))
+            return;
+        if (!_hasBest || HotRouteQuality.IsBetterAcrossMembers(in globalKey, in _bestKey, in _rootPolicy))
+        {
+            _hasBest = true;
+            _bestKey = globalKey;
+            _budget.NotifySafeWinImprovement(globalKey.OptionalPaidPotionCount > 0);
+        }
+    }
+
+    public void ObserveArenaNode(HotNodeArena nodeArena, int nodeId)
+    {
+        if (nodeId < 0)
+            return;
+        ref readonly HotSearchNode node = ref nodeArena.GetRef(nodeId);
+        HotRouteKey globalKey = HotRouteQuality.Capture(in node, in _rootPolicy);
+        ObserveKey(in globalKey);
+    }
 }
 
 internal readonly record struct HotPassOutcome(
@@ -63,7 +421,9 @@ internal readonly record struct HotPassOutcome(
     HotTrackUpperBound DroppedZeroPaidUpperBound = default,
     HotTrackUpperBound DroppedPaidUpperBound = default,
     bool DroppedAnyUnprovenWin = false,
-    bool HardPotionConstraintBypassedByPrePlayVictory = false);
+    bool HardPotionConstraintBypassedByPrePlayVictory = false,
+    int PeakNodeArenaCount = 0,
+    int PeakChoiceArenaCount = 0);
 
 /// <summary>Runs the bounded search prefix and deterministic portfolio under one request deadline.</summary>
 internal static class HotSearchCoordinator
@@ -103,9 +463,13 @@ internal static class HotSearchCoordinator
         in HotSearchPolicy hotPolicy,
         short[] rootPotionCosts,
         Stopwatch requestClock,
+        HotSearchBudget budget,
+        int effectiveDop,
         Action<SolverProgress> progressCallback)
     {
         private readonly HotSearchPolicy _hotPolicy = hotPolicy;
+        private readonly HotSearchBudget _budget = budget;
+        private readonly int _effectiveDop = effectiveDop;
         private bool _hasBest;
         private HotRouteKey _bestKey;
         private bool _bestWon;
@@ -113,14 +477,20 @@ internal static class HotSearchCoordinator
         private int _bestCompletedTurn = -1;
         private int _candidateVersion;
         private long _lastMaterializeMs = -HotSearchConstants.ProgressUiIntervalMilliseconds;
-        private long _lastPublishMs = -HotSearchConstants.ProgressUiIntervalMilliseconds;
+        private long _lastProgressPublishMs = -HotSearchConstants.ProgressScalarIntervalMilliseconds;
         private SearchPhaseKind _lastPublishedPhaseKind = SearchPhaseKind.None;
         private int _lastPublishedFocusTurn = -1;
+        private bool _lastPublishedExtended;
         private SolverResult? _cachedResult;
         private SolverInterimResult? _cachedInterim;
         private SolverCurrentTurnPreview? _cachedCurrentTurnPreview;
         private SolverSpeculativeRoutePreview? _cachedSpeculativePreview;
         private SolverRouteAdoptionSeed? _cachedAdoptionSeed;
+
+        public bool HasBest => _hasBest;
+        public bool HasUnpublishedExtension => _budget.IsExtended && !_lastPublishedExtended;
+        public bool IsMaterializeDue(long nowMs)
+            => nowMs - _lastMaterializeMs >= HotSearchConstants.ProgressUiIntervalMilliseconds;
 
         public SolverResult? TryMaterializeCurrentTurnAdoption()
             => _cachedResult?.CloneForAdoption(SolverResultScope.CurrentTurnAdoption);
@@ -178,7 +548,10 @@ internal static class HotSearchCoordinator
             _bestCompletedOngoing = completedOngoing;
             _bestCompletedTurn = completedTurn;
             _cachedResult = template;
-            _cachedInterim = HotRouteQuality.ToInterimResult(in globalKey, in _hotPolicy);
+            _cachedInterim = HotRouteQuality.ToInterimResult(in globalKey, in _hotPolicy) with
+            {
+                OnlyDeathRoutesFound = materialized.OnlyDeathRoutesFound,
+            };
             _cachedCurrentTurnPreview = currentTurn;
             _cachedSpeculativePreview = speculative;
             _cachedAdoptionSeed = seed;
@@ -224,7 +597,11 @@ internal static class HotSearchCoordinator
             long nowMs = requestClock.ElapsedMilliseconds;
             bool firstEver = !_hasBest;
             bool firstWin = won && !_bestWon;
-            if (!forceImmediate && !firstEver && !firstWin
+            bool materialQualityJump = _hasBest && (
+                (won && !_bestWon)
+                || (won == _bestWon && globalKey.ProjectedBattleHpLost < _bestKey.ProjectedBattleHpLost)
+                || (won == _bestWon && globalKey.OptionalPaidPotionCount < _bestKey.OptionalPaidPotionCount));
+            if (!forceImmediate && !firstEver && !firstWin && !materialQualityJump
                 && nowMs - _lastMaterializeMs < HotSearchConstants.ProgressUiIntervalMilliseconds)
             {
                 return false;
@@ -300,18 +677,25 @@ internal static class HotSearchCoordinator
             int phaseFocusTurn,
             int requestBudgetMs,
             SolverInterimResult? fallbackInterim,
-            bool force)
+            bool force,
+            int passIndex = 0,
+            long transpositionPrunes = 0,
+            int activeTranspositionEntries = 0)
         {
             long nowMs = requestClock.ElapsedMilliseconds;
+            bool extendedNow = _budget.IsExtended;
+            bool extendedFlipped = extendedNow && !_lastPublishedExtended;
             bool phaseChanged = phaseKind != _lastPublishedPhaseKind || phaseFocusTurn != _lastPublishedFocusTurn;
-            if (!force && !phaseChanged
-                && nowMs - _lastPublishMs < HotSearchConstants.ProgressUiIntervalMilliseconds)
+            if (!force && !phaseChanged && !extendedFlipped
+                && nowMs - _lastProgressPublishMs < HotSearchConstants.ProgressScalarIntervalMilliseconds)
             {
                 return;
             }
-            _lastPublishMs = nowMs;
+            _lastProgressPublishMs = nowMs;
             _lastPublishedPhaseKind = phaseKind;
             _lastPublishedFocusTurn = phaseFocusTurn;
+            _lastPublishedExtended = extendedNow;
+            long effectiveBudgetMs = _budget.EffectiveSoftBudgetMilliseconds;
             progressCallback(new SolverProgress(
                 StartTurnNumber: _hotPolicy.StartTurnNumber,
                 CurrentTurnNumber: currentTurn,
@@ -328,9 +712,19 @@ internal static class HotSearchCoordinator
                 CurrentTurnPreview: _cachedCurrentTurnPreview,
                 SpeculativeRoutePreview: _cachedSpeculativePreview,
                 RouteAdoptionSeed: _cachedAdoptionSeed,
-                RequestBudgetMilliseconds: requestBudgetMs,
+                RequestBudgetMilliseconds: (int)Math.Min(int.MaxValue, effectiveBudgetMs > 0 ? effectiveBudgetMs : requestBudgetMs),
                 PhaseKind: phaseKind,
-                PhaseFocusTurn: phaseFocusTurn));
+                PhaseFocusTurn: phaseFocusTurn)
+            {
+                PassIndex = passIndex,
+                BaseBudgetMilliseconds = _budget.BaseSoftBudgetMilliseconds,
+                MaxExtendedBudgetMilliseconds = _budget.MaxExtendedBudgetMilliseconds,
+                EffectiveBudgetMilliseconds = effectiveBudgetMs,
+                IsExtended = extendedNow,
+                EffectiveDop = _effectiveDop,
+                TranspositionPrunes = transpositionPrunes,
+                ActiveTranspositionEntries = activeTranspositionEntries,
+            });
         }
     }
 
@@ -341,7 +735,8 @@ internal static class HotSearchCoordinator
     internal static (int Boundary, int MidTurn) EarlyWidths(int beamWidth)
     {
         int ceiling = beamWidth <= HotSearchConstants.MaxBeamWidth
-            ? HotSearchConstants.MaxBeamWidth : Math.Min(1_920, beamWidth * 5 / 4);
+            ? HotSearchConstants.MaxBeamWidth
+            : (beamWidth <= 1_920 ? Math.Min(1_920, beamWidth * 5 / 4) : beamWidth);
         return (Math.Min(ceiling, beamWidth * 3 / 2), Math.Min(ceiling, beamWidth * 5 / 4));
     }
 
@@ -596,47 +991,133 @@ internal static class HotSearchCoordinator
     }
 
     internal static SolverSearchProfile? WidenAfter(
-        SolverSearchProfile profile, in HotPassOutcome pass, int widthCeiling, bool victoryHasUpside)
+        SolverSearchProfile profile,
+        in HotPassOutcome pass,
+        int widthCeiling,
+        bool victoryHasUpside,
+        int memberNodeCeiling = MemberNodeCeiling,
+        bool allowHorizonWiden = false,
+        bool deterministicMode = false)
     {
         if (pass.Stats.HardCapacityLimitReached)
             return null;
 
-        bool hitNodeLimit = pass.Stats.HitParentLimit || pass.Stats.HitTurnNodeLimit;
-        int nodes = hitNodeLimit ? Math.Min(MemberNodeCeiling, profile.MaxExpandedNodes * 2) : profile.MaxExpandedNodes;
-        int piles = pass.Stats.HitPileChoiceLimit ? Math.Min(64, profile.MaxPileChoiceBranchesPerAction + 8) : profile.MaxPileChoiceBranchesPerAction;
-        int hand = pass.Stats.HitHandChoiceLimit ? Math.Min(64, profile.MaxHandChoiceBranchesPerAction + 8) : profile.MaxHandChoiceBranchesPerAction;
-        if (nodes != profile.MaxExpandedNodes || piles != profile.MaxPileChoiceBranchesPerAction
-            || hand != profile.MaxHandChoiceBranchesPerAction)
+        if (!deterministicMode)
+        {
+            bool hitNodeLimit = pass.Stats.HitParentLimit || pass.Stats.HitTurnNodeLimit;
+            int nodes = hitNodeLimit ? Math.Min(MemberNodeCeiling, profile.MaxExpandedNodes * 2) : profile.MaxExpandedNodes;
+            int piles = pass.Stats.HitPileChoiceLimit ? Math.Min(64, profile.MaxPileChoiceBranchesPerAction + 8) : profile.MaxPileChoiceBranchesPerAction;
+            int hand = pass.Stats.HitHandChoiceLimit ? Math.Min(64, profile.MaxHandChoiceBranchesPerAction + 8) : profile.MaxHandChoiceBranchesPerAction;
+            if (nodes != profile.MaxExpandedNodes || piles != profile.MaxPileChoiceBranchesPerAction
+                || hand != profile.MaxHandChoiceBranchesPerAction)
+            {
+                return profile with
+                {
+                    MaxExpandedNodes = nodes,
+                    MaxPileChoiceBranchesPerAction = piles,
+                    MaxHandChoiceBranchesPerAction = hand,
+                };
+            }
+
+            bool canWidenBeam = pass.StopReason == SearchStopReason.PrunedFrontierExhausted
+                || (pass.StopReason == SearchStopReason.PostVictoryTurnLimit && victoryHasUpside);
+            if (!hitNodeLimit && pass.Stats.HitBeamLimit && canWidenBeam)
+            {
+                int nextRung = profile.BeamWidth < 960 ? 960 : profile.BeamWidth + 320;
+                if (nextRung <= widthCeiling)
+                    return WidenBeam(profile, nextRung);
+            }
+
+            return null;
+        }
+
+        // det_node_v1 widening: unified node ceiling (no 2M WidenBeam clamp), no mixed-cap
+        // stranding when HitTurnNodeLimit coincides with a horizon stop, and strict monotone
+        // advancement across bounded dimensions to guarantee finite termination.
+        int effectiveNodeCeiling = Math.Max(profile.MaxExpandedNodes, Math.Max(1, memberNodeCeiling));
+        bool detHitNodeLimit = pass.Stats.HitParentLimit || pass.Stats.HitTurnNodeLimit;
+        int detNodes = detHitNodeLimit
+            ? Math.Max(profile.MaxExpandedNodes, (int)Math.Min((long)effectiveNodeCeiling, (long)profile.MaxExpandedNodes * 2L))
+            : profile.MaxExpandedNodes;
+        int detPiles = pass.Stats.HitPileChoiceLimit
+            ? Math.Max(profile.MaxPileChoiceBranchesPerAction, Math.Min(64, profile.MaxPileChoiceBranchesPerAction + 8))
+            : profile.MaxPileChoiceBranchesPerAction;
+        int detHand = pass.Stats.HitHandChoiceLimit
+            ? Math.Max(profile.MaxHandChoiceBranchesPerAction, Math.Min(64, profile.MaxHandChoiceBranchesPerAction + 8))
+            : profile.MaxHandChoiceBranchesPerAction;
+        if (detNodes > profile.MaxExpandedNodes
+            || detPiles > profile.MaxPileChoiceBranchesPerAction
+            || detHand > profile.MaxHandChoiceBranchesPerAction)
         {
             return profile with
             {
-                MaxExpandedNodes = nodes,
-                MaxPileChoiceBranchesPerAction = piles,
-                MaxHandChoiceBranchesPerAction = hand,
+                MaxExpandedNodes = detNodes,
+                MaxPileChoiceBranchesPerAction = detPiles,
+                MaxHandChoiceBranchesPerAction = detHand,
             };
         }
 
-        bool canWidenBeam = pass.StopReason == SearchStopReason.PrunedFrontierExhausted
-            || (pass.StopReason == SearchStopReason.PostVictoryTurnLimit && victoryHasUpside);
-        if (!hitNodeLimit && pass.Stats.HitBeamLimit && canWidenBeam)
+        bool isHorizonStop = pass.StopReason is SearchStopReason.TurnLimit
+            or SearchStopReason.BossStagnation
+            or SearchStopReason.ProgressStall;
+        bool canWidenOnHorizon = allowHorizonWiden && isHorizonStop;
+        bool detCanWidenBeam = pass.StopReason == SearchStopReason.PrunedFrontierExhausted
+            || (pass.StopReason == SearchStopReason.PostVictoryTurnLimit && victoryHasUpside)
+            || canWidenOnHorizon;
+        bool blockedByNodeCap = (pass.Stats.HitParentLimit && !(canWidenOnHorizon && pass.Stats.HitTurnNodeLimit))
+            || (pass.Stats.HitTurnNodeLimit && !canWidenOnHorizon);
+        bool needsBeamWiden = pass.Stats.HitBeamLimit
+            || (canWidenOnHorizon && pass.Stats.HitTurnNodeLimit);
+        if (!blockedByNodeCap && needsBeamWiden && detCanWidenBeam)
         {
             int nextRung = profile.BeamWidth < 960 ? 960 : profile.BeamWidth + 320;
-            if (nextRung <= widthCeiling)
-                return WidenBeam(profile, nextRung);
+            if (nextRung > profile.BeamWidth && nextRung <= widthCeiling)
+            {
+                SolverSearchProfile widened = WidenBeam(profile, nextRung, effectiveNodeCeiling, deterministicMode: true);
+                if (IsStrictProfileAdvance(profile, widened))
+                    return widened;
+            }
         }
 
         return null;
     }
 
+    internal static bool IsStrictProfileAdvance(SolverSearchProfile previous, SolverSearchProfile next)
+        => next.BeamWidth >= previous.BeamWidth
+            && next.MaxExpandedNodes >= previous.MaxExpandedNodes
+            && next.MaxPileChoiceBranchesPerAction >= previous.MaxPileChoiceBranchesPerAction
+            && next.MaxHandChoiceBranchesPerAction >= previous.MaxHandChoiceBranchesPerAction
+            && (next.BeamWidth > previous.BeamWidth
+                || next.MaxExpandedNodes > previous.MaxExpandedNodes
+                || next.MaxPileChoiceBranchesPerAction > previous.MaxPileChoiceBranchesPerAction
+                || next.MaxHandChoiceBranchesPerAction > previous.MaxHandChoiceBranchesPerAction);
+
     private const int MemberNodeCeiling = 2_000_000;
 
-    private static SolverSearchProfile WidenBeam(SolverSearchProfile profile, int width)
-        => profile with
+    internal static SolverSearchProfile WidenBeam(
+        SolverSearchProfile profile,
+        int width,
+        int nodeCeiling = MemberNodeCeiling,
+        bool deterministicMode = false)
+    {
+        if (!deterministicMode)
         {
-            BeamWidth = width,
-            MaxExpandedNodes = (int)Math.Min(MemberNodeCeiling,
-                ((long)profile.MaxExpandedNodes * width + profile.BeamWidth - 1) / profile.BeamWidth),
+            return profile with
+            {
+                BeamWidth = width,
+                MaxExpandedNodes = (int)Math.Min(MemberNodeCeiling,
+                    ((long)profile.MaxExpandedNodes * width + profile.BeamWidth - 1) / profile.BeamWidth),
+            };
+        }
+
+        int effectiveCeiling = Math.Max(profile.MaxExpandedNodes, Math.Max(1, nodeCeiling));
+        long scaled = ((long)profile.MaxExpandedNodes * width + profile.BeamWidth - 1) / profile.BeamWidth;
+        return profile with
+        {
+            BeamWidth = Math.Max(profile.BeamWidth, width),
+            MaxExpandedNodes = (int)Math.Min(effectiveCeiling, Math.Max(profile.MaxExpandedNodes, scaled)),
         };
+    }
 
     private const int Stage3bRescueWidth = 160;
     private const int Stage3bRescueNodes = 650_000;
@@ -685,7 +1166,16 @@ internal static class HotSearchCoordinator
 
         long softBudgetMs = Math.Max(1L, policy.BudgetOverrideMilliseconds ?? policy.Profile.SoftTimeBudgetMilliseconds);
         int maxNodes = Math.Max(1, policy.Profile.MaxExpandedNodes);
-        HotSearchBudget budget = new(requestClock, softBudgetMs, cancellationToken);
+        bool detMode = policy.DeterministicNodeBudgetEnabled;
+        long detWatchdogMs = detMode && policy.DeterministicSafetyWatchdogMilliseconds is int sWd && sWd > 0 ? sWd : 0L;
+        HotSearchBudget budget = new(
+            requestClock,
+            softBudgetMs,
+            cancellationToken,
+            deterministicNodeMode: detMode,
+            safetyWatchdogMilliseconds: detWatchdogMs,
+            deterministicBaseTotalNodes: detMode ? policy.DeterministicBaseTotalNodes : 0L,
+            captureBoundaryTrace: detMode && policy.CaptureDeterministicBoundaryTrace);
         int dop = ResolveEffectiveDop(policy);
 
         using HotNodeArena nodeArena = new();
@@ -812,6 +1302,30 @@ internal static class HotSearchCoordinator
             result.EscalationStage = 1;
             result.IsDefeatProven = pass.WasLosslesslyExhausted && pass.OnlyDeathRoutes;
             result.ActionLimitTruncations = pass.Stats.ActionLimitTruncations;
+            result.CompletedPassCount = 1;
+            if (detMode)
+            {
+                bool singleWatchdogHit = budget.IsTimeExpired || budget.IsSafetyWatchdogTriggered;
+                result.CompletedFullPassCount = 1;
+                result.TotalCommittedParents = pass.Stats.CommittedParents;
+                result.TotalCommittedChildren = pass.Stats.CommittedChildren;
+                result.SafetyWatchdogTriggered = singleWatchdogHit;
+                if (singleWatchdogHit)
+                {
+                    result.StopReason = SearchStopReason.TimeLimit;
+                    result.DeterministicStopKind = nameof(DeterministicStopKind.SafetyWatchdog);
+                }
+                else if (budget.DetStopKind != DeterministicStopKind.None)
+                {
+                    result.DeterministicStopKind = budget.DetStopKind.ToString();
+                }
+                result.PeakNodeArenaCount = pass.PeakNodeArenaCount;
+                result.PeakChoiceArenaCount = pass.PeakChoiceArenaCount;
+                result.PeakPackedStateBytes = pass.Stats.PeakPackedStateBytes;
+                result.PeakCompactionCombinedPackedBytes = pass.Stats.PeakCompactionCombinedPackedBytes;
+                result.PeakTranspositionCount = pass.PeakTranspositionCount;
+                result.DeterministicBoundaryTrace = budget.SnapshotBoundaryTrace();
+            }
             return result;
         }
         finally
@@ -887,7 +1401,63 @@ internal static class HotSearchCoordinator
             ? Math.Max(stage3NodeCeiling, Stage3bRescueNodes)
             : configuredNodes;
 
-        HotSearchBudget fullBudget = new(requestClock, softBudgetMs, cancellationToken, policy.Interaction);
+        bool detMode = policy.DeterministicNodeBudgetEnabled;
+        long detWatchdogMs = detMode && policy.DeterministicSafetyWatchdogMilliseconds is int wdMs && wdMs > 0
+            ? wdMs
+            : 0L;
+        long maxExtendedBudgetMs = (!detMode
+            && !policy.FixedBudget
+            && !policy.BudgetOverrideMilliseconds.HasValue
+            && double.IsFinite(policy.UnwonExtendMaxSeconds)
+            && policy.UnwonExtendMaxSeconds > 0d)
+            ? Math.Max(softBudgetMs, (long)Math.Round(
+                Math.Clamp(policy.UnwonExtendMaxSeconds, 0d, SearchPolicySnapshot.MaxMaxCombatSolveSeconds) * 1000d))
+            : softBudgetMs;
+
+        bool allowStagnation = !detMode
+            && !policy.FixedBudget
+            && !policy.BudgetOverrideMilliseconds.HasValue
+            && double.IsFinite(policy.WinStagnationStopSeconds)
+            && policy.WinStagnationStopSeconds > 0d;
+        long winStagnationMs = allowStagnation
+            ? (long)Math.Round(Math.Clamp(policy.WinStagnationStopSeconds, 0d, 300d) * 1000d)
+            : 0L;
+        long paidPotionStagnationMs = allowStagnation
+            ? Math.Max(
+                winStagnationMs,
+                double.IsFinite(policy.PaidPotionStagnationStopSeconds) && policy.PaidPotionStagnationStopSeconds > 0d
+                    ? (long)Math.Round(Math.Clamp(policy.PaidPotionStagnationStopSeconds, 0d, 900d) * 1000d)
+                    : winStagnationMs)
+            : 0L;
+        long winStagnationMinMs = allowStagnation
+            && double.IsFinite(policy.WinStagnationMinSeconds)
+            && policy.WinStagnationMinSeconds > 0d
+            ? (long)Math.Round(Math.Clamp(policy.WinStagnationMinSeconds, 0d, 300d) * 1000d)
+            : 0L;
+
+        HotSearchBudget fullBudget = new(
+            requestClock,
+            softBudgetMs,
+            cancellationToken,
+            policy.Interaction,
+            maxExtendedBudgetMilliseconds: maxExtendedBudgetMs,
+            winStagnationMilliseconds: winStagnationMs,
+            paidPotionStagnationMilliseconds: paidPotionStagnationMs,
+            winStagnationMinMilliseconds: winStagnationMinMs,
+            deterministicNodeMode: detMode,
+            safetyWatchdogMilliseconds: detWatchdogMs,
+            deterministicStagnationEnabled: detMode && policy.EnableDetNodeStagnation,
+            deterministicWinStagnationPasses: policy.DeterministicWinStagnationPasses,
+            deterministicPaidPotionStagnationPasses: policy.DeterministicPaidPotionStagnationPasses,
+            deterministicWinStagnationNodes: policy.DeterministicWinStagnationNodes,
+            deterministicPaidPotionStagnationNodes: policy.DeterministicPaidPotionStagnationNodes,
+            deterministicMinNodesBeforeEarlyStop: policy.DeterministicMinNodesBeforeEarlyStop,
+            deterministicBaseTotalNodes: policy.DeterministicBaseTotalNodes,
+            deterministicUnwonExtendTotalNodes: policy.DeterministicUnwonExtendTotalNodes,
+            captureBoundaryTrace: detMode && policy.CaptureDeterministicBoundaryTrace);
+        HotSafeWinTracker? safeWinTracker = (winStagnationMs > 0L || fullBudget.IsDeterministicStagnationActive)
+            ? new HotSafeWinTracker(in hotPolicy, fullBudget)
+            : null;
         int dop = ResolveEffectiveDop(policy);
         bool disableTt = (policy.TranspositionPruningDisabledMask & 1) != 0;
         HotLivePreviewState? livePreview = progressCallback != null
@@ -900,6 +1470,8 @@ internal static class HotSearchCoordinator
                 in hotPolicy,
                 rootPotionCosts,
                 requestClock,
+                fullBudget,
+                dop,
                 progressCallback)
             : null;
 
@@ -936,16 +1508,23 @@ internal static class HotSearchCoordinator
                 }
             }
             bool portfolioEnabled = canScaleAdaptiveStages && policy.EnableAnytimePortfolio;
-            int portfolioWidthCeiling = PortfolioWidthCeiling(softBudgetMs);
+            int portfolioWidthCeiling = detMode
+                ? (policy.DeterministicWidthCeilingOverride > 0
+                    ? Math.Max(HotSearchConstants.MaxBeamWidth, policy.DeterministicWidthCeilingOverride)
+                    : 1_920)
+                : PortfolioWidthCeiling(maxExtendedBudgetMs);
 
-            long totalExpanded = 0, totalTransitions = 0, totalChoices = 0, totalAllocated = 0;
+            long totalExpanded = 0, totalCommittedParents = 0, totalCommittedChildren = 0;
+            long totalTransitions = 0, totalChoices = 0, totalAllocated = 0;
             long totalTtPrunes = 0, totalDupPrunes = 0, totalIncumbentPrunes = 0;
+            long peakPackedStateBytes = 0, peakCompactionCombinedPackedBytes = 0;
+            int peakNodeArenaCount = 0, peakChoiceArenaCount = 0, peakTranspositionCount = 0;
             long totalStageWall = 0, totalCommitWall = 0, totalPruneMidWall = 0, totalPruneTurnWall = 0, totalCompactWall = 0, totalStandPatWall = 0;
             long totalChoiceTreeCpu = 0, totalChoiceProbeCpu = 0, totalPackHashCpu = 0, totalEvalCpu = 0, totalNonChoiceStepCpu = 0;
             int totalGen0 = 0, totalGen1 = 0, totalGen2 = 0;
             TimeSpan totalGcPause = TimeSpan.Zero;
             HotRolloutStats totalRolloutStats = default;
-            int passCount = 0, actionLimitTruncations = 0;
+            int passCount = 0, fullPassCount = 0, actionLimitTruncations = 0;
             HotPassOutcome bestPass = default;
             HotRouteKey bestKey = default, baselineKey = default;
             bool hasBaselineKey = false;
@@ -1074,7 +1653,93 @@ internal static class HotSearchCoordinator
                 }
             }
 
+            int ResolveActiveMemberNodeCeiling()
+            {
+                if (!detMode || policy.DeterministicUnwonMemberNodeCeiling <= 0)
+                    return MemberNodeCeiling;
+                int configuredCeiling = policy.DeterministicUnwonMemberNodeCeiling;
+                if (configuredCeiling < MemberNodeCeiling)
+                    return configuredCeiling;
+                return !CleanWin() ? configuredCeiling : MemberNodeCeiling;
+            }
+
+            void ObservePassMemoryPeaks(in HotPassOutcome pass)
+            {
+                if (pass.PeakNodeArenaCount > peakNodeArenaCount)
+                    peakNodeArenaCount = pass.PeakNodeArenaCount;
+                if (pass.PeakChoiceArenaCount > peakChoiceArenaCount)
+                    peakChoiceArenaCount = pass.PeakChoiceArenaCount;
+                if (pass.Stats.PeakPackedStateBytes > peakPackedStateBytes)
+                    peakPackedStateBytes = pass.Stats.PeakPackedStateBytes;
+                if (pass.Stats.PeakCompactionCombinedPackedBytes > peakCompactionCombinedPackedBytes)
+                    peakCompactionCombinedPackedBytes = pass.Stats.PeakCompactionCombinedPackedBytes;
+                if (pass.PeakTranspositionCount > peakTranspositionCount)
+                    peakTranspositionCount = pass.PeakTranspositionCount;
+            }
+
+            bool hallwayEarlyStopTriggered = false;
+            bool CheckHallwayEarlyStop()
+            {
+                if (hallwayEarlyStopTriggered)
+                    return true;
+                if (detMode)
+                {
+                    // Legacy wall-clock hallway early-stop is bypassed in det_node_v1.
+                    if (policy.DeterministicHallwayEarlyStopMaxHpLoss is not int detMaxLoss || detMaxLoss < 0)
+                        return false;
+                    if (hotPolicy.IsBossEncounter || hotPolicy.IsEliteEncounter || fullPassCount < 1)
+                        return false;
+                    if (totalCommittedParents < Math.Max(0L, policy.DeterministicMinNodesBeforeEarlyStop))
+                        return false;
+                    if (!CleanWin() || !bestKey.Won || bestPass.OnlyDeathRoutes)
+                        return false;
+                    if (bestKey.DeathSaveUseCount != 0)
+                        return false;
+                    if (!HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy))
+                        return false;
+                    if (bestKey.OptionalPaidPotionCount != 0)
+                        return false;
+                    if (!bestKey.AllStrategyTargetsSatisfied)
+                        return false;
+                    if (bestKey.ProjectedBattleHpLost > detMaxLoss)
+                        return false;
+                    hallwayEarlyStopTriggered = true;
+                    fullBudget.MarkDeterministicHallwayEarlyStop();
+                    fullBudget.RecordBoundaryTrace(
+                        $"H{passCount}:f={fullPassCount}:tot={totalCommittedParents}:hp={bestKey.ProjectedBattleHpLost}:max={detMaxLoss}:ev=HallwayEarlyStop");
+                    return true;
+                }
+                if (policy.PostPassEarlyStopMaxHpLoss is not int maxLoss || maxLoss < 0)
+                    return false;
+                if (hotPolicy.IsBossEncounter || hotPolicy.IsEliteEncounter || passCount < 1)
+                    return false;
+                if (!CleanWin() || !bestKey.Won || bestPass.OnlyDeathRoutes)
+                    return false;
+                if (bestKey.DeathSaveUseCount != 0)
+                    return false;
+                if (!HotPotionPolicy.SatisfiesHardConstraints(in bestKey, in hotPolicy))
+                    return false;
+                if (bestKey.OptionalPaidPotionCount != 0)
+                    return false;
+                if (!bestKey.AllStrategyTargetsSatisfied)
+                    return false;
+                if (bestKey.ProjectedBattleHpLost > maxLoss)
+                    return false;
+                long minMs = double.IsFinite(policy.PostPassEarlyStopMinSeconds) && policy.PostPassEarlyStopMinSeconds > 0d
+                    ? (long)Math.Round(policy.PostPassEarlyStopMinSeconds * 1000.0d)
+                    : 0L;
+                if (requestClock.ElapsedMilliseconds < minMs)
+                    return false;
+                if (requestClock.ElapsedMilliseconds >= fullBudget.EffectiveSoftBudgetMilliseconds)
+                    return false;
+                hallwayEarlyStopTriggered = true;
+                return true;
+            }
+
             bool CanContinue() => !certified && !practical && !IsEconomicallyOptimal() && !ReachedPlayerTarget()
+                && !CheckHallwayEarlyStop()
+                && !fullBudget.IsDeterministicStopTriggered
+                && !fullBudget.IsExtendedAndWon
                 && !fullBudget.IsTimeExpired && !fullBudget.IsCanceled && !fullBudget.IsTakeoverRequested;
 
             void PublishFirstRoute(int nodeId, in HotRouteKey key, in HotWaveStats stats)
@@ -1209,6 +1874,22 @@ internal static class HotSearchCoordinator
                     searchedFreePotionPass = true;
 
                 bool useTurnBoundaryRollouts = policy.EnableTurnBoundaryRollouts && !disableTurnBoundaryRollouts;
+                if (detMode && passCount > 0 && profile.MaxExpandedNodes > 0)
+                {
+                    DeterministicStopKind prePassDecision = fullBudget.EvaluateDeterministicBoundary(
+                        allowStagnation: false,
+                        allowExtendedFirstWin: false,
+                        out bool prePassExtended,
+                        allowExtension: true);
+                    if (prePassExtended)
+                    {
+                        fullBudget.RecordBoundaryTrace(
+                            $"M{passCount + 1}:f={fullPassCount}:tot={totalCommittedParents}:won={(bestPass.HasVictory ? 1 : 0)}:ev=extend");
+                    }
+                    if (prePassDecision != DeterministicStopKind.None)
+                        return default;
+                }
+                fullBudget.BeginDeterministicPass(isFullPass: true);
                 HotPassOutcome pass = RunBeamPass(rootBundle, in memberPolicy, in evalLookup, memberCosts,
                     profile, fullBudget, nodeArena, ref mainStateArena, ref compactStateArena, tt, retention, expander,
                     rolloutEvaluator, profile.BeamWidth, profile.MaxExpandedNodes, allowPaid, allowFree, allowForced,
@@ -1235,10 +1916,21 @@ internal static class HotSearchCoordinator
                     externalZeroPaidUpperBound: globalZeroPaidUpperBound,
                     externalPaidUpperBound: globalPaidUpperBound,
                     allowExportZeroPaidUpperBound: memberCoversZeroPaid,
-                    allowExportPaidUpperBound: memberCoversPaid);
+                    allowExportPaidUpperBound: memberCoversPaid,
+                    passIndex: passCount + 1,
+                    totalTtPrunesOffset: totalTtPrunes,
+                    safeWinTracker: safeWinTracker,
+                    reviewedCommittedOffset: totalCommittedParents);
 
                 AccumulatePassTotals(pass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                     ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
+                totalCommittedParents += pass.Stats.CommittedParents;
+                totalCommittedChildren += pass.Stats.CommittedChildren;
+                fullPassCount++;
+                ObservePassMemoryPeaks(in pass);
+                fullBudget.CompleteDeterministicFullPass(totalCommittedParents, fullPassCount);
+                if (passCount >= 1)
+                    fullBudget.ArmStagnationAfterPass();
                 if (fullBudget.IsTakeoverRequested)
                     return pass;
                 MergePassUpperBounds(in pass, allowZeroPaidMerge: memberCoversZeroPaid, allowPaidMerge: memberCoversPaid);
@@ -1287,7 +1979,23 @@ internal static class HotSearchCoordinator
                 }
 
                 if (pass.HasVictory && key.Won)
+                {
                     HotEvaluator.TryUpdateCertifiedIncumbent(ref globalIncumbent, in key, in hotPolicy);
+                    if (key.Survives && !pass.OnlyDeathRoutes
+                        && (!detMode
+                            || HotPotionPolicy.SatisfiesHardConstraints(in key, in hotPolicy)
+                            || pass.HardPotionConstraintBypassedByPrePlayVictory))
+                    {
+                        fullBudget.NotifyVictory();
+                        if (safeWinTracker != null)
+                        {
+                            if (pass.BestNodeId >= 0)
+                                safeWinTracker.ObserveArenaNode(nodeArena, pass.BestNodeId);
+                            else
+                                safeWinTracker.ObserveKey(in key);
+                        }
+                    }
+                }
 
                 if (!bestPass.HasBest || IsBetterPassOutcome(in pass, in bestPass, in hotPolicy))
                 {
@@ -1338,7 +2046,10 @@ internal static class HotSearchCoordinator
                                 phaseFocusTurn: phaseFocusTurn,
                                 requestBudgetMs: (int)Math.Min(int.MaxValue, fullBudget.SoftTimeBudgetMilliseconds),
                                 fallbackInterim: null,
-                                force: true);
+                                force: true,
+                                passIndex: passCount,
+                                transpositionPrunes: totalTtPrunes,
+                                activeTranspositionEntries: tt.ActiveEntryCount);
                         }
                     }
                 }
@@ -1373,6 +2084,22 @@ internal static class HotSearchCoordinator
                         + $"packedCap={pass.Stats.PackedStateLimitReached} nodeCap={pass.Stats.NodeArenaLimitReached} "
                         + $"emittedByteDrops={pass.Stats.EmittedByteDrops}");
                 }
+                if (detMode)
+                {
+                    // Defer unwon extension latching until a subsequent pass actually starts,
+                    // so certified exhaustion or final configured passes never debit FightExtensionAllowance.
+                    DeterministicStopKind detDecision = fullBudget.EvaluateDeterministicBoundary(
+                        allowStagnation: true,
+                        allowExtendedFirstWin: true,
+                        out bool justExtended,
+                        allowExtension: false);
+                    fullBudget.RecordBoundaryTrace(
+                        $"M{passCount}:f={fullPassCount}:mode={mode}:w={profile.BeamWidth}:cap={profile.MaxExpandedNodes}:"
+                        + $"cp={pass.Stats.CommittedParents}:cc={pass.Stats.CommittedChildren}:tot={totalCommittedParents}:"
+                        + $"won={(bestPass.HasVictory ? 1 : 0)}:hp={bestKey.ProjectedBattleHpLost}:pot={bestKey.OptionalPaidPotionCount}:"
+                        + $"stop={lastStop}:bnd={pass.BoundaryReason}:ext={(fullBudget.IsExtended ? 1 : 0)}:"
+                        + $"{(justExtended ? "just_ext=1:" : string.Empty)}det={detDecision}");
+                }
                 return pass;
             }
 
@@ -1386,10 +2113,18 @@ internal static class HotSearchCoordinator
             {
                 if (fullBudget.IsTakeoverRequested)
                     return SearchStopReason.None;
-                int available = (int)(ceiling - totalExpanded);
+                long chargedWork = detMode ? totalCommittedParents : totalExpanded;
+                int available = (int)(ceiling - chargedWork);
                 if (available <= 0)
                     return SearchStopReason.NodeLimit;
-                if (passCount > 0 && fullBudget.IsTimeExpired)
+                if (passCount > 0 && fullBudget.IsDeterministicStopTriggered)
+                {
+                    return fullBudget.IsSafetyWatchdogTriggered ? SearchStopReason.TimeLimit
+                        : fullBudget.DetStopKind is DeterministicStopKind.Stagnation or DeterministicStopKind.HallwayEarlyStop
+                            ? SearchStopReason.PlayerTarget
+                            : SearchStopReason.NodeLimit;
+                }
+                if (passCount > 0 && (fullBudget.IsExtendedAndWon || fullBudget.IsTimeExpired))
                     return SearchStopReason.TimeLimit;
                 stage = number;
                 int horizon = number == 1 && !eliteOrBoss ? Stage1RolloutHorizon : Stage2RolloutHorizon;
@@ -1486,10 +2221,19 @@ internal static class HotSearchCoordinator
 
                 if (fullBudget.IsTakeoverRequested)
                     return SearchStopReason.None;
-                available = (int)(ceiling - totalExpanded);
+                available = (int)(ceiling - (detMode ? totalCommittedParents : totalExpanded));
                 if (available <= 0)
                     return SearchStopReason.NodeLimit;
-                if (fullBudget.IsTimeExpired)
+                if (CheckHallwayEarlyStop())
+                    return SearchStopReason.PlayerTarget;
+                if (fullBudget.IsDeterministicStopTriggered)
+                {
+                    return fullBudget.IsSafetyWatchdogTriggered ? SearchStopReason.TimeLimit
+                        : fullBudget.DetStopKind is DeterministicStopKind.Stagnation or DeterministicStopKind.HallwayEarlyStop
+                            ? SearchStopReason.PlayerTarget
+                            : SearchStopReason.NodeLimit;
+                }
+                if (fullBudget.IsExtendedAndWon || fullBudget.IsTimeExpired)
                     return SearchStopReason.TimeLimit;
 
                 bool cleanWin = CleanWin();
@@ -1557,7 +2301,7 @@ internal static class HotSearchCoordinator
                         {
                             SearchStopReason stage3Stop = RunStage(3, stage3Width, stage3NodeCeiling, HotEvalMode.Balanced, rescue: false,
                                 singleMember: widenCheapWin, enableStructuralDedup: widenCheapWin);
-                            if (widenCheapWin && !certified)
+                            if (widenCheapWin && !certified && !fullBudget.IsDeterministicStopTriggered)
                                 practical |= ShouldMarkPracticalAfterStage3Widen(stage3Stop, SmallTreeWin());
                         }
                     }
@@ -1805,6 +2549,22 @@ internal static class HotSearchCoordinator
                         : (globalIncumbent.HasCleanTheftIncumbent
                             ? HotIncumbentBound.None.WithCleanTheftIncumbent()
                             : HotIncumbentBound.None);
+                    if (detMode && profile.MaxExpandedNodes > 0)
+                    {
+                        DeterministicStopKind preSuffixDecision = fullBudget.EvaluateDeterministicBoundary(
+                            allowStagnation: false,
+                            allowExtendedFirstWin: false,
+                            out bool preSuffixExtended,
+                            allowExtension: true);
+                        if (preSuffixExtended)
+                        {
+                            fullBudget.RecordBoundaryTrace(
+                                $"S{passCount + 1}:f={fullPassCount}:tot={totalCommittedParents}:won={(bestPass.HasVictory ? 1 : 0)}:ev=extend");
+                        }
+                        if (preSuffixDecision != DeterministicStopKind.None)
+                            return false;
+                    }
+                    fullBudget.BeginDeterministicPass(isFullPass: false);
                     HotPassOutcome suffixPass = RunBeamPass(
                         rootBundle,
                         in hotPolicy,
@@ -1848,10 +2608,22 @@ internal static class HotSearchCoordinator
                         totalChoicesOffset: totalChoices,
                         totalAllocatedOffset: totalAllocated,
                         externalZeroPaidUpperBound: globalZeroPaidUpperBound,
-                        externalPaidUpperBound: globalPaidUpperBound);
+                        externalPaidUpperBound: globalPaidUpperBound,
+                        passIndex: passCount + 1,
+                        totalTtPrunesOffset: totalTtPrunes,
+                        safeWinTracker: safeWinTracker,
+                        reviewedCommittedOffset: totalCommittedParents);
 
                     AccumulatePassTotals(suffixPass, ref totalExpanded, ref totalTransitions, ref totalChoices, ref totalAllocated,
                         ref totalGen0, ref totalGen1, ref totalGen2, ref totalGcPause, ref passCount, ref totalRolloutStats);
+                    totalCommittedParents += suffixPass.Stats.CommittedParents;
+                    totalCommittedChildren += suffixPass.Stats.CommittedChildren;
+                    ObservePassMemoryPeaks(in suffixPass);
+                    // Suffix jobs do not increment fullPassCount; anchor refresh & boundary evaluation run
+                    // strictly AFTER TryVerifyJoinedRouteFromRoot verifies the joined route from root.
+                    fullBudget.SyncDeterministicCommittedParents(totalCommittedParents);
+                    if (passCount >= 1)
+                        fullBudget.ArmStagnationAfterPass();
                     if (fullBudget.IsTakeoverRequested)
                         return false;
                     totalTtPrunes += suffixPass.Stats.TranspositionPrunes;
@@ -1901,7 +2673,15 @@ internal static class HotSearchCoordinator
                                     HotEvaluator.TryUpdateCertifiedIncumbent(ref globalIncumbent, in baselineKey, in hotPolicy);
                                 }
                                 if (verifiedKey.Won)
+                                {
                                     HotEvaluator.TryUpdateCertifiedIncumbent(ref globalIncumbent, in verifiedKey, in hotPolicy);
+                                    if (verifiedKey.Survives
+                                        && (!detMode || HotPotionPolicy.SatisfiesHardConstraints(in verifiedKey, in hotPolicy)))
+                                    {
+                                        fullBudget.NotifyVictory();
+                                        safeWinTracker?.ObserveKey(in verifiedKey);
+                                    }
+                                }
 
                                 HotPassOutcome verifiedOutcome = suffixPass with
                                 {
@@ -2008,7 +2788,10 @@ internal static class HotSearchCoordinator
                                             phaseFocusTurn: suffixFocusTurn,
                                             requestBudgetMs: (int)Math.Min(int.MaxValue, fullBudget.SoftTimeBudgetMilliseconds),
                                             fallbackInterim: null,
-                                            force: true);
+                                            force: true,
+                                            passIndex: passCount,
+                                            transpositionPrunes: totalTtPrunes,
+                                            activeTranspositionEntries: tt.ActiveEntryCount);
                                     }
                                 }
                                 else if (verifiedKey.Won && verifiedKey.Survives)
@@ -2031,6 +2814,21 @@ internal static class HotSearchCoordinator
                             + $"nodes={suffixPass.Stats.ExpandedParents} ms={suffixPass.Elapsed.TotalMilliseconds:F1} "
                             + $"suffixWon={suffixPass.HasVictory} suffixVCenti={suffixV} sHp={suffixPass.BestKey.ProjectedBattleHpLost} sPot={suffixPass.BestKey.OptionalPaidPotionCount} verified={verifiedOk} "
                             + $"promoted={promoted} incumbentWon={bestPass.HasVictory} incumbentVCenti={incumbentV}");
+                    }
+
+                    if (detMode)
+                    {
+                        DeterministicStopKind detDecision = fullBudget.EvaluateDeterministicBoundary(
+                            allowStagnation: true,
+                            allowExtendedFirstWin: true,
+                            out bool justExtended,
+                            allowExtension: false);
+                        fullBudget.RecordBoundaryTrace(
+                            $"S{passCount}:f={fullPassCount}:mode={mode}:w={profile.BeamWidth}:"
+                            + $"cp={suffixPass.Stats.CommittedParents}:cc={suffixPass.Stats.CommittedChildren}:tot={totalCommittedParents}:"
+                            + $"ver={(verifiedOk ? 1 : 0)}:won={(bestPass.HasVictory ? 1 : 0)}:hp={bestKey.ProjectedBattleHpLost}:pot={bestKey.OptionalPaidPotionCount}:"
+                            + $"stop={suffixPass.StopReason}:ext={(fullBudget.IsExtended ? 1 : 0)}:"
+                            + $"{(justExtended ? "just_ext=1:" : string.Empty)}det={detDecision}");
                     }
 
                     return promoted;
@@ -3379,8 +4177,14 @@ internal static class HotSearchCoordinator
                 if (PortfolioModeAvailable(HotEvalMode.Balanced))
                 {
                     HotPassOutcome balancedPass = RunPortfolioMember(balanced, HotEvalMode.Balanced);
-                    nextBalanced = WidenAfter(balanced, in balancedPass, portfolioWidthCeiling,
-                        KeepEarlyBeamWidth(balancedPass.HasVictory, in bestKey, in hotPolicy));
+                    nextBalanced = WidenAfter(
+                        balanced,
+                        in balancedPass,
+                        portfolioWidthCeiling,
+                        KeepEarlyBeamWidth(balancedPass.HasVictory, in bestKey, in hotPolicy),
+                        memberNodeCeiling: ResolveActiveMemberNodeCeiling(),
+                        allowHorizonWiden: detMode && policy.DeterministicWidenUnwonOnHorizonStop && (!bestPass.HasVictory || !bestKey.Survives),
+                        deterministicMode: detMode);
                 }
                 if (!CanContinueWidening())
                     return;
@@ -3758,7 +4562,7 @@ internal static class HotSearchCoordinator
 
                     // Economic upside can first appear at a wider rung. Join at that width.
                     if (next[zeroPaidIndex] is { } zero && zero.BeamWidth < currentWidth)
-                        next[zeroPaidIndex] = WidenBeam(zero, currentWidth);
+                        next[zeroPaidIndex] = WidenBeam(zero, currentWidth, ResolveActiveMemberNodeCeiling(), deterministicMode: detMode);
 
                     for (int i = 0; i < modes.Length && CanContinueWidening(); i++)
                     {
@@ -3771,8 +4575,17 @@ internal static class HotSearchCoordinator
                             zeroPaid: i == zeroPaidIndex,
                             paidPhaseOverride: true,
                             enableStructuralDedup: true);
-                        next[i] = WidenAfter(profile, in pass, portfolioWidthCeiling,
-                            KeepEarlyBeamWidth(pass.HasVictory, in bestKey, in hotPolicy));
+                        SolverSearchProfile? widened = WidenAfter(
+                            profile,
+                            in pass,
+                            portfolioWidthCeiling,
+                            KeepEarlyBeamWidth(pass.HasVictory, in bestKey, in hotPolicy),
+                            memberNodeCeiling: ResolveActiveMemberNodeCeiling(),
+                            allowHorizonWiden: detMode && policy.DeterministicWidenUnwonOnHorizonStop && (!bestPass.HasVictory || !bestKey.Survives),
+                            deterministicMode: detMode);
+                        if (detMode && widened is { } nextCandidate && !IsStrictProfileAdvance(profile, nextCandidate))
+                            widened = null;
+                        next[i] = widened;
                     }
 
                     if (!ranDeepSuffixLns && currentWidth >= 960 && CanContinueWidening())
@@ -3832,6 +4645,34 @@ internal static class HotSearchCoordinator
                         : SolverResultScope.RouteAdoption;
                     adoptedResult.IsDefeatProven = false;
                     adoptedResult.ActionLimitTruncations = actionLimitTruncations;
+                    adoptedResult.WasBudgetExtended = fullBudget.IsExtended;
+                    adoptedResult.CompletedPassCount = passCount;
+                    if (detMode)
+                    {
+                        bool adoptedWatchdogHit = fullBudget.IsTimeExpired || fullBudget.IsSafetyWatchdogTriggered;
+                        adoptedResult.CompletedFullPassCount = fullPassCount;
+                        adoptedResult.TotalCommittedParents = totalCommittedParents;
+                        adoptedResult.TotalCommittedChildren = totalCommittedChildren;
+                        adoptedResult.RetiredPortfolioModesMask = retiredPortfolioModes;
+                        adoptedResult.SafetyWatchdogTriggered = adoptedWatchdogHit;
+                        if (adoptedWatchdogHit)
+                            adoptedResult.StopReason = SearchStopReason.TimeLimit;
+                        adoptedResult.DeterministicStopKind = adoptedWatchdogHit
+                            ? nameof(DeterministicStopKind.SafetyWatchdog)
+                            : fullBudget.DetStopKind != DeterministicStopKind.None
+                                ? fullBudget.DetStopKind.ToString()
+                                : null;
+                        adoptedResult.PeakNodeArenaCount = peakNodeArenaCount;
+                        adoptedResult.PeakChoiceArenaCount = peakChoiceArenaCount;
+                        adoptedResult.PeakPackedStateBytes = peakPackedStateBytes;
+                        adoptedResult.PeakCompactionCombinedPackedBytes = peakCompactionCombinedPackedBytes;
+                        adoptedResult.PeakTranspositionCount = peakTranspositionCount;
+                        adoptedResult.DeterministicBoundaryTrace = fullBudget.SnapshotBoundaryTrace();
+                    }
+                    adoptedResult.TotalTranspositionPrunes = totalTtPrunes;
+                    adoptedResult.EffectiveSearchDop = dop;
+                    adoptedResult.OptionalPaidPotionCount = adoptedResult.ExactTerminalRouteKey?.OptionalPaidPotionCount
+                        ?? bestKey.OptionalPaidPotionCount;
                     StampAggregateTelemetry(adoptedResult, totalExpanded, totalTransitions, totalChoices, totalAllocated,
                         totalGen0, totalGen1, totalGen2, totalGcPause, requestClock.Elapsed, passCount, stage, isPreliminary: false);
                     return adoptedResult;
@@ -3851,14 +4692,84 @@ internal static class HotSearchCoordinator
             PreserveIncumbent();
 
             SolverResult finalResult = materializedBest!;
-            finalResult.StopReason = certified ? SearchStopReason.CertifiedCompletion
+            bool reachedNativeTarget = ReachedPlayerTarget();
+            // Poll IsTimeExpired (safety watchdog) once under det_node_v1 before stamping
+            // SafetyWatchdogTriggered, StopReason, and DeterministicStopKind so TimeLimit
+            // can never be emitted with SafetyWatchdogTriggered == false.
+            bool watchdogHit = detMode && (fullBudget.IsTimeExpired || fullBudget.IsSafetyWatchdogTriggered);
+            bool detExtendedFirstWin = detMode && !watchdogHit && fullBudget.DetStopKind == DeterministicStopKind.ExtendedFirstWin;
+            bool detNodeCapStop = detMode && !watchdogHit
+                && fullBudget.DetStopKind is DeterministicStopKind.BaseNodeLimit or DeterministicStopKind.ExtendedNodeLimit;
+            bool detStagStop = detMode && !watchdogHit && fullBudget.DetStopKind == DeterministicStopKind.Stagnation;
+            bool stagnationEarlyStop = !watchdogHit && !certified && !practical && !reachedNativeTarget
+                && !fullBudget.IsExtendedAndWon && !detExtendedFirstWin
+                && (fullBudget.IsStagnationTriggered || detStagStop);
+            bool hallwayEarlyStop = !watchdogHit && !certified && !practical && !reachedNativeTarget && hallwayEarlyStopTriggered;
+            bool earlyStopTriggered = hallwayEarlyStop || stagnationEarlyStop;
+            finalResult.EarlyStopTriggered = earlyStopTriggered;
+            finalResult.StagnationEarlyStopTriggered = stagnationEarlyStop;
+            finalResult.WasBudgetExtended = fullBudget.IsExtended;
+            finalResult.CompletedPassCount = passCount;
+            if (detMode)
+            {
+                finalResult.CompletedFullPassCount = fullPassCount;
+                finalResult.TotalCommittedParents = totalCommittedParents;
+                finalResult.TotalCommittedChildren = totalCommittedChildren;
+                finalResult.RetiredPortfolioModesMask = retiredPortfolioModes;
+                finalResult.SafetyWatchdogTriggered = watchdogHit;
+                finalResult.PeakNodeArenaCount = peakNodeArenaCount;
+                finalResult.PeakChoiceArenaCount = peakChoiceArenaCount;
+                finalResult.PeakPackedStateBytes = peakPackedStateBytes;
+                finalResult.PeakCompactionCombinedPackedBytes = peakCompactionCombinedPackedBytes;
+                finalResult.PeakTranspositionCount = peakTranspositionCount;
+            }
+            finalResult.TotalTranspositionPrunes = totalTtPrunes;
+            finalResult.EffectiveSearchDop = dop;
+            finalResult.OptionalPaidPotionCount = bestKey.OptionalPaidPotionCount;
+            SearchStopReason finalStopReason = watchdogHit ? SearchStopReason.TimeLimit
+                : certified ? SearchStopReason.CertifiedCompletion
                 : practical ? SearchStopReason.PracticalCompletion
-                : ReachedPlayerTarget() ? SearchStopReason.PlayerTarget
-                : fullBudget.IsTimeExpired ? SearchStopReason.TimeLimit
+                : reachedNativeTarget ? SearchStopReason.PlayerTarget
+                : earlyStopTriggered ? SearchStopReason.PlayerTarget
+                : (detExtendedFirstWin || detNodeCapStop) ? SearchStopReason.NodeLimit
+                : (!detMode && (fullBudget.IsExtendedAndWon || fullBudget.IsTimeExpired)) ? SearchStopReason.TimeLimit
                 : portfolioStarted ? SearchStopReason.ConfiguredPassesCompleted
                 : lastStop is SearchStopReason.CertifiedCompletion or SearchStopReason.PlayerTarget
                     ? SearchStopReason.ConfiguredPassesCompleted
                     : lastStop;
+            finalResult.StopReason = finalStopReason;
+            finalResult.DeterministicStopKind = !detMode ? null
+                : watchdogHit ? nameof(DeterministicStopKind.SafetyWatchdog)
+                : (certified || practical || reachedNativeTarget) ? null
+                : hallwayEarlyStop ? nameof(DeterministicStopKind.HallwayEarlyStop)
+                : stagnationEarlyStop ? nameof(DeterministicStopKind.Stagnation)
+                : fullBudget.DetStopKind != DeterministicStopKind.None ? fullBudget.DetStopKind.ToString()
+                : null;
+            if (detMode)
+            {
+                if (watchdogHit && !bestPass.HasVictory && finalResult.BoundaryReason == SearchBoundaryReason.None)
+                {
+                    finalResult.BoundaryReason = SearchBoundaryReason.TimeLimit;
+                    finalResult.Snapshot = finalResult.Snapshot with { BoundaryReason = SearchBoundaryReason.TimeLimit };
+                }
+                else if (detNodeCapStop && !bestPass.HasVictory && finalResult.BoundaryReason == SearchBoundaryReason.None)
+                {
+                    finalResult.BoundaryReason = SearchBoundaryReason.NodeLimit;
+                    finalResult.Snapshot = finalResult.Snapshot with { BoundaryReason = SearchBoundaryReason.NodeLimit };
+                }
+                fullBudget.RecordBoundaryTrace(
+                    $"END:tot={totalCommittedParents}:tcc={totalCommittedChildren}:fp={fullPassCount}:p={passCount}:"
+                    + $"stop={finalStopReason}:det={finalResult.DeterministicStopKind ?? "None"}:"
+                    + $"ext={(fullBudget.IsExtended ? 1 : 0)}:wd={(watchdogHit ? 1 : 0)}");
+                finalResult.DeterministicBoundaryTrace = fullBudget.SnapshotBoundaryTrace();
+            }
+            if (finalStopReason == SearchStopReason.TimeLimit
+                && fullBudget.IsExtendedAndWon
+                && finalResult.BoundaryReason == SearchBoundaryReason.None)
+            {
+                finalResult.BoundaryReason = SearchBoundaryReason.TimeLimit;
+                finalResult.Snapshot = finalResult.Snapshot with { BoundaryReason = SearchBoundaryReason.TimeLimit };
+            }
             finalResult.IsDefeatProven = defeatProven && !bestKey.Survives;
             finalResult.ActionLimitTruncations = actionLimitTruncations;
             StampAggregateTelemetry(finalResult, totalExpanded, totalTransitions, totalChoices, totalAllocated,
@@ -4003,7 +4914,11 @@ internal static class HotSearchCoordinator
         bool disableCertifiedIncumbentPruning = false,
         bool disableUpperBoundEarlyStop = false,
         bool disableNoOpPotionPruning = false,
-        bool disablePostVictoryTurnCap = false)
+        bool disablePostVictoryTurnCap = false,
+        int passIndex = 1,
+        long totalTtPrunesOffset = 0,
+        HotSafeWinTracker? safeWinTracker = null,
+        long reviewedCommittedOffset = 0)
     {
         expander.PrepareBatch(ParentBatchSize);
         if (enableTurnBoundaryRollouts && rolloutHorizonTurns > 0)
@@ -4227,7 +5142,57 @@ internal static class HotSearchCoordinator
         bool stopTargetReached = false;
         SearchBoundaryReason boundaryReason = SearchBoundaryReason.None;
         int searchedTurns = 0;
-        long lastProgressReportMs = -HotSearchConstants.ProgressUiIntervalMilliseconds;
+        long lastProgressReportMs = livePreview != null
+            ? -HotSearchConstants.ProgressScalarIntervalMilliseconds
+            : -HotSearchConstants.ProgressUiIntervalMilliseconds;
+
+        void NotifyPassVictoryObserved(in HotSearchPolicy policyRef)
+        {
+            if (checkpointSeed.HasValue || !hasVictory || bestVictoryId < 0)
+                return;
+            if (!bestVictoryKey.Won || !bestVictoryKey.Survives)
+                return;
+            if (budget.IsDeterministicNodeMode)
+            {
+                if (!HotPotionPolicy.SatisfiesHardConstraints(in bestVictoryKey, in policyRef)
+                    && !prePlayVictoryBypassedHardPotionConstraint)
+                {
+                    return;
+                }
+                budget.SyncDeterministicCommittedParents(reviewedCommittedOffset + stats.CommittedParents);
+            }
+            budget.NotifyVictory();
+            safeWinTracker?.ObserveArenaNode(nodeArena, bestVictoryId);
+        }
+
+        bool CheckDeterministicWaveBoundary(int waveTurnLayer, int waveActionDepth, bool hasRemainingWork, bool allowExtension = true)
+        {
+            if (!budget.IsDeterministicNodeMode || !hasRemainingWork)
+                return false;
+            long totalCommittedNow = reviewedCommittedOffset + stats.CommittedParents;
+            budget.SyncDeterministicCommittedParents(totalCommittedNow);
+            // Suffix passes never update victory/stagnation anchors or trigger stagnation/extended-first-win
+            // mid-pass because joined routes are not verified from root until RunSuffixJob completes.
+            bool allowWinDrivenStop = !checkpointSeed.HasValue;
+            DeterministicStopKind kind = budget.EvaluateDeterministicBoundary(
+                allowStagnation: allowWinDrivenStop,
+                allowExtendedFirstWin: allowWinDrivenStop,
+                out bool justExtended,
+                allowExtension: allowExtension);
+            if (justExtended)
+            {
+                budget.RecordBoundaryTrace(
+                    $"W{passIndex}:t={waveTurnLayer}:d={waveActionDepth}:cp={stats.CommittedParents}:tot={totalCommittedNow}:won={(hasVictory ? 1 : 0)}:ev=extend");
+            }
+            if (kind == DeterministicStopKind.None)
+                return false;
+            budget.RecordBoundaryTrace(
+                $"W{passIndex}:t={waveTurnLayer}:d={waveActionDepth}:cp={stats.CommittedParents}:tot={totalCommittedNow}:won={(hasVictory ? 1 : 0)}:ev={kind}");
+            boundaryReason = kind == DeterministicStopKind.SafetyWatchdog
+                ? SearchBoundaryReason.TimeLimit
+                : SearchBoundaryReason.NodeLimit;
+            return true;
+        }
 
         int bestSeenEnemyHp = rootSummary.EnemyHpSum;
         int bestSeenAliveEnemies = rootSummary.AliveEnemyCount + rootSummary.RevivingEnemyCount;
@@ -4332,7 +5297,10 @@ internal static class HotSearchCoordinator
                     phaseFocusTurn: phaseFocusTurn,
                     requestBudgetMs: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
                     fallbackInterim: null,
-                    force: false);
+                    force: false,
+                    passIndex: passIndex,
+                    transpositionPrunes: totalTtPrunesOffset,
+                    activeTranspositionEntries: tt.ActiveEntryCount);
             }
 
             pruneOutBuf = ArrayPool<int>.Shared.Rent(maxFrontierWidth);
@@ -4409,6 +5377,7 @@ internal static class HotSearchCoordinator
                     ref stopTargetReached, allowPaidOptionalPotions,
                     canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
                     ref boundLedger, ref firstRoute, in stats);
+                NotifyPassVictoryObserved(in hotPolicy);
 
                 bool turnSetupExhaustedWithoutTruncation =
                     !stats.HardCapacityLimitReached
@@ -4442,6 +5411,7 @@ internal static class HotSearchCoordinator
                         ref hasVictory))
                 {
                     prePlayVictoryBypassedHardPotionConstraint = true;
+                    NotifyPassVictoryObserved(in hotPolicy);
                     if (firstRoute != null)
                     {
                         firstRoute(bestVictoryId, in bestVictoryKey, in stats);
@@ -4460,7 +5430,17 @@ internal static class HotSearchCoordinator
                     ref hasCompletedTurnOngoing);
 
                 currentTurnFrontier.Clear();
-                if (!stopTargetReached && !stats.HardCapacityLimitReached && nextStepCandidates.Count > 0)
+                if (!stopTargetReached && !stats.HardCapacityLimitReached
+                    && (nextStepCandidates.Count > 0 || turnSetupEndedTurnNodes.Count > 0))
+                {
+                    if (budget.IsExtendedAndWon)
+                        boundaryReason = SearchBoundaryReason.TimeLimit;
+                    else
+                        _ = CheckDeterministicWaveBoundary(waveTurnLayer: -1, waveActionDepth: 0, hasRemainingWork: true, allowExtension: false);
+                }
+                if (!stopTargetReached && !stats.HardCapacityLimitReached
+                    && boundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit)
+                    && nextStepCandidates.Count > 0)
                 {
                     ReadOnlySpan<int> setupInput = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(nextStepCandidates);
                     bool useSetupRollout = false;
@@ -4531,12 +5511,23 @@ internal static class HotSearchCoordinator
                                 ref stopTargetReached, allowPaidOptionalPotions,
                                 canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
                                 ref boundLedger, ref firstRoute, in stats);
+                            NotifyPassVictoryObserved(in hotPolicy);
                         }
 
                         setupInput = shortlistBuf.AsSpan(0, shortlistCount);
                     }
 
-                    if (!stopTargetReached && !stats.HardCapacityLimitReached)
+                    if (!stopTargetReached && !stats.HardCapacityLimitReached
+                        && boundaryReason == SearchBoundaryReason.None)
+                    {
+                        if (budget.IsExtendedAndWon)
+                            boundaryReason = SearchBoundaryReason.TimeLimit;
+                        else
+                            _ = CheckDeterministicWaveBoundary(waveTurnLayer: -1, waveActionDepth: 1, hasRemainingWork: true, allowExtension: false);
+                    }
+
+                    if (!stopTargetReached && !stats.HardCapacityLimitReached
+                        && boundaryReason is not (SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit))
                     {
                         int setupKept = retention.PruneLayer(
                             setupInput,
@@ -4602,9 +5593,21 @@ internal static class HotSearchCoordinator
                     boundaryReason = SearchBoundaryReason.TimeLimit;
                     break;
                 }
+                if (budget.IsDeterministicStopTriggered)
+                {
+                    boundaryReason = budget.IsSafetyWatchdogTriggered
+                        ? SearchBoundaryReason.TimeLimit
+                        : SearchBoundaryReason.NodeLimit;
+                    break;
+                }
                 if (stats.ExpandedParents >= maxNodesForPass)
                 {
                     boundaryReason = SearchBoundaryReason.NodeLimit;
+                    break;
+                }
+                if (currentTurnFrontier.Count > 0
+                    && CheckDeterministicWaveBoundary(turnLayer, waveActionDepth: -3, hasRemainingWork: true, allowExtension: true))
+                {
                     break;
                 }
 
@@ -4694,6 +5697,7 @@ internal static class HotSearchCoordinator
                     int wavePrunesBefore = stats.IncumbentPrunes;
 
                     bool canCompactBetweenBatches = true;
+                    bool waveBestVictoryUpdated = false;
                     for (int offset = 0; offset < waveCount; offset += ParentBatchSize)
                     {
                         if (budget.IsTakeoverRequested)
@@ -4748,6 +5752,31 @@ internal static class HotSearchCoordinator
                             nextTurnCandidates, victories, ref bestFallbackId, ref bestFallbackKey, ref hasBestFallback, ref stats);
                         stats.CommitWallTicks += Stopwatch.GetTimestamp() - tCmt;
                         expandedThisTurn += count;
+                        if (budget.HasDynamicStopConditions && victories.Count > 0)
+                        {
+                            bool batchUpdated = ProcessVictories(
+                                victories,
+                                nodeArena,
+                                in hotPolicy,
+                                rootPotionCosts,
+                                in rootState,
+                                rootBundle.Rules,
+                                ref bestVictoryId,
+                                ref bestVictoryKey,
+                                ref hasVictory,
+                                ref incumbent,
+                                ref incumbentUpdates,
+                                ref stopTargetReached, allowPaidOptionalPotions,
+                                canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
+                                ref boundLedger, ref firstRoute, in stats,
+                                evaluateStopTarget: false);
+                            victories.Clear();
+                            if (batchUpdated)
+                            {
+                                waveBestVictoryUpdated = true;
+                                NotifyPassVictoryObserved(in hotPolicy);
+                            }
+                        }
                         if (stats.HardCapacityLimitReached)
                             break;
                     }
@@ -4760,31 +5789,60 @@ internal static class HotSearchCoordinator
                     }
 
                     stats.PeakNextTurnCandidates = Math.Max(stats.PeakNextTurnCandidates, nextTurnCandidates.Count);
-                    bool canCertifyTurn1BfsScore = turnLayer == 0
-                        && !checkpointSeed.HasValue
-                        && !anyLossyTruncation
-                        && stats.BranchTruncations == 0
-                        && stats.ActionLimitTruncations == 0
-                        && stats.DuplicateCardsPruned == 0
-                        && stats.NoOpPotionsPruned == 0
-                        && stats.CapacityExceededDrops == 0
-                        && stats.FingerprintOnlyTranspositionPrunes == 0
-                        && stats.UnverifiedChoicePrunes == 0;
-                    ProcessVictories(
-                        victories,
-                        nodeArena,
-                        in hotPolicy,
-                        rootPotionCosts,
-                        in rootState,
-                        rootBundle.Rules,
-                        ref bestVictoryId,
-                        ref bestVictoryKey,
-                        ref hasVictory,
-                        ref incumbent,
-                        ref incumbentUpdates,
-                        ref stopTargetReached, allowPaidOptionalPotions,
-                        canCertifyTurn1BfsScore, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
-                        ref boundLedger, ref firstRoute, in stats);
+                    if (victories.Count > 0 || waveBestVictoryUpdated)
+                    {
+                        bool canCertifyTurn1BfsScore = turnLayer == 0
+                            && !checkpointSeed.HasValue
+                            && boundaryReason == SearchBoundaryReason.None
+                            && !anyLossyTruncation
+                            && stats.BranchTruncations == 0
+                            && stats.ActionLimitTruncations == 0
+                            && stats.DuplicateCardsPruned == 0
+                            && stats.NoOpPotionsPruned == 0
+                            && stats.CapacityExceededDrops == 0
+                            && stats.FingerprintOnlyTranspositionPrunes == 0
+                            && stats.UnverifiedChoicePrunes == 0;
+                        if (victories.Count > 0)
+                        {
+                            if (ProcessVictories(
+                                victories,
+                                nodeArena,
+                                in hotPolicy,
+                                rootPotionCosts,
+                                in rootState,
+                                rootBundle.Rules,
+                                ref bestVictoryId,
+                                ref bestVictoryKey,
+                                ref hasVictory,
+                                ref incumbent,
+                                ref incumbentUpdates,
+                                ref stopTargetReached, allowPaidOptionalPotions,
+                                canCertifyTurn1BfsScore, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
+                                ref boundLedger, ref firstRoute, in stats))
+                            {
+                                NotifyPassVictoryObserved(in hotPolicy);
+                            }
+                        }
+                        else
+                        {
+                            FinalizeUpdatedVictory(
+                                in hotPolicy,
+                                rootPotionCosts,
+                                in rootState,
+                                rootBundle.Rules,
+                                bestVictoryId,
+                                in bestVictoryKey,
+                                ref stopTargetReached,
+                                allowPaidOptionalPotions,
+                                canCertifyTurn1BfsScore,
+                                passCoversZeroPaid,
+                                passCoversPaid,
+                                disableUpperBoundEarlyStop,
+                                ref boundLedger,
+                                ref firstRoute,
+                                in stats);
+                        }
+                    }
 
                     if (stopTargetReached || budget.IsTakeoverRequested)
                         break;
@@ -4822,7 +5880,10 @@ internal static class HotSearchCoordinator
                                 phaseFocusTurn: phaseFocusTurn,
                                 requestBudgetMs: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
                                 fallbackInterim: null,
-                                force: true);
+                                force: true,
+                                passIndex: passIndex,
+                                transpositionPrunes: totalTtPrunesOffset + stats.TranspositionPrunes,
+                                activeTranspositionEntries: tt.ActiveEntryCount);
                         }
                     }
 
@@ -4844,9 +5905,27 @@ internal static class HotSearchCoordinator
                     if (stats.HardCapacityLimitReached || boundaryReason == SearchBoundaryReason.TimeLimit)
                         break;
 
+                    bool hasNextActionWave = nextStepCandidates.Count > 0
+                        && actionDepth < HotBeamRetention.MaxActionsPerTurn
+                        && stats.ExpandedParents < maxNodesForPass
+                        && expandedThisTurn < perTurnNodeCap - standPatReserve;
+                    if (CheckDeterministicWaveBoundary(
+                        turnLayer,
+                        actionDepth,
+                        hasRemainingWork: nextStepCandidates.Count > 0 || nextTurnCandidates.Count > 0 || unexpandedParentCount > 0,
+                        allowExtension: hasNextActionWave))
+                    {
+                        break;
+                    }
+
                     if (nextStepCandidates.Count == 0)
                     {
                         activeFrontier.Clear();
+                        break;
+                    }
+                    if (budget.IsExtendedAndWon)
+                    {
+                        boundaryReason = SearchBoundaryReason.TimeLimit;
                         break;
                     }
 
@@ -4928,8 +6007,12 @@ internal static class HotSearchCoordinator
                             ref anyLossyTruncation, ref stats, maxPotionUses, maxOptionalPaidPotions);
                     }
 
+                    long progressIntervalMs = livePreview != null
+                        ? HotSearchConstants.ProgressScalarIntervalMilliseconds
+                        : HotSearchConstants.ProgressUiIntervalMilliseconds;
+                    bool forceExtensionPublish = livePreview != null && livePreview.HasUnpublishedExtension;
                     if (progressCallback != null
-                        && budget.ElapsedMilliseconds - lastProgressReportMs >= HotSearchConstants.ProgressUiIntervalMilliseconds)
+                        && (forceExtensionPublish || budget.ElapsedMilliseconds - lastProgressReportMs >= progressIntervalMs))
                     {
                         lastProgressReportMs = budget.ElapsedMilliseconds;
                         SolverInterimResult? interim = hasVictory
@@ -4965,6 +6048,7 @@ internal static class HotSearchCoordinator
                                         totalExpandedNow, totalTransitionsNow, totalChoicesNow, totalAllocatedNow, forceImmediate: false);
                                 }
                                 else if (nextTurnCandidates.Count > 0
+                                    && (!livePreview.HasBest || livePreview.IsMaterializeDue(lastProgressReportMs))
                                     && FindBestCompletedTurnOngoingReadOnly(nextTurnCandidates, nodeArena, in hotPolicy, out int candId, out int candTurn))
                                 {
                                     livePreview.TryPromoteFromArena(
@@ -4996,10 +6080,14 @@ internal static class HotSearchCoordinator
                                 phaseFocusTurn: phaseFocusTurn,
                                 requestBudgetMs: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
                                 fallbackInterim: interim,
-                                force: false);
+                                force: forceExtensionPublish,
+                                passIndex: passIndex,
+                                transpositionPrunes: totalTtPrunesOffset + stats.TranspositionPrunes,
+                                activeTranspositionEntries: tt.ActiveEntryCount);
                         }
                         else
                         {
+                            long effBudgetMs = budget.EffectiveSoftBudgetMilliseconds;
                             progressCallback(new SolverProgress(
                                 StartTurnNumber: hotPolicy.StartTurnNumber,
                                 CurrentTurnNumber: passStartTurn + turnLayer,
@@ -5013,9 +6101,19 @@ internal static class HotSearchCoordinator
                                 ElapsedMilliseconds: budget.ElapsedMilliseconds,
                                 Phase: phaseLabel,
                                 CurrentBestResult: interim,
-                                RequestBudgetMilliseconds: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
+                                RequestBudgetMilliseconds: (int)Math.Min(int.MaxValue, effBudgetMs),
                                 PhaseKind: phaseKind,
-                                PhaseFocusTurn: phaseFocusTurn));
+                                PhaseFocusTurn: phaseFocusTurn)
+                            {
+                                PassIndex = passIndex,
+                                BaseBudgetMilliseconds = budget.BaseSoftBudgetMilliseconds,
+                                MaxExtendedBudgetMilliseconds = budget.MaxExtendedBudgetMilliseconds,
+                                EffectiveBudgetMilliseconds = effBudgetMs,
+                                IsExtended = budget.IsExtended,
+                                EffectiveDop = hotPolicy.MaxDegreeOfParallelism,
+                                TranspositionPrunes = totalTtPrunesOffset + stats.TranspositionPrunes,
+                                ActiveTranspositionEntries = tt.ActiveEntryCount,
+                            });
                         }
                     }
                 }
@@ -5031,15 +6129,24 @@ internal static class HotSearchCoordinator
                     ? earlyTurnBoundaryWidth
                     : beamWidth;
                 bool timeExpiredAtBoundary = !stats.HardCapacityLimitReached && budget.IsTimeExpired;
+                bool detStoppedAtBoundary = !stats.HardCapacityLimitReached && budget.IsDeterministicStopTriggered;
                 bool hasStandPatCandidates = activeFrontier.Count > 0 || unexpandedParentCount > 0;
                 if (timeExpiredAtBoundary && !stopTargetReached && (hasStandPatCandidates || nextTurnCandidates.Count > 0))
                     boundaryReason = SearchBoundaryReason.TimeLimit;
-                bool closeCappedTurn = lastTurnHitPerTurnNodeCap && standPatReserve > 0 && !timeExpiredAtBoundary;
+                else if (detStoppedAtBoundary && !stopTargetReached && boundaryReason == SearchBoundaryReason.None
+                    && (hasStandPatCandidates || nextTurnCandidates.Count > 0))
+                {
+                    boundaryReason = budget.IsSafetyWatchdogTriggered
+                        ? SearchBoundaryReason.TimeLimit
+                        : SearchBoundaryReason.NodeLimit;
+                }
+                bool closeCappedTurn = lastTurnHitPerTurnNodeCap && standPatReserve > 0 && !timeExpiredAtBoundary && !detStoppedAtBoundary;
                 if (!stopTargetReached
                     && !stats.HardCapacityLimitReached
                     && hasStandPatCandidates
                     && !budget.IsCanceled
                     && !timeExpiredAtBoundary
+                    && !detStoppedAtBoundary
                     && (closeCappedTurn || nextTurnCandidates.Count < effectiveTurnBoundaryWidth))
                 {
                     int standPatLimit = closeCappedTurn ? standPatReserve : StandPatTopK;
@@ -5055,7 +6162,13 @@ internal static class HotSearchCoordinator
                         unexpandedParents[..unexpandedParentCount], nodeArena, in hotPolicy, turnPreferPotionBuckets,
                         standPatCandidates[standPatCount..], retention.BaseScoreOnly);
 
-                    if (standPatCount > 0)
+                    // RunStandPatBatch adds zero committed parents; only closeCappedTurn (StageWave+CommitWave) commits parents.
+                    if (standPatCount > 0
+                        && !CheckDeterministicWaveBoundary(
+                            turnLayer,
+                            waveActionDepth: -4,
+                            hasRemainingWork: true,
+                            allowExtension: closeCappedTurn))
                     {
                         victories.Clear();
                         long tSp = Stopwatch.GetTimestamp();
@@ -5107,6 +6220,15 @@ internal static class HotSearchCoordinator
                             ref stopTargetReached, allowPaidOptionalPotions,
                             canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
                             ref boundLedger, ref firstRoute, in stats);
+                        NotifyPassVictoryObserved(in hotPolicy);
+                        if (!stopTargetReached && !stats.HardCapacityLimitReached && boundaryReason == SearchBoundaryReason.None)
+                        {
+                            _ = CheckDeterministicWaveBoundary(
+                                turnLayer,
+                                waveActionDepth: -1,
+                                hasRemainingWork: nextTurnCandidates.Count > 0,
+                                allowExtension: false);
+                        }
                     }
                 }
 
@@ -5254,7 +6376,10 @@ internal static class HotSearchCoordinator
                             phaseFocusTurn: phaseFocusTurn,
                             requestBudgetMs: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
                             fallbackInterim: null,
-                            force: true);
+                            force: true,
+                            passIndex: passIndex,
+                            transpositionPrunes: totalTtPrunesOffset + stats.TranspositionPrunes,
+                            activeTranspositionEntries: tt.ActiveEntryCount);
                     }
                 }
 
@@ -5589,6 +6714,7 @@ internal static class HotSearchCoordinator
                             ref stopTargetReached, allowPaidOptionalPotions,
                             canCertifyTurn1BfsScore: false, passCoversZeroPaid, passCoversPaid, disableUpperBoundEarlyStop,
                             ref boundLedger, ref firstRoute, in stats);
+                        NotifyPassVictoryObserved(in hotPolicy);
                         if (livePreview != null && !checkpointSeed.HasValue && hasVictory && !budget.IsTakeoverRequested
                             && livePreview.TryPromoteFromArena(
                                 nodeArena, bestVictoryId, won: true, completedOngoing: false, completedTurn: -1,
@@ -5614,14 +6740,28 @@ internal static class HotSearchCoordinator
                                 phaseFocusTurn: phaseFocusTurn,
                                 requestBudgetMs: (int)Math.Min(int.MaxValue, budget.SoftTimeBudgetMilliseconds),
                                 fallbackInterim: null,
-                                force: true);
+                                force: true,
+                                passIndex: passIndex,
+                                transpositionPrunes: totalTtPrunesOffset + stats.TranspositionPrunes,
+                                activeTranspositionEntries: tt.ActiveEntryCount);
                         }
                     }
 
                     stats.NodeArenaLimitReached |= rolloutStats.NodeArenaLimitReached;
                     if (!allRolloutsCompleted && !stats.NodeArenaLimitReached && !budget.IsTakeoverRequested)
                         boundaryReason = SearchBoundaryReason.TimeLimit;
-                    if (stopTargetReached || !allRolloutsCompleted || budget.IsTakeoverRequested)
+                    if (boundaryReason == SearchBoundaryReason.None
+                        && !stopTargetReached
+                        && !stats.HardCapacityLimitReached
+                        && !budget.IsTakeoverRequested)
+                    {
+                        if (budget.IsExtendedAndWon)
+                            boundaryReason = SearchBoundaryReason.TimeLimit;
+                        else
+                            _ = CheckDeterministicWaveBoundary(turnLayer, waveActionDepth: -2, hasRemainingWork: nextTurnCandidates.Count > 0, allowExtension: false);
+                    }
+                    if (stopTargetReached || !allRolloutsCompleted || budget.IsTakeoverRequested
+                        || boundaryReason is SearchBoundaryReason.TimeLimit or SearchBoundaryReason.NodeLimit)
                         break;
 
                     if (lockedEndTurn == 0 && !disablePostVictoryTurnCap && HasExceededPostVictoryTurnCap(
@@ -5834,7 +6974,7 @@ internal static class HotSearchCoordinator
             : wasLosslesslyExhausted ? SearchStopReason.CertifiedCompletion
             : horizonStopReason != SearchStopReason.None ? horizonStopReason
             : boundaryReason == SearchBoundaryReason.TimeLimit ? SearchStopReason.TimeLimit
-            : stats.ExpandedParents >= maxNodesForPass ? SearchStopReason.NodeLimit
+            : (stats.ExpandedParents >= maxNodesForPass || boundaryReason == SearchBoundaryReason.NodeLimit) ? SearchStopReason.NodeLimit
             : lastTurnHitPerTurnNodeCap ? SearchStopReason.PerTurnNodeLimit
             : capacityBounded ? SearchStopReason.CapacityLimit
             : stats.ActionLimitTruncations > 0 ? SearchStopReason.ActionLimit
@@ -5983,7 +7123,9 @@ internal static class HotSearchCoordinator
             DroppedZeroPaidUpperBound: canTrackZeroPaidPrefix ? boundLedger.DroppedZeroPaidBound : HotTrackUpperBound.Unbounded,
             DroppedPaidUpperBound: canTrackPaidPrefix ? boundLedger.DroppedPaidBound : HotTrackUpperBound.Unbounded,
             DroppedAnyUnprovenWin: boundLedger.DroppedAnyUnprovenWin,
-            HardPotionConstraintBypassedByPrePlayVictory: prePlayVictoryBypassedHardPotionConstraint);
+            HardPotionConstraintBypassedByPrePlayVictory: prePlayVictoryBypassedHardPotionConstraint,
+            PeakNodeArenaCount: nodeArena.Count,
+            PeakChoiceArenaCount: nodeArena.ChoiceSelectionCount);
     }
 
     private static bool EvaluateRolloutBatches(
@@ -6467,7 +7609,7 @@ internal static class HotSearchCoordinator
         }
     }
 
-    private static void ProcessVictories(
+    private static bool ProcessVictories(
         List<int> victories,
         HotNodeArena nodeArena,
         in HotSearchPolicy hotPolicy,
@@ -6487,7 +7629,8 @@ internal static class HotSearchCoordinator
         bool disableUpperBoundEarlyStop,
         ref HotPassBoundLedger boundLedger,
         ref RouteFoundCallback? firstRoute,
-        in HotWaveStats stats)
+        in HotWaveStats stats,
+        bool evaluateStopTarget = true)
     {
         bool bestUpdated = false;
         for (int i = 0; i < victories.Count; i++)
@@ -6544,44 +7687,80 @@ internal static class HotSearchCoordinator
             }
         }
 
-        if (bestUpdated)
+        if (bestUpdated && evaluateStopTarget)
         {
-            if (!disableUpperBoundEarlyStop)
-            {
-                bool isTurn1Win = canCertifyTurn1BfsScore && bestVictoryKey.CombatEndedTurn == hotPolicy.StartTurnNumber;
-                bool zeroTrackOptimal = HotEconomicUpperBounds.CannotBeat(
-                    in boundLedger.ZeroPaidUpperBound,
-                    in bestVictoryKey,
-                    in hotPolicy,
-                    allowScoreTie: isTurn1Win && passCoversZeroPaid);
-                bool paidTrackOptimal = HotEconomicUpperBounds.CannotBeat(
-                    in boundLedger.PaidUpperBound,
-                    in bestVictoryKey,
-                    in hotPolicy,
-                    allowScoreTie: isTurn1Win && passCoversPaid);
+            FinalizeUpdatedVictory(
+                in hotPolicy,
+                rootPotionCosts,
+                in rootState,
+                rules,
+                bestVictoryId,
+                in bestVictoryKey,
+                ref stopTargetReached,
+                allowPaidOptionalPotions,
+                canCertifyTurn1BfsScore,
+                passCoversZeroPaid,
+                passCoversPaid,
+                disableUpperBoundEarlyStop,
+                ref boundLedger,
+                ref firstRoute,
+                in stats);
+        }
+        return bestUpdated;
+    }
 
-                if (zeroTrackOptimal && paidTrackOptimal)
-                {
-                    stopTargetReached = true;
-                    boundLedger.CertifiedByUpperBound = true;
-                }
-                else if (!allowPaidOptionalPotions && zeroTrackOptimal)
-                {
-                    stopTargetReached = true;
-                }
-                else
-                {
-                    stopTargetReached = HotRouteQuality.MeetsVictoryStopTarget(in bestVictoryKey, in hotPolicy)
-                        && (!allowPaidOptionalPotions
-                            || !HotPotionPolicy.CanAnyPaidPotionImproveOn(in bestVictoryKey, in hotPolicy, rootPotionCosts, in rootState, rules));
-                }
-            }
+    private static void FinalizeUpdatedVictory(
+        in HotSearchPolicy hotPolicy,
+        short[] rootPotionCosts,
+        in CombatHotState rootState,
+        HotRules rules,
+        int bestVictoryId,
+        in HotRouteKey bestVictoryKey,
+        ref bool stopTargetReached,
+        bool allowPaidOptionalPotions,
+        bool canCertifyTurn1BfsScore,
+        bool passCoversZeroPaid,
+        bool passCoversPaid,
+        bool disableUpperBoundEarlyStop,
+        ref HotPassBoundLedger boundLedger,
+        ref RouteFoundCallback? firstRoute,
+        in HotWaveStats stats)
+    {
+        if (!disableUpperBoundEarlyStop)
+        {
+            bool isTurn1Win = canCertifyTurn1BfsScore && bestVictoryKey.CombatEndedTurn == hotPolicy.StartTurnNumber;
+            bool zeroTrackOptimal = HotEconomicUpperBounds.CannotBeat(
+                in boundLedger.ZeroPaidUpperBound,
+                in bestVictoryKey,
+                in hotPolicy,
+                allowScoreTie: isTurn1Win && passCoversZeroPaid);
+            bool paidTrackOptimal = HotEconomicUpperBounds.CannotBeat(
+                in boundLedger.PaidUpperBound,
+                in bestVictoryKey,
+                in hotPolicy,
+                allowScoreTie: isTurn1Win && passCoversPaid);
 
-            if (firstRoute != null)
+            if (zeroTrackOptimal && paidTrackOptimal)
             {
-                firstRoute(bestVictoryId, in bestVictoryKey, in stats);
-                firstRoute = null;
+                stopTargetReached = true;
+                boundLedger.CertifiedByUpperBound = true;
             }
+            else if (!allowPaidOptionalPotions && zeroTrackOptimal)
+            {
+                stopTargetReached = true;
+            }
+            else
+            {
+                stopTargetReached = HotRouteQuality.MeetsVictoryStopTarget(in bestVictoryKey, in hotPolicy)
+                    && (!allowPaidOptionalPotions
+                        || !HotPotionPolicy.CanAnyPaidPotionImproveOn(in bestVictoryKey, in hotPolicy, rootPotionCosts, in rootState, rules));
+            }
+        }
+
+        if (firstRoute != null)
+        {
+            firstRoute(bestVictoryId, in bestVictoryKey, in stats);
+            firstRoute = null;
         }
     }
 
@@ -6986,6 +8165,11 @@ internal static class HotSearchCoordinator
             tt.RelocateHandles(nodeArena);
         stats.CompactionLiveBytesCopied += liveBytes;
         stats.CompactionBytesReclaimed += mainStateArena.TotalCommittedBytes - liveBytes;
+        long combinedPackedBytes = mainStateArena.TotalCommittedBytes + liveBytes;
+        if (combinedPackedBytes > stats.PeakCompactionCombinedPackedBytes)
+            stats.PeakCompactionCombinedPackedBytes = combinedPackedBytes;
+        if (mainStateArena.TotalCommittedBytes > stats.PeakPackedStateBytes)
+            stats.PeakPackedStateBytes = mainStateArena.TotalCommittedBytes;
         mainStateArena.Reset();
         (mainStateArena, compactStateArena) = (compactStateArena, mainStateArena);
         return true;

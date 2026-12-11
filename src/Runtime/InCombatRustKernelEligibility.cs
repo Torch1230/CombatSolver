@@ -245,6 +245,12 @@ internal static class InCombatRustKernelEligibility
                 "policy_unsupported",
                 "TranspositionPruningDisabledMask is not supported by Rust combat kernel.");
         }
+        if (searchPolicy.DeterministicNodeBudgetEnabled)
+        {
+            return RustKernelEligibilityResult.Ineligible(
+                "policy_unsupported",
+                "DeterministicNodeBudgetEnabled runs on HotKernel.");
+        }
 
         GrowthValues growth = searchPolicy.GrowthBudgets;
         Dictionary<string, int>? extras = growth.Extras.ToDictionary();

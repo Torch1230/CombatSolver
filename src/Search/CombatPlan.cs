@@ -285,12 +285,49 @@ internal sealed class SolverResult
     /// </summary>
     public int EscalationStage { get; internal set; } = 1;
 
+    public bool EarlyStopTriggered { get; internal set; }
+    public bool StagnationEarlyStopTriggered { get; internal set; }
+    public bool WasBudgetExtended { get; internal set; }
+    public int CompletedPassCount { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int CompletedFullPassCount { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long TotalCommittedParents { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long TotalCommittedChildren { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RetiredPortfolioModesMask { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SafetyWatchdogTriggered { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string? DeterministicStopKind { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PeakNodeArenaCount { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PeakChoiceArenaCount { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long PeakPackedStateBytes { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long PeakCompactionCombinedPackedBytes { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int PeakTranspositionCount { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public IReadOnlyList<string>? DeterministicBoundaryTrace { get; internal set; }
+    public long TotalTranspositionPrunes { get; internal set; }
+    public int EffectiveSearchDop { get; internal set; }
+    public int OptionalPaidPotionCount { get; internal set; }
+
     internal SolverResult CloneAsPreliminary(int escalationStage)
     {
         SolverResult copy = (SolverResult)MemberwiseClone();
         copy.IsPreliminary = true;
         copy.StopReason = SearchStopReason.None;
         copy.IsDefeatProven = false;
+        copy.EarlyStopTriggered = false;
+        copy.StagnationEarlyStopTriggered = false;
+        copy.SafetyWatchdogTriggered = false;
+        copy.DeterministicStopKind = null;
+        copy.DeterministicBoundaryTrace = null;
         copy.EscalationStage = escalationStage;
         return copy;
     }
@@ -301,6 +338,11 @@ internal sealed class SolverResult
         copy.ResultScope = scope;
         copy.IsPreliminary = false;
         copy.IsDefeatProven = false;
+        copy.EarlyStopTriggered = false;
+        copy.StagnationEarlyStopTriggered = false;
+        copy.SafetyWatchdogTriggered = false;
+        copy.DeterministicStopKind = null;
+        copy.DeterministicBoundaryTrace = null;
         copy.StopReason = SearchStopReason.None;
         return copy;
     }
@@ -326,7 +368,7 @@ internal sealed class SolverResult
     public ContinuationStamp? TurnSetupPlayState { get; init; }
     public required SelectedSearchPlan BestNode { get; init; }
     public IReadOnlyList<PredictedPotionUse> PotionUses { get; init; } = [];
-    public required SolverSnapshot Snapshot { get; init; }
+    public required SolverSnapshot Snapshot { get; internal set; }
     public required IntentForecast Forecast { get; init; }
     public required int ExpandedNodes { get; init; }
     public long TotalExpandedNodes { get; internal set; }
@@ -366,7 +408,7 @@ internal sealed class SolverResult
     public required int WorkerYieldCount { get; init; }
 
     public required int SearchedTurns { get; init; }
-    public required SearchBoundaryReason BoundaryReason { get; init; }
+    public required SearchBoundaryReason BoundaryReason { get; internal set; }
     public required int UnavoidableHpLost { get; init; }
     public required int SoldHp { get; init; }
     public required int FutureSoldHp { get; init; }
