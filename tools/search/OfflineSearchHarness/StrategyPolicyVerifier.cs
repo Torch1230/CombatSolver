@@ -547,7 +547,7 @@ internal static class StrategyPolicyVerifier
             AssertExactGrowth(in sCap1, expectedIndex: 9, expectedCount: 1, expectedLongTermValue: 20, "A9b/MadScience-Cap1");
         });
 
-        // A10: ShowOff (normal kill -> Growth[10] == 1 / LTV == 2; Reattach reviving kill -> Growth[10] == 0 / LTV == 0)
+        // A10: ShowOff (normal kill -> Growth[10] == 1 / LTV == 3; Reattach reviving kill -> Growth[10] == 0 / LTV == 0)
         RunCheck(outcomes, SuiteAName, "A10/ShowOff", () =>
         {
             HotExecScratch scratch = new();
@@ -563,17 +563,17 @@ internal static class StrategyPolicyVerifier
                     ClearStarterDeck = true,
                     ClearStarterRelics = true,
                     ExtraEnergy = 1,
-                    Cards = [new CardInjectionSpec("SHOW_OFF"), new CardInjectionSpec("STRIKE_IRONCLAD")],
+                    Cards = [new CardInjectionSpec("SHOW_OFF"), new CardInjectionSpec("FOOLISH_SHOT")],
                 },
                 enemyHpBySlot: [5]);
             HotRootBundle normalRoot = HotRootBuilder.BuildFromLive(normalCombat);
             CombatHotState sNormal = normalRoot.RootState;
             HotColdSidecar? coldNormal = normalRoot.RootCold;
             PlayCardInHotKernel(ref sNormal, ref coldNormal, normalRoot.Rules, scratch, "SHOW_OFF", targetEnemySlot: -1);
-            PlayCardInHotKernel(ref sNormal, ref coldNormal, normalRoot.Rules, scratch, "STRIKE_IRONCLAD", targetEnemySlot: 0);
-            AssertExactGrowth(in sNormal, expectedIndex: 10, expectedCount: 1, expectedLongTermValue: 2, "A10a/ShowOff-NormalKill");
-            Check(sNormal.ShowOffRewards == 2,
-                $"A10a/ShowOff-NormalKill: expected ShowOffRewards=2, got {sNormal.ShowOffRewards}.");
+            PlayCardInHotKernel(ref sNormal, ref coldNormal, normalRoot.Rules, scratch, "FOOLISH_SHOT", targetEnemySlot: 0);
+            AssertExactGrowth(in sNormal, expectedIndex: 10, expectedCount: 1, expectedLongTermValue: 3, "A10a/ShowOff-NormalKill");
+            Check(sNormal.ShowOffRewards == 3,
+                $"A10a/ShowOff-NormalKill: expected ShowOffRewards=3, got {sNormal.ShowOffRewards}.");
 
             // A10b: DecimillipedeElite segment kill with living Reattach teammates -> reviving kill (non-Fatal) -> 0
             CombatState reattachCombat = StartConfiguredCombat(
@@ -586,7 +586,7 @@ internal static class StrategyPolicyVerifier
                     ClearStarterDeck = true,
                     ClearStarterRelics = true,
                     ExtraEnergy = 1,
-                    Cards = [new CardInjectionSpec("SHOW_OFF"), new CardInjectionSpec("STRIKE_IRONCLAD")],
+                    Cards = [new CardInjectionSpec("SHOW_OFF"), new CardInjectionSpec("FOOLISH_SHOT")],
                 },
                 enemyHpBySlot: [5]);
             Check(reattachCombat.Enemies.Count >= 2,
@@ -595,7 +595,7 @@ internal static class StrategyPolicyVerifier
             CombatHotState sRevive = reattachRoot.RootState;
             HotColdSidecar? coldRevive = reattachRoot.RootCold;
             PlayCardInHotKernel(ref sRevive, ref coldRevive, reattachRoot.Rules, scratch, "SHOW_OFF", targetEnemySlot: -1);
-            PlayCardInHotKernel(ref sRevive, ref coldRevive, reattachRoot.Rules, scratch, "STRIKE_IRONCLAD", targetEnemySlot: 0);
+            PlayCardInHotKernel(ref sRevive, ref coldRevive, reattachRoot.Rules, scratch, "FOOLISH_SHOT", targetEnemySlot: 0);
             AssertExactGrowth(in sRevive, expectedIndex: 10, expectedCount: 0, expectedLongTermValue: 0, "A10b/ShowOff-ReattachRevive");
             Check(sRevive.ShowOffRewards == 0,
                 $"A10b/ShowOff-ReattachRevive: expected ShowOffRewards=0, got {sRevive.ShowOffRewards}.");
@@ -1205,8 +1205,8 @@ internal static class StrategyPolicyVerifier
 
         // E0: ThievingHopper (PreserveResources) — passive blocking takes 0 HP and lets Hopper escape with
         // a stolen card, while attacking aggressively takes non-lethal HP loss and kills Hopper before escape.
-        // Solver MUST kill Hopper (OutstandingStolen == 0, !ForfeitsGold), route theft encounters away from
-        // Rust kernel, and produce identical action sequence & outcome under DOP=1 and DOP=4!
+        // Solver MUST kill Hopper (OutstandingStolen == 0, !ForfeitsGold) and produce identical action
+        // sequence & outcome under DOP=1 and DOP=4!
         RunCheck(outcomes, SuiteEName, "E0/ThievingHopper-PreserveResources-Kills", () =>
         {
             CombatState combat = CreateHopperTradeoffCombat(loop, playerHp: 60, hopperHp: 79, seed: "STRATE00");
@@ -1217,7 +1217,6 @@ internal static class StrategyPolicyVerifier
                 combat,
                 theftPolicyOverride: SolverTheftPolicy.PreserveResources,
                 stopAtZeroLoss: true,
-                verifyRustPolicyExcluded: true,
                 maxDegreeOfParallelism: 1);
             AssertVictory(resultDop1, "E0/ThievingHopper-PreserveResources-Kills(DOP=1)");
             Check(resultDop1.OutstandingStolenResource == 0
@@ -1316,8 +1315,7 @@ internal static class StrategyPolicyVerifier
             SolverResult preserveRes = SolveWithPolicy(
                 combat,
                 theftPolicyOverride: SolverTheftPolicy.PreserveResources,
-                stopAtZeroLoss: true,
-                verifyRustPolicyExcluded: true);
+                stopAtZeroLoss: true);
             AssertVictory(preserveRes, "E3/GremlinMerc-PreserveResources");
 
             SolverResult letEscapeRes = SolveWithPolicy(
@@ -2170,7 +2168,6 @@ internal static class StrategyPolicyVerifier
         bool ignoreLongTermRewards = false,
         bool stopAtZeroLoss = true,
         SolverTheftPolicy? theftPolicyOverride = null,
-        bool verifyRustPolicyExcluded = false,
         int maxDegreeOfParallelism = 1,
         PersistedPotionDirective[]? potionDirectives = null,
         Dictionary<string, int>? potionThresholdOverrides = null,
@@ -2211,15 +2208,6 @@ internal static class StrategyPolicyVerifier
         SolverTheftPolicy? theftPolicy = theftPolicyOverride ?? SolverController.ResolveTheftPolicy(combat);
         SearchPolicySnapshot policy = SolverController.CaptureSearchPolicy(
             settings, combat, includeTurnSetup: false, theftPolicy: theftPolicy);
-
-        if (verifyRustPolicyExcluded)
-        {
-            RustKernelEligibilityResult rustPolicy = InCombatRustKernelEligibility.AssessSearchPolicy(policy);
-            Check(!rustPolicy.IsEligible
-                && string.Equals(rustPolicy.FailureCode, "policy_unsupported", StringComparison.Ordinal)
-                && (rustPolicy.Detail?.Contains("TheftPolicy", StringComparison.Ordinal) ?? false),
-                $"Expected TheftPolicy={policy.TheftPolicy} to be excluded from Rust combat kernel by TheftPolicy gate, got IsEligible={rustPolicy.IsEligible}, FailureCode='{rustPolicy.FailureCode}', Detail='{rustPolicy.Detail}'.");
-        }
 
         return HotSearchCoordinator.Solve(root, names, damage, policy, CancellationToken.None, null);
     }

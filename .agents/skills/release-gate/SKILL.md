@@ -24,7 +24,9 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
 
 ### 2.2 更新日志与文档归档（真实仓库路径）
 
-- 新增 `docs/releases/<ver>-RELEASE_NOTES.md`（中英双语玩家说明）并登记至 [docs/releases/README.md](../../../docs/releases/README.md)；
+- 新增 `docs/releases/<ver>-RELEASE_NOTES.md`（中英双语玩家说明）并登记至 [docs/releases/README.md](../../../docs/releases/README.md)：
+  - **单源一致**：`docs/releases/<ver>-RELEASE_NOTES.md` 作为唯一内容来源，与 Steam 创意工坊更新日志（`workshop.json` 的 `changeNote`）等发布渠道共用同一套内容，不另写工坊精简版；跨渠道仅按需要转换排版格式（如 Markdown 转纯文本或 Steam BBCode），内容保持一致、不另做删减或重写。
+  - **玩家视角与边界**：更新日志从玩家视角撰写，不汇报内部实现细节；游戏版本适配类更新仅概括说明已同步对应版本及涉及范围，不逐条复述官方补丁日志已列出的卡牌/数值/机制细则。
 - 更新 [docs/DEVELOPMENT_NOTES.md](../../../docs/DEVELOPMENT_NOTES.md) 与 [docs/TEST_MATRIX.md](../../../docs/TEST_MATRIX.md)，将已定稿批次归档至 `docs/archive/development/` 与 `docs/archive/testing/`（同步更新各自 `README.md` 索引），确保两份主文均保持在 **200 行以内**；
 - 若功能说明或版本依赖有变化，同步更新 [README.md](../../../README.md) 与 `docs/workshop/{metadata.json,schinese.txt,english.txt}`。
 
@@ -39,7 +41,7 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
    pwsh -NoProfile -File tools\build\build-local-stack.ps1 -ForPublication -SkipCopyMod
    dotnet build tools\search\OfflineSearchHarness\OfflineSearchHarness.csproj -c Release -m:2
    ```
-   （脚本内置 `Assert-ReleaseConnectionMetadata` 核验 Release DLL 的连接端点与证书固定元数据，并校验 Rust 原生内核构建要求。）
+   （脚本内置 `Assert-ReleaseConnectionMetadata` 核验 Release DLL 的连接端点与证书固定元数据。）
 2. **本地静态与独立检查**：
    ```powershell
    OfflineSearchHarness.exe --check-hot-layout
@@ -63,7 +65,6 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
   2. `CombatSolver.json`（`"has_pck": false`，Mod 无 `.pck` 文件）
   3. `LICENSE`
   4. `THIRD_PARTY_NOTICES.md`
-  5. 可选 `rust-kernel/` 目录（若本次构建包含原生 Rust 内核库，例如 `sts2_combat_rs.dll`）
 - 如需同步本地游戏目录，先检查 `SlayTheSpire2.exe` 未占用目标 DLL（绝不强杀游戏进程）。
 - 确认 `git status --short` 无意外脏文件或遗留临时目录后，提交 `main`（如 `release: prepare v<ver>`）。
 
@@ -80,10 +81,10 @@ description: Prepare CombatSolver releases, synchronize versions and player-safe
    pwsh -NoProfile -File tools\release\publish-release.ps1 -Version "<ver>" -QuarkSessionInput "<input>" -QuarkSessionId "<id>" -ValidateOnly
    ```
 3. **Steam 创意工坊上传（`ModUploader.exe` + `WorkshopMetadata`）**：
-   - **BBCode 严格格式**：`workshop.json` 的 `changeNote` **必须严格使用 Steam BBCode**（`[h1]`、`[h2]`、`[list]`、`[*]`、`[b]`、`[url]`），**严禁出现原始 Markdown 语法**（如 `#`、`**`、`- ` 列表或 `[text](url)`），且严格遵守上方**玩家文案禁内部术语红线**。
+   - **单源同步与 BBCode 格式**：`workshop.json` 的 `changeNote` 直接由 `docs/releases/<ver>-RELEASE_NOTES.md` 转换排版格式，不另写精简版、不删减或重写内容；**必须严格使用 Steam BBCode**（`[h1]`、`[h2]`、`[list]`、`[*]`、`[b]`、`[url]`），**严禁出现原始 Markdown 语法**（如 `#`、`**`、`- ` 列表或 `[text](url)`），且遵守上方第 2.2 节的更新日志规范与红线 ①。
    - > **红线 ②：Steam 同内容重传不会刷新或新增 Change Note**
      > Steam 创意工坊在 `content/` 文件内容无变化时重复执行 `ModUploader.exe upload -w`，**不会刷新或新增页面上的变更说明**！此外，`tools/release/WorkshopMetadata` 调用 `SubmitItemUpdate(handle, null)` 只改标题与简介，**不会写入或修复 Change Note**。
-     > 因此**必须**在首次上传前即写准纯净中英双语 BBCode `workshop.json` `changeNote`，并确保 `content/` 已更新为新版 4 文件（+ 可选 `rust-kernel/`）产生真实版本/字节变化后再一次传准；上传完成后务必实查创意工坊「变更说明」页核验已生效。
+     > 因此**必须**在首次上传前即写准纯净中英双语 BBCode `workshop.json` `changeNote`，并确保 `content/` 已更新为新版 4 文件产生真实版本/字节变化后再一次传准；上传完成后务必实查创意工坊「变更说明」页核验已生效。
    - **保留预览图**：确认工作区 `previews/` 与既有截图一致（`01-cn1.jpg`–`04-en3.jpg`），不覆盖丢失媒体资源。
    - **双语标题/简介维护**：若修改了工坊标题或长简介，另行调用 `tools/release/WorkshopMetadata`（见 [tools/release/WorkshopMetadata/README.md](../../../tools/release/WorkshopMetadata/README.md) 与 [docs/workshop/README.md](../../../docs/workshop/README.md)）成对提交 `schinese` 与 `english`。
 4. **GitHub 推送与 Release**：

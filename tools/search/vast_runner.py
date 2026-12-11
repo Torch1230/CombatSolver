@@ -300,9 +300,9 @@ def discover_local_binaries(repo_root: pathlib.Path) -> tuple[list[pathlib.Path]
             + "\n".join(f"  - {m}" for m in missing)
             + "\nBuild them locally with low CPU impact (-m:2):\n"
             f"  dotnet build {repo_root / 'CombatSolver.csproj'} -c Release "
-            "-p:CopyModOnBuild=false -p:BuildRustCombatKernelOnBuild=false -p:StageRustCombatKernelEnabled=false -m:2\n"
+            "-p:CopyModOnBuild=false -m:2\n"
             f"  dotnet build {repo_root / 'tools/search/OfflineSearchHarness/OfflineSearchHarness.csproj'} -c Release "
-            "-p:CopyModOnBuild=false -p:BuildRustCombatKernelOnBuild=false -p:StageRustCombatKernelEnabled=false -m:2"
+            "-p:CopyModOnBuild=false -m:2"
         )
         raise SystemExit(build_hint)
 

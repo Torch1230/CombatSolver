@@ -612,7 +612,8 @@ internal static partial class HotCombatEngine
         byte dealerSlot,
         int cardIdx,
         ushort cardDefId,
-        bool powered)
+        bool powered,
+        byte singleTargetSlot = 0xFF)
     {
         scratch.AttackUnblockedEnemyMask = 0;
         if ((s.ActiveHookMask & (ulong)HotHookMask.BeforeAttack) == 0)
@@ -620,6 +621,7 @@ internal static partial class HotCombatEngine
         HotHookArgs args = new()
         {
             ActorSlot = dealerSlot,
+            TargetSlot = singleTargetSlot,
             CardIdx = cardIdx,
             CardUid = (uint)cardIdx < (uint)s.TotalCardCount ? s.Cards[cardIdx].CardUid : (ushort)0,
             CardDefId = cardDefId,

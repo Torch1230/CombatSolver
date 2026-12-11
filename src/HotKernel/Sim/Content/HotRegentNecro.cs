@@ -1412,10 +1412,54 @@ internal static class HotRegentNecro
                 }
                 if (!HotCombatEngine.IsOverOrEnding(in s))
                 {
-                    if (!HotCombatEngine.TrySelectMandatorySingleCard(ref s, rules, scratch, HotPileKind.Hand, HotChoiceKind.HandCard, cardDefId, HotCustomCardId.SculptingStrike, out int idx, intent: HotChoiceIntent.MakeEthereal))
-                        return PauseForChoice(in s, out result);
-                    if (idx >= 0)
-                        HotCombatEngine.ApplyCardKeywordOutsideUpgrade(ref s.Cards[idx], HotCardKeywordMask.Ethereal);
+                    int count = GetVarInt(in card, def, "Cards", card.UpgradeLevel > 0 ? 2 : 1);
+                    if (count == 1)
+                    {
+                        if (!HotCombatEngine.TrySelectMandatorySingleCard(ref s, rules, scratch, HotPileKind.Hand, HotChoiceKind.HandCard, cardDefId, HotCustomCardId.SculptingStrike, out int idx, intent: HotChoiceIntent.MakeEthereal))
+                            return PauseForChoice(in s, out result);
+                        if (idx >= 0)
+                            HotCombatEngine.ApplyCardKeywordOutsideUpgrade(ref s.Cards[idx], HotCardKeywordMask.Ethereal);
+                    }
+                    else if (count > 1)
+                    {
+                        Span<ushort> selectedUids = stackalloc ushort[HotLimits.MaxCards];
+                        int eligibleCount = 0;
+                        int handStart = HotPiles.ZoneStart(in s, HotPileKind.Hand);
+                        int handEnd = handStart + HotPiles.ZoneCount(in s, HotPileKind.Hand);
+                        for (int i = handStart; i < handEnd; i++)
+                        {
+                            if (HotCombatEngine.MatchesChoiceFilter(in s, in s.Cards[i], rules, HotCustomCardId.SculptingStrike))
+                                selectedUids[eligibleCount++] = s.Cards[i].CardUid;
+                        }
+                        if (eligibleCount > 0)
+                        {
+                            int actualPicks;
+                            if (eligibleCount <= count)
+                            {
+                                // Vanilla SculptingStrike.cs:37 -> CardSelectCmd.FromHand: without RequireManualConfirmation,
+                                // eligibleCount <= minSelect auto-selects all eligible cards in hand order.
+                                actualPicks = eligibleCount;
+                            }
+                            else
+                            {
+                                actualPicks = Math.Min(count, HotLimits.MaxChoicesPerAction);
+                                scratch.BeginChoiceGroup(HotChoiceGroupFlags.Unordered | HotChoiceGroupFlags.MultiPick);
+                                for (int i = 0; i < actualPicks; i++)
+                                {
+                                    if (!HotCombatEngine.RequestChoiceExcluding(ref s, scratch, HotChoiceKind.HandCard, cardDefId, 1, 1, selectedUids[..i], out HotChoiceSelection sel, cold: cold, intent: HotChoiceIntent.MakeEthereal))
+                                        return PauseForChoice(in s, out result);
+                                    selectedUids[i] = sel.CardUidOrIndex;
+                                }
+                                scratch.EndChoiceGroup();
+                            }
+                            for (int i = 0; i < actualPicks; i++)
+                            {
+                                int idx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Hand, selectedUids[i]);
+                                if (idx >= 0)
+                                    HotCombatEngine.ApplyCardKeywordOutsideUpgrade(ref s.Cards[idx], HotCardKeywordMask.Ethereal);
+                            }
+                        }
+                    }
                 }
                 return Complete(in s, scratch, out result);
             }

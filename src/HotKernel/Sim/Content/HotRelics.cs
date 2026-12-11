@@ -1145,10 +1145,14 @@ internal static class HotRelics
                 break;
 
             case HotRelicId.ConductorsBaton:
-                if (hasState && s.RelicStates[stateSlot].Current == 0 && HotFoolTarot.CountMelodies(in s) >= 3)
+                if (hasState && HotCombatEngine.IsInProgress(in s) && args.AllMelodiesCompletion >= 0)
                 {
-                    s.RelicStates[stateSlot].Current = 1;
-                    HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.ConductorsBatonPower, 1);
+                    int completionBit = HotFoolState.GetMelodyCompletionBit(args.AllMelodiesCompletion);
+                    if ((s.RelicStates[stateSlot].Current & completionBit) == 0)
+                    {
+                        s.RelicStates[stateSlot].Current |= completionBit;
+                        HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.ConductorsBatonPower, 1);
+                    }
                 }
                 break;
 

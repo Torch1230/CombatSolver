@@ -21,6 +21,7 @@ internal static class HotSearchConstants
     public const int MinimumTurnLayerExpandedNodes = 500;
     public const int SetupValueHorizonTurns = 16;
     public const int ProgressUiIntervalMilliseconds = 200;
+    public const int ProgressScalarIntervalMilliseconds = 90;
     public const decimal AmbergrisMinimumHpSavedFraction = PotionHpThresholds.AmbergrisMaxHpFraction;
 }
 
@@ -2153,6 +2154,11 @@ internal static class HotRouteQuality
             DeathSaveUseCount = key.DeathSaveUseCount,
             GrowthHpCredit = key.StrategyGoalHpCredit,
             GrowthRewardCount = key.StrategyGoalCount,
+            OptionalPaidPotionCount = key.OptionalPaidPotionCount,
+            PlayerHp = key.PlayerHp,
+            EndPlayerMaxHp = key.EndPlayerMaxHp,
+            RouteTurn = key.RouteTurn,
+            OnlyDeathRoutesFound = !key.Survives,
         };
 }
 

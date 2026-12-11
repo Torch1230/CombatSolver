@@ -59,6 +59,90 @@ internal sealed record SearchPolicySnapshot(
     public double MaxCombatSolveSeconds { get; init; } = DefaultMaxCombatSolveSeconds;
 
     /// <summary>
+    /// Optional wall-clock ceiling in seconds to auto-extend an unwon search beyond
+    /// <see cref="MaxCombatSolveSeconds"/>; <c>0</c> disables auto-extension.
+    /// </summary>
+    public double UnwonExtendMaxSeconds { get; init; } = 0d;
+
+    /// <summary>
+    /// Optional post-pass hallway early-stop ceiling on <c>ProjectedBattleHpLost</c>; <c>null</c> disables.
+    /// </summary>
+    public int? PostPassEarlyStopMaxHpLoss { get; init; }
+
+    /// <summary>
+    /// Minimum elapsed seconds before <see cref="PostPassEarlyStopMaxHpLoss"/> may stop search.
+    /// </summary>
+    public double PostPassEarlyStopMinSeconds { get; init; } = 0d;
+
+    /// <summary>
+    /// Stagnation early-stop window in seconds after the last safe-win improvement (zero paid potions); <c>0</c> disables.
+    /// </summary>
+    public double WinStagnationStopSeconds { get; init; } = 0d;
+
+    /// <summary>
+    /// Stagnation early-stop window in seconds after the last safe-win improvement when paid potions are used; <c>0</c> disables.
+    /// </summary>
+    public double PaidPotionStagnationStopSeconds { get; init; } = 0d;
+
+    /// <summary>
+    /// Minimum elapsed seconds before stagnation early-stop may trigger.
+    /// </summary>
+    public double WinStagnationMinSeconds { get; init; } = 0d;
+
+    /// <summary>
+    /// Explicit master enable gate for deterministic node/pass stopping (<c>det_node_v1</c>).
+    /// Default <c>false</c>; when disabled, all <c>Deterministic*</c> / <c>EnableDetNodeStagnation</c>
+    /// fields are ignored and legacy wall-clock / Plan B behavior is preserved identically.
+    /// </summary>
+    public bool DeterministicNodeBudgetEnabled { get; init; } = false;
+
+    /// <summary>
+    /// Explicit boolean enable gate for deterministic safe-win stagnation early-stop (Part A).
+    /// Requires <see cref="DeterministicNodeBudgetEnabled"/> and at least one positive threshold
+    /// (<c>reqPasses &gt; 0 || reqNodes &gt; 0</c>) so zero thresholds can never trigger stopping.
+    /// </summary>
+    public bool EnableDetNodeStagnation { get; init; } = false;
+
+    /// <summary>Full-pass (<c>RunMember</c>) stagnation threshold after last zero-paid safe-win improvement; <c>0</c> disables the pass term.</summary>
+    public int DeterministicWinStagnationPasses { get; init; } = 0;
+
+    /// <summary>Full-pass stagnation threshold when incumbent safe-win uses optional paid potions; <c>0</c> inherits zero-paid threshold.</summary>
+    public int DeterministicPaidPotionStagnationPasses { get; init; } = 0;
+
+    /// <summary>Committed-parent stagnation threshold after last zero-paid safe-win improvement; <c>0</c> disables the node term.</summary>
+    public long DeterministicWinStagnationNodes { get; init; } = 0L;
+
+    /// <summary>Committed-parent stagnation threshold when incumbent safe-win uses optional paid potions; <c>0</c> inherits zero-paid threshold.</summary>
+    public long DeterministicPaidPotionStagnationNodes { get; init; } = 0L;
+
+    /// <summary>Minimum cumulative committed parents before deterministic Part A/B early-stop may trigger.</summary>
+    public long DeterministicMinNodesBeforeEarlyStop { get; init; } = 0L;
+
+    /// <summary>Optional non-boss, non-elite post-pass early-stop ceiling on <c>ProjectedBattleHpLost</c> (Part B, zero wall-clock checks); <c>null</c> disables.</summary>
+    public int? DeterministicHallwayEarlyStopMaxHpLoss { get; init; } = null;
+
+    /// <summary>Base cumulative committed-parent budget for <c>det_node_v1</c> (Part C); <c>0</c> disables the base cap.</summary>
+    public long DeterministicBaseTotalNodes { get; init; } = 0L;
+
+    /// <summary>Auto-extended cumulative committed-parent ceiling when unwon at <see cref="DeterministicBaseTotalNodes"/>; active iff greater than base.</summary>
+    public long DeterministicUnwonExtendTotalNodes { get; init; } = 0L;
+
+    /// <summary>Explicit Stage 4 portfolio width ceiling under <c>det_node_v1</c>, decoupling the legacy 5,000 ms cliff; <c>0</c> defaults to 1,920.</summary>
+    public int DeterministicWidthCeilingOverride { get; init; } = 0;
+
+    /// <summary>Optional per-pass member node ceiling override when unwon under <c>det_node_v1</c>; <c>0</c> keeps the conservative 2,000,000 default.</summary>
+    public int DeterministicUnwonMemberNodeCeiling { get; init; } = 0;
+
+    /// <summary>When <c>true</c> under <c>det_node_v1</c>, allows unwon <c>TurnLimit</c>/<c>BossStagnation</c>/<c>ProgressStall</c> passes to widen without stranding on <c>HitTurnNodeLimit</c>.</summary>
+    public bool DeterministicWidenUnwonOnHorizonStop { get; init; } = false;
+
+    /// <summary>Separate hard wall-clock safety watchdog (ms) for pathological runaway hangs under <c>det_node_v1</c>; <c>null</c> or <c>&lt;= 0</c> disables.</summary>
+    public int? DeterministicSafetyWatchdogMilliseconds { get; init; } = null;
+
+    /// <summary>Purely diagnostic flag capturing canonical DOP-invariant wave/pass boundary trace events on <see cref="SolverResult"/>.</summary>
+    public bool CaptureDeterministicBoundaryTrace { get; init; } = false;
+
+    /// <summary>
     /// Enables Stage 8C turn-boundary 2-pilot deterministic fast rollouts and exact victory promotion.
     /// Default <c>true</c>; can be toggled off via <c>--no-rollout</c> in offline A/B harnesses.
     /// </summary>

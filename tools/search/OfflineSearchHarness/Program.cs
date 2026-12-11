@@ -31,6 +31,8 @@ internal static class Program
             return HotImportRegressionChecks.Run(rawArgs.Skip(1).ToArray());
         if (rawArgs.Length >= 1 && rawArgs[0] == "--verify-r5-harness")
             return R5HarnessRegressionChecks.Run(rawArgs.Skip(1).ToArray());
+        if (rawArgs.Length >= 1 && rawArgs[0] == "--verify-det-node-v1")
+            return DetNodeRegressionChecks.Run(rawArgs.Skip(1).ToArray());
         if (rawArgs.Length >= 1 && rawArgs[0] == "--verify-strategy-policies")
             return StrategyPolicyVerifier.Run(rawArgs.Skip(1).ToArray());
         if (rawArgs.Length >= 1 && rawArgs[0] == "--audit-hot-coverage")
@@ -399,6 +401,8 @@ internal sealed record HarnessOptions
           --replay-bundle <path> 纯 .NET 单包回放/锁步差分/部署审计（--lockstep-only --lockstep-actions --deploy --dump-diff PATH --no-rollout）
           --batch-bundles <dir|manifest.json>  单进程热启动批量问题包锁步/部署筛查（--lockstep-only|--deploy --skip-mod-mismatch --shard i/W --dop 4 --out PATH --out-jsonl PATH --dump-diff-dir DIR）
           --bench-player-corpus <manifest.json>  玩家击败求解器真实语料批量评测与记分板（--split all|dev|holdout --profile Medium --dop 8 --no-rollout --dump-outcomes PATH）
+          --eval-specs [...]     批量 JSONL 规格闭环评测（--specs PATH --out PATH --profile Medium --dop 1 --budget-ms 600000 --include-turn-setup）
+          --eval-stdio [...]     常驻 NDJSON stdio 规格闭环评测（--profile Medium --dop 1 --budget-ms 600000 --include-turn-setup）
           --compare-outcomes <base.json> <cand.json> [--out PATH] [--check-exact] [--gate]  成对 A/B 经济价值 V 与胜率/战损/延迟/可靠性对比
           --no-rollout           关闭 Stage 8C 回合边界 Rollout（单构建 A/B 开关）
           --stop-at-zero-loss    启用零战损达标停止政策

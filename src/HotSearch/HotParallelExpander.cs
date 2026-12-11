@@ -586,11 +586,17 @@ internal readonly struct HotWaveExpansionConfig
 internal struct HotWaveStats
 {
     public int ExpandedParents;
+    /// <summary>Coordinator-thread post-<c>CommitWave</c> committed parent count (strictly DOP-invariant).</summary>
+    public int CommittedParents;
+    /// <summary>Coordinator-thread post-<c>CommitWave</c> admitted child count (strictly DOP-invariant).</summary>
+    public int CommittedChildren;
     public int Transitions;
     public int DuplicateCardsPruned;
     public int ChoiceBranches;
     public int IncumbentPrunes;
     public int ForcedEndTurnPrunes;
+    // Per-worker PendingForcedBoundArena memoization counters: misses only trigger pure
+    // HotForcedEndTurnBoundEngine.ComputeUncached recomputation (timing-only, never pruning/node counts).
     public int ForcedEndTurnCacheHits;
     public int ForcedEndTurnCacheMisses;
     public int ForcedEndTurnL2Tightens;
@@ -607,6 +613,10 @@ internal struct HotWaveStats
     public int BetweenBatchCompactions;
     public int PeakNextTurnCandidates;
     public long PeakBatchStagedBytes;
+    /// <summary>Peak committed payload bytes in main <see cref="PackedStateArena"/> after <c>CommitWave</c> (DOP-invariant).</summary>
+    public long PeakPackedStateBytes;
+    /// <summary>Peak simultaneous <c>main + live</c> packed payload bytes held during compaction (DOP-invariant).</summary>
+    public long PeakCompactionCombinedPackedBytes;
     public long CompactionLiveBytesCopied;
     public long CompactionBytesReclaimed;
     public bool HitBeamLimit;
@@ -781,7 +791,10 @@ internal sealed class HotParallelExpander : IDisposable
 
         int parentCount = parentIds.Length;
         if (parentCount == 0)
+        {
+            _jobCount = 0;
             return default;
+        }
 
         EnsureParentMapCapacity(parentCount);
 
@@ -1063,8 +1076,17 @@ internal sealed class HotParallelExpander : IDisposable
         List<int> nextTurnOut, List<int> victoriesOut, ref int bestFallbackNodeId,
         ref HotRouteKey bestFallbackKey, ref bool hasBestFallback, ref HotWaveStats stats)
     {
-        if (batch.Nodes == 0)
+        int jobCount = _jobCount;
+        _jobCount = 0;
+        if (jobCount <= 0)
             return;
+        if (batch.Nodes == 0)
+        {
+            stats.CommittedParents += jobCount;
+            if (mainStateArena.TotalCommittedBytes > stats.PeakPackedStateBytes)
+                stats.PeakPackedStateBytes = mainStateArena.TotalCommittedBytes;
+            return;
+        }
         HotNodeArena nodeArena = _jobNodes;
         ref readonly HotSearchPolicy policy = ref _jobPolicy;
         ref readonly HotWaveExpansionConfig config = ref _jobConfig;
@@ -1081,7 +1103,7 @@ internal sealed class HotParallelExpander : IDisposable
         victoriesOut.EnsureCapacity(victoriesOut.Count + batch.Nodes);
 
         // Strict deterministic ordered commit: iterate p = 0 .. parentCount - 1!
-        for (int p = 0; p < _jobCount; p++)
+        for (int p = 0; p < jobCount; p++)
         {
             int parentNodeId = _jobParents[p];
             ref readonly HotSearchNode parentNode = ref nodeArena.GetRef(parentNodeId);
@@ -1146,7 +1168,11 @@ internal sealed class HotParallelExpander : IDisposable
                 }
 
                 if (isOngoing && !TryAdmitPackedState(mainStateArena, stagedBytes.Length, ref stats))
+                {
+                    if (mainStateArena.TotalCommittedBytes > stats.PeakPackedStateBytes)
+                        stats.PeakPackedStateBytes = mainStateArena.TotalCommittedBytes;
                     return;
+                }
 
                 int choiceOffset = -1;
                 if (staged.ChoiceCount > 0 && staged.ChoiceOffset >= 0)
@@ -1161,6 +1187,8 @@ internal sealed class HotParallelExpander : IDisposable
                             out choiceOffset))
                     {
                         stats.NodeArenaLimitReached = true;
+                        if (mainStateArena.TotalCommittedBytes > stats.PeakPackedStateBytes)
+                            stats.PeakPackedStateBytes = mainStateArena.TotalCommittedBytes;
                         return;
                     }
                 }
@@ -1247,6 +1275,7 @@ internal sealed class HotParallelExpander : IDisposable
                 };
 
                 int childNodeId = nodeArena.AddNode(in childNode);
+                stats.CommittedChildren++;
                 if (isOngoing && !disableTranspositionPruning)
                     tt.InsertAdmitted(in probe, committedHandle, staged.Cold, mainStateArena, resolvedTtSlot, childNodeId);
 
@@ -1274,7 +1303,10 @@ internal sealed class HotParallelExpander : IDisposable
                     nextStepOut.Add(childNodeId);
                 }
             }
+            stats.CommittedParents++;
         }
+        if (mainStateArena.TotalCommittedBytes > stats.PeakPackedStateBytes)
+            stats.PeakPackedStateBytes = mainStateArena.TotalCommittedBytes;
     }
 
     /// <summary>

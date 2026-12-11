@@ -2907,8 +2907,7 @@ internal static partial class HotCombatEngine
         if (!ownerParticipates)
         {
             if (powerId == HotPowerId.FlameBarrierPower
-                || powerId == HotPowerId.ConcoctPower
-                || (powerId == HotPowerId.TaintedPower && args.Side == HotCombatSide.Enemy))
+                || powerId == HotPowerId.ConcoctPower)
             {
                 RemovePowerAt(ref s, powerIdx);
                 s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
@@ -3235,6 +3234,12 @@ internal static partial class HotCombatEngine
 
         switch (powerId)
         {
+            case HotPowerId.TaintedPower:
+                // STS2 0.115.0 TaintedPower.cs:33-40: remove on owner's BeforeSideTurnStart (including extra turns).
+                RemovePowerAt(ref s, powerIdx);
+                s.ActiveHookMask = RecomputeActiveHookMask(in s, rules);
+                break;
+
             case HotPowerId.SlothPower:
             case HotPowerId.VoidFormPower:
                 s.Powers[powerIdx].Aux0 = 0;

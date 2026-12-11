@@ -157,6 +157,86 @@ internal sealed record FightOutcomeRecord
 
     [JsonPropertyName("route_signature")]
     public string? RouteSignature { get; init; }
+
+    [JsonPropertyName("stop_reason")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StopReason { get; init; }
+
+    [JsonPropertyName("det_stop_kind")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DetStopKind { get; init; }
+
+    [JsonPropertyName("early_stop_triggered")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? EarlyStopTriggered { get; init; }
+
+    [JsonPropertyName("stagnation_early_stop_triggered")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? StagnationEarlyStopTriggered { get; init; }
+
+    [JsonPropertyName("was_budget_extended")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? WasBudgetExtended { get; init; }
+
+    [JsonPropertyName("extended_solve_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ExtendedSolveCount { get; init; }
+
+    [JsonPropertyName("completed_pass_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CompletedPassCount { get; init; }
+
+    [JsonPropertyName("completed_full_pass_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CompletedFullPassCount { get; init; }
+
+    [JsonPropertyName("committed_parents")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? CommittedParents { get; init; }
+
+    [JsonPropertyName("committed_children")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? CommittedChildren { get; init; }
+
+    [JsonPropertyName("retired_modes_mask")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RetiredModesMask { get; init; }
+
+    [JsonPropertyName("watchdog_hit")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? WatchdogHit { get; init; }
+
+    [JsonPropertyName("peak_node_arena_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PeakNodeArenaCount { get; init; }
+
+    [JsonPropertyName("peak_choice_arena_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PeakChoiceArenaCount { get; init; }
+
+    [JsonPropertyName("peak_packed_state_bytes")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? PeakPackedStateBytes { get; init; }
+
+    [JsonPropertyName("peak_compaction_combined_packed_bytes")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? PeakCompactionCombinedPackedBytes { get; init; }
+
+    [JsonPropertyName("peak_transposition_count")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PeakTranspositionCount { get; init; }
+
+    [JsonPropertyName("process_peak_working_set_mb")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ProcessPeakWorkingSetMb { get; init; }
+
+    [JsonPropertyName("end_working_set_mb")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? EndWorkingSetMb { get; init; }
+
+    [JsonPropertyName("det_boundary_trace")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? DetBoundaryTrace { get; init; }
 }
 
 internal sealed record BenchmarkSummaryRecord

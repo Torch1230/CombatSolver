@@ -5,7 +5,7 @@ CombatSolver 是《杀戮尖塔 2》（Slay the Spire 2）战斗最优解辅助 
 ## 1. 核心工程原则
 
 - **正确性优先**：数值、结算顺序、RNG 与原版保持一致；对尚未支持的原版/第三方机制显式报错，不用默认估值默默兜底。
-- **C# 主干权威 + Rust 社区跟进加速**：日常机制修复、硬错误/重算修复与新游戏版本适配以 C# `HotKernel` / `HotSearch` 为唯一真值底座；除非用户明确要求，日常修复不双写 `rust/`，待稳定版定稿后由社区按版本跟进 PR 再经审计合入（版本或语义分歧由 C# 逐动作回放校验与 `SupportedGameVersion` 自动兜底回退至 `HotKernel`）。
+- **单一 C# 内核真值**：战斗机制修复、硬错误/重算修复与新游戏版本适配统一在 C# `HotKernel` / `HotSearch` 内完成，保持模拟与搜索语义唯一权威。
 - **问题与数据驱动**：从用户目标、真实复现包或可量化的基准偏差切入；不做漫无目的的全库静态泛审，也不靠堆砌繁文缛节代替有效验证。
 - **按风险选择验证**：根据改动影响范围选取最小充分验证（改哪层、验哪层），并用实际跑出的结果说话。
 
@@ -77,5 +77,5 @@ dotnet build tools\search\OfflineSearchHarness\OfflineSearchHarness.csproj -c Re
 
 ## 6. 本地部署与发布边界
 
-- **本地部署**：先检查游戏 Mod 目录（如 `<GameDir>\mods\CombatSolver`）DLL 是否未被游戏占用，再将构建产物（`CombatSolver.dll` [已内嵌英文资源]、`CombatSolver.json` 与可选 `rust-kernel/`；Windows 无头测试另需 `CombatSolver.MemoryCleaner.exe`）复制到目标目录。Mod 无 `.pck` 资源包（`CombatSolver.json` 中 `"has_pck": false`）。
-- **发版与归档**：日常开发与发布流程见 [release-gate](.agents/skills/release-gate/SKILL.md)。严格区分 **准备发版**（同步 `CombatSolver.csproj` + `CombatSolver.json` 版本号、更新日志与归档、跑通验证、组装 `releases/CombatSolver-<ver>.zip` [4 文件：`CombatSolver.dll`、`CombatSolver.json`、`LICENSE`、`THIRD_PARTY_NOTICES.md` + 可选 `rust-kernel/`] 并提交 `main`）与 **发版**（打注释标签并推送创意工坊 / GitHub / 夸克等外部渠道），绝不在用户未指令时擅自发布；同时尊重用户当次显式跳过的发布渠道。`docs/DEVELOPMENT_NOTES.md` 与 `docs/TEST_MATRIX.md` 保持精简（200 行以内），发布定稿后及时归档至 `docs/archive/`。
+- **本地部署**：先检查游戏 Mod 目录（如 `<GameDir>\mods\CombatSolver`）DLL 是否未被游戏占用，再将构建产物（`CombatSolver.dll` [已内嵌英文资源] 与 `CombatSolver.json`）复制到目标目录。Mod 无 `.pck` 资源包（`CombatSolver.json` 中 `"has_pck": false`）。
+- **发版与归档**：日常开发与发布流程见 [release-gate](.agents/skills/release-gate/SKILL.md)。严格区分 **准备发版**（同步 `CombatSolver.csproj` + `CombatSolver.json` 版本号、更新日志与归档、跑通验证、组装 `releases/CombatSolver-<ver>.zip` [4 文件：`CombatSolver.dll`、`CombatSolver.json`、`LICENSE`、`THIRD_PARTY_NOTICES.md`] 并提交 `main`）与 **发版**（打注释标签并推送创意工坊 / GitHub / 夸克等外部渠道），绝不在用户未指令时擅自发布；同时尊重用户当次显式跳过的发布渠道。`docs/DEVELOPMENT_NOTES.md` 与 `docs/TEST_MATRIX.md` 保持精简（200 行以内），发布定稿后及时归档至 `docs/archive/`。

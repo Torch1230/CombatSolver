@@ -110,8 +110,29 @@ internal sealed partial class RunStatistics : Node
         int nativeBattles = manager.State.MapPointHistory.SelectMany(points => points).Sum(point => point.Rooms.Count(room =>
             room.RoomType is MegaCrit.Sts2.Core.Rooms.RoomType.Monster or MegaCrit.Sts2.Core.Rooms.RoomType.Elite or MegaCrit.Sts2.Core.Rooms.RoomType.Boss));
         instance.Enqueue(new("resume", run, NativeHistoryDirectory: SaveManager.Instance.GetProfileScopedPath(Path.Combine(UserDataPathProvider.SavesDir, "history")), NativeBattles: nativeBattles));
-        var characters = SaveManager.Instance.Progress.CharacterStats.Select(pair => new HistoricalCharacterStatistics(
-            pair.Key.Entry, pair.Value.TotalWins, pair.Value.TotalLosses, pair.Value.CurrentWinStreak, pair.Value.BestWinStreak)).ToArray();
+        var characters = SaveManager.Instance.Progress.CharacterStats.Select(pair =>
+        {
+            CharacterStats stats = pair.Value;
+            int totalWins = stats.StandardStats.TotalWins
+                + stats.StandardStatsMultiplayer.TotalWins
+                + stats.BlitzStats.TotalWins
+                + stats.BlitzStatsMultiplayer.TotalWins
+                + stats.DreadStats.TotalWins
+                + stats.DreadStatsMultiplayer.TotalWins;
+            int totalLosses = stats.StandardStats.TotalLosses
+                + stats.StandardStatsMultiplayer.TotalLosses
+                + stats.BlitzStats.TotalLosses
+                + stats.BlitzStatsMultiplayer.TotalLosses
+                + stats.DreadStats.TotalLosses
+                + stats.DreadStatsMultiplayer.TotalLosses;
+            long bestWinStreak = Math.Max(
+                Math.Max(
+                    Math.Max(stats.StandardStats.BestWinStreak, stats.StandardStatsMultiplayer.BestWinStreak),
+                    Math.Max(stats.BlitzStats.BestWinStreak, stats.BlitzStatsMultiplayer.BestWinStreak)),
+                Math.Max(stats.DreadStats.BestWinStreak, stats.DreadStatsMultiplayer.BestWinStreak));
+            return new HistoricalCharacterStatistics(
+                pair.Key.Entry, totalWins, totalLosses, stats.StandardStats.CurrentWinStreak, bestWinStreak);
+        }).ToArray();
         instance.Enqueue(new("history", run, History: new(profile, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), characters)));
     }
     internal static void Battle(ICombatState? state)

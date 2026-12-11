@@ -167,7 +167,7 @@ internal static class HotFoolTarot
                     int dmg = def.GetDamage(card.UpgradeLevel, card.Var0Delta);
 
                     int playIdx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Play, card.CardUid);
-                    bool shot = ExecuteShootArrowCard(ref s, ref cold, rules, scratch, cardDefId, dmg, hits, targetEnemySlot, playIdx);
+                    bool shot = ExecuteShootArrowCard(ref s, ref cold, rules, scratch, cardDefId, dmg, hits, targetEnemySlot, playIdx, card.CardUid);
                     if (scratch.NeedsChoice)
                         return PauseForChoice(in s, out result);
 
@@ -194,7 +194,7 @@ internal static class HotFoolTarot
             {
                 if (HotCombatEngine.IsValidEnemyTarget(in s, targetEnemySlot))
                 {
-                    int arrowIdx = ShootArrowRaw(ref s, ref cold, rules, scratch, cardDefId);
+                    int arrowIdx = ShootArrowRaw(ref s, ref cold, rules, scratch, cardDefId, card.CardUid);
                     if (scratch.NeedsChoice)
                         return PauseForChoice(in s, out result);
                     if (arrowIdx >= 0)
@@ -207,6 +207,8 @@ internal static class HotFoolTarot
                         {
                             int dmg = def.GetDamage(card.UpgradeLevel, card.Var0Delta);
                             int playIdx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Play, card.CardUid);
+                            if (playIdx < 0)
+                                playIdx = HotCombatEngine.FindCardIndexByUidAnyPile(in s, card.CardUid);
                             ExecuteArrowDamageHits(ref s, ref cold, rules, scratch, cardDefId, targetEnemySlot, dmg, 1, playIdx);
                             if (scratch.NeedsChoice)
                                 return PauseForChoice(in s, out result);
@@ -226,7 +228,7 @@ internal static class HotFoolTarot
             {
                 if (HotCombatEngine.IsValidEnemyTarget(in s, targetEnemySlot))
                 {
-                    int arrowIdx = ShootArrowRaw(ref s, ref cold, rules, scratch, cardDefId);
+                    int arrowIdx = ShootArrowRaw(ref s, ref cold, rules, scratch, cardDefId, card.CardUid);
                     if (scratch.NeedsChoice)
                         return PauseForChoice(in s, out result);
                     if (arrowIdx >= 0)
@@ -240,6 +242,8 @@ internal static class HotFoolTarot
                         int dmg = def.GetDamage(card.UpgradeLevel, card.Var0Delta);
                         ushort cardUid = card.CardUid;
                         int playIdx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Play, cardUid);
+                        if (playIdx < 0)
+                            playIdx = HotCombatEngine.FindCardIndexByUidAnyPile(in s, cardUid);
 
                         HotCombatEngine.t_lastAttackUnblockedDamage = 0;
                         HotCombatEngine.t_lastAttackTotalDamage = 0;
@@ -298,7 +302,8 @@ internal static class HotFoolTarot
                             return PauseForChoice(in s, out result);
                         }
 
-                        // STS2 0.114.0 RainShot.cs:65-66: remove AimPower & QuietusPower right after primary arrow hit.
+                        // STS2 0.115.0 RainShot.cs:65-67: remove AimPower & QuietusPower from player and DislikeYouPower
+                        // from primary target right after the primary arrow hit.
                         if (primaryHitRan)
                         {
                             ushort aimDefId = rules.GetPowerDefId(HotPowerId.AimPower);
@@ -307,6 +312,10 @@ internal static class HotFoolTarot
                             ushort quietusDefId = rules.GetPowerDefId(HotPowerId.QuietusPower);
                             if (quietusDefId != 0 && HotCombatEngine.GetPowerAmount(in s, 0, quietusDefId) > 0)
                                 HotCombatEngine.SetPowerAmount(ref s, rules, 0, quietusDefId, 0);
+                            byte primaryTargetSlot = (byte)(3 + targetEnemySlot);
+                            ushort dislikeYouDefId = rules.GetPowerDefId(HotPowerId.DislikeYouPower);
+                            if (dislikeYouDefId != 0 && HotCombatEngine.GetPowerAmount(in s, primaryTargetSlot, dislikeYouDefId) > 0)
+                                HotCombatEngine.SetPowerAmount(ref s, rules, primaryTargetSlot, dislikeYouDefId, 0);
                         }
 
                         // STS2 0.114.0 RainShot.cs:68-78: splash hit with ValueProp.Move (IsPoweredAttack == true)
@@ -679,7 +688,7 @@ internal static class HotFoolTarot
 
             case HotCustomCardId.Growth:
             {
-                // STS2 0.114.0 Growth.cs:29-35: gain 8(+3) Block, then transform 1 random Sadness in hand
+                // STS2 0.115.0 Growth.cs:20-35: gain 9(+3) Block, then transform 1 random Sadness in hand
                 // (StableShuffle on CombatCardSelection when list.Count != 0) into CreateClone() of Growth.
                 int blk = def.GetBlock(card.UpgradeLevel, card.Var1Delta);
                 GainPlayedCardBlock(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, blk);
@@ -714,10 +723,12 @@ internal static class HotFoolTarot
 
             case HotCustomCardId.HarmonicShield:
             {
-                int calcBase = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", card.UpgradeLevel > 0 ? 6 : 4);
-                int calcExtra = HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", card.UpgradeLevel > 0 ? 6 : 4);
-                int blk = calcBase + calcExtra * CountMelodies(in s);
-                GainPlayedCardBlock(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, blk);
+                // STS2 0.115.0 HarmonicShield.cs:26-47: BlockVar(5, +2) gained independently (1 + MelodyCount) times.
+                int blk = def.GetBlock(card.UpgradeLevel, card.Var1Delta);
+                int blockGains = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", 1)
+                    + HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", 1) * CountMelodies(in s);
+                for (int i = 0; i < blockGains && !scratch.NeedsChoice && !HotCombatEngine.IsOverOrEnding(in s); i++)
+                    GainPlayedCardBlock(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, blk);
                 return Complete(in s, scratch, out result);
             }
 
@@ -897,7 +908,8 @@ internal static class HotFoolTarot
 
             case HotCustomCardId.Optimism:
             {
-                // STS2 0.114.0 Optimism.cs:28-37: exhaust all Sadness in hand (hand order, no RNG), then draw that many cards.
+                // STS2 0.115.0 Optimism.cs:27-39: exhaust all Sadness in hand (hand order, no RNG),
+                // then draw CardsVar (1, +1) cards per Sadness snapshotted in hand.
                 Span<ushort> sadUids = stackalloc ushort[HotLimits.MaxCards];
                 int sadCount = 0;
                 for (int i = 0; i < s.HandCount; i++)
@@ -912,8 +924,10 @@ internal static class HotFoolTarot
                     if (idx >= 0)
                         HotCombatEngine.ExhaustCard(ref s, ref cold, rules, scratch, idx);
                 }
-                if (!scratch.NeedsChoice && sadCount > 0)
-                    HotCombatEngine.DrawCards(ref s, ref cold, rules, scratch, sadCount, fromHandDraw: false);
+                int perCard = HotRegentNecro.GetVarInt(in card, def, "Cards", card.UpgradeLevel > 0 ? 2 : 1);
+                int drawTotal = sadCount * perCard;
+                if (!scratch.NeedsChoice && drawTotal > 0)
+                    HotCombatEngine.DrawCards(ref s, ref cold, rules, scratch, drawTotal, fromHandDraw: false);
                 return Complete(in s, scratch, out result);
             }
 
@@ -998,7 +1012,7 @@ internal static class HotFoolTarot
                 if (!scratch.NeedsChoice && !HotCombatEngine.IsOverOrEnding(in s))
                 {
                     ushort showOffPowerId = rules.GetPowerDefId(HotPowerId.ShowOffPower);
-                    int growthAmt = HotRegentNecro.GetVarInt(in card, def, "ShowOffPower", 2);
+                    int growthAmt = HotRegentNecro.GetVarInt(in card, def, "ShowOffPower", card.UpgradeLevel > 0 ? 4 : 3);
                     if (showOffPowerId != 0)
                         HotCombatEngine.AddPowerInstance(ref s, rules, ownerSlot: 0, applierSlot: 0, powerDefId: showOffPowerId, amount: growthAmt, auxCardUid: card.CardUid);
                 }
@@ -1021,17 +1035,14 @@ internal static class HotFoolTarot
 
             case HotCustomCardId.SteadyCadence:
             {
-                if (HotCombatEngine.IsValidEnemyTarget(in s, targetEnemySlot))
-                {
-                    int dmg = def.GetDamage(card.UpgradeLevel, card.Var0Delta);
-                    ExecutePlayedCardSingleAttack(ref s, ref cold, rules, scratch, card.CardUid, cardDefId, targetEnemySlot, dmg, hits: 1);
-                    if (scratch.NeedsChoice)
-                        return PauseForChoice(in s, out result);
-                }
-                int drawCount = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", 1)
+                // STS2 0.115.0 SteadyCadence.cs:25-43: 0-cost Exhaust Skill; draw MelodyCount (base 0 + 1 * melodies)
+                // cards, then unconditionally record MelodyCmd.LoseAll(Owner).
+                int drawCount = HotRegentNecro.GetVarInt(in card, def, "CalculationBase", 0)
                     + HotRegentNecro.GetVarInt(in card, def, "CalculationExtra", 1) * CountMelodies(in s);
                 if (drawCount > 0)
                     HotCombatEngine.DrawCards(ref s, ref cold, rules, scratch, drawCount, fromHandDraw: false);
+                if (!scratch.NeedsChoice)
+                    LoseAllMelodies(ref s);
                 return Complete(in s, scratch, out result);
             }
 
@@ -1703,29 +1714,31 @@ internal static class HotFoolTarot
             }
 
             case HotPowerId.YahPower:
-            {
-                if (hook == HotHookMask.BeforeSideTurnStart && ownerSlot == 0 && args.Side == HotCombatSide.Player)
-                    power.Flags &= ~HotPowerFlags.BoolAux;
+                // STS2 0.115.0 YahPower.cs:22-35: triggers on every arrow dislodge; BeforeSideTurnStart is a no-op.
                 return true;
-            }
 
             case HotPowerId.LullabyPower:
             {
                 if (ownerSlot != 0 || amount <= 0)
                     return true;
 
+                // STS2 0.115.0 LullabyPower.cs:49-70: Aux0 stores the 32-bit bitmask of paid completion reset indices.
                 if (hook == HotHookMask.BeforeSideTurnStart && args.Side == HotCombatSide.Player)
                 {
-                    power.Flags &= ~HotPowerFlags.BoolAux;
+                    power.Aux0 = 0;
                     return true;
                 }
                 if (hook == HotHookMask.AfterCardPlayed
                     && args.ActorSlot == 0
-                    && (power.Flags & HotPowerFlags.BoolAux) == 0
-                    && CountMelodies(in s) >= 3)
+                    && HotCombatEngine.IsInProgress(in s)
+                    && args.AllMelodiesCompletion >= 0)
                 {
-                    power.Flags |= HotPowerFlags.BoolAux;
-                    HotCombatEngine.GainBlock(ref s, ref cold, rules, scratch, 0, amount, isCardBlock: false);
+                    int completionBit = HotFoolState.GetMelodyCompletionBit(args.AllMelodiesCompletion);
+                    if ((power.Aux0 & completionBit) == 0)
+                    {
+                        power.Aux0 |= completionBit;
+                        HotCombatEngine.GainBlock(ref s, ref cold, rules, scratch, 0, amount, isCardBlock: false);
+                    }
                     return true;
                 }
                 return true;
@@ -1736,18 +1749,55 @@ internal static class HotFoolTarot
                 if (ownerSlot != 0 || amount <= 0)
                     return true;
 
-                if (hook == HotHookMask.AfterDeath && args.TargetSlot >= 3)
+                // STS2 0.115.0 ShowOffPower.cs:50-130: persists across turns; latches the first shot card in
+                // ShootArrowRaw (BoolAux, Aux0 = source CardUid, Aux1 = 0), binds its first player AttackCommand
+                // in BeforeAttack (Aux1 = ActiveAttackCommandSeq, including RainShot's AttackContext), grows on
+                // matching enemy AfterDeath satisfying CountsAsKill, and removes itself in AfterAttack or the
+                // latched source card's AfterCardPlayed.
+                if (hook == HotHookMask.BeforeAttack
+                    && args.ActorSlot == 0
+                    && (power.Flags & HotPowerFlags.BoolAux) != 0
+                    && power.Aux1 == 0
+                    && power.Aux0 != 0
+                    && ResolveHookCardUid(in s, in args) == power.Aux0)
                 {
-                    if (HotCombatEngine.ShouldEnemyDeathTriggerFatal(in s, rules, args.TargetSlot - 3))
-                    {
-                        GrowShowOffFromPower(ref s, rules, powerIdx);
-                        HotCombatEngine.RemovePowerAt(ref s, powerIdx);
-                        s.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in s, rules);
-                    }
+                    power.Aux1 = scratch.ActiveAttackCommandSeq;
                     return true;
                 }
-                if (hook == HotHookMask.AfterTurnEnd && args.Side == HotCombatSide.Player)
+                if (hook == HotHookMask.AfterDeath
+                    && args.TargetSlot >= 3
+                    && power.Aux1 != 0
+                    && args.CardUid != 0
+                    && args.CardUid == power.Aux0
+                    && DoesEnemyDeathCountForShowOff(in s, rules, args.TargetSlot - 3))
                 {
+                    power.Flags &= ~HotPowerFlags.BoolAux;
+                    power.Aux0 = 0;
+                    power.Aux1 = 0;
+                    GrowShowOffFromPower(ref s, rules, powerIdx);
+                    HotCombatEngine.RemovePowerAt(ref s, powerIdx);
+                    s.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in s, rules);
+                    return true;
+                }
+                if (hook == HotHookMask.AfterAttack
+                    && power.Aux1 != 0
+                    && power.Aux1 == scratch.ActiveAttackCommandSeq)
+                {
+                    power.Flags &= ~HotPowerFlags.BoolAux;
+                    power.Aux0 = 0;
+                    power.Aux1 = 0;
+                    HotCombatEngine.RemovePowerAt(ref s, powerIdx);
+                    s.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in s, rules);
+                    return true;
+                }
+                if (hook == HotHookMask.AfterCardPlayed
+                    && (power.Flags & HotPowerFlags.BoolAux) != 0
+                    && power.Aux0 != 0
+                    && ResolveHookCardUid(in s, in args) == power.Aux0)
+                {
+                    power.Flags &= ~HotPowerFlags.BoolAux;
+                    power.Aux0 = 0;
+                    power.Aux1 = 0;
                     HotCombatEngine.RemovePowerAt(ref s, powerIdx);
                     s.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in s, rules);
                     return true;
@@ -2089,11 +2139,6 @@ internal static class HotFoolTarot
                     HotCombatEngine.SetPowerAmount(ref s, rules, 0, power.PowerDefId, amount - 1);
                     return true;
                 }
-                if (hook == HotHookMask.AfterTurnEnd && args.Side == HotCombatSide.Player)
-                {
-                    HotCombatEngine.SetPowerAmount(ref s, rules, 0, power.PowerDefId, 0);
-                    return true;
-                }
                 return true;
             }
 
@@ -2108,46 +2153,45 @@ internal static class HotFoolTarot
                     && args.CardDefId < rules.Cards.Length
                     && amount > 0)
                 {
-                    byte mask = rules.Cards[args.CardDefId].MelodyTagMask;
-                    if (mask != 0)
+                    byte gained = (byte)(rules.Cards[args.CardDefId].MelodyTagMask & args.GainedMelodyMask);
+                    if (gained != 0)
                     {
                         switch (powerId)
                         {
                             case HotPowerId.LostLutePower:
                             case HotPowerId.MotifPower:
                             {
-                                // 0.113.1 LostLutePower.cs:33-53 & MotifPower.cs:33-53:
-                                // count Wah/Cho/Ki tags on this card with CardPlaysStarted count == 1 this turn.
-                                int firstCount = 0;
-                                for (int m = 0; m < 3; m++)
-                                {
-                                    if ((mask & (1 << m)) != 0 && s.Fool.MelodyStarted[m] == 1)
-                                        firstCount++;
-                                }
-                                if (firstCount > 0)
-                                {
-                                    int totalAmt = firstCount * amount;
-                                    if (powerId == HotPowerId.LostLutePower)
-                                        HotCombatEngine.AutoPlayFromDrawPile(ref s, ref cold, rules, scratch, totalAmt, forceExhaust: false);
-                                    else
-                                        HotCombatEngine.DrawCards(ref s, ref cold, rules, scratch, totalAmt, fromHandDraw: false);
-                                }
+                                // STS2 0.115.0 LostLutePower.cs:25-48 & MotifPower.cs:25-48:
+                                // count Wah/Cho/Ki tags gained at CardPlayStarted (isolated from nested autoplays/resets).
+                                int firstCount = ((gained & MelodyWahBit) != 0 ? 1 : 0)
+                                    + ((gained & MelodyChoBit) != 0 ? 1 : 0)
+                                    + ((gained & MelodyKiBit) != 0 ? 1 : 0);
+                                int totalAmt = firstCount * amount;
+                                if (powerId == HotPowerId.LostLutePower)
+                                    HotCombatEngine.AutoPlayFromDrawPile(ref s, ref cold, rules, scratch, totalAmt, forceExhaust: false);
+                                else
+                                    HotCombatEngine.DrawCards(ref s, ref cold, rules, scratch, totalAmt, fromHandDraw: false);
                                 break;
                             }
 
                             case HotPowerId.SongPathPower:
                             {
-                                // 0.113.1 SongPathPower.cs:27-31: Cho only, MelodyCmd.IsFirstPlayThisTurn (identity check).
-                                if ((mask & MelodyChoBit) != 0 && IsFirstMelodyPlayIdentity(in s, in args, melodyIdx: 1))
+                                // STS2 0.115.0 SongPathPower.cs:25-32: Cho gained at CardPlayStarted.
+                                if ((gained & MelodyChoBit) != 0)
                                     HotCombatEngine.GainBlock(ref s, ref cold, rules, scratch, 0, amount, isCardBlock: false);
                                 break;
                             }
 
                             case HotPowerId.ViolentChordPower:
                             {
-                                // 0.113.1 ViolentChordPower.cs:23-27: Wah only, MelodyCmd.IsFirstPlayThisTurn (identity check).
-                                if ((mask & MelodyWahBit) != 0 && IsFirstMelodyPlayIdentity(in s, in args, melodyIdx: 0))
-                                    HotCombatEngine.DamageAllEnemies(ref s, ref cold, rules, scratch, 0, amount, isPoweredAttack: false);
+                                // STS2 0.115.0 ViolentChordPower.cs:22-33: Wah gained at CardPlayStarted ->
+                                // random hittable enemy via CombatTargets RNG, Unpowered CreatureCmd.Damage.
+                                if ((gained & MelodyWahBit) != 0)
+                                {
+                                    int enemySlot = HotCombatEngine.PickRandomLivingEnemySlot(ref s);
+                                    if (enemySlot >= 0)
+                                        HotCombatEngine.DealDamage(ref s, ref cold, rules, scratch, 0, (byte)(3 + enemySlot), amount, isPoweredAttack: false);
+                                }
                                 break;
                             }
                         }
@@ -2177,52 +2221,54 @@ internal static class HotFoolTarot
 
             case HotPowerId.TunePower:
             {
-                // STS2 0.114.0 TunePower.cs:21-45: on first Ki melody play this turn (MelodyCmd.IsFirstPlayThisTurn),
-                // upgrades Amount random upgradable cards in hand via TakeRandom(Amount, CombatCardSelection)
-                // (UnstableShuffle without prior sort; unconditionally consumes 1 NextULong even when 0 upgradable).
+                // STS2 0.115.0 TunePower.cs:24-31: when Ki melody is gained at CardPlayStarted,
+                // apply AimPower(Amount) to owner (no longer upgrades hand cards or consumes CombatCardSelection RNG).
                 if (hook == HotHookMask.AfterCardPlayed
                     && ownerSlot == 0
                     && args.ActorSlot == 0
                     && amount > 0
                     && args.CardDefId < rules.Cards.Length
-                    && (rules.Cards[args.CardDefId].MelodyTagMask & MelodyKiBit) != 0
-                    && IsFirstMelodyPlayIdentity(in s, in args, melodyIdx: 2))
+                    && (rules.Cards[args.CardDefId].MelodyTagMask & args.GainedMelodyMask & MelodyKiBit) != 0)
                 {
-                    Span<int> upgradableIndices = stackalloc int[HotLimits.MaxCards];
-                    int upgCount = 0;
-                    for (int i = 0; i < s.HandCount; i++)
-                    {
-                        ref readonly HotCard hc = ref s.Cards[i];
-                        ushort defId = hc.CardDefId;
-                        if (defId > 0 && defId < rules.Cards.Length
-                            && hc.UpgradeLevel < rules.Cards[defId].MaxUpgradeLevel
-                            && hc.UpgradeLevel < byte.MaxValue)
-                        {
-                            upgradableIndices[upgCount++] = i;
-                        }
-                    }
-                    HotRng.UnstableShuffle(upgradableIndices[..upgCount], ref s.Rng[(int)HotRngStream.CombatCardSelection]);
-                    int toUpgrade = Math.Min(amount, upgCount);
-                    for (int i = 0; i < toUpgrade; i++)
-                        HotCombatEngine.UpgradeCard(ref s, rules, upgradableIndices[i], ref cold);
+                    HotCombatEngine.ApplyPowerById(ref s, ref cold, rules, scratch, 0, 0, HotPowerId.AimPower, amount, isCardSource: false);
                 }
                 return true;
             }
 
             case HotPowerId.DislikeYouPower:
             {
+                if (amount <= 0)
+                    return true;
+
+                // STS2 0.115.0 DislikeYouPower.cs:28-83: persists across turns; latches the first powered FromArrow
+                // single-target attack (null or CardModel source) targeting owner and removes itself in AfterAttack.
+                if (hook == HotHookMask.BeforeAttack
+                    && (power.Flags & HotPowerFlags.BoolAux) == 0
+                    && args.IsPoweredAttack
+                    && t_isArrowAttackActive
+                    && args.TargetSlot == ownerSlot
+                    && (args.ActorSlot == 0 || args.CardDefId != 0))
+                {
+                    power.Flags |= HotPowerFlags.BoolAux;
+                    power.Aux0 = scratch.ActiveAttackCommandSeq;
+                    return true;
+                }
                 if (hook == HotHookMask.ModifyDamageMultiplicative
                     && args.TargetSlot == ownerSlot
                     && args.IsPoweredAttack
-                    && t_isArrowAttackActive
-                    && amount > 0)
+                    && t_isArrowAttackActive)
                 {
                     args.DecimalMultiplier *= 1m + (decimal)amount / 100m;
                     return true;
                 }
-                if (hook == HotHookMask.AfterTurnEnd && args.Side == HotCombatSide.Player && amount > 0)
+                if (hook == HotHookMask.AfterAttack
+                    && (power.Flags & HotPowerFlags.BoolAux) != 0
+                    && power.Aux0 == scratch.ActiveAttackCommandSeq)
                 {
-                    HotCombatEngine.SetPowerAmount(ref s, rules, ownerSlot, power.PowerDefId, 0);
+                    ushort defId = power.PowerDefId;
+                    power.Flags &= ~HotPowerFlags.BoolAux;
+                    power.Aux0 = 0;
+                    HotCombatEngine.SetPowerAmount(ref s, rules, ownerSlot, defId, 0);
                     return true;
                 }
                 return true;
@@ -2230,10 +2276,11 @@ internal static class HotFoolTarot
 
             case HotPowerId.CompostPower:
             {
-                // STS2 0.113.1 CompostPower.cs:24-38: enemy AfterDeath -> alive player gains Energy.
+                // STS2 0.115.0 CompostPower.cs:24-38: any creature AfterDeath with !wasRemovalPrevented
+                // (KillCreature skips AfterDeath when ShouldDie returns false) grants Energy to alive player.
+                // Osty/Wuppy deaths invoke TriggerCompostOnPetDeath directly since they bypass AfterDeath dispatch.
                 if (hook == HotHookMask.AfterDeath
                     && ownerSlot == 0
-                    && args.TargetSlot >= 3
                     && amount > 0
                     && (s.Player.Flags & HotCreatureFlags.Alive) != 0)
                 {
@@ -2504,16 +2551,34 @@ internal static class HotFoolTarot
     internal static bool PlayedMelody(in CombatHotState s, int melodyIdx)
         => (uint)melodyIdx < 3 && s.Fool.MelodyStarted[melodyIdx] > 0;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsFirstMelodyPlayIdentity(in CombatHotState s, in HotHookArgs args, int melodyIdx)
+    /// <summary>
+    /// STS2 0.115.0 <c>MelodyCmd.LoseAll</c>: validates <see cref="HotFoolState.MaxMelodyResets"/> before
+    /// clearing the active melody window and incrementing <see cref="HotFoolState.MelodyResets"/>.
+    /// </summary>
+    internal static void LoseAllMelodies(ref CombatHotState s)
     {
-        if ((uint)melodyIdx >= 3 || s.Fool.MelodyStarted[melodyIdx] == 0)
-            return false;
-        ushort firstUid = s.Fool.FirstPlayCardUid[melodyIdx];
-        if (firstUid == 0)
-            return false;
-        ushort playedUid = ResolveHookCardUid(in s, in args);
-        return playedUid != 0 && firstUid == playedUid && args.PlayIndex == 0;
+        int nextResets = s.Fool.MelodyResets + 1;
+        HotFoolState.EnsureMelodyResetSupported(nextResets);
+        s.Fool.MelodyStarted[0] = 0;
+        s.Fool.MelodyStarted[1] = 0;
+        s.Fool.MelodyStarted[2] = 0;
+        s.Fool.FirstPlayCardUid[0] = 0;
+        s.Fool.FirstPlayCardUid[1] = 0;
+        s.Fool.FirstPlayCardUid[2] = 0;
+        s.Fool.MelodyResets = (byte)nextResets;
+    }
+
+    /// <summary>
+    /// STS2 0.115.0 <c>CompostPower.AfterDeath</c> bridge for Osty/Wuppy deaths, which bypass
+    /// generic <see cref="HotHookMask.AfterDeath"/> dispatch in <c>HotCombatEngine.KillCreature</c>.
+    /// </summary>
+    internal static void TriggerCompostOnPetDeath(ref CombatHotState s, HotRules rules)
+    {
+        if ((s.Player.Flags & HotCreatureFlags.Alive) == 0)
+            return;
+        int amount = HotCombatEngine.GetPowerAmountById(in s, rules, 0, HotPowerId.CompostPower);
+        if (amount > 0)
+            HotCombatEngine.GainEnergy(ref s, rules, amount);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2565,8 +2630,8 @@ internal static class HotFoolTarot
     }
 
     /// <summary>
-    /// Invoked by <see cref="HotMonsters.HandleEnemyDeathEffect"/> on fatal enemy death:
-    /// triggers <c>ShowOffPower</c> permanent growth and dislodges all arrows impaled in the dead enemy.
+    /// Dislodges all arrows impaled on the dead enemy (retained helper; <c>ShowOffPower</c> now resolves
+    /// strictly via <see cref="HotHookMask.BeforeAttack"/>/<see cref="HotHookMask.AfterDeath"/>).
     /// </summary>
     internal static void OnEnemyFatalDeath(
         ref CombatHotState s,
@@ -2575,25 +2640,6 @@ internal static class HotFoolTarot
         HotExecScratch scratch,
         int enemySlot)
     {
-        // 1. Trigger and remove ShowOffPower instances on player (ShowOffPower.cs:36-44).
-        ushort showOffPowerId = rules.GetPowerDefId(HotPowerId.ShowOffPower);
-        if (showOffPowerId != 0)
-        {
-            bool removedAny = false;
-            for (int i = s.PowerCount - 1; i >= 0; i--)
-            {
-                if (s.Powers[i].OwnerSlot == 0 && s.Powers[i].PowerDefId == showOffPowerId && s.Powers[i].Amount > 0)
-                {
-                    GrowShowOffFromPower(ref s, rules, i);
-                    HotCombatEngine.RemovePowerAt(ref s, i);
-                    removedAny = true;
-                }
-            }
-            if (removedAny)
-                s.ActiveHookMask = HotCombatEngine.RecomputeActiveHookMask(in s, rules);
-        }
-
-        // 2. Dislodge all arrows impaled on the dead enemy.
         DislodgeAllArrowsFromEnemy(ref s, ref cold, rules, scratch, enemySlot, sourceCardDefId: 0);
     }
 
@@ -2624,12 +2670,16 @@ internal static class HotFoolTarot
         int baseDamage,
         int hits,
         int targetEnemySlot,
-        int cardIdx = -1)
+        int cardIdx = -1,
+        ushort sourceCardUid = 0)
     {
         if (!HotCombatEngine.IsValidEnemyTarget(in s, targetEnemySlot))
             return false;
 
-        int arrowIdx = ShootArrowRaw(ref s, ref cold, rules, scratch, cardDefId);
+        if (sourceCardUid == 0 && (uint)cardIdx < (uint)s.TotalCardCount)
+            sourceCardUid = s.Cards[cardIdx].CardUid;
+
+        int arrowIdx = ShootArrowRaw(ref s, ref cold, rules, scratch, cardDefId, sourceCardUid);
         if (scratch.NeedsChoice || arrowIdx < 0)
             return false;
 
@@ -2638,6 +2688,14 @@ internal static class HotFoolTarot
         {
             RetrieveArrow(ref s, arrowIdx);
             return true;
+        }
+
+        // Refresh cardIdx after ShootArrowRaw in case WhistlingArrows moving Discard -> Hand shifted pile indices.
+        if (sourceCardUid != 0)
+        {
+            cardIdx = HotCombatEngine.FindCardIndexByUid(in s, HotPileKind.Play, sourceCardUid);
+            if (cardIdx < 0)
+                cardIdx = HotCombatEngine.FindCardIndexByUidAnyPile(in s, sourceCardUid);
         }
 
         ExecuteArrowDamageHits(ref s, ref cold, rules, scratch, cardDefId, targetEnemySlot, baseDamage, hits, cardIdx);
@@ -2653,7 +2711,8 @@ internal static class HotFoolTarot
         ref HotColdSidecar? cold,
         HotRules rules,
         HotExecScratch scratch,
-        ushort sourceCardDefId)
+        ushort sourceCardDefId,
+        ushort sourceCardUid = 0)
     {
         // Matches ArrowCmd.TryGetNextArrowToShoot: takes LAST available arrow!
         int arrowIdx = -1;
@@ -2669,11 +2728,13 @@ internal static class HotFoolTarot
         if (arrowIdx >= 0)
             s.Fool.Arrows[arrowIdx] = PackArrow(ArrowStatus.Away, impaledEnemySlot: -1);
 
-        // AfterArrowShot listeners:
-        // 1. WhistlingArrows in Discard moves to Hand (snapshot UIDs before mutating piles).
-        // (STS2 0.114.0: QuietusPower.AfterArrowShot / DestroyAfterImpaled removed.)
+        // AfterArrowShot listeners (player powers before player cards):
+        // 1. ShowOffPower latches the first arrow-shooting card instance (STS2 0.115.0 ShowOffPower.cs:50-71).
+        // 2. WhistlingArrows in Discard moves to Hand (snapshot UIDs before mutating piles).
         if (arrowIdx >= 0)
         {
+            if (sourceCardUid != 0)
+                LatchShowOffOnArrowShot(ref s, rules, sourceCardUid);
             int maxHand = s.MaxHandSize > 0 ? s.MaxHandSize : 10;
             Span<ushort> whistleUids = stackalloc ushort[HotLimits.MaxCards];
             int whistleCount = 0;
@@ -2909,17 +2970,64 @@ internal static class HotFoolTarot
         if (scratch.NeedsChoice)
             return;
 
-        // 3. YahPower triggers once per turn on arrow dislodge for Energy.
+        // 3. YahPower triggers on every arrow dislodge for Energy (STS2 0.115.0 YahPower.cs:22-29).
         ushort yahDefId = rules.GetPowerDefId(HotPowerId.YahPower);
         if (yahDefId != 0)
         {
             int yahIdx = HotCombatEngine.FindPowerIndex(in s, 0, yahDefId);
-            if (yahIdx >= 0 && s.Powers[yahIdx].Amount > 0 && (s.Powers[yahIdx].Flags & HotPowerFlags.BoolAux) == 0)
-            {
-                s.Powers[yahIdx].Flags |= HotPowerFlags.BoolAux;
+            if (yahIdx >= 0 && s.Powers[yahIdx].Amount > 0)
                 HotCombatEngine.GainEnergy(ref s, rules, s.Powers[yahIdx].Amount);
+        }
+    }
+
+    private static void LatchShowOffOnArrowShot(ref CombatHotState s, HotRules rules, ushort sourceCardUid)
+    {
+        ushort showOffPowerId = rules.GetPowerDefId(HotPowerId.ShowOffPower);
+        if (showOffPowerId == 0)
+            return;
+        int powerCount = s.PowerCount;
+        for (int i = 0; i < powerCount; i++)
+        {
+            ref HotPower p = ref s.Powers[i];
+            if (p.OwnerSlot == 0
+                && p.PowerDefId == showOffPowerId
+                && p.Amount > 0
+                && (p.Flags & HotPowerFlags.BoolAux) == 0)
+            {
+                p.Flags |= HotPowerFlags.BoolAux;
+                p.Aux0 = sourceCardUid;
+                p.Aux1 = 0;
             }
         }
+    }
+
+    private static bool DoesEnemyDeathCountForShowOff(in CombatHotState s, HotRules rules, int enemySlot)
+    {
+        if ((uint)enemySlot >= (uint)s.EnemyCount)
+            return false;
+
+        byte creatureSlot = (byte)(3 + enemySlot);
+        if (HotCombatEngine.GetPowerAmountById(in s, rules, creatureSlot, HotPowerId.IllusionPower) > 0)
+            return false;
+
+        ushort reattachDefId = rules.GetPowerDefId(HotPowerId.ReattachPower);
+        if (reattachDefId != 0 && HotCombatEngine.GetPowerAmount(in s, creatureSlot, reattachDefId) > 0)
+        {
+            for (int r = 0; r < s.RosterCount; r++)
+            {
+                byte other = s.ActiveEnemyRoster[r];
+                if (other == enemySlot)
+                    continue;
+                if (HotCombatEngine.GetPowerAmount(in s, (byte)(3 + other), reattachDefId) > 0
+                    && (s.Enemies[other].Vital.Flags & HotCreatureFlags.Alive) != 0
+                    && s.Enemies[other].Vital.CurrentHp > 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static void GrowShowOffFromPower(ref CombatHotState s, HotRules rules, int powerIdx)

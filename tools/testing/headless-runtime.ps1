@@ -180,14 +180,25 @@ function Get-HeadlessRitsuCompatibilityTarget([string]$ManifestPath, [string]$Ga
     return $selected.ToString()
 }
 
+function Test-HeadlessExcludedSnapshotPath([string]$RelativePath, [bool]$IsContainer) {
+    $segments = $RelativePath.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)
+    if ($segments.Length -eq 0) { return $false }
+    $dirDepth = if ($IsContainer) { $segments.Length } else { $segments.Length - 1 }
+    for ($i = 0; $i -lt $dirDepth; $i++) {
+        if ([string]::Equals($segments[$i], 'rust-kernel', [StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return (-not $IsContainer) -and
+        [string]::Equals($segments[$segments.Length - 1], 'CombatSolver.MemoryCleaner.exe', [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Get-HeadlessSnapshotPlan(
     [hashtable]$Context,
     [string]$CombatSolverDll,
     [string]$CombatSolverManifest,
-    [string]$MemoryCleaner,
     [string]$RitsuRoot,
-    [string]$RitsuManifest,
-    [string]$RustKernelDir = ""
+    [string]$RitsuManifest
 ) {
     # Every payload is bound, including other mods and non-DLL mod assets. No
     # hardlinks/junctions: a build in another worktree must not mutate this image.
@@ -212,32 +223,17 @@ function Get-HeadlessSnapshotPlan(
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Cannot freeze a game tree containing a reparse point: $($item.FullName)"
         }
+        $relative = [IO.Path]::GetRelativePath($Context.SourceGameRoot, $item.FullName)
+        if (Test-HeadlessExcludedSnapshotPath $relative $item.PSIsContainer) {
+            continue
+        }
         if (-not $item.PSIsContainer) {
-            $sources[[IO.Path]::GetRelativePath($Context.SourceGameRoot, $item.FullName)] = $item.FullName
+            $sources[$relative] = $item.FullName
             [void]$enumeratedSources.Add($item.FullName)
         }
     }
     $sources['mods\CombatSolver\CombatSolver.dll'] = $CombatSolverDll
     $sources['mods\CombatSolver\CombatSolver.json'] = $CombatSolverManifest
-    $sources['mods\CombatSolver\CombatSolver.MemoryCleaner.exe'] = $MemoryCleaner
-    foreach ($existingKey in @($sources.Keys | Where-Object {
-            $_ -eq 'mods\CombatSolver\rust-kernel' -or
-            $_.StartsWith('mods\CombatSolver\rust-kernel\', [StringComparison]::OrdinalIgnoreCase)
-        })) {
-        [void]$sources.Remove($existingKey)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($RustKernelDir) -and (Test-Path -LiteralPath $RustKernelDir -PathType Container)) {
-        Assert-HeadlessNoReparsePoint $RustKernelDir
-        foreach ($item in Get-ChildItem -LiteralPath $RustKernelDir -Recurse -Force) {
-            if ($item.PSIsContainer) { continue }
-            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Cannot freeze a rust-kernel payload containing a reparse point: $($item.FullName)"
-            }
-            $relative = [IO.Path]::GetRelativePath($RustKernelDir, $item.FullName)
-            $sources[(Join-Path 'mods\CombatSolver\rust-kernel' $relative)] = $item.FullName
-            [void]$enumeratedSources.Add($item.FullName)
-        }
-    }
     $sources['mods\.combatsolver-headless-ritsulib\STS2-RitsuLib.json'] = $RitsuManifest
     $variantManifest = Join-Path $RitsuRoot 'ritsulib-variants.manifest'
     if (Test-Path -LiteralPath $variantManifest -PathType Leaf) {

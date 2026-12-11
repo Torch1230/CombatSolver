@@ -75,6 +75,7 @@ internal static class GrowthOpportunityPolicy
             .Where(IsAvailable)
             .ToArray();
         int enemyCount = CountFatalEligibleEnemies(state);
+        int showOffEnemyCount = CountShowOffEligibleEnemies(state);
         bool alchemizeBlockedBySozu = state.Players
             .SelectMany(player => player.Relics)
             .Any(relic => !relic.IsMelted && relic is Sozu);
@@ -84,12 +85,12 @@ internal static class GrowthOpportunityPolicy
         if (hasAnyTargets)
             HasDynamicCardCountRisk(state, availableCards, out dynamicRisk);
         GrowthOpportunityTargets targets = CaptureTargets(availableCards, enemyCount, dynamicRisk,
-            madScienceUpgradeCapacity, alchemizeBlockedBySozu);
-        int activeShowOff = enemyCount == 0
+            madScienceUpgradeCapacity, alchemizeBlockedBySozu, showOffEnemyCount);
+        int activeShowOff = showOffEnemyCount == 0
             ? 0
             : state.Players.SelectMany(player => player.Creature.Powers)
                 .OfType<ShowOffPower>().Count(power => power.ShowOffInstance?.DeckVersion != null);
-        int cappedShowOff = Math.Min(enemyCount, checked(targets.RequiredRewards.ShowOff + activeShowOff));
+        int cappedShowOff = Math.Min(showOffEnemyCount, checked(targets.RequiredRewards.ShowOff + activeShowOff));
         return cappedShowOff == targets.RequiredRewards.ShowOff ? targets : targets with
         {
             RequiredRewards = targets.RequiredRewards.With(GrowthSource.ShowOff, cappedShowOff),
@@ -118,27 +119,53 @@ internal static class GrowthOpportunityPolicy
         return count;
     }
 
+    // STS2 0.115.0 ShowOffPower.CountsAsKill allows MinionPower and excludes IllusionPower
+    // (plus non-final ReattachPower segments whose ShouldOwnerDeathTriggerFatal returns false).
+    private static int CountShowOffEligibleEnemies(CombatState state)
+    {
+        int count = 0;
+        bool hasLivingReattachSegment = false;
+        foreach (Creature enemy in state.Enemies)
+        {
+            if (enemy.HasPower<IllusionPower>())
+                continue;
+            if (enemy.HasPower<ReattachPower>())
+            {
+                if (enemy.IsAlive)
+                    hasLivingReattachSegment = true;
+                continue;
+            }
+            if (enemy.IsAlive || enemy.HasPower<AdaptablePower>())
+                count++;
+        }
+        if (hasLivingReattachSegment)
+            count++;
+        return count;
+    }
+
     private static GrowthOpportunityTargets CaptureTargets(
         IReadOnlyList<CardModel> availableCards,
         int enemyCount,
         string? dynamicRisk,
         int madScienceUpgradeCapacity,
-        bool alchemizeBlockedBySozu = false)
+        bool alchemizeBlockedBySozu = false,
+        int? showOffEnemyCount = null)
     {
+        int resolvedShowOffEnemyCount = showOffEnemyCount ?? enemyCount;
         GrowthValues required = default;
         List<GrowthOpportunityUnboundedSource> unbounded = [];
 
         if (dynamicRisk != null)
         {
             foreach (GrowthSource source in Enum.GetValues<GrowthSource>()
-                         .Where(source => IsSourceReachable(source, enemyCount, madScienceUpgradeCapacity, alchemizeBlockedBySozu)
+                         .Where(source => IsSourceReachable(source, enemyCount, resolvedShowOffEnemyCount, madScienceUpgradeCapacity, alchemizeBlockedBySozu)
                              && availableCards.Any(card => MatchesSource(card, source))))
             {
                 unbounded.Add(new GrowthOpportunityUnboundedSource(source.ToString(), dynamicRisk));
             }
         }
         else
-            CaptureBuiltInTargets(availableCards, enemyCount, madScienceUpgradeCapacity,
+            CaptureBuiltInTargets(availableCards, enemyCount, resolvedShowOffEnemyCount, madScienceUpgradeCapacity,
                 alchemizeBlockedBySozu, ref required, unbounded);
 
         foreach (GrowthSourceMirrors.Entry entry in GrowthSourceMirrors.All)
@@ -188,7 +215,7 @@ internal static class GrowthOpportunityPolicy
     {
         GrowthValues required = default;
         List<GrowthOpportunityUnboundedSource> unbounded = [];
-        CaptureBuiltInTargets(availableCards, enemyCount, madScienceUpgradeCapacity,
+        CaptureBuiltInTargets(availableCards, enemyCount, enemyCount, madScienceUpgradeCapacity,
             alchemizeBlockedBySozu: false, ref required, unbounded);
         return required.Total == 0 && unbounded.Count == 0
             ? GrowthOpportunityTargets.Empty
@@ -204,11 +231,13 @@ internal static class GrowthOpportunityPolicy
     private static bool IsSourceReachable(
         GrowthSource source,
         int enemyCount,
+        int showOffEnemyCount,
         int madScienceUpgradeCapacity,
         bool alchemizeBlockedBySozu)
         => source switch
         {
-            GrowthSource.HandOfGreed or GrowthSource.TheHunt or GrowthSource.Feed or GrowthSource.ShowOff => enemyCount > 0,
+            GrowthSource.HandOfGreed or GrowthSource.TheHunt or GrowthSource.Feed => enemyCount > 0,
+            GrowthSource.ShowOff => showOffEnemyCount > 0,
             GrowthSource.Alchemize => !alchemizeBlockedBySozu,
             GrowthSource.MadScience => madScienceUpgradeCapacity > 0,
             _ => true,
@@ -217,6 +246,7 @@ internal static class GrowthOpportunityPolicy
     private static void CaptureBuiltInTargets(
         IReadOnlyList<CardModel> cards,
         int enemyCount,
+        int showOffEnemyCount,
         int madScienceUpgradeCapacity,
         bool alchemizeBlockedBySozu,
         ref GrowthValues required,
@@ -265,9 +295,9 @@ internal static class GrowthOpportunityPolicy
                 card => card is ForbiddenGrimoire))
             .With(GrowthSource.MadScience, Math.Min(madScienceUpgradeCapacity,
                 CountFixedPlays(cards, MadScienceGrowth.IsImprovementCard)))
-            .With(GrowthSource.ShowOff, enemyCount <= 0
+            .With(GrowthSource.ShowOff, showOffEnemyCount <= 0
                 ? 0
-                : Math.Min(enemyCount, CountFixedPlays(cards,
+                : Math.Min(showOffEnemyCount, CountFixedPlays(cards,
                     card => card is ShowOff && card.DeckVersion != null)));
     }
 

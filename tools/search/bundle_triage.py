@@ -1021,7 +1021,7 @@ def resolve_local_harness_cmd(repo_root: pathlib.Path) -> list[str]:
     raise SystemExit(
         f"OfflineSearchHarness binary not found under {bin_dir}.\n"
         "Build with: dotnet build tools/search/OfflineSearchHarness/OfflineSearchHarness.csproj -c Release "
-        "-p:CopyModOnBuild=false -p:BuildRustCombatKernelOnBuild=false -p:StageRustCombatKernelEnabled=false -m:2"
+        "-p:CopyModOnBuild=false -m:2"
     )
 
 

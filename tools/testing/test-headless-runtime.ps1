@@ -118,7 +118,6 @@ try {
     Set-Content -LiteralPath $otherMod -Value 'mod-a'
     Set-Content -LiteralPath (Join-Path $snapshotBuild 'CombatSolver.dll') -Value 'solver'
     Set-Content -LiteralPath (Join-Path $snapshotBuild 'CombatSolver.json') -Value '{}'
-    Set-Content -LiteralPath (Join-Path $snapshotBuild 'CombatSolver.MemoryCleaner.exe') -Value 'cleaner'
     Set-Content -LiteralPath (Join-Path $snapshotRitsu 'lib/0.111.0/STS2-RitsuLib.dll') -Value 'ritsu'
     Set-Content -LiteralPath (Join-Path $snapshotRitsu 'mod_manifest.json') -Value '{}'
     $snapshotContext = New-HeadlessRuntimeContext $defaultRepository $snapshotSource 'cache-fixture' exclusive 4096 2 1
@@ -126,19 +125,33 @@ try {
     Initialize-HeadlessRuntimeOwner $snapshotContext
     $snapshotArgs = @($snapshotContext, (Join-Path $snapshotBuild 'CombatSolver.dll'),
         (Join-Path $snapshotBuild 'CombatSolver.json'),
-        (Join-Path $snapshotBuild 'CombatSolver.MemoryCleaner.exe'),
         $snapshotRitsu, (Join-Path $snapshotRitsu 'mod_manifest.json'))
     $firstPlan = Get-HeadlessSnapshotPlan @snapshotArgs
     Assert-HostFixture ($firstPlan.cacheHits -eq 0 -and $firstPlan.hashedFiles -gt 0) 'first snapshot reused uncached hashes'
     Set-HeadlessGameSnapshot $snapshotContext $firstPlan
     $secondPlan = Get-HeadlessSnapshotPlan @snapshotArgs
     Assert-HostFixture ($secondPlan.id -eq $firstPlan.id -and $secondPlan.cacheHits -gt 0) 'unchanged game assets missed cache'
+    $legacyRustDir = Join-Path $snapshotSource 'mods/CombatSolver/rust-kernel'
+    New-Item -ItemType Directory -Path $legacyRustDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $legacyRustDir 'sts2_combat_rs.dll') -Value 'legacy-rust'
+    Set-Content -LiteralPath (Join-Path $snapshotSource 'mods/CombatSolver/CombatSolver.MemoryCleaner.exe') -Value 'legacy-cleaner'
+    $legacyPlan = Get-HeadlessSnapshotPlan @snapshotArgs
+    Assert-HostFixture ($legacyPlan.id -eq $secondPlan.id) 'legacy CombatSolver remnants altered snapshot hash'
+    $leakedLegacy = @($legacyPlan.files | Where-Object {
+        $_.relative -match '(^|[\\/])rust-kernel([\\/]|$)' -or
+            [IO.Path]::GetFileName([string]$_.relative) -ieq 'CombatSolver.MemoryCleaner.exe'
+    })
+    Assert-HostFixture ($leakedLegacy.Count -eq 0) 'legacy CombatSolver remnants leaked into snapshot plan'
     $modTimestamp = (Get-Item -LiteralPath $otherMod).LastWriteTimeUtc
     Set-Content -LiteralPath $otherMod -Value 'mod-b'
     (Get-Item -LiteralPath $otherMod).LastWriteTimeUtc = $modTimestamp
     $thirdPlan = Get-HeadlessSnapshotPlan @snapshotArgs
     Assert-HostFixture ($thirdPlan.id -ne $secondPlan.id) 'same-size Mod change was not hashed'
     Set-HeadlessGameSnapshot $snapshotContext $thirdPlan
+    Assert-HostFixture (-not (Test-Path -LiteralPath (Join-Path $snapshotContext.GameRoot 'mods/CombatSolver/rust-kernel'))) `
+        'legacy rust-kernel directory was copied into the fixed game instance'
+    Assert-HostFixture (-not (Test-Path -LiteralPath (Join-Path $snapshotContext.GameRoot 'mods/CombatSolver/CombatSolver.MemoryCleaner.exe'))) `
+        'legacy CombatSolver.MemoryCleaner.exe was copied into the fixed game instance'
     Assert-HostFixture ((Get-Content -LiteralPath (Join-Path $snapshotContext.GameRoot 'mods/Other.dll') -Raw).Trim() -eq 'mod-b') `
         'changed Mod was not patched into the fixed game instance'
     Set-Content -LiteralPath (Join-Path $snapshotSource 'data.pck') -Value 'asset-b'
@@ -148,7 +161,7 @@ try {
     Assert-HostFixture ((Get-Content -LiteralPath (Join-Path $snapshotContext.GameRoot 'data.pck') -Raw).Trim() -eq 'asset-b') `
         'changed game asset was not patched into the fixed game instance'
     Remove-HeadlessRuntimeInstance $snapshotContext
-    Write-Output 'HEADLESS_SNAPSHOT_CACHE_SELFTEST_PASS unchanged-assets/mod-rebuild/game-update'
+    Write-Output 'HEADLESS_SNAPSHOT_CACHE_SELFTEST_PASS unchanged-assets/legacy-exclusions/mod-rebuild/game-update'
 
     $a, $b, $c = $contexts
     Enter-HeadlessHostLease $a $null
