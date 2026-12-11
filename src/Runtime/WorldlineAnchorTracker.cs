@@ -543,6 +543,7 @@ internal sealed class WorldlineAnchorTracker(CombatBugReportUploadPolicy uploadP
             && before.IgnoreLongTermRewards == current.IgnoreLongTermRewards
             && before.PredictPotionReward == current.PredictPotionReward
             && before.BrightestFlameMaxHpLossLimit == current.BrightestFlameMaxHpLossLimit
+            && before.RetainCardRandomnessRules.SequenceEqual(current.RetainCardRandomnessRules)
             && before.RelicStrategyEnabled == current.RelicStrategyEnabled
             && before.RelicCounterRules.SequenceEqual(current.RelicCounterRules)
             && anchor.Bottles.Select((bottle, slot) => bottle == null

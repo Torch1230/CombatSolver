@@ -415,7 +415,13 @@ internal static class HotForcedEndTurnBoundEngine
         int count;
         try
         {
-            count = HotCombatEngine.EnumerateLegalActions(in s, cold, rules, probe, includePotions: false);
+            count = HotCombatEngine.EnumerateLegalActions(
+                in s,
+                cold,
+                rules,
+                probe,
+                policy.NeverPlayCardDefIds,
+                includePotions: false);
         }
         catch (HotCapacityExceededException)
         {
@@ -650,7 +656,8 @@ internal static class HotForcedEndTurnBoundEngine
                 firstPausedCold,
                 rules,
                 scratch,
-                optBuf);
+                optBuf,
+                policy.NeverPlayCardDefIds);
         }
         catch (HotCapacityExceededException)
         {
@@ -729,7 +736,8 @@ internal static class HotForcedEndTurnBoundEngine
                             branchCold,
                             rules,
                             scratch,
-                            optBuf);
+                            optBuf,
+                            policy.NeverPlayCardDefIds);
                     }
                     catch (HotCapacityExceededException)
                     {
@@ -1024,6 +1032,7 @@ internal static class HotForcedEndTurnBoundEngine
             || a.RelicTargetMask != b.RelicTargetMask
             || a.FeedMaxHpPerKill != b.FeedMaxHpPerKill
             || a.BrightestFlameEffectiveMaxHpLimit != b.BrightestFlameEffectiveMaxHpLimit
+            || !SpanEquals(a.NeverPlayCardDefIds, b.NeverPlayCardDefIds)
             || a.WaterfallGiantDefId != b.WaterfallGiantDefId
             || a.IgnoreLongTermRewards != b.IgnoreLongTermRewards)
         {
