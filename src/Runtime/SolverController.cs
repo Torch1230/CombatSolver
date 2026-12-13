@@ -1386,11 +1386,20 @@ internal static partial class SolverController
         {
             if (!checkpointRecorded)
             {
-                CombatBugReportExporter.RecordCheckpoint(
-                    state,
-                    $"search_request_{reason}",
-                    CurrentResultForBugReport,
-                    DescribeReplanAudit());
+                try
+                {
+                    CombatBugReportExporter.RecordCheckpoint(
+                        state,
+                        $"search_request_{reason}",
+                        CurrentResultForBugReport,
+                        DescribeReplanAudit());
+                }
+                catch (Exception checkpointEx)
+                {
+                    Entry.Logger.Warn(
+                        $"[CombatSolver/Test] SEARCH_SETUP_FAILURE_CHECKPOINT_SKIPPED stage={setupStage} " +
+                        $"reason={reason} exception={checkpointEx}");
+                }
             }
             _combat.BugReportIssues.RecordFailure(CombatBugReportIssueKind.SearchSetupFailure, ex);
             CancelSearch();

@@ -3357,9 +3357,17 @@ internal static partial class HotRootBuilder
         {
             // Pre-register all Status and Token cards so fixed-card generation (Shiv, Dazed, Wound, Burn, Soul, SovereignBlade, etc.) is always O(1).
             foreach (CardModel card in ModelDb.CardPool<StatusCardPool>().AllCards)
+            {
+                if (card.GetType().Assembly != typeof(AbstractModel).Assembly)
+                    continue;
                 EnsureCanonicalCardDef(card);
+            }
             foreach (CardModel card in ModelDb.CardPool<TokenCardPool>().AllCards)
+            {
+                if (card.GetType().Assembly != typeof(AbstractModel).Assembly)
+                    continue;
                 EnsureCanonicalCardDef(card);
+            }
             EnsureCanonicalCardDef(ModelDb.Card<Disintegration>());
             EnsureCanonicalCardDef(ModelDb.Card<MindRot>());
             EnsureCanonicalCardDef(ModelDb.Card<Sloth>());
@@ -3383,6 +3391,8 @@ internal static partial class HotRootBuilder
                 HashSet<ushort> dedupe = [];
                 foreach (CardModel c in src)
                 {
+                    if (c.GetType().Assembly != typeof(AbstractModel).Assembly)
+                        continue;
                     if (!rulesSnapshot.Allows(c))
                         continue;
                     ushort id = EnsureCanonicalCardDef(c);

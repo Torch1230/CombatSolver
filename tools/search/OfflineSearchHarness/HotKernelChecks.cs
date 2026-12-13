@@ -247,8 +247,62 @@ internal static class HotKernelChecks
         VerifyV0115Semantics();
         Console.WriteLine("[PASS] 20. v0.115.0 HotKernel semantic regressions (MelodyResets, melody multi-trigger & LostLute nesting, HarmonicShield+Stretch, SteadyCadence, ViolentChord, Tune, UpgradeCard/Optimism, Yah, KiVerse, ShowOff, DislikeYou, Compost, Fear, SuckPower, BeforeDamageReceived recompute, TaintedPower, prevented-death cleanup, SculptingStrike+)");
 
+        VerifyUnknownCardKeywordThrowsPredictionUnsupported();
+        Console.WriteLine("[PASS] 21. HotKeywords unknown CardKeyword throws PredictionUnsupportedException (caught by failure/overlay path)");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
+    }
+
+    private static void VerifyUnknownCardKeywordThrowsPredictionUnsupported()
+    {
+        // All vanilla CardKeyword values must map cleanly.
+        if (HotKeywords.ToMask(CardKeyword.None) != HotCardKeywordMask.None
+            || HotKeywords.ToMask(CardKeyword.Exhaust) != HotCardKeywordMask.Exhaust
+            || HotKeywords.ToMask(CardKeyword.Ethereal) != HotCardKeywordMask.Ethereal
+            || HotKeywords.ToMask(CardKeyword.Innate) != HotCardKeywordMask.Innate
+            || HotKeywords.ToMask(CardKeyword.Unplayable) != HotCardKeywordMask.Unplayable
+            || HotKeywords.ToMask(CardKeyword.Retain) != HotCardKeywordMask.Retain
+            || HotKeywords.ToMask(CardKeyword.Sly) != HotCardKeywordMask.Sly
+            || HotKeywords.ToMask(CardKeyword.Eternal) != HotCardKeywordMask.Eternal)
+        {
+            throw new InvalidOperationException("Vanilla CardKeyword mapping mismatch.");
+        }
+
+        // Modded/unknown CardKeyword values must throw PredictionUnsupportedException (NotSupportedException),
+        // never ArgumentOutOfRangeException and never silently map to None.
+        CardKeyword[] unknownKeywords = [(CardKeyword)999, (CardKeyword)(-1)];
+        foreach (CardKeyword unknown in unknownKeywords)
+        {
+            try
+            {
+                _ = HotKeywords.ToMask(unknown);
+                throw new InvalidOperationException($"HotKeywords.ToMask({(int)unknown}) did not throw.");
+            }
+            catch (PredictionUnsupportedException ex)
+            {
+                if (!ex.Message.Contains(((int)unknown).ToString(), StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Exception message missing keyword code {(int)unknown}: {ex.Message}");
+            }
+
+            try
+            {
+                _ = HotKeywords.FromEnumerable([CardKeyword.Exhaust, unknown]);
+                throw new InvalidOperationException($"HotKeywords.FromEnumerable({(int)unknown}) did not throw.");
+            }
+            catch (PredictionUnsupportedException)
+            {
+            }
+
+            try
+            {
+                _ = HotKeywords.Has(HotCardKeywordMask.Exhaust, unknown);
+                throw new InvalidOperationException($"HotKeywords.Has({(int)unknown}) did not throw.");
+            }
+            catch (PredictionUnsupportedException)
+            {
+            }
+        }
     }
 
     private static void VerifyLiveProgressInteractionState()
