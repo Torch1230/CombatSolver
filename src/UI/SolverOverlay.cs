@@ -169,7 +169,11 @@ internal static class SolverOverlay
     private static bool _lastDeploymentEndedTurn;
     private static bool _waitingForNextTurnPlan;
     private static bool _themeRefreshQueued;
+    private const int MaxDeferredLayoutPassesPerFrame = 4;
     private static int _remainingLayoutPasses;
+    private static ulong _lastDeferredLayoutFrame = ulong.MaxValue;
+    private static int _deferredLayoutPassesInFrame;
+    private static bool _layoutPendingNextFrame;
     private static long _lastResizeLayoutAt;
     private static BossHpRelief _activeBossHpRelief;
     private static Vector2 _dragOffset;
@@ -880,6 +884,11 @@ internal static class SolverOverlay
     {
         if (Entry.IsLiveAutoPilotMode)
             return;
+        if (_layoutPendingNextFrame)
+        {
+            _layoutPendingNextFrame = false;
+            QueueResponsiveLayout();
+        }
         if (!SearchReadoutsActive())
             return;
         // Between progress reports the elapsed clock runs on frame time, but never more than a short
@@ -1802,6 +1811,9 @@ internal static class SolverOverlay
         _resizing = false;
         _layoutQueued = false;
         _remainingLayoutPasses = 0;
+        _lastDeferredLayoutFrame = ulong.MaxValue;
+        _deferredLayoutPassesInFrame = 0;
+        _layoutPendingNextFrame = false;
         _renderedExecuteButtonStyle = null;
         _renderedAdoptRouteButtonStyle = null;
         _renderedTheftPolicy = null;
@@ -2083,7 +2095,9 @@ internal static class SolverOverlay
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
             SizeFlagsVertical = Control.SizeFlags.ExpandFill,
             HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
-            VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
+            // Reserve the vertical scrollbar slot even when hidden so crossing the vertical
+            // overflow threshold never changes the route flow width or minimum width.
+            VerticalScrollMode = ScrollContainer.ScrollMode.Reserve,
             MouseFilter = Control.MouseFilterEnum.Pass,
         };
         _routeScroll.AddChild(routes);
@@ -3570,6 +3584,17 @@ internal static class SolverOverlay
 
     private static void QueueResponsiveLayout()
     {
+        if (_panel == null || !GodotObject.IsInstanceValid(_panel))
+            return;
+        ulong currentFrame = Godot.Engine.GetProcessFrames();
+        if (currentFrame == _lastDeferredLayoutFrame
+            && _deferredLayoutPassesInFrame >= MaxDeferredLayoutPassesPerFrame)
+        {
+            // Avoid infinite same-frame deferred self-requeueing while still scheduling one
+            // catch-up pass on the next process frame so legitimate late updates are not lost.
+            _layoutPendingNextFrame = true;
+            return;
+        }
         _remainingLayoutPasses = 2;
         if (_layoutQueued)
             return;
@@ -3579,11 +3604,31 @@ internal static class SolverOverlay
 
     private static void ApplyResponsiveLayoutDeferred()
     {
-        ApplyResponsiveLayout();
-        if (--_remainingLayoutPasses > 0 && _panel != null && GodotObject.IsInstanceValid(_panel))
+        if (_panel == null || !GodotObject.IsInstanceValid(_panel))
         {
-            Callable.From(ApplyResponsiveLayoutDeferred).CallDeferred();
+            _layoutQueued = false;
+            _remainingLayoutPasses = 0;
+            _layoutPendingNextFrame = false;
             return;
+        }
+
+        ulong currentFrame = Godot.Engine.GetProcessFrames();
+        if (currentFrame != _lastDeferredLayoutFrame)
+        {
+            _lastDeferredLayoutFrame = currentFrame;
+            _deferredLayoutPassesInFrame = 0;
+        }
+
+        _deferredLayoutPassesInFrame++;
+        ApplyResponsiveLayout();
+        if (--_remainingLayoutPasses > 0)
+        {
+            if (_deferredLayoutPassesInFrame < MaxDeferredLayoutPassesPerFrame)
+            {
+                Callable.From(ApplyResponsiveLayoutDeferred).CallDeferred();
+                return;
+            }
+            _layoutPendingNextFrame = true;
         }
         _layoutQueued = false;
         _remainingLayoutPasses = 0;
