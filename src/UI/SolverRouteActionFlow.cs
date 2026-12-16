@@ -9,8 +9,16 @@ internal sealed partial class SolverRouteActionFlow : Container
     private float _height;
 
     public override Vector2 _GetMinimumSize()
-        => new(GetChildren().OfType<Control>().Where(child => child.Visible)
-            .Select(child => child.GetCombinedMinimumSize().X).DefaultIfEmpty(0).Max(), _height);
+    {
+        float maxWidth = 0f;
+        int childCount = GetChildCount();
+        for (int index = 0; index < childCount; index++)
+        {
+            if (GetChild(index) is Control { Visible: true } child)
+                maxWidth = Mathf.Max(maxWidth, child.GetCombinedMinimumSize().X);
+        }
+        return new Vector2(maxWidth, _height);
+    }
 
     public override void _Notification(int what)
     {
@@ -18,8 +26,11 @@ internal sealed partial class SolverRouteActionFlow : Container
         float horizontal = GetThemeConstant("h_separation");
         float vertical = GetThemeConstant("v_separation");
         float x = 0, y = 0, lineHeight = 0;
-        foreach (Control child in GetChildren().OfType<Control>().Where(child => child.Visible))
+        int childCount = GetChildCount();
+        for (int index = 0; index < childCount; index++)
         {
+            if (GetChild(index) is not Control { Visible: true } child)
+                continue;
             Vector2 minimum = child.GetCombinedMinimumSize();
             float preferredWidth;
             float layoutHeight;

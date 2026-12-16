@@ -35,10 +35,14 @@ internal sealed partial class SolverLoopGroup : PanelContainer
             float contentMargin = ContentMarginH * 2f;
             int visibleCount = 0;
             float itemsWidth = 0;
-            foreach (Control child in Actions.GetChildren().OfType<Control>().Where(c => c.Visible))
+            int childCount = Actions.GetChildCount();
+            for (int index = 0; index < childCount; index++)
             {
-                itemsWidth += child.GetCombinedMinimumSize().X;
-                visibleCount++;
+                if (Actions.GetChild(index) is Control { Visible: true } child)
+                {
+                    itemsWidth += child.GetCombinedMinimumSize().X;
+                    visibleCount++;
+                }
             }
             float separation = Mathf.Max(0, visibleCount - 1) * Actions.GetThemeConstant("h_separation");
             return contentMargin + itemsWidth + separation;
@@ -58,8 +62,15 @@ internal sealed partial class SolverLoopGroup : PanelContainer
         int lineCount = 1;
         bool hasChildren = false;
 
-        var cards = Actions.GetChildren().OfType<Control>().Where(c => c != _badge && c.Visible);
-        foreach (Control child in cards.Append(_badge))
+        int childCount = Actions.GetChildCount();
+        for (int index = 0; index < childCount; index++)
+        {
+            if (Actions.GetChild(index) is Control { Visible: true } child && child != _badge)
+                AccumulateChild(child);
+        }
+        AccumulateChild(_badge);
+
+        void AccumulateChild(Control child)
         {
             hasChildren = true;
             float itemWidth = child.GetCombinedMinimumSize().X;
@@ -88,8 +99,13 @@ internal sealed partial class SolverLoopGroup : PanelContainer
 
     public override Vector2 _GetMinimumSize()
     {
-        float maxItemWidth = Actions.GetChildren().OfType<Control>().Where(c => c.Visible)
-            .Select(c => c.GetCombinedMinimumSize().X).DefaultIfEmpty(0).Max();
+        float maxItemWidth = 0f;
+        int childCount = Actions.GetChildCount();
+        for (int index = 0; index < childCount; index++)
+        {
+            if (Actions.GetChild(index) is Control { Visible: true } child)
+                maxItemWidth = Mathf.Max(maxItemWidth, child.GetCombinedMinimumSize().X);
+        }
         return new Vector2(maxItemWidth + ContentMarginH * 2f, SolverUiTokens.Size.ActionPillHeight);
     }
 
