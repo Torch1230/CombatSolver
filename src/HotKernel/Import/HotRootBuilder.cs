@@ -3355,7 +3355,7 @@ internal static partial class HotRootBuilder
             HotCombatRulesSnapshot rulesSnapshot,
             bool hasRenewablePotionShapedRock)
         {
-            // Pre-register all Status and Token cards so fixed-card generation (Shiv, Dazed, Wound, Burn, Soul, SovereignBlade, etc.) is always O(1).
+            // Pre-register vanilla fixed cards. RegisterPool validates eligible random candidates below.
             foreach (CardModel card in ModelDb.CardPool<StatusCardPool>().AllCards)
             {
                 if (card.GetType().Assembly != typeof(AbstractModel).Assembly)
@@ -3391,10 +3391,10 @@ internal static partial class HotRootBuilder
                 HashSet<ushort> dedupe = [];
                 foreach (CardModel c in src)
                 {
-                    if (c.GetType().Assembly != typeof(AbstractModel).Assembly)
-                        continue;
                     if (!rulesSnapshot.Allows(c))
                         continue;
+                    // Dropping an eligible card would change the outcome of seeded draws.
+                    VanillaRootGate.CheckModelType(c.GetType(), "card_pool");
                     ushort id = EnsureCanonicalCardDef(c);
                     if (dedupe.Add(id))
                         ids.Add(id);

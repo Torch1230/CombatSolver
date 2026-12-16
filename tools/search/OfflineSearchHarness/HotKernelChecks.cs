@@ -248,10 +248,38 @@ internal static class HotKernelChecks
         Console.WriteLine("[PASS] 20. v0.115.0 HotKernel semantic regressions (MelodyResets, melody multi-trigger & LostLute nesting, HarmonicShield+Stretch, SteadyCadence, ViolentChord, Tune, UpgradeCard/Optimism, Yah, KiVerse, ShowOff, DislikeYou, Compost, Fear, SuckPower, BeforeDamageReceived recompute, TaintedPower, prevented-death cleanup, SculptingStrike+)");
 
         VerifyUnknownCardKeywordThrowsPredictionUnsupported();
-        Console.WriteLine("[PASS] 21. HotKeywords unknown CardKeyword throws PredictionUnsupportedException (caught by failure/overlay path)");
+        Console.WriteLine("[PASS] 21. Unknown CardKeyword throws PredictionUnsupportedException");
+
+        VerifyCardPoolModFailure();
+        Console.WriteLine("[PASS] 22. Foreign card pool content reports its source in the setup failure message");
 
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
+    }
+
+    private static void VerifyCardPoolModFailure()
+    {
+        VanillaRootGate.CheckModelType(typeof(MegaCrit.Sts2.Core.Models.Cards.Shiv), "card_pool");
+        Type foreign = typeof(HotKernelChecks);
+        try
+        {
+            VanillaRootGate.CheckModelType(foreign, "card_pool");
+            throw new InvalidOperationException("Foreign card pool content passed the vanilla gate.");
+        }
+        catch (IncompatibleGameplayModException ex)
+        {
+            string source = foreign.Assembly.GetName().Name!;
+            if (ex.ModId != source || ex.Scope != "card_pool" || ex.Subject != foreign.FullName)
+                throw new InvalidOperationException("Card pool failure lost its source.", ex);
+            foreach (string language in new[] { "zhs", "eng" })
+            {
+                OfflineLocalization.Install(language);
+                string message = SolverController.FormatSearchSetupFailure(ex);
+                string warning = language == "zhs" ? "内容性 Mod" : "content mod";
+                if (!message.Contains(source, StringComparison.Ordinal) || !message.Contains(warning, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Missing mod warning: {message}");
+            }
+        }
     }
 
     private static void VerifyUnknownCardKeywordThrowsPredictionUnsupported()
