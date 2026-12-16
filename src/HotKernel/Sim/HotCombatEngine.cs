@@ -231,7 +231,18 @@ internal static partial class HotCombatEngine
         HotRules rules,
         Span<HotAction> dst,
         bool includePotions = false)
-        => EnumerateLegalActionsCore(in s, cold, rules, dst, default, default, includePotions, writeCosts: false);
+        => EnumerateLegalActionsCore(
+            in s, cold, rules, dst, default, default, default, includePotions, writeCosts: false);
+
+    public static int EnumerateLegalActions(
+        in CombatHotState s,
+        HotColdSidecar? cold,
+        HotRules rules,
+        Span<HotAction> dst,
+        ReadOnlySpan<ushort> blockedCardPlayDefIds,
+        bool includePotions = false)
+        => EnumerateLegalActionsCore(
+            in s, cold, rules, dst, default, default, blockedCardPlayDefIds, includePotions, writeCosts: false);
 
     internal static int EnumerateLegalActionsWithCosts(
         in CombatHotState s,
@@ -240,8 +251,10 @@ internal static partial class HotCombatEngine
         Span<HotAction> dst,
         Span<int> handEnergyCosts,
         Span<int> handStarCosts,
+        ReadOnlySpan<ushort> blockedCardPlayDefIds,
         bool includePotions = false)
-        => EnumerateLegalActionsCore(in s, cold, rules, dst, handEnergyCosts, handStarCosts, includePotions, writeCosts: true);
+        => EnumerateLegalActionsCore(
+            in s, cold, rules, dst, handEnergyCosts, handStarCosts, blockedCardPlayDefIds, includePotions, writeCosts: true);
 
     private static int EnumerateLegalActionsCore(
         in CombatHotState s,
@@ -250,6 +263,7 @@ internal static partial class HotCombatEngine
         Span<HotAction> dst,
         Span<int> handEnergyCosts,
         Span<int> handStarCosts,
+        ReadOnlySpan<ushort> blockedCardPlayDefIds,
         bool includePotions,
         bool writeCosts)
     {
@@ -463,6 +477,11 @@ internal static partial class HotCombatEngine
                     ref readonly HotCard handCard = ref s.Cards[handIdx];
                     if ((handCard.LocalKeywordsMask & HotCardKeywordMask.Unplayable) != 0)
                         continue;
+                    if (!blockedCardPlayDefIds.IsEmpty
+                        && blockedCardPlayDefIds.IndexOf(handCard.CardDefId) >= 0)
+                    {
+                        continue;
+                    }
 
                     HotCardDef def = rules.Cards[handCard.CardDefId];
                     if (hasEnthralledInHand && def.CardId != HotCustomCardId.Enthralled)

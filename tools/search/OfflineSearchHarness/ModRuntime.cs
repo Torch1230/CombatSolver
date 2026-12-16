@@ -138,6 +138,7 @@ internal static class ModRuntime
         policy.GrowthBudgets,
         policy.RelicTargets,
         policy.BrightestFlameMaxHpLossLimit,
+        policy.RetainCardRandomnessRules,
         policy.HasGrowthTargets,
         policy.IgnoreLongTermRewards,
         policy.VerifyIncrementalSearch,

@@ -355,7 +355,10 @@ internal sealed class NativeChoiceSession : IDisposable
         TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _allPlansConsumed = new(
         TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<int> _pausedAtPlan = new(
+        TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly HashSet<long> _visibleTraceSequences = [];
+    private int _pauseBeforePlanIndex = -1;
     private bool _detachOnLastSelection;
     private NativeChoiceSurfaceLock? _surfaceLock;
     private CancellationTokenSource? _driverCancellation;
@@ -375,6 +378,9 @@ internal sealed class NativeChoiceSession : IDisposable
     public CombatState Combat { get; }
     public Player Player { get; }
     public string Owner { get; }
+    public Task<int> PausedAtPlanTask => _pausedAtPlan.Task;
+    public Task? DriverTask => _driver;
+    public bool PausedAtPlan => _pausedAtPlan.Task.IsCompletedSuccessfully;
     public bool HasVisibleRequest => _firstVisibleRequest.Task.IsCompletedSuccessfully;
     public long FirstVisibleSequence => HasVisibleRequest ? _firstVisibleRequest.Task.Result.Sequence : 0;
     public long LatestVisibleSequence { get; private set; }
@@ -475,12 +481,14 @@ internal sealed class NativeChoiceSession : IDisposable
         NGame host,
         IReadOnlyList<PlanCardChoice> plans,
         CancellationToken token,
-        bool detachOnLastSelection = false)
+        bool detachOnLastSelection = false,
+        int pauseBeforePlanIndex = -1)
     {
         if (_plans != null)
             throw new InvalidOperationException($"原生选牌会话 {Owner} 已经安装计划。");
         _plans = plans;
         _detachOnLastSelection = detachOnLastSelection;
+        _pauseBeforePlanIndex = pauseBeforePlanIndex;
         if (plans.Count == 0)
             _allPlansConsumed.TrySetResult();
         _driverCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -500,6 +508,26 @@ internal sealed class NativeChoiceSession : IDisposable
             throw new InvalidOperationException($"原生选牌会话 {Owner} 在消费全部计划前结束。");
         }
         await _allPlansConsumed.Task.WaitAsync(token);
+    }
+
+    /// <summary>
+    /// 等待全部计划消费完成，或者在指定计划处交还选牌界面。返回 <c>true</c> 表示已经暂停。
+    /// </summary>
+    public async Task<bool> WaitForAllPlansConsumedOrPauseAsync(CancellationToken token)
+    {
+        Task driver = _driver
+            ?? throw new InvalidOperationException($"原生选牌会话 {Owner} 尚未启动驱动器。");
+        Task winner = await Task.WhenAny(_allPlansConsumed.Task, _pausedAtPlan.Task, driver)
+            .WaitAsync(token);
+        if (PausedAtPlan)
+            return true;
+        if (ReferenceEquals(winner, driver) && !_allPlansConsumed.Task.IsCompleted)
+        {
+            await driver;
+            throw new InvalidOperationException($"原生选牌会话 {Owner} 在消费全部计划前结束。");
+        }
+        await _allPlansConsumed.Task.WaitAsync(token);
+        return false;
     }
 
     public async Task AwaitProducerAndCompleteAsync(Task producerTask)
@@ -689,6 +717,16 @@ internal sealed class NativeChoiceSession : IDisposable
             {
                 throw new NativeChoicePlanNotRequestedException(
                     $"原生选牌会话 {Owner} 收到计划外选择：{request.SourceId}/{request.Surface}。");
+            }
+
+            if (planIndex == _pauseBeforePlanIndex && request.RequiresSurface)
+            {
+                _pausedAtPlan.TrySetResult(planIndex);
+                Entry.Logger.Info(
+                    $"[CombatSolver/Test] NATIVE_CHOICE_PAUSED owner={Owner} sequence={request.Sequence} " +
+                    $"surface={request.Surface} source={request.SourceId} plan_index={planIndex}");
+                NativeChoiceRuntime.RecordTrace(this, request, "PausedForRetainCard");
+                return;
             }
 
             PlanCardChoice plan = plans[planIndex];

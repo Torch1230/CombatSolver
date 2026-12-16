@@ -1628,6 +1628,7 @@ internal static class CombatBugReportExporter
             settings.RelicStrategyEnabled,
             settings.RelicCounterRules,
             settings.BrightestFlameMaxHpLossLimit,
+            settings.RetainCardRandomnessRules,
             settings.IgnoreLongTermRewards,
             settings.PredictPotionReward,
             searchMaxDegreeOfParallelism = UnattendedTestRunner.SearchMaxDegreeOfParallelismOverride ?? settings.SearchMaxDegreeOfParallelism,
@@ -1730,7 +1731,7 @@ internal static class CombatBugReportExporter
         {
             "solverDisabled", "automaticCalculationEnabled", "stopFullAutoOnCombatEnd", "stopFullAutoOnDeathTurn", "relicStrategyEnabled", "relicCounterRules",
             "stopFullAutoOnWorseRecalculation", "enableDetailedDiagnosticLogs", "retainAllCombatLogs", "potionDirectives",
-            "actTransitionBossHpStrategy", "finalBossHpStrategy", "acceptableBattleHpLoss", "stopAtAcceptableBattleHpLoss", "growthBudgets", "brightestFlameMaxHpLossLimit", "performancePreset",
+            "actTransitionBossHpStrategy", "finalBossHpStrategy", "acceptableBattleHpLoss", "stopAtAcceptableBattleHpLoss", "growthBudgets", "brightestFlameMaxHpLossLimit", "retainCardRandomnessRules", "performancePreset",
             "searchMaxDegreeOfParallelism", "showSpeedXWarning", "searchTimeLimitSeconds", "searchBeamWidth", "searchMaxExpandedNodes",
             "searchMaxCardBranchesPerNode", "searchMaxPileChoiceBranchesPerAction", "searchMaxHandChoiceBranchesPerAction",
             "deploymentFastMode", "deploymentInterActionDelaySeconds",

@@ -1716,6 +1716,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 actionBuf,
                 handEnergyCosts,
                 handStarCosts,
+                policy.NeverPlayCardDefIds,
                 includePotions: false);
 
             if (actionCount <= 0)
@@ -1887,6 +1888,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                         ctx.MinSandpitTurns < int.MaxValue,
                         choiceOptBuf,
                         stepChoices,
+                        policy.NeverPlayCardDefIds,
                         out choiceCount);
                 }
 
@@ -2013,6 +2015,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         bool hasActiveSandpit,
         HotChoiceSelection[] choiceOptBuf,
         Span<HotChoiceSelection> stepChoices,
+        ReadOnlySpan<ushort> blockedAutoPlayCardDefIds,
         out int choiceCount)
     {
         choiceCount = 0;
@@ -2049,7 +2052,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                 cold,
                 rules,
                 scratch,
-                choiceOptBuf);
+                choiceOptBuf,
+                blockedAutoPlayCardDefIds);
 
             int choiceUnblockedIncoming = state.PlayerTurnNumber != preStepState.PlayerTurnNumber
                 ? 0
@@ -4870,7 +4874,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                         if (id != HotCustomPotionId.GamblersBrew || ws.Scratch.PendingChoiceKind != HotChoiceKind.HandCard
                             || ws.Scratch.PendingChoiceMin != 0 || choiceUsed >= ws.InjectedChoices.Length)
                             return false;
-                        int optionCount = HotCombatEngine.EnumerateChoiceOptions(in state, cold, rules, ws.Scratch, ws.ChoiceOptBuf);
+                        int optionCount = HotCombatEngine.EnumerateChoiceOptions(
+                            in state, cold, rules, ws.Scratch, ws.ChoiceOptBuf, policy.NeverPlayCardDefIds);
                         int none = 0;
                         while (none < optionCount && ws.ChoiceOptBuf[none].Kind != HotChoiceKind.None)
                             none++;
