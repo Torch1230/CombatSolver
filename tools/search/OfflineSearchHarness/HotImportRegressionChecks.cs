@@ -70,6 +70,7 @@ internal static class HotImportRegressionChecks
             RunCheck(outcomes, "3/WitherNextFakeUpgradeAdvancesTo15WithoutDoubleCount", () => VerifyWitherNextFakeUpgradeAdvancesTo15(loop));
             RunCheck(outcomes, "4/WitherT11AndT12FixedActionHpAndBlock", () => VerifyWitherT11AndT12Scenarios(loop));
             RunCheck(outcomes, "5/CrescentSpearCalculatedAttackVar0NoDoubleCount", () => VerifyCrescentSpearVar0NoDoubleCount(loop));
+            RunCheck(outcomes, "6/BoundedCardTitles", VerifyCardTitles);
 
             int passed = outcomes.Count(static o => o.Passed);
             int failed = outcomes.Count - passed;
@@ -115,6 +116,38 @@ internal static class HotImportRegressionChecks
         }
     }
 
+    private sealed class ForeignCard() : CardModel(0, CardType.Attack, CardRarity.Token, TargetType.AnyEnemy)
+    {
+        public override int MaxUpgradeLevel => int.MaxValue;
+        public override string Title => throw new InvalidOperationException("Foreign title evaluated during warmup.");
+        protected override void OnUpgrade() => throw new InvalidOperationException("Foreign upgrade executed during warmup.");
+    }
+
+    private static void VerifyCardTitles()
+    {
+        Dictionary<string, SolverDisplayNames.CardTitle> names = [];
+        SolverDisplayNames.CaptureCanonicalTitle(names, new ForeignCard());
+        Check(names.Count == 0, "Foreign card entered the vanilla title cache.");
+        var repeated = new SolverDisplayNames.CardTitle("Test", int.MaxValue);
+        Check(repeated.Format(int.MaxValue) == "Test+2147483647", "Incorrect multi-upgrade suffix.");
+
+        CardModel shiv = ModelDb.Card<Shiv>().ToMutable();
+        shiv.UpgradeInternal();
+        shiv.FinalizeUpgradeInternal();
+        Check(SolverUiModelNames.Card(shiv.Id.Entry, 1, "") == shiv.Title, "Single upgrade title mismatch.");
+        CardModel dagger = ModelDb.Card<DingyDagger>().ToMutable();
+        for (int level = 0; level <= 7; level++)
+        {
+            if (level > 0)
+            {
+                dagger.UpgradeInternal();
+                dagger.FinalizeUpgradeInternal();
+            }
+            Check(SolverUiModelNames.Card(dagger.Id.Entry, level, "") == dagger.Title, $"Dagger title mismatch at {level}.");
+        }
+        Check(SolverUiModelNames.Card("FOREIGN", int.MaxValue, "Original") == "Original", "Lost original title.");
+    }
+
     // =========================================================================
     // 1. Canonical import of Wither+3 (Damage=12m) -> Var0Delta==9, 12 turn-end dmg
     // =========================================================================
@@ -127,6 +160,7 @@ internal static class HotImportRegressionChecks
         ForceMonsterMove(aeonglass, "INCREASING_INTENSITY_MOVE");
 
         Wither liveWither = AddWitherToHand(loop, combat, player);
+        Check(SolverDisplayNames.Capture(combat).Card(liveWither) == liveWither.Title, "Lost live Wither title.");
         Check(liveWither._fakeUpgradeLevel == 3 && liveWither.DynamicVars.Damage.BaseValue == 12m,
             $"Live setup expected Wither+3 Damage=12m, got +{liveWither._fakeUpgradeLevel} Damage={liveWither.DynamicVars.Damage.BaseValue}.");
 

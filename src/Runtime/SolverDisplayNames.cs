@@ -16,17 +16,16 @@ namespace CombatSolver;
 internal sealed class SolverDisplayNames
 {
     private static string? _canonicalCardLanguage;
-    private static IReadOnlyDictionary<(string Id, int Upgrade), string>? _canonicalCardNames;
+    private static IReadOnlyDictionary<string, CardTitle>? _canonicalCardNames;
     private static string? _canonicalMonsterLanguage;
     private static IReadOnlyDictionary<string, string>? _canonicalMonsterNames;
     private static string? _pendingWarmupLanguage;
     private static CardModel[]? _pendingWarmupCards;
     private static int _pendingWarmupIndex;
-    private static Dictionary<(string Id, int Upgrade), string>? _pendingWarmupCardNames;
+    private static Dictionary<string, CardTitle>? _pendingWarmupCardNames;
 
-    private readonly IReadOnlyDictionary<(string Id, int Upgrade), string> _canonicalCards;
+    private readonly IReadOnlyDictionary<string, CardTitle> _canonicalCards;
     private readonly Dictionary<(string Id, int Upgrade), string> _combatCards;
-    private readonly DingyDaggerDisplayNames _daggerNames;
     private readonly Dictionary<string, string> _potions;
     private readonly Dictionary<string, string> _relics;
     private readonly bool _english;
@@ -38,9 +37,8 @@ internal sealed class SolverDisplayNames
         "EncounterSlots", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
 
     private SolverDisplayNames(
-        IReadOnlyDictionary<(string Id, int Upgrade), string> canonicalCards,
+        IReadOnlyDictionary<string, CardTitle> canonicalCards,
         Dictionary<(string Id, int Upgrade), string> combatCards,
-        DingyDaggerDisplayNames daggerNames,
         Dictionary<string, string> potions,
         Dictionary<string, string> relics,
         IReadOnlyDictionary<string, string> monsters,
@@ -51,7 +49,6 @@ internal sealed class SolverDisplayNames
     {
         _canonicalCards = canonicalCards;
         _combatCards = combatCards;
-        _daggerNames = daggerNames;
         _potions = potions;
         _relics = relics;
         _english = english;
@@ -95,12 +92,12 @@ internal sealed class SolverDisplayNames
             _pendingWarmupLanguage = language;
             _pendingWarmupCards = ModelDb.AllCards.ToArray();
             _pendingWarmupIndex = 0;
-            _pendingWarmupCardNames = new Dictionary<(string Id, int Upgrade), string>(_pendingWarmupCards.Length * 2);
+            _pendingWarmupCardNames = new Dictionary<string, CardTitle>(_pendingWarmupCards.Length, StringComparer.Ordinal);
         }
 
         int end = Math.Min(_pendingWarmupIndex + maxCards, _pendingWarmupCards.Length);
         for (int i = _pendingWarmupIndex; i < end; i++)
-            CaptureCardTitles(_pendingWarmupCardNames, _pendingWarmupCards[i], overwrite: false);
+            CaptureCanonicalTitle(_pendingWarmupCardNames, _pendingWarmupCards[i]);
         _pendingWarmupIndex = end;
 
         if (_pendingWarmupIndex >= _pendingWarmupCards.Length)
@@ -126,10 +123,14 @@ internal sealed class SolverDisplayNames
             .Concat(combat.ExhaustPile.Cards)
             .Concat(combat.PlayPile.Cards);
         string language = LocManager.Instance.Language;
-        IReadOnlyDictionary<(string Id, int Upgrade), string> canonicalCards = CanonicalCardNames(language);
+        IReadOnlyDictionary<string, CardTitle> canonicalCards = CanonicalCardNames(language);
         Dictionary<(string Id, int Upgrade), string> combatCards = [];
         foreach (CardModel card in cards)
-            CaptureCardTitles(combatCards, card, overwrite: true);
+        {
+            // Live titles can carry instance state, such as Wither's displayed level.
+            if (card.GetType().Assembly == typeof(CardModel).Assembly)
+                combatCards[(card.Id.Entry, card.CurrentUpgradeLevel)] = card.Title;
+        }
 
         IReadOnlyDictionary<string, string> monsterNames = CanonicalMonsterNames(language);
         Dictionary<uint, string> creatureNames = [];
@@ -181,7 +182,7 @@ internal sealed class SolverDisplayNames
         Dictionary<string, string> relicNames = new(StringComparer.Ordinal);
         foreach (RelicModel relic in player.Relics)
             relicNames.TryAdd(relic.Id.Entry, relic.Title.GetFormattedText());
-        return new SolverDisplayNames(canonicalCards, combatCards, DingyDaggerDisplayNames.Capture(), potionNames, relicNames, monsterNames, creatureNames,
+        return new SolverDisplayNames(canonicalCards, combatCards, potionNames, relicNames, monsterNames, creatureNames,
             slotOrder, room != null,
             language is not ("zhs" or "zht"));
     }
@@ -191,12 +192,10 @@ internal sealed class SolverDisplayNames
 
     public string Card(string cardId, int upgradeLevel = 0)
     {
-        if (cardId == "DINGY_DAGGER")
-            return _daggerNames.Format(upgradeLevel);
         (string Id, int Upgrade) key = (cardId, upgradeLevel);
         if (_combatCards.TryGetValue(key, out string? combatTitle))
             return combatTitle;
-        return _canonicalCards.GetValueOrDefault(key, cardId);
+        return _canonicalCards.TryGetValue(cardId, out CardTitle title) ? title.Format(upgradeLevel) : cardId;
     }
 
     private static IReadOnlyDictionary<string, string> CanonicalMonsterNames(string language)
@@ -213,18 +212,18 @@ internal sealed class SolverDisplayNames
         return _canonicalMonsterNames;
     }
 
-    private static IReadOnlyDictionary<(string Id, int Upgrade), string> CanonicalCardNames(string language)
+    private static IReadOnlyDictionary<string, CardTitle> CanonicalCardNames(string language)
     {
         if (_canonicalCardNames == null || !string.Equals(_canonicalCardLanguage, language, StringComparison.Ordinal))
         {
-            Dictionary<(string Id, int Upgrade), string> names;
+            Dictionary<string, CardTitle> names;
             if (_pendingWarmupCards != null
                 && _pendingWarmupCardNames != null
                 && string.Equals(_pendingWarmupLanguage, language, StringComparison.Ordinal))
             {
                 names = _pendingWarmupCardNames;
                 for (int i = _pendingWarmupIndex; i < _pendingWarmupCards.Length; i++)
-                    CaptureCardTitles(names, _pendingWarmupCards[i], overwrite: false);
+                    CaptureCanonicalTitle(names, _pendingWarmupCards[i]);
                 _pendingWarmupCards = null;
                 _pendingWarmupCardNames = null;
                 _pendingWarmupLanguage = null;
@@ -232,9 +231,9 @@ internal sealed class SolverDisplayNames
             }
             else
             {
-                names = [];
+                names = new(StringComparer.Ordinal);
                 foreach (CardModel canonical in ModelDb.AllCards)
-                    CaptureCardTitles(names, canonical, overwrite: false);
+                    CaptureCanonicalTitle(names, canonical);
             }
             _canonicalCardNames = names;
             _canonicalCardLanguage = language;
@@ -243,24 +242,33 @@ internal sealed class SolverDisplayNames
         return _canonicalCardNames;
     }
 
-    private static void CaptureCardTitles(
-        IDictionary<(string Id, int Upgrade), string> names,
-        CardModel source,
-        bool overwrite)
+    // CardModel.Title uses a single '+' or a numbered suffix. Freeze the localized
+    // stem once so displaying a level never executes a card's upgrade effects.
+    internal readonly record struct CardTitle(string Stem, int MaxLevel, Func<int, string>? CustomTitle = null)
     {
-        CardModel card = source.IsMutable
-            ? (CardModel)source.ClonePreservingMutability()
-            : source.ToMutable();
-        while (true)
+        private readonly string? _upgraded = MaxLevel == 1 ? Stem + "+" : null;
+
+        internal string Format(int level)
         {
-            (string Id, int Upgrade) key = (card.Id.Entry, card.CurrentUpgradeLevel);
-            if (overwrite || !names.ContainsKey(key))
-                names[key] = card.Title;
-            if (card is DingyDagger || !card.IsUpgradable)
-                return;
-            card.UpgradeInternal();
-            card.FinalizeUpgradeInternal();
+            if (level <= 0 || MaxLevel == 0)
+                return Stem;
+            return _upgraded ?? CustomTitle?.Invoke(level) ?? $"{Stem}+{level}";
         }
+    }
+
+    internal static void CaptureCanonicalTitle(Dictionary<string, CardTitle> names, CardModel card)
+    {
+        if (card.GetType().Assembly != typeof(CardModel).Assembly)
+            return;
+        Func<int, string>? custom = card is DingyDagger
+            ? DingyDaggerDisplayNames.Capture().Format : null;
+        names.TryAdd(card.Id.Entry, new CardTitle(card.Title, card.MaxUpgradeLevel, custom));
+    }
+
+    internal static string LocalizedCardTitle(string id, int level, string original)
+    {
+        return CanonicalCardNames(LocManager.Instance.Language).TryGetValue(id, out CardTitle title)
+            ? title.Format(level) : original;
     }
 
     public string Potion(PotionModel potion)
@@ -316,9 +324,12 @@ internal sealed class SolverDisplayNames
             : creature.Name;
 
     internal static SolverDisplayNames CreateEmptyForTest() => new(
-        canonicalCards: new Dictionary<(string Id, int Upgrade), string>(),
+        canonicalCards: new Dictionary<string, CardTitle>
+        {
+            ["DINGY_DAGGER"] = new("Dingy Dagger", int.MaxValue,
+                new DingyDaggerDisplayNames("Dingy Dagger", "Fine Dagger", "Pristine Dagger").Format),
+        },
         combatCards: new Dictionary<(string Id, int Upgrade), string>(),
-        daggerNames: new DingyDaggerDisplayNames("Dingy Dagger", "Fine Dagger", "Pristine Dagger"),
         potions: new Dictionary<string, string>(StringComparer.Ordinal),
         relics: new Dictionary<string, string>(StringComparer.Ordinal),
         monsters: new Dictionary<string, string>(StringComparer.Ordinal),
