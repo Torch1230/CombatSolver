@@ -247,8 +247,90 @@ internal static class HotKernelChecks
         VerifyV0115Semantics();
         Console.WriteLine("[PASS] 20. v0.115.0 HotKernel semantic regressions (MelodyResets, melody multi-trigger & LostLute nesting, HarmonicShield+Stretch, SteadyCadence, ViolentChord, Tune, UpgradeCard/Optimism, Yah, KiVerse, ShowOff, DislikeYou, Compost, Fear, SuckPower, BeforeDamageReceived recompute, TaintedPower, prevented-death cleanup, SculptingStrike+)");
 
+        VerifyUnknownCardKeywordThrowsPredictionUnsupported();
+        Console.WriteLine("[PASS] 21. Unknown CardKeyword throws PredictionUnsupportedException");
+
+        VerifyCardPoolModFailure();
+        Console.WriteLine("[PASS] 22. Foreign card pool content reports its source in the setup failure message");
+
         Console.WriteLine($"ALL --check-hot-layout CHECKS PASSED in {sw.ElapsedMilliseconds} ms");
         return 0;
+    }
+
+    private static void VerifyCardPoolModFailure()
+    {
+        VanillaRootGate.CheckModelType(typeof(MegaCrit.Sts2.Core.Models.Cards.Shiv), "card_pool");
+        Type foreign = typeof(HotKernelChecks);
+        try
+        {
+            VanillaRootGate.CheckModelType(foreign, "card_pool");
+            throw new InvalidOperationException("Foreign card pool content passed the vanilla gate.");
+        }
+        catch (IncompatibleGameplayModException ex)
+        {
+            string source = foreign.Assembly.GetName().Name!;
+            if (ex.ModId != source || ex.Scope != "card_pool" || ex.Subject != foreign.FullName)
+                throw new InvalidOperationException("Card pool failure lost its source.", ex);
+            foreach (string language in new[] { "zhs", "eng" })
+            {
+                OfflineLocalization.Install(language);
+                string message = SolverController.FormatSearchSetupFailure(ex);
+                string warning = language == "zhs" ? "内容性 Mod" : "content mod";
+                if (!message.Contains(source, StringComparison.Ordinal) || !message.Contains(warning, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Missing mod warning: {message}");
+            }
+        }
+    }
+
+    private static void VerifyUnknownCardKeywordThrowsPredictionUnsupported()
+    {
+        // All vanilla CardKeyword values must map cleanly.
+        if (HotKeywords.ToMask(CardKeyword.None) != HotCardKeywordMask.None
+            || HotKeywords.ToMask(CardKeyword.Exhaust) != HotCardKeywordMask.Exhaust
+            || HotKeywords.ToMask(CardKeyword.Ethereal) != HotCardKeywordMask.Ethereal
+            || HotKeywords.ToMask(CardKeyword.Innate) != HotCardKeywordMask.Innate
+            || HotKeywords.ToMask(CardKeyword.Unplayable) != HotCardKeywordMask.Unplayable
+            || HotKeywords.ToMask(CardKeyword.Retain) != HotCardKeywordMask.Retain
+            || HotKeywords.ToMask(CardKeyword.Sly) != HotCardKeywordMask.Sly
+            || HotKeywords.ToMask(CardKeyword.Eternal) != HotCardKeywordMask.Eternal)
+        {
+            throw new InvalidOperationException("Vanilla CardKeyword mapping mismatch.");
+        }
+
+        // Modded/unknown CardKeyword values must throw PredictionUnsupportedException (NotSupportedException),
+        // never ArgumentOutOfRangeException and never silently map to None.
+        CardKeyword[] unknownKeywords = [(CardKeyword)999, (CardKeyword)(-1)];
+        foreach (CardKeyword unknown in unknownKeywords)
+        {
+            try
+            {
+                _ = HotKeywords.ToMask(unknown);
+                throw new InvalidOperationException($"HotKeywords.ToMask({(int)unknown}) did not throw.");
+            }
+            catch (PredictionUnsupportedException ex)
+            {
+                if (!ex.Message.Contains(((int)unknown).ToString(), StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Exception message missing keyword code {(int)unknown}: {ex.Message}");
+            }
+
+            try
+            {
+                _ = HotKeywords.FromEnumerable([CardKeyword.Exhaust, unknown]);
+                throw new InvalidOperationException($"HotKeywords.FromEnumerable({(int)unknown}) did not throw.");
+            }
+            catch (PredictionUnsupportedException)
+            {
+            }
+
+            try
+            {
+                _ = HotKeywords.Has(HotCardKeywordMask.Exhaust, unknown);
+                throw new InvalidOperationException($"HotKeywords.Has({(int)unknown}) did not throw.");
+            }
+            catch (PredictionUnsupportedException)
+            {
+            }
+        }
     }
 
     private static void VerifyLiveProgressInteractionState()

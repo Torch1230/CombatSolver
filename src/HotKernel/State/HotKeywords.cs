@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using CombatSolver.Engine.Common;
 using MegaCrit.Sts2.Core.Entities.Cards;
 
 namespace CombatSolver.HotKernel;
@@ -16,8 +17,12 @@ internal static class HotKeywords
         CardKeyword.Retain => HotCardKeywordMask.Retain,
         CardKeyword.Sly => HotCardKeywordMask.Sly,
         CardKeyword.Eternal => HotCardKeywordMask.Eternal,
-        _ => throw new ArgumentOutOfRangeException(nameof(kw), kw, "Unsupported CardKeyword value."),
+        _ => ThrowUnsupportedKeyword(kw),
     };
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static HotCardKeywordMask ThrowUnsupportedKeyword(CardKeyword kw)
+        => throw new PredictionUnsupportedException($"Unsupported CardKeyword value: {kw} ({(int)kw}).");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool Has(HotCardKeywordMask mask, CardKeyword kw)
