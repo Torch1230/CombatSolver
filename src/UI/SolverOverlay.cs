@@ -170,6 +170,7 @@ internal static class SolverOverlay
     private static bool _waitingForNextTurnPlan;
     private static bool _themeRefreshQueued;
     private const int MaxDeferredLayoutPassesPerFrame = 4;
+    private static Callable _deferredLayout;
     private static int _remainingLayoutPasses;
     private static ulong _lastDeferredLayoutFrame = ulong.MaxValue;
     private static int _deferredLayoutPassesInFrame;
@@ -1811,8 +1812,7 @@ internal static class SolverOverlay
         _resizing = false;
         _layoutQueued = false;
         _remainingLayoutPasses = 0;
-        _lastDeferredLayoutFrame = ulong.MaxValue;
-        _deferredLayoutPassesInFrame = 0;
+        _deferredLayout = default;
         _layoutPendingNextFrame = false;
         _renderedExecuteButtonStyle = null;
         _renderedAdoptRouteButtonStyle = null;
@@ -2133,6 +2133,7 @@ internal static class SolverOverlay
         host.AddChild(layer);
         _layer = layer;
         _panel = panel;
+        _deferredLayout = Callable.From(() => ApplyResponsiveLayoutDeferred(panel));
         ApplyOverlayOpacity();
         if (_viewport != null && GodotObject.IsInstanceValid(_viewport))
             _viewport.SizeChanged -= ApplyResponsiveLayout;
@@ -3586,25 +3587,18 @@ internal static class SolverOverlay
     {
         if (_panel == null || !GodotObject.IsInstanceValid(_panel))
             return;
-        ulong currentFrame = Godot.Engine.GetProcessFrames();
-        if (currentFrame == _lastDeferredLayoutFrame
-            && _deferredLayoutPassesInFrame >= MaxDeferredLayoutPassesPerFrame)
-        {
-            // Avoid infinite same-frame deferred self-requeueing while still scheduling one
-            // catch-up pass on the next process frame so legitimate late updates are not lost.
-            _layoutPendingNextFrame = true;
-            return;
-        }
         _remainingLayoutPasses = 2;
-        if (_layoutQueued)
+        if (_layoutQueued || _layoutPendingNextFrame)
             return;
         _layoutQueued = true;
-        Callable.From(ApplyResponsiveLayoutDeferred).CallDeferred();
+        _deferredLayout.CallDeferred();
     }
 
-    private static void ApplyResponsiveLayoutDeferred()
+    private static void ApplyResponsiveLayoutDeferred(PanelContainer panel)
     {
-        if (_panel == null || !GodotObject.IsInstanceValid(_panel))
+        if (!ReferenceEquals(panel, _panel))
+            return;
+        if (!GodotObject.IsInstanceValid(panel))
         {
             _layoutQueued = false;
             _remainingLayoutPasses = 0;
@@ -3619,16 +3613,20 @@ internal static class SolverOverlay
             _deferredLayoutPassesInFrame = 0;
         }
 
+        if (_deferredLayoutPassesInFrame >= MaxDeferredLayoutPassesPerFrame)
+        {
+            _layoutQueued = false;
+            _layoutPendingNextFrame = true;
+            return;
+        }
         _deferredLayoutPassesInFrame++;
         ApplyResponsiveLayout();
+        if (!ReferenceEquals(panel, _panel))
+            return;
         if (--_remainingLayoutPasses > 0)
         {
-            if (_deferredLayoutPassesInFrame < MaxDeferredLayoutPassesPerFrame)
-            {
-                Callable.From(ApplyResponsiveLayoutDeferred).CallDeferred();
-                return;
-            }
-            _layoutPendingNextFrame = true;
+            _deferredLayout.CallDeferred();
+            return;
         }
         _layoutQueued = false;
         _remainingLayoutPasses = 0;
