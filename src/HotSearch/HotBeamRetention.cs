@@ -887,6 +887,7 @@ internal sealed class HotBeamRetention : IDisposable
 
         bool hasPureGrowth = policy.HasPureGrowthTargets;
         bool hasRelic = policy.HasRelicTargets;
+        bool hasCardPlayTargets = policy.HasCardPlayTargets;
         bool hasAnyStrategy = policy.HasAnyStrategyTargets;
         bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
         bool preserveEnergy = policy.HasEnergyCarryoverRelic;
@@ -923,7 +924,7 @@ internal sealed class HotBeamRetention : IDisposable
                     hasRolloutCandidates = true;
                 else if (!isTurnBoundary && n.HasChoiceLookahead)
                     hasChoiceLookaheadCandidates = true;
-                ulong coarse = ComputeTacticalSignature(in n, hasPureGrowth, hasRelic, preserveTheft);
+                ulong coarse = ComputeTacticalSignature(in n, hasPureGrowth, hasRelic, preserveTheft, hasCardPlayTargets);
                 nodeSigs[i] = coarse;
                 nodeFineSigs[i] = ComputeFineTacticalSignature(coarse, in n);
             }
@@ -938,7 +939,7 @@ internal sealed class HotBeamRetention : IDisposable
                     hasRolloutCandidates = true;
                 else if (!isTurnBoundary && n.HasChoiceLookahead)
                     hasChoiceLookaheadCandidates = true;
-                nodeSigs[i] = ComputeTacticalSignature(in n, hasPureGrowth, hasRelic, preserveTheft);
+                nodeSigs[i] = ComputeTacticalSignature(in n, hasPureGrowth, hasRelic, preserveTheft, hasCardPlayTargets);
             }
         }
         if (hasRolloutCandidates)
@@ -1698,6 +1699,7 @@ internal sealed class HotBeamRetention : IDisposable
         public readonly int AlchemizeGrowthBudget;
         public readonly bool IgnoreLongTermRewards;
         public readonly bool HasMeatOnTheBoneTarget;
+        public readonly bool HasCardPlayTargets;
 
         public HpEvalContext(in HotSearchPolicy policy)
         {
@@ -1709,6 +1711,7 @@ internal sealed class HotBeamRetention : IDisposable
             AlchemizeGrowthBudget = policy.EffectiveGrowthBudgets.Alchemize;
             IgnoreLongTermRewards = policy.IgnoreLongTermRewards;
             HasMeatOnTheBoneTarget = policy.HasMeatOnTheBoneTarget;
+            HasCardPlayTargets = policy.HasCardPlayTargets;
         }
     }
 
@@ -2299,6 +2302,13 @@ internal sealed class HotBeamRetention : IDisposable
             cmp = CompareTheft(in a, in b);
             if (cmp != 0) return cmp;
         }
+        if (hpCtx.HasCardPlayTargets)
+        {
+            cmp = b.CardPlayTargetProgress.CompareTo(a.CardPlayTargetProgress);
+            if (cmp != 0) return cmp;
+            cmp = b.CardPlayTargetSum.CompareTo(a.CardPlayTargetSum);
+            if (cmp != 0) return cmp;
+        }
         cmp = b.StrategyGoalHpCredit.CompareTo(a.StrategyGoalHpCredit);
         if (cmp != 0) return cmp;
         cmp = b.StrategyGoalCount.CompareTo(a.StrategyGoalCount);
@@ -2700,6 +2710,20 @@ internal sealed class HotBeamRetention : IDisposable
             }
         }
 
+        if (hpCtx.HasCardPlayTargets)
+        {
+            if (other.CardPlayTargetProgress < candidate.CardPlayTargetProgress
+                || other.CardPlayTargetSum < candidate.CardPlayTargetSum)
+            {
+                return false;
+            }
+            if (other.CardPlayTargetProgress > candidate.CardPlayTargetProgress
+                || other.CardPlayTargetSum > candidate.CardPlayTargetSum)
+            {
+                strictlyBetterSpecial = true;
+            }
+        }
+
         if (hasRelicTargets)
         {
             if ((other.RelicSatisfiedMask & candidate.RelicSatisfiedMask) != candidate.RelicSatisfiedMask)
@@ -2754,7 +2778,8 @@ internal sealed class HotBeamRetention : IDisposable
         in HotSearchNode n,
         bool hasPureGrowthTargets,
         bool hasRelicTargets,
-        bool preserveTheft)
+        bool preserveTheft,
+        bool hasCardPlayTargets = false)
     {
         unchecked
         {
@@ -2803,6 +2828,13 @@ internal sealed class HotBeamRetention : IDisposable
                     | ((ulong)n.RelicSatisfiedPriority << 32)
                     | ((ulong)(ushort)n.RelicHpCredit << 48);
                 h = SplitMix64(h ^ wRelic);
+            }
+            if (hasCardPlayTargets)
+            {
+                ulong wTarget = (ulong)(uint)n.CardPlayTargetProgress
+                    | ((ulong)(uint)n.CardPlayTargetSum << 24)
+                    | (n.AllCardPlayTargetsSatisfied ? 1UL << 56 : 0UL);
+                h = SplitMix64(h ^ wTarget);
             }
             return h == 0UL ? 1UL : h;
         }

@@ -199,6 +199,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public int RelicDistance;
         public bool HasLethalInHand;
         public bool HoldLastEnemyLethal;
+        public bool CardPlayTargetUnsatisfied;
         public bool HasEmptyPotionSlot;
         public bool HasAnyNonMinionEnemy;
         public int RemainingStrategyBudget;
@@ -740,7 +741,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
         bool probeIsVictory = summary.IsVictory
             && probeState.TerminalOutcome == HotCombatOutcome.Victory
-            && (probeState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0;
+            && (probeState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0
+            && (!policy.HasCardPlayTargets || summary.AllCardPlayTargetsSatisfied);
         bool probeTheftLost = policy.TheftPolicy == SolverTheftPolicy.PreserveResources
             && (probeIsVictory
                 ? (summary.OutstandingStolen > 0 || summary.ForfeitsGold || features.HasTheftEscaped)
@@ -1159,6 +1161,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
             RelicDistance = summary.RelicDistance,
             RelicSatisfiedPriority = summary.RelicSatisfiedPriority,
             FeedCount = summary.FeedCount,
+            CardPlayTargetProgress = summary.CardPlayTargetProgress,
+            CardPlayTargetSum = summary.CardPlayTargetSum,
+            AllCardPlayTargetsSatisfied = summary.AllCardPlayTargetsSatisfied,
+            CardPlayTargetsActive = policy.HasCardPlayTargets,
             PotionStrategicCost = parent.PotionStrategicCost,
             DeathSaveHpRestored = (short)Math.Clamp(summary.DeathSaveHpRestored, 0, short.MaxValue),
             PotionMask = (ushort)(parent.PotionMask | extraPotionMask),
@@ -1470,7 +1476,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
         // Strict Victory gate (#287): NEVER treat EventDefeat / BattlewornDummyTimedOut as Victory!
         isRealVictory = summary.IsVictory
             && ws.RolloutState.TerminalOutcome == HotCombatOutcome.Victory
-            && (ws.RolloutState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0;
+            && (ws.RolloutState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) == 0
+            && (!policy.HasCardPlayTargets || summary.AllCardPlayTargetsSatisfied);
         isDefeat = !isRealVictory && summary.IsDefeat;
         isEventDefeat = !isRealVictory && !isDefeat && summary.IsEventDefeat;
         deathSaveUseCount = summary.DeathSaveUseCount;
@@ -3319,6 +3326,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         public bool IsFatalFinisher;
         public bool IsPlayableGrowth;
         public bool AdvancesRelic;
+        public bool IsCardPlayTarget;
     }
 
     private static int SelectBestPilotAction(
@@ -3593,6 +3601,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
     {
         strat = default;
         bool pureGrowthUnsatisfied = policy.HasPureGrowthTargets && !policy.AreBoundedGrowthTargetsSatisfied(in s);
+        bool cardPlayTargetUnsatisfied = policy.HasCardPlayTargets && !policy.AreCardPlayTargetsSatisfied(in s);
         ulong unsatisfiedRelicMask = 0UL;
         int relicDistance = 0;
         if (policy.HasRelicTargets)
@@ -3602,7 +3611,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             relicDistance = reIfWin.Distance;
         }
         bool relicUnsatisfied = unsatisfiedRelicMask != 0UL;
-        if (!pureGrowthUnsatisfied && !relicUnsatisfied)
+        if (!pureGrowthUnsatisfied && !relicUnsatisfied && !cardPlayTargetUnsatisfied)
             return;
 
         bool hasEmptyPotionSlot = pureGrowthUnsatisfied && HasEmptyPotionSlot(in s);
@@ -3611,6 +3620,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         strat.Active = true;
         strat.PureGrowthUnsatisfied = pureGrowthUnsatisfied;
         strat.RelicUnsatisfied = relicUnsatisfied;
+        strat.CardPlayTargetUnsatisfied = cardPlayTargetUnsatisfied;
         strat.UnsatisfiedRelicMask = unsatisfiedRelicMask;
         strat.RelicDistance = relicDistance;
         strat.HasEmptyPotionSlot = hasEmptyPotionSlot;
@@ -3959,6 +3969,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
         ref readonly HotCard card = ref s.Cards[handIdx];
         HotCardDef def = rules.Cards[card.CardDefId];
         info.Def = def;
+        info.IsCardPlayTarget = policy.IsCardPlayTargetUnsatisfied(in s, def.CardId);
 
         int energyCost = (uint)handIdx < (uint)handEnergyCosts.Length
             ? handEnergyCosts[handIdx]
@@ -4336,6 +4347,13 @@ internal sealed class HotRolloutEvaluator : IDisposable
         // Immediate fight-ending lethal ALWAYS wins priority in both pilots when no unsatisfied strategy targets remain!
         if (killsCount > 0 && killsCount >= ctx.AliveEnemies && ctx.RevivingEnemies == 0)
         {
+            if (strat.CardPlayTargetUnsatisfied
+                && !(info.IsCardPlayTarget
+                    && policy.WouldCardPlaySatisfyCardPlayTargets(in s, def.CardId)))
+            {
+                return -100;
+            }
+
             if (!strat.Active)
                 return 1_000_000 + estTotalDmg * 10 - energyCost;
 
@@ -4356,6 +4374,9 @@ internal sealed class HotRolloutEvaluator : IDisposable
 
             return 1_000_000 + estTotalDmg * 10 - energyCost;
         }
+
+        if (info.IsCardPlayTarget)
+            return 1_600_000 - energyCost * 10;
 
         // Avoid committing suicide via self-HP loss cards unless lethal.
         if (hasSelfHpLoss && s.Player.CurrentHp <= 3)
@@ -4901,6 +4922,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     if (state.TerminalOutcome != HotCombatOutcome.Ongoing)
                     {
                         bool won = slots == 0 && state.TerminalOutcome == HotCombatOutcome.Victory
+                            && (!policy.HasCardPlayTargets || policy.AreCardPlayTargetsSatisfied(in state))
                             && parent.ExplicitPotionCount + System.Numerics.BitOperations.PopCount((uint)missing)
                                 >= policy.MinimumRequiredPotionUses;
                         if (won)
@@ -4935,6 +4957,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
             if (state.TerminalOutcome != HotCombatOutcome.Ongoing)
             {
                 bool won = i >= point && state.TerminalOutcome == HotCombatOutcome.Victory
+                    && (!policy.HasCardPlayTargets || policy.AreCardPlayTargetsSatisfied(in state))
                     && parent.ExplicitPotionCount + System.Numerics.BitOperations.PopCount((uint)missing)
                         >= policy.MinimumRequiredPotionUses;
                 if (won)
@@ -5077,7 +5100,8 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     // Strict Victory verification (#287): NEVER promote EventDefeat or non-Victory!
                     if (!summary.IsVictory
                         || _commitState.TerminalOutcome != HotCombatOutcome.Victory
-                        || (_commitState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) != 0)
+                        || (_commitState.CombatFlags & HotCombatFlags.BattlewornDummyTimedOut) != 0
+                        || (policy.HasCardPlayTargets && !summary.AllCardPlayTargetsSatisfied))
                     {
                         return false;
                     }
@@ -5140,6 +5164,10 @@ internal sealed class HotRolloutEvaluator : IDisposable
                         RelicDistance = summary.RelicDistance,
                         RelicSatisfiedPriority = summary.RelicSatisfiedPriority,
                         FeedCount = summary.FeedCount,
+                        CardPlayTargetProgress = summary.CardPlayTargetProgress,
+                        CardPlayTargetSum = summary.CardPlayTargetSum,
+                        AllCardPlayTargetsSatisfied = summary.AllCardPlayTargetsSatisfied,
+                        CardPlayTargetsActive = policy.HasCardPlayTargets,
                         PotionStrategicCost = parentNode.PotionStrategicCost,
                         DeathSaveHpRestored = (short)Math.Clamp(summary.DeathSaveHpRestored, 0, short.MaxValue),
                         PotionMask = curPotionMask,
@@ -5180,6 +5208,7 @@ internal sealed class HotRolloutEvaluator : IDisposable
                     ChoiceCount = step.ChoiceCount,
                     PotionMask = curPotionMask,
                     PotionStrategicCost = parentNode.PotionStrategicCost,
+                    CardPlayTargetsActive = policy.HasCardPlayTargets,
                     PotionCount = curPotionCount,
                     ExplicitPotionCount = curExplicitCount,
                     OptionalPaidPotionCount = parentNode.OptionalPaidPotionCount,

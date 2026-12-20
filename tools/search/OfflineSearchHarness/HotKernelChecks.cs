@@ -53,19 +53,19 @@ internal static class HotKernelChecks
 
         // 1. Struct sizes, offsets & Phase 6 capacity limits validation
         CombatHotState.ValidateLayout();
-        Check(CombatHotState.FixedCoreSize == 1128,
-            $"Expected FixedCoreSize=1128, got {CombatHotState.FixedCoreSize}.");
+        Check(CombatHotState.FixedCoreSize == 1136,
+            $"Expected FixedCoreSize=1136, got {CombatHotState.FixedCoreSize}.");
         Check(HotLimits.MaxPowers == 96,
             $"Expected HotLimits.MaxPowers=96, got {HotLimits.MaxPowers}.");
         Check(HotLimits.MaxRelicStates == 64,
             $"Expected HotLimits.MaxRelicStates=64, got {HotLimits.MaxRelicStates}.");
         Check(HotLimits.MaxChoicesPerAction == 24,
             $"Expected HotLimits.MaxChoicesPerAction=24, got {HotLimits.MaxChoicesPerAction}.");
-        Check(HotLimits.MaxPackedStateBytes == 17_256,
-            $"Expected HotLimits.MaxPackedStateBytes=17256, got {HotLimits.MaxPackedStateBytes}.");
+        Check(HotLimits.MaxPackedStateBytes == 17_264,
+            $"Expected HotLimits.MaxPackedStateBytes=17264, got {HotLimits.MaxPackedStateBytes}.");
         int hotStructSize = System.Runtime.CompilerServices.Unsafe.SizeOf<CombatHotState>();
-        Check(hotStructSize == 17_256,
-            $"Expected sizeof(CombatHotState)=17256, got {hotStructSize}.");
+        Check(hotStructSize == 17_264,
+            $"Expected sizeof(CombatHotState)=17264, got {hotStructSize}.");
         int foolStructSize = Unsafe.SizeOf<HotFoolState>();
         Check(foolStructSize == 80,
             $"Expected sizeof(HotFoolState)=80, got {foolStructSize}.");
@@ -75,7 +75,7 @@ internal static class HotKernelChecks
             $"Expected CombatGeneratedPotionMask offset=182, got {potionMaskOffset}.");
         Console.WriteLine(
             "[PASS] 1. CombatHotState.ValidateLayout() " +
-            "(FixedCore=1128 B, Total=17256 B, MaxPowers=96, MaxRelicStates=64, MaxChoicesPerAction=24, CombatGeneratedPotionMask@182)");
+            "(FixedCore=1136 B, Total=17264 B, MaxPowers=96, MaxRelicStates=64, MaxChoicesPerAction=24, CombatGeneratedPotionMask@182)");
 
         // 2. Populated 30-card state -> Pack -> Unpack -> Pack byte-identical + packed size check
         CombatHotState populated = BuildPopulated30CardState(uidOffset: 100, dirtyPadding: false);

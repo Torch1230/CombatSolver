@@ -1033,6 +1033,7 @@ internal static class HotForcedEndTurnBoundEngine
             || a.FeedMaxHpPerKill != b.FeedMaxHpPerKill
             || a.BrightestFlameEffectiveMaxHpLimit != b.BrightestFlameEffectiveMaxHpLimit
             || !SpanEquals(a.NeverPlayCardDefIds, b.NeverPlayCardDefIds)
+            || !SpanEquals(a.RequiredCardPlayCounts, b.RequiredCardPlayCounts)
             || a.WaterfallGiantDefId != b.WaterfallGiantDefId
             || a.IgnoreLongTermRewards != b.IgnoreLongTermRewards)
         {

@@ -103,6 +103,7 @@ internal static class ModRuntime
             GrowthBudgets = resourceSettings?.GrowthBudgets ?? default,
             RelicStrategyEnabled = resourceSettings?.RelicStrategyEnabled ?? true,
             RelicCounterRules = resourceSettings?.RelicCounterRules ?? [],
+            RetainCardRandomnessRules = resourceSettings?.RetainCardRandomnessRules ?? [],
         });
     }
 

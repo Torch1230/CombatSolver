@@ -70,6 +70,7 @@ internal static partial class SolverController
     private static int _fullAutoConsecutiveDriftReplans;
     private static SolverResult? _lastFullAutoDeploymentResult;
     private static LiveCombatStamp? _lastFullAutoDeploymentStamp;
+    private static RetainCardPauseResumeContext? _retainCardPauseResume;
     private static readonly HashSet<string> DeployedCardIdsForTesting = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> DeployedPotionIdsForTesting = new(StringComparer.OrdinalIgnoreCase);
     private static readonly List<Task> PendingSearchReferenceReleases = [];
@@ -167,6 +168,12 @@ internal static partial class SolverController
     public static bool FullAutoEnabled => _combat.FullAutoEnabled;
     public static bool RouteFrozen => _combat.RouteFrozen;
     public static bool HasRetainedRoute => _combat.LatestResult != null || _combat.ContinuationSource != null;
+    public static bool HasRetainCardPauseResume => _retainCardPauseResume != null;
+    internal static PlanCardChoice? PendingRetainCardPausePlannedChoiceForTesting
+        => _retainCardPauseResume?.PlannedChoice;
+    internal static bool RetainCardPauseSelectionCapturedForTesting
+        => _retainCardPauseResume?.Capture.SelectedOptions != null;
+    internal static int SolverActionCountForTesting => _combatSolverActionCount;
     public static bool AutomaticSearchPaused => _combat.AutomaticSearchPaused;
     public static bool AutomaticCalculationEnabled => SolverSettings.Current.AutomaticCalculationEnabled;
     internal static bool ShouldAutomaticallySearchNextTurn
@@ -968,6 +975,7 @@ internal static partial class SolverController
     public static void RequestSearch(NGame host, CombatState state, SearchReason reason, bool deployWhenReady = false)
     {
         AssertMainThread();
+        ClearRetainCardPauseResume();
         _combat.UploadPolicy.Observe(state);
         if (reason == SearchReason.Manual)
             _combat.RouteFrozen = false;
@@ -1482,6 +1490,11 @@ internal static partial class SolverController
             Entry.Logger.Info("[CombatSolver/Test] DEPLOY_REJECT reason=already_deploying");
             return;
         }
+        if (TryResumeRetainCardPausePlan(host, state, fullAuto: false))
+        {
+            Entry.Logger.Info("[CombatSolver/Test] DEPLOY_RESUME_RETAIN_CARD_PLAN");
+            return;
+        }
         if (_combat.RouteFrozen && !CanExecuteCurrentTurn)
         {
             Entry.Logger.Info("[CombatSolver/Test] DEPLOY_REJECT reason=frozen_route_outdated");
@@ -1565,6 +1578,12 @@ internal static partial class SolverController
             _combat.AutomaticSearchPaused = false;
             _combat.AutomaticSearchPausedTurn = null;
             Entry.Logger.Info("[CombatSolver/Test] AUTOMATIC_SEARCH_RESUMED reason=explicit_full_auto");
+        }
+
+        if (TryResumeRetainCardPausePlan(host, state, fullAuto: true))
+        {
+            Entry.Logger.Info("[CombatSolver/Test] FULL_AUTO_RESUME_RETAIN_CARD_PLAN");
+            return;
         }
 
         if (PlayerTurnSetupCoordinator.CanTakeOverTurnSetup(state))
@@ -1949,6 +1968,259 @@ internal static partial class SolverController
             RequestSearch(host, state, SearchReason.Manual);
     }
 
+    private sealed class RetainCardPauseResumeContext : IDisposable
+    {
+        public required SolverResult Result { get; init; }
+        public required int Turn { get; init; }
+        public required int PausedActionOrdinal { get; init; }
+        public required PlanCardChoice PlannedChoice { get; init; }
+        public required NativeChoiceSelectionCapture Capture { get; init; }
+        public Task? PausedActionCompletion { get; init; }
+        public bool EndTurnPhase { get; init; }
+
+        public void Dispose() => Capture?.Dispose();
+    }
+
+    private static void SetRetainCardPauseResume(RetainCardPauseResumeContext context)
+    {
+        ClearRetainCardPauseResume();
+        _retainCardPauseResume = context;
+    }
+
+    private static void ClearRetainCardPauseResume()
+    {
+        RetainCardPauseResumeContext? context = _retainCardPauseResume;
+        _retainCardPauseResume = null;
+        context?.Dispose();
+    }
+
+    internal static bool RetainCardPauseSelectionMatchesPlanForTesting(
+        PlanCardChoice planned,
+        IReadOnlyList<NativeChoiceObservedOption> selected)
+        => RetainCardPauseSelectionMatchesPlan(planned, selected);
+
+    private static bool RetainCardPauseSelectionMatchesPlan(
+        PlanCardChoice planned,
+        IReadOnlyList<NativeChoiceObservedOption> selected)
+    {
+        if (planned.Cards.Count != selected.Count)
+            return false;
+        for (int i = 0; i < planned.Cards.Count; i++)
+        {
+            PlanCardToken token = planned.Cards[i];
+            NativeChoiceObservedOption option = selected[i];
+            if (!string.Equals(token.CardId, option.CardId, StringComparison.Ordinal)
+                || token.UpgradeLevel != option.UpgradeLevel)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryResumeRetainCardPausePlan(NGame host, CombatState state, bool fullAuto)
+    {
+        RetainCardPauseResumeContext? context = _retainCardPauseResume;
+        if (context == null)
+            return false;
+        if (_solverDisabled
+            || !CombatManager.Instance.IsInProgress
+            || !ReferenceEquals(CombatManager.Instance.DebugOnlyGetState(), state))
+        {
+            ClearRetainCardPauseResume();
+            return false;
+        }
+        IReadOnlyList<NativeChoiceObservedOption>? selected = context.Capture.SelectedOptions;
+        if (selected == null)
+            return false;
+        if (!RetainCardPauseSelectionMatchesPlan(context.PlannedChoice, selected))
+        {
+            Entry.Logger.Info(
+                $"[CombatSolver/Test] RETAIN_CARD_RESUME_MISMATCH turn={context.Turn} " +
+                $"planned={string.Join(',', context.PlannedChoice.Cards.Select(static token => $"{token.CardId}+{token.UpgradeLevel}"))} " +
+                $"selected={string.Join(',', selected.Select(static option => $"{option.CardId}+{option.UpgradeLevel}"))}");
+            ClearRetainCardPauseResume();
+            return false;
+        }
+        ClearRetainCardPauseResume();
+        if (context.EndTurnPhase)
+            return TryResumeRetainCardEndTurnPausePlan(host, state, context, fullAuto);
+        if (context.PausedActionCompletion is { IsCompleted: false } completion)
+        {
+            _combat.FullAutoEnabled = fullAuto;
+            _combat.AutomaticSearchPaused = false;
+            _combat.AutomaticSearchPausedTurn = null;
+            SolverOverlay.RefreshControls();
+            TaskHelper.RunSafely(ResumeRetainCardActionPlanAfterCompletionAsync(
+                host, state, context, fullAuto, completion));
+            return true;
+        }
+        return StartRetainCardPauseResumeDeployment(host, state, context, fullAuto);
+    }
+
+    private static async Task ResumeRetainCardActionPlanAfterCompletionAsync(
+        NGame host,
+        CombatState state,
+        RetainCardPauseResumeContext context,
+        bool fullAuto,
+        Task actionCompletion)
+    {
+        try
+        {
+            await actionCompletion.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            Entry.Logger.Warn(
+                $"[CombatSolver/Test] RETAIN_CARD_RESUME_ACTION_FAILED turn={context.Turn} exception={exception}");
+        }
+        SolverDispatcher.Post(() =>
+        {
+            try
+            {
+                if (_solverDisabled
+                    || !CombatManager.Instance.IsInProgress
+                    || !ReferenceEquals(CombatManager.Instance.DebugOnlyGetState(), state))
+                {
+                    return;
+                }
+                if (!StartRetainCardPauseResumeDeployment(host, state, context, fullAuto))
+                    RequestSearch(host, state, fullAuto ? SearchReason.FullAuto : SearchReason.Manual);
+            }
+            catch (Exception exception)
+            {
+                Entry.Logger.Warn(
+                    $"[CombatSolver/Test] RETAIN_CARD_RESUME_FAILED turn={context.Turn} exception={exception}");
+                if (CombatManager.Instance.IsInProgress
+                    && ReferenceEquals(CombatManager.Instance.DebugOnlyGetState(), state))
+                {
+                    RequestSearch(host, state, fullAuto ? SearchReason.FullAuto : SearchReason.Manual);
+                }
+            }
+        });
+    }
+
+    private static bool StartRetainCardPauseResumeDeployment(
+        NGame host,
+        CombatState state,
+        RetainCardPauseResumeContext context,
+        bool fullAuto)
+    {
+        if (!CombatManager.Instance.IsInProgress
+            || CombatManager.Instance.IsOverOrEnding
+            || !ReferenceEquals(CombatManager.Instance.DebugOnlyGetState(), state))
+        {
+            return false;
+        }
+        Player? player = LocalContext.GetMe(state);
+        if (player?.PlayerCombatState is not { Phase: PlayerTurnPhase.Play } playerState)
+            return false;
+
+        if (IsSamePlayableTurn(state, context.Turn) && playerState.TurnNumber == context.Turn)
+        {
+            List<PlanAction> remaining = [];
+            int ordinal = 0;
+            foreach (PlanAction action in context.Result.BestNode.Actions)
+            {
+                if (action.Turn == context.Turn && action.IsExecutable)
+                {
+                    if (ordinal++ <= context.PausedActionOrdinal)
+                        continue;
+                }
+                remaining.Add(action);
+            }
+            bool hasCurrentPlan = remaining.Any(action =>
+                action.Turn == context.Turn
+                && (action.IsExecutable || action.Kind == PlanActionKind.EndTurn));
+            if (!hasCurrentPlan)
+                return false;
+
+            SolverResult resumed = context.Result.CloneForRetainCardResume(context.Turn, remaining);
+            _combat.State = state;
+            _combat.ContinuationSource = context.Result;
+            _combat.LatestResult = resumed;
+            _combat.LatestStamp = LiveCombatStamp.Capture(state);
+            _combat.FullAutoEnabled = fullAuto;
+            _combat.AutomaticSearchPaused = false;
+            _combat.AutomaticSearchPausedTurn = null;
+            _liveLastStopReason = null;
+            ResetFullAutoDriftReplanState();
+            BattleDamageTracker.RegisterPlan(state, resumed);
+            // Deployment capsules are rendered from the current result snapshot; refresh it to the
+            // sliced remaining action list before StartDeployment validates the capsule count.
+            SolverOverlay.ShowResult(
+                host,
+                SolverOverlaySnapshot.CaptureWithReviewedWorldlines(
+                    resumed,
+                    UnexpectedReplanCount > 0,
+                    _combat.ReviewedWorldlinesTotal));
+            Entry.Logger.Info(
+                $"[CombatSolver/Test] RETAIN_CARD_RESUME turn={context.Turn} " +
+                $"remaining_actions={remaining.Count(action => action.Turn == context.Turn && action.IsExecutable)} " +
+                $"full_auto={fullAuto}");
+            if (fullAuto)
+                StartFullAutoDeployment(host, state, resumed);
+            else
+                StartDeployment(host, state, resumed);
+            return true;
+        }
+
+        _combat.ContinuationSource = context.Result;
+        _combat.LatestResult = null;
+        _combat.LatestStamp = null;
+        _combat.AutomaticSearchPaused = false;
+        _combat.AutomaticSearchPausedTurn = null;
+        _combat.FullAutoEnabled = fullAuto;
+        if (!fullAuto)
+            return true;
+        if (context.Result.TryCreateContinuation(
+                ContinuationStamp.CaptureLive(state),
+                player.Creature.CurrentHp,
+                BattleDamageTracker.Observe(state),
+                out SolverResult? reused)
+            && IsSamePlayableTurn(state, playerState.TurnNumber))
+        {
+            _combat.LatestResult = reused;
+            _combat.LatestStamp = LiveCombatStamp.Capture(state);
+            StartFullAutoDeployment(host, state, reused!);
+        }
+        return true;
+    }
+
+    private static bool TryResumeRetainCardEndTurnPausePlan(
+        NGame host,
+        CombatState state,
+        RetainCardPauseResumeContext context,
+        bool fullAuto)
+    {
+        _combat.State = state;
+        _combat.ContinuationSource = context.Result;
+        _combat.LatestResult = null;
+        _combat.LatestStamp = null;
+        _combat.AutomaticSearchPaused = false;
+        _combat.AutomaticSearchPausedTurn = null;
+        _combat.FullAutoEnabled = fullAuto;
+        _liveLastStopReason = null;
+        ResetFullAutoDriftReplanState();
+        Player? player = LocalContext.GetMe(state);
+        if (fullAuto
+            && player?.PlayerCombatState is { Phase: PlayerTurnPhase.Play } playerState
+            && IsSamePlayableTurn(state, playerState.TurnNumber)
+            && context.Result.TryCreateContinuation(
+                ContinuationStamp.CaptureLive(state),
+                player.Creature.CurrentHp,
+                BattleDamageTracker.Observe(state),
+                out SolverResult? reused))
+        {
+            _combat.LatestResult = reused;
+            _combat.LatestStamp = LiveCombatStamp.Capture(state);
+            StartFullAutoDeployment(host, state, reused!);
+        }
+        Entry.Logger.Info(
+            $"[CombatSolver/Test] RETAIN_CARD_RESUME turn={context.Turn} phase=end_turn full_auto={fullAuto}");
+        return true;
+    }
+
     internal static void SetRetainCardRandomnessRules(
         NGame host,
         CombatState state,
@@ -1963,7 +2235,10 @@ internal static partial class SolverController
             return;
         bool searchAffecting = !RetainCardRandomnessPolicy.NeverPlayRulesEqual(
             current.RetainCardRandomnessRules,
-            normalized);
+            normalized)
+            || !RetainCardRandomnessPolicy.MinPlaysRulesEqual(
+                current.RetainCardRandomnessRules,
+                normalized);
         SolverSettings.Update(current with { RetainCardRandomnessRules = normalized });
         SolverOverlay.RefreshControls();
         if (!searchAffecting)
@@ -2364,6 +2639,7 @@ internal static partial class SolverController
         if (searchCanceled)
             SearchCompletionNotifier.Notify(SearchCompletionNotificationKind.Canceled);
         CancelDeployment();
+        ClearRetainCardPauseResume();
         Task deploymentReferenceRelease = DrainDeploymentReferenceReleases();
         bool combatWonObserved = _combat.CombatWonObserved;
         _combat.Worldline.Dispose();
@@ -3494,6 +3770,19 @@ internal static partial class SolverController
                         token);
                     if (pausedForRetainChoice)
                     {
+                        if (choiceSession.PausedRequest is { } pausedChoiceRequest
+                            && (uint)retainPausePlanIndex < (uint)actionChoices.Count)
+                        {
+                            SetRetainCardPauseResume(new RetainCardPauseResumeContext
+                            {
+                                Result = result,
+                                Turn = turn,
+                                PausedActionOrdinal = actionIndex,
+                                PlannedChoice = actionChoices[retainPausePlanIndex],
+                                Capture = NativeChoiceSelectionCapture.Begin(pausedChoiceRequest),
+                                PausedActionCompletion = actionCompletion,
+                            });
+                        }
                         _combat.FullAutoEnabled = false;
                         _combat.ContinuationSource = null;
                         _liveLastStopReason = "retain_card_choice";
@@ -3652,6 +3941,19 @@ internal static partial class SolverController
                     {
                         if (await choiceSession.WaitForAllPlansConsumedOrPauseAsync(token))
                         {
+                            if (choiceSession.PausedRequest is { } pausedEndTurnRequest
+                                && (uint)endTurnPauseIndex < (uint)endTurnChoices.Length)
+                            {
+                                SetRetainCardPauseResume(new RetainCardPauseResumeContext
+                                {
+                                    Result = result,
+                                    Turn = turn,
+                                    PausedActionOrdinal = -1,
+                                    PlannedChoice = endTurnChoices[endTurnPauseIndex],
+                                    Capture = NativeChoiceSelectionCapture.Begin(pausedEndTurnRequest),
+                                    EndTurnPhase = true,
+                                });
+                            }
                             _combat.FullAutoEnabled = false;
                             _combat.ContinuationSource = null;
                             _liveLastStopReason = "retain_card_choice";

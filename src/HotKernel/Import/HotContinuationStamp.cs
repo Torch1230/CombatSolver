@@ -293,6 +293,15 @@ internal static class HotContinuationStamp
 
         // 18. Max hand size, combat rules, gold forfeit
         text.Append(";max_hand_size=").Append(state.MaxHandSize);
+        if (state.RetainCardPlayCounts[0] != 0
+            || state.RetainCardPlayCounts[1] != 0
+            || state.RetainCardPlayCounts[2] != 0)
+        {
+            text.Append(";retain_plays=")
+                .Append(state.RetainCardPlayCounts[0]).Append(',')
+                .Append(state.RetainCardPlayCounts[1]).Append(',')
+                .Append(state.RetainCardPlayCounts[2]);
+        }
         rules.RulesSnapshot.Append(text);
         if ((state.CombatFlags & HotCombatFlags.EncounterGoldForfeited) != 0)
             text.Append(";encounter_gold_forfeited=1");

@@ -2193,6 +2193,331 @@ internal static class StrategyPolicyVerifier
                 SolverSettings.ApplyForTesting(previous);
             }
         });
+
+        RunCheck(outcomes, SuiteGName, "G8/MinPlays-TargetBeforeLethal", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG8",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("STRIKE_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [4]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                ]);
+            Check(result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY"),
+                $"G8: the plan must play DISCOVERY before killing the enemy; actions=[{FormatActions(result)}].");
+            Check(result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[0] >= 1,
+                "G8: materialized snapshot must record at least one DISCOVERY play.");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G9/MinPlays-SatisfiedWithoutSurvival", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG9");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                ]);
+            Check(result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY"),
+                $"G9: even without a survival route the plan must prioritize playing DISCOVERY; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G11/MinPlays-AtLeastTwice", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG11",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("DISCOVERY"),
+                    ],
+                },
+                enemyHpBySlot: [50]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 2),
+                ]);
+            int discoveryPlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY");
+            Check(discoveryPlays >= 2
+                && result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[0] >= 2,
+                $"G11: MinPlays=2 must plan at least two DISCOVERY plays; plays={discoveryPlays} actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G12/MinPlays-MultipleTargetsTogether", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG12",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 10,
+                    PlayerHp = 10,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    InitialPowers = [new PowerInjectionSpec("STRENGTH_POWER", 30, OnPlayer: false, EnemyIndex: 0)],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("SPLASH"),
+                    ],
+                },
+                enemyHpBySlot: [50]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.SplashCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                ]);
+            Check(result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY")
+                && result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "SPLASH")
+                && result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[0] >= 1
+                && result.Snapshot.RetainCardPlayCounts[2] >= 1,
+                $"G12: multiple MinPlays targets must all be satisfied even without survival; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G13/MinPlays-FallbackMostPlays", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG13");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 2),
+                ]);
+            int discoveryPlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY");
+            Check(discoveryPlays >= 1,
+                $"G13: when the required count cannot be reached, fall back to the route with the most plays; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G14/MinPlays-UnsatisfiableFallsBackToVictory", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG14",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("ABUNDANCE"),
+                        new CardInjectionSpec("STRIKE_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [4]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.AbundanceCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 5),
+                ]);
+            int abundancePlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "ABUNDANCE");
+            Check(abundancePlays == 1
+                && result.Snapshot.AllEnemiesDead
+                && !result.Snapshot.PlayerDead
+                && result.ComparisonQuality?.Won == true
+                && result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[1] == 1,
+                $"G14: an unsatisfiable MinPlays target must still fall back to the max-play victory route; " +
+                $"plays={abundancePlays} won={result.ComparisonQuality?.Won} all_dead={result.Snapshot.AllEnemiesDead} " +
+                $"actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G15/MinPlays-HoldLethalUntilSatisfied", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG15",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("STRIKE_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [4]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 2),
+                ]);
+            int discoveryPlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY");
+            Check(discoveryPlays == 2
+                && result.Snapshot.AllEnemiesDead
+                && !result.Snapshot.PlayerDead
+                && result.ComparisonQuality?.Won == true
+                && result.BestNode.Actions[^1].Kind == PlanActionKind.PlayCard
+                && result.BestNode.Actions[^1].CardId == "STRIKE_IRONCLAD",
+                $"G15: lethal must be held until both DISCOVERY plays satisfy MinPlays=2; " +
+                $"plays={discoveryPlays} won={result.ComparisonQuality?.Won} actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G10/PauseNeverCoexistAndChoiceMatch", () =>
+        {
+            SolverSettingsData previous = SolverSettings.Current;
+            try
+            {
+                SolverSettings.ApplyForTesting(previous with
+                {
+                    RetainCardRandomnessRules =
+                    [
+                        new RetainCardRandomnessRule(
+                            RetainCardRandomnessPolicy.DiscoveryCardId,
+                            PauseOnChoice: true,
+                            NeverPlay: true),
+                    ],
+                });
+                RetainCardRandomnessRule[] normalized = RetainCardRandomnessPolicy.Normalize(
+                    SolverSettings.Current.RetainCardRandomnessRules);
+                Check(RetainCardRandomnessPolicy.PauseOnChoice(normalized, "DISCOVERY")
+                    && RetainCardRandomnessPolicy.NeverPlay(normalized, "DISCOVERY"),
+                    "G10: PauseOnChoice and NeverPlay must coexist after normalization.");
+                PlanAction directDiscovery = new(PlanActionKind.PlayCard, Turn: 1, CardId: "DISCOVERY");
+                PlanCardChoice discoveryChoice = new(
+                    PlanChoiceEffect.GenerateToHand,
+                    PileType.None,
+                    [],
+                    SourceId: "DISCOVERY");
+                Check(SolverController.ResolveRetainCardChoicePausePlanIndexForTesting(
+                        directDiscovery,
+                        [discoveryChoice]) == 0,
+                    "G10: pause detection must stay active when NeverPlay is also enabled.");
+
+                PlanCardChoice planned = new(
+                    PlanChoiceEffect.GenerateToHand,
+                    PileType.None,
+                    [new PlanCardToken("STRIKE_IRONCLAD", 0, "key", 0, 0, "Strike")],
+                    SourceId: "DISCOVERY");
+                NativeChoiceObservedOption[] matching = [new("STRIKE_IRONCLAD", 0, "key")];
+                NativeChoiceObservedOption[] different = [new("DEFEND_IRONCLAD", 0, "key2")];
+                Check(SolverController.RetainCardPauseSelectionMatchesPlanForTesting(planned, matching)
+                    && !SolverController.RetainCardPauseSelectionMatchesPlanForTesting(planned, different),
+                    "G10: choice matching must accept the planned option and reject a different option.");
+            }
+            finally
+            {
+                SolverSettings.ApplyForTesting(previous);
+            }
+        });
     }
 
     private static SolverResult SolveWithPolicy(

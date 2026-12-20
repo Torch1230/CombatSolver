@@ -464,5 +464,10 @@
   "搜索不再考虑打出这张牌（包括全自动执行）；修改后立即重新计算路线。": "The search will no longer consider playing this card (including during full auto). Changing this immediately recalculates the route.",
   "第 {0} 回合    等待手动选牌": "Turn {0}    waiting for manual card choice",
   "卡牌选牌": "Card choice",
-  "[color={0}]检测到“{1}”的选牌流程，自动执行已暂停；请完成本次选牌后继续。[/color]": "[color={0}]Detected the card-choice flow for \"{1}\"; auto-execution is paused. Complete this choice to continue.[/color]"
+  "[color={0}]检测到“{1}”的选牌流程，自动执行已暂停；请完成本次选牌后继续。[/color]": "[color={0}]Detected the card-choice flow for \"{1}\"; auto-execution is paused. Complete this choice to continue.[/color]",
+  "至少打出": "Play at least",
+  "次": "times",
+  "至少打出的次数（正整数，默认 1）。": "Minimum number of plays (positive integer, default 1).",
+  "开启后，搜索会至少打出这张牌指定次数；在满足前不会击杀所有敌人结束战斗，即使找不到生还路线也会优先满足次数要求，否则改用打出次数最多的路线。": "When enabled, the search must play this card at least the configured number of times. It will not finish the combat by killing all enemies before the requirement is met; even if no survival route exists it prioritizes satisfying the requirement, otherwise it uses the route with the most plays.",
+  "打开后自动开启下方所有支持卡牌的「不打出该卡牌」，并关闭对应卡牌的「至少打出」；手动关闭本开关会关闭所有卡牌的不打出；单独关闭某张牌时，本开关自动关闭，其他卡牌保持不变。": "Turning this on enables \"Never play this card\" for every supported card below and turns off their \"Play at least\" option. Turning it off disables every card's never-play option. Turning off any single card automatically turns this switch off without changing the other cards."
 }

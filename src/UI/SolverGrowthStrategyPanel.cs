@@ -18,7 +18,7 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
     private readonly Button _retainCardsToggle;
     private readonly VBoxContainer _retainCardsContent;
     private readonly CheckButton _retainCardsNeverPlayAll;
-    private readonly Dictionary<string, (CheckButton PauseOnChoice, CheckButton NeverPlay)> _retainCardToggles = [];
+    private readonly Dictionary<string, (CheckButton PauseOnChoice, CheckButton NeverPlay, CheckButton RequireMinPlays, SpinBox MinPlays)> _retainCardToggles = [];
     private bool _refreshing;
     private bool _disabled;
 
@@ -123,7 +123,7 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
         neverPlayAllLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         neverPlayAllLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         neverPlayAllLabel.TooltipText = SolverText.Get(
-            "打开后自动开启下方所有支持卡牌的「不打出该卡牌」，并关闭对应卡牌的「选牌时暂停」；"
+            "打开后自动开启下方所有支持卡牌的「不打出该卡牌」，并关闭对应卡牌的「至少打出」；"
             + "手动关闭本开关会关闭所有卡牌的不打出；单独关闭某张牌时，本开关自动关闭，其他卡牌保持不变。");
         _retainCardsNeverPlayAll = SolverSettingsPanel.CreateToggle();
         _retainCardsNeverPlayAll.Name = "RetainCardNeverPlayAll";
@@ -304,9 +304,46 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
         options.AddChild(neverPlay);
         layout.AddChild(options);
 
-        _retainCardToggles[cardId] = (pauseOnChoice, neverPlay);
-        pauseOnChoice.Toggled += pressed => OnRetainCardOptionToggled(cardId, pauseOnChoice: true, pressed);
-        neverPlay.Toggled += pressed => OnRetainCardOptionToggled(cardId, pauseOnChoice: false, pressed);
+        HBoxContainer minPlaysRow = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        minPlaysRow.AddThemeConstantOverride("separation", 8);
+        Label minPlaysLabel = SolverUiTokens.CreateLabel(
+            SolverText.Get("至少打出"), SolverUiTokens.Type.Caption, SolverUiTokens.Palette.TextSecondary);
+        minPlaysLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+        minPlaysLabel.TooltipText = SolverText.Get(
+            "开启后，搜索会至少打出这张牌指定次数；在满足前不会击杀所有敌人结束战斗，"
+            + "即使找不到生还路线也会优先满足次数要求，否则改用打出次数最多的路线。");
+        minPlaysRow.AddChild(minPlaysLabel);
+        SpinBox minPlaysInput = new()
+        {
+            Name = $"RetainCardMinPlaysCount_{cardId}",
+            MinValue = RetainCardRandomnessPolicy.MinimumMinPlays,
+            MaxValue = RetainCardRandomnessPolicy.MaximumMinPlays,
+            Step = 1,
+            Rounded = true,
+            Value = RetainCardRandomnessPolicy.MinimumMinPlays,
+            CustomMinimumSize = new Vector2(84, 32),
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            UpdateOnTextChanged = false,
+            TooltipText = SolverText.Get("至少打出的次数（正整数，默认 1）。"),
+        };
+        minPlaysInput.GetLineEdit().FocusExited += minPlaysInput.Apply;
+        minPlaysRow.AddChild(minPlaysInput);
+        Label minPlaysUnitLabel = SolverUiTokens.CreateLabel(
+            SolverText.Get("次"), SolverUiTokens.Type.Caption, SolverUiTokens.Palette.TextSecondary);
+        minPlaysUnitLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        minPlaysUnitLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+        minPlaysRow.AddChild(minPlaysUnitLabel);
+        CheckButton requireMinPlays = SolverSettingsPanel.CreateToggle();
+        requireMinPlays.Name = $"RetainCardMinPlays_{cardId}";
+        requireMinPlays.TooltipText = minPlaysLabel.TooltipText;
+        minPlaysRow.AddChild(requireMinPlays);
+        layout.AddChild(minPlaysRow);
+
+        _retainCardToggles[cardId] = (pauseOnChoice, neverPlay, requireMinPlays, minPlaysInput);
+        pauseOnChoice.Toggled += pressed => OnRetainCardOptionToggled(cardId, retainOption: 0, pressed);
+        neverPlay.Toggled += pressed => OnRetainCardOptionToggled(cardId, retainOption: 1, pressed);
+        requireMinPlays.Toggled += pressed => OnRetainCardOptionToggled(cardId, retainOption: 2, pressed);
+        minPlaysInput.ValueChanged += _ => PublishRetainCardRandomness();
         panel.AddChild(layout);
         return panel;
     }
@@ -326,16 +363,19 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
             (expanded ? "−  " : "+  ") + SolverText.Get("保留卡牌随机数");
     }
 
-    private void OnRetainCardOptionToggled(string cardId, bool pauseOnChoice, bool pressed)
+    private void OnRetainCardOptionToggled(string cardId, int retainOption, bool pressed)
     {
         if (_refreshing)
             return;
-        (CheckButton PauseOnChoice, CheckButton NeverPlay) toggles = _retainCardToggles[cardId];
+        (CheckButton PauseOnChoice, CheckButton NeverPlay, CheckButton RequireMinPlays, SpinBox MinPlays) toggles =
+            _retainCardToggles[cardId];
         if (pressed)
         {
-            CheckButton other = pauseOnChoice ? toggles.NeverPlay : toggles.PauseOnChoice;
-            if (other.ButtonPressed)
-                other.SetPressedNoSignal(false);
+            // 「打出时暂停」与「不打出该卡牌」不再互斥；只有「至少打出 x 次」与「不打出该卡牌」互斥。
+            if (retainOption == 1 && toggles.RequireMinPlays.ButtonPressed)
+                toggles.RequireMinPlays.SetPressedNoSignal(false);
+            else if (retainOption == 2 && toggles.NeverPlay.ButtonPressed)
+                toggles.NeverPlay.SetPressedNoSignal(false);
         }
         RefreshRetainCardsNeverPlayAllState();
         PublishRetainCardRandomness();
@@ -348,11 +388,11 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
         _refreshing = true;
         try
         {
-            foreach ((CheckButton pauseOnChoice, CheckButton neverPlay) in _retainCardToggles.Values)
+            foreach ((CheckButton _, CheckButton neverPlay, CheckButton requireMinPlays, SpinBox _) in _retainCardToggles.Values)
             {
                 if (pressed)
                 {
-                    pauseOnChoice.SetPressedNoSignal(false);
+                    requireMinPlays.SetPressedNoSignal(false);
                     neverPlay.SetPressedNoSignal(true);
                 }
                 else
@@ -382,12 +422,17 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
         if (_refreshing)
             return;
         List<RetainCardRandomnessRule> rules = [];
-        foreach ((string cardId, (CheckButton pauseOnChoice, CheckButton neverPlay)) in _retainCardToggles)
+        foreach ((string cardId, (CheckButton pauseOnChoice, CheckButton neverPlay, CheckButton requireMinPlays, SpinBox minPlaysInput)) in _retainCardToggles)
         {
             bool pause = pauseOnChoice.ButtonPressed;
             bool never = neverPlay.ButtonPressed;
-            if (pause || never)
-                rules.Add(new RetainCardRandomnessRule(cardId, pause && !never, never));
+            bool require = requireMinPlays.ButtonPressed;
+            int minPlays = Math.Clamp(
+                (int)Math.Round(minPlaysInput.Value),
+                RetainCardRandomnessPolicy.MinimumMinPlays,
+                RetainCardRandomnessPolicy.MaximumMinPlays);
+            if (pause || never || require || minPlays != RetainCardRandomnessPolicy.MinimumMinPlays)
+                rules.Add(new RetainCardRandomnessRule(cardId, pause, never, require && !never, minPlays));
         }
         RetainCardRandomnessRulesChanged?.Invoke(RetainCardRandomnessPolicy.Normalize(rules));
     }
@@ -406,14 +451,23 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
             _brightestFlameLimit.Editable = !disabled && settings.BrightestFlameMaxHpLossLimit.HasValue;
             if (!_brightestFlameLimit.GetLineEdit().HasFocus())
                 _brightestFlameLimit.SetValueNoSignal(settings.BrightestFlameMaxHpLossLimit ?? 2);
-            foreach ((string cardId, (CheckButton pauseOnChoice, CheckButton neverPlay)) in _retainCardToggles)
+            foreach ((string cardId, (CheckButton pauseOnChoice, CheckButton neverPlay, CheckButton requireMinPlays, SpinBox minPlaysInput)) in _retainCardToggles)
             {
                 pauseOnChoice.Disabled = disabled;
                 neverPlay.Disabled = disabled;
+                requireMinPlays.Disabled = disabled;
+                minPlaysInput.Editable = !disabled;
                 pauseOnChoice.SetPressedNoSignal(RetainCardRandomnessPolicy.PauseOnChoice(
                     settings.RetainCardRandomnessRules, cardId));
                 neverPlay.SetPressedNoSignal(RetainCardRandomnessPolicy.NeverPlay(
                     settings.RetainCardRandomnessRules, cardId));
+                requireMinPlays.SetPressedNoSignal(RetainCardRandomnessPolicy.RequireMinPlays(
+                    settings.RetainCardRandomnessRules, cardId));
+                if (!minPlaysInput.GetLineEdit().HasFocus())
+                {
+                    minPlaysInput.SetValueNoSignal(RetainCardRandomnessPolicy.MinPlays(
+                        settings.RetainCardRandomnessRules, cardId));
+                }
             }
             _retainCardsNeverPlayAll.Disabled = disabled;
             _retainCardsNeverPlayAll.SetPressedNoSignal(
@@ -452,6 +506,11 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
         {
             if (input.Editable)
                 input.Apply();
+        }
+        foreach ((_, (_, _, _, SpinBox minPlaysInput)) in _retainCardToggles)
+        {
+            if (minPlaysInput.Editable)
+                minPlaysInput.Apply();
         }
         if (IsInsideTree()
             && GetViewport()?.GuiGetFocusOwner() is LineEdit focused
@@ -514,8 +573,14 @@ internal sealed partial class SolverGrowthStrategyPanel : PanelContainer
                     SolverSettings.Current.RetainCardRandomnessRules, pair.Key)
                 && pair.Value.NeverPlay.ButtonPressed == RetainCardRandomnessPolicy.NeverPlay(
                     SolverSettings.Current.RetainCardRandomnessRules, pair.Key)
+                && pair.Value.RequireMinPlays.ButtonPressed == RetainCardRandomnessPolicy.RequireMinPlays(
+                    SolverSettings.Current.RetainCardRandomnessRules, pair.Key)
+                && (int)pair.Value.MinPlays.Value == RetainCardRandomnessPolicy.MinPlays(
+                    SolverSettings.Current.RetainCardRandomnessRules, pair.Key)
                 && pair.Value.PauseOnChoice.Disabled == _disabled
-                && pair.Value.NeverPlay.Disabled == _disabled)
+                && pair.Value.NeverPlay.Disabled == _disabled
+                && pair.Value.RequireMinPlays.Disabled == _disabled
+                && pair.Value.MinPlays.Editable == !_disabled)
             && _retainCardsNeverPlayAll.Disabled == _disabled
             && _retainCardsNeverPlayAll.ButtonPressed == (_retainCardToggles.Count > 0
                 && _retainCardToggles.Values.All(toggles => toggles.NeverPlay.ButtonPressed));

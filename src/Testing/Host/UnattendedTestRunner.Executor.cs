@@ -81,6 +81,11 @@ internal sealed partial class UnattendedTestRunner
                 await runner.AssertNativeChooseOpenGateAsync(combatState, player);
                 return Observation(combatEnded: false);
             }
+            if (request.ScenarioId == "RETAIN-CARD-PAUSE-RESUME")
+            {
+                await runner.AssertRetainCardPauseResumeAsync(combatState, player);
+                return Observation(combatEnded: false);
+            }
             if (request.ScenarioId == "BUG-REPORT-UPLOAD")
             {
                 await runner.AssertBugReportUploadBoundariesAsync();

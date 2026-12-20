@@ -371,8 +371,12 @@ static void VerifyPolicyInvalidationAndAutoPrePlayInvariants(string repoRoot)
     Check(controller.Contains("SetRetainCardRandomnessRules(", StringComparison.Ordinal)
         && controller.Contains("ResolveRetainCardChoicePausePlanIndex(", StringComparison.Ordinal)
         && controller.Contains("ShowFullAutoStoppedAtRetainCardChoice(", StringComparison.Ordinal)
-        && controller.Contains("pauseBeforePlanIndex:", StringComparison.Ordinal),
-        "SolverController must recalc on changed NeverPlay rules and pause at the retain card's planned choice for both full auto and manual execution.");
+        && controller.Contains("pauseBeforePlanIndex:", StringComparison.Ordinal)
+        && controller.Contains("TryResumeRetainCardPausePlan(", StringComparison.Ordinal)
+        && controller.Contains("RetainCardPauseSelectionMatchesPlan(", StringComparison.Ordinal)
+        && controller.Contains("CloneForRetainCardResume(", StringComparison.Ordinal)
+        && controller.Contains("HasRetainCardPauseResume", StringComparison.Ordinal),
+        "SolverController must recalc on changed NeverPlay rules, pause at the retain card's planned choice, and resume the same planned route when the selected option matches.");
     string hotEngine = File.ReadAllText(Path.Combine(repoRoot, "src", "HotKernel", "Sim", "HotCombatEngine.cs"));
     Check(hotEngine.Contains("blockedCardPlayDefIds.IndexOf(handCard.CardDefId)", StringComparison.Ordinal),
         "HotKernel legal-action enumeration must omit retain-card-randomness NeverPlay card definitions.");

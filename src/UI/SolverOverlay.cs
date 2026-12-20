@@ -1590,6 +1590,7 @@ internal static class SolverOverlay
         bool canAdoptRoute = SolverController.CanAdoptCurrentRoute;
         bool canApplyCurrentTurn = SolverController.CanApplyCurrentTurn;
         bool canExecuteCurrentTurn = SolverController.CanExecuteCurrentTurn;
+        bool canResumeRetainCardPause = SolverController.HasRetainCardPauseResume;
         if (!SolverController.ShouldAutomaticallySearchNextTurn
             && _lastSnapshot != null && _presentation == SolverOverlayPresentation.Ready)
         {
@@ -1633,7 +1634,7 @@ internal static class SolverOverlay
             || SolverController.IsApplyingCurrentTurn
             || adoptingRoute
             || searching && !canApplyCurrentTurn
-            || !searching && !canExecuteCurrentTurn;
+            || !searching && !canExecuteCurrentTurn && !canResumeRetainCardPause;
         if (SolverController.IsDeploying)
             _executeButton.Text = SolverText.Get("执行中…");
         else if (SolverController.IsApplyingCurrentTurn)

@@ -22,7 +22,7 @@ internal static class HotLimits
     // 524,288 bytes (or 2 MiB slabs) with slack matching sizeof(CombatHotState)
     public const int ArenaSlabBytes = 2 * 1024 * 1024;
     public const int MaxPackedStateBytes =
-        1128
+        1136
         + MaxEnemies * 64
         + MaxPowers * 24
         + MaxRelicStates * 8

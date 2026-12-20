@@ -5013,6 +5013,10 @@ internal static class HotSearchCoordinator
             RelicDistance = rootSummary.RelicDistance,
             RelicSatisfiedPriority = rootSummary.RelicSatisfiedPriority,
             FeedCount = rootSummary.FeedCount,
+            CardPlayTargetProgress = rootSummary.CardPlayTargetProgress,
+            CardPlayTargetSum = rootSummary.CardPlayTargetSum,
+            AllCardPlayTargetsSatisfied = rootSummary.AllCardPlayTargetsSatisfied,
+            CardPlayTargetsActive = hotPolicy.HasCardPlayTargets,
             PotionStrategicCost = seedPotionStrategicCost,
             DeathSaveHpRestored = (short)Math.Clamp(rootSummary.DeathSaveHpRestored, 0, short.MaxValue),
             PotionMask = seedPotionMask,
@@ -5201,6 +5205,8 @@ internal static class HotSearchCoordinator
         int bestSeenBoardInvestment = rootEval.BoardInvestment;
         int bestSeenStrategyGoalHpCredit = hotPolicy.HasAnyStrategyTargets ? rootSummary.StrategyGoalHpCredit : 0;
         int bestSeenStrategyGoalCount = hotPolicy.HasAnyStrategyTargets ? rootSummary.StrategyGoalCount : 0;
+        int bestSeenCardPlayTargetProgress = rootSummary.CardPlayTargetProgress;
+        int bestSeenCardPlayTargetSum = rootSummary.CardPlayTargetSum;
         ushort seenRelicSatisfiedMask = hotPolicy.HasRelicTargets ? rootSummary.RelicSatisfiedMask : (ushort)0;
         int turnsWithoutProgress = 0;
         int baseMaxTurns = hotPolicy.IsBossEncounter ? BossExtendedMaxSearchTurns : DefaultMaxSearchTurns;
@@ -6861,6 +6867,19 @@ internal static class HotSearchCoordinator
                             seenRelicSatisfiedMask |= n.RelicSatisfiedMask;
                             layerProgressed = true;
                         }
+                        if (hotPolicy.HasCardPlayTargets)
+                        {
+                            if (n.CardPlayTargetProgress > bestSeenCardPlayTargetProgress)
+                            {
+                                bestSeenCardPlayTargetProgress = n.CardPlayTargetProgress;
+                                layerProgressed = true;
+                            }
+                            if (n.CardPlayTargetSum > bestSeenCardPlayTargetSum)
+                            {
+                                bestSeenCardPlayTargetSum = n.CardPlayTargetSum;
+                                layerProgressed = true;
+                            }
+                        }
                     }
                 }
 
@@ -7018,6 +7037,50 @@ internal static class HotSearchCoordinator
             chosenCompletedOngoingTurn = hasCompletedTurnOngoing ? bestCompletedTurnOngoingTurn : -1;
             onlyDeathRoutes = false;
             isMidTurnFallback = false;
+        }
+        else if (hotPolicy.HasCardPlayTargets)
+        {
+            // 找不到满足「至少打出 x 次」的生还胜利路线时，在所有候选路线中取打出次数之和最多者兜底。
+            chosenId = -1;
+            chosenKey = default;
+            chosenHasCompletedTurnOngoing = false;
+            chosenCompletedOngoingTurn = -1;
+            onlyDeathRoutes = false;
+            isMidTurnFallback = false;
+            if (hasCompletedTurnOngoing)
+            {
+                chosenId = bestCompletedTurnOngoingId;
+                chosenKey = bestCompletedTurnOngoingKey;
+                chosenHasCompletedTurnOngoing = true;
+                chosenCompletedOngoingTurn = bestCompletedTurnOngoingTurn;
+            }
+            if (hasBestFallback
+                && (chosenId < 0
+                    || HotRouteQuality.IsBetter(in bestFallbackKey, in chosenKey, in hotPolicy, includeOptionalPotionCost: true)))
+            {
+                chosenId = bestFallbackId;
+                chosenKey = bestFallbackKey;
+                chosenHasCompletedTurnOngoing = false;
+                chosenCompletedOngoingTurn = -1;
+            }
+            if (hasMidTurnOngoing
+                && (chosenId < 0
+                    || HotRouteQuality.IsBetter(in bestMidTurnOngoingKey, in chosenKey, in hotPolicy, includeOptionalPotionCost: true)))
+            {
+                chosenId = bestMidTurnOngoingId;
+                chosenKey = bestMidTurnOngoingKey;
+                chosenHasCompletedTurnOngoing = false;
+                chosenCompletedOngoingTurn = -1;
+                isMidTurnFallback = true;
+            }
+            if (chosenId < 0)
+            {
+                chosenId = bestFallbackId;
+                chosenKey = bestFallbackKey;
+                isMidTurnFallback = true;
+            }
+            if (!chosenKey.Survives)
+                onlyDeathRoutes = true;
         }
         else if (frontierExhaustedInDefeat)
         {
@@ -7823,6 +7886,9 @@ internal static class HotSearchCoordinator
         if (candidate.HardPotionConstraintBypassedByPrePlayVictory != current.HardPotionConstraintBypassedByPrePlayVictory)
             return !candidate.HardPotionConstraintBypassedByPrePlayVictory;
 
+        if (hotPolicy.HasCardPlayTargets && !candidateKey.Won && !currentKey.Won)
+            return HotRouteQuality.IsBetterAcrossMembers(in candidateKey, in currentKey, in hotPolicy);
+
         if (candidateKey.Won || currentKey.Won)
             return HotRouteQuality.IsBetterAcrossMembers(in candidateKey, in currentKey, in hotPolicy);
 
@@ -7890,12 +7956,30 @@ internal static class HotSearchCoordinator
                 continue;
 
             int nodeTurn = node.Turn;
-            if (!hasBest
-                || nodeTurn > bestTurn
+            if (!hasBest)
+            {
+                hasBest = true;
+                bestId = nid;
+                bestKey = key;
+                bestTurn = nodeTurn;
+                continue;
+            }
+            if (hotPolicy.HasCardPlayTargets)
+            {
+                if (HotRouteQuality.IsBetter(in key, in bestKey, in hotPolicy, includeOptionalPotionCost: true)
+                    || (!HotRouteQuality.IsBetter(in bestKey, in key, in hotPolicy, includeOptionalPotionCost: true)
+                        && nodeTurn > bestTurn))
+                {
+                    bestId = nid;
+                    bestKey = key;
+                    bestTurn = nodeTurn;
+                }
+                continue;
+            }
+            if (nodeTurn > bestTurn
                 || (nodeTurn == bestTurn
                     && HotRouteQuality.IsBetter(in key, in bestKey, in hotPolicy, includeOptionalPotionCost: true)))
             {
-                hasBest = true;
                 bestId = nid;
                 bestKey = key;
                 bestTurn = nodeTurn;

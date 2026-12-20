@@ -447,6 +447,12 @@ internal static class HotPlanMaterializer
             GrowthHpCredit = finalSummary.GrowthHpCredit,
             PotionInventoryCreditHp = finalSummary.PotionInventoryCreditHp,
             GrowthRewards = realizedGrowth,
+            RetainCardPlayCounts =
+            [
+                state.RetainCardPlayCounts[0],
+                state.RetainCardPlayCounts[1],
+                state.RetainCardPlayCounts[2],
+            ],
             RelicCounters = realizedRelicCounters,
             ForfeitsEncounterGold = finalSummary.ForfeitsGold,
             UnrecoveredGold = state.OutstandingStolenGold > 0 ? state.OutstandingStolenGold : null,

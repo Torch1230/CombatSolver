@@ -41,6 +41,7 @@ internal static unsafe class HotStatePacker
         s.PadCore2 = 0;
         s.PadCore3 = 0;
         s.Growth[11] = 0;
+        s.RetainCardPlayCounts[3] = 0;
 
         s.Player.Pad = 0;
         if ((s.CombatFlags & HotCombatFlags.HasOsty) == 0)

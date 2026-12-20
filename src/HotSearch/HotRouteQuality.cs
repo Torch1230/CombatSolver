@@ -175,6 +175,7 @@ internal readonly struct HotSearchPolicy
     public readonly bool HasPotentialGrowthUpside;
     public readonly bool CanSubtreeBecomeBounded;
     public readonly bool HasRelicTargets;
+    public readonly bool HasCardPlayTargets;
     public readonly bool HasAnyStrategyTargets;
     public readonly bool HasGrowthTargets;
     public readonly bool HasBoundedGrowthTargets;
@@ -189,6 +190,11 @@ internal readonly struct HotSearchPolicy
     /// 因此计划（包括全自动执行）永远不会主动打出这些牌。
     /// </summary>
     public readonly ushort[] NeverPlayCardDefIds;
+    /// <summary>
+    /// 「保留卡牌随机数」中开启「至少打出 x 次」的卡牌次数要求，固定对应
+    /// Discovery / Abundance / Splash 三张牌的 <see cref="CombatHotState.RetainCardPlayCounts"/>。
+    /// </summary>
+    public readonly ushort[] RequiredCardPlayCounts;
     public readonly HotRelicTargetEntry[] RelicTargets;
     public readonly int[] RequiredGrowthCounts;
     public readonly bool CanStopAtHpTarget;
@@ -389,7 +395,8 @@ internal readonly struct HotSearchPolicy
             MaxNonMeatRelicCreditCenti = 0;
         }
 
-        HasAnyStrategyTargets = HasPureGrowthTargets || HasRelicTargets;
+        HasCardPlayTargets = policy.RetainCardRandomnessRules.Any(static rule => rule.RequireMinPlays);
+        HasAnyStrategyTargets = HasPureGrowthTargets || HasRelicTargets || HasCardPlayTargets;
         HasGrowthTargets = HasAnyStrategyTargets;
         CanStopAtHpTarget = policy.CanStopAtHpTarget;
 
@@ -424,6 +431,26 @@ internal readonly struct HotSearchPolicy
                 neverPlayCardDefIds.Add(defId);
         }
         NeverPlayCardDefIds = [.. neverPlayCardDefIds];
+
+        ushort[] requiredCardPlayCounts = new ushort[3];
+        foreach (RetainCardRandomnessRule rule in policy.RetainCardRandomnessRules)
+        {
+            if (!rule.RequireMinPlays)
+                continue;
+            int cardIndex = RetainCardRandomnessPolicy.ResolveCardIndex(rule.CardId);
+            if (cardIndex >= 0)
+            {
+                requiredCardPlayCounts[cardIndex] = (ushort)Math.Clamp(
+                    rule.MinPlays,
+                    RetainCardRandomnessPolicy.MinimumMinPlays,
+                    Math.Min(RetainCardRandomnessPolicy.MaximumMinPlays, rule.MinPlays));
+            }
+        }
+        RequiredCardPlayCounts = requiredCardPlayCounts[0] != 0
+            || requiredCardPlayCounts[1] != 0
+            || requiredCardPlayCounts[2] != 0
+            ? requiredCardPlayCounts
+            : [];
 
         IncludeTurnSetup = policy.IncludeTurnSetup;
         IsActEndingBoss = root.IsActEndingBoss;
@@ -770,6 +797,7 @@ internal readonly struct HotSearchPolicy
     {
         this = default;
         NeverPlayCardDefIds = [];
+        RequiredCardPlayCounts = [];
         EffectivePotionPolicy = effectivePotionPolicy;
         ConfiguredPotionPolicy = effectivePotionPolicy;
         PotionThresholds = potionThresholds;
@@ -882,6 +910,7 @@ internal readonly struct HotSearchPolicy
     {
         this = default;
         NeverPlayCardDefIds = [];
+        RequiredCardPlayCounts = [];
         IncludeTurnSetup = includeTurnSetup;
         StartTurnNumber = startTurnNumber;
         InitialPlayerHp = initialPlayerHp;
@@ -1026,6 +1055,7 @@ internal readonly struct HotSearchPolicy
     {
         this = default;
         NeverPlayCardDefIds = [];
+        RequiredCardPlayCounts = [];
         ConfiguredPotionPolicy = SolverPotionPolicy.Disabled;
         EffectivePotionPolicy = SolverPotionPolicy.Disabled;
         StartTurnNumber = Math.Max(1, (int)rootState.PlayerTurnNumber);
@@ -1061,6 +1091,108 @@ internal readonly struct HotSearchPolicy
     public bool IsNeverPlayCardDef(ushort cardDefId)
         => NeverPlayCardDefIds is { Length: > 0 }
             && NeverPlayCardDefIds.AsSpan().IndexOf(cardDefId) >= 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsCardPlayTargetUnsatisfied(in CombatHotState state, HotCustomCardId cardId)
+    {
+        if (RequiredCardPlayCounts is not { Length: >= 3 })
+            return false;
+        int index = cardId switch
+        {
+            HotCustomCardId.Discovery => 0,
+            HotCustomCardId.Abundance => 1,
+            HotCustomCardId.Splash => 2,
+            _ => -1,
+        };
+        return index >= 0
+            && RequiredCardPlayCounts[index] != 0
+            && state.RetainCardPlayCounts[index] < RequiredCardPlayCounts[index];
+    }
+
+    public bool EvaluateCardPlayTargets(
+        in CombatHotState state,
+        out int progress,
+        out int totalPlays,
+        out bool allSatisfied)
+    {
+        progress = 0;
+        totalPlays = 0;
+        allSatisfied = true;
+        if (RequiredCardPlayCounts is not { Length: >= 3 })
+            return true;
+        for (int i = 0; i < 3; i++)
+        {
+            int required = RequiredCardPlayCounts[i];
+            if (required == 0)
+                continue;
+            int count = state.RetainCardPlayCounts[i];
+            totalPlays += count;
+            progress += Math.Min(count, required);
+            if (count < required)
+                allSatisfied = false;
+        }
+        return allSatisfied;
+    }
+
+    public bool AreCardPlayTargetsSatisfied(in CombatHotState state)
+        => EvaluateCardPlayTargets(in state, out _, out _, out bool allSatisfied) && allSatisfied;
+
+    public bool WouldCardPlaySatisfyCardPlayTargets(in CombatHotState state, HotCustomCardId cardId)
+    {
+        if (RequiredCardPlayCounts is not { Length: >= 3 })
+            return true;
+        int playedIndex = cardId switch
+        {
+            HotCustomCardId.Discovery => 0,
+            HotCustomCardId.Abundance => 1,
+            HotCustomCardId.Splash => 2,
+            _ => -1,
+        };
+        for (int i = 0; i < 3; i++)
+        {
+            int required = RequiredCardPlayCounts[i];
+            if (required == 0)
+                continue;
+            int count = state.RetainCardPlayCounts[i] + (i == playedIndex ? 1 : 0);
+            if (count < required)
+                return false;
+        }
+        return true;
+    }
+
+    public bool EvaluateCardPlayTargets(
+        ReadOnlySpan<int> counts,
+        out int progress,
+        out int totalPlays,
+        out bool allSatisfied)
+    {
+        progress = 0;
+        totalPlays = 0;
+        allSatisfied = true;
+        if (RequiredCardPlayCounts is not { Length: >= 3 })
+            return true;
+        for (int i = 0; i < 3; i++)
+        {
+            int required = RequiredCardPlayCounts[i];
+            if (required == 0)
+                continue;
+            int count = i < counts.Length ? Math.Max(0, counts[i]) : 0;
+            totalPlays += count;
+            progress += Math.Min(count, required);
+            if (count < required)
+                allSatisfied = false;
+        }
+        return allSatisfied;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsCardInRequiredTarget(string cardId)
+    {
+        if (RequiredCardPlayCounts is not { Length: >= 3 })
+            return false;
+        int index = RetainCardRandomnessPolicy.ResolveCardIndex(cardId);
+        return index >= 0 && RequiredCardPlayCounts[index] != 0;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool AreAllRelicTargetsSatisfied(ushort satisfiedMask)
@@ -1484,6 +1616,11 @@ internal readonly struct HotSearchPolicy
                 for (int i = 0; i < NeverPlayCardDefIds.Length; i++)
                     h = (h ^ NeverPlayCardDefIds[i]) * 0x94D049BB133111EBUL;
             }
+            if (RequiredCardPlayCounts is { Length: > 0 })
+            {
+                for (int i = 0; i < RequiredCardPlayCounts.Length; i++)
+                    h = (h ^ ((ulong)RequiredCardPlayCounts[i] | ((ulong)(uint)i << 32))) * 0xBF58476D1CE4E5B9UL;
+            }
             h = (h ^ ((ulong)(uint)InitialEnemyCount
                 | ((ulong)WaterfallGiantDefId << 16)
                 | ((ulong)(ushort)ReplacementHpCredit << 32)
@@ -1611,10 +1748,13 @@ internal readonly record struct HotRouteKey(
     public ushort RelicDistance { get; init; }
     public bool AllGrowthTargetsSatisfied { get; init; }
     public bool AllRelicTargetsSatisfied { get; init; }
+    public bool AllCardPlayTargetsSatisfied { get; init; } = true;
+    public int CardPlayTargetSum { get; init; }
     public int StrategyGoalHpCredit => GrowthHpCredit + RelicHpCredit;
     public int StrategicHpCredit => GrowthHpCredit + RelicHpCredit + RelicHealingHpCredit;
     public int StrategyGoalCount => GrowthRewardCount + RelicSatisfiedPriority;
-    public bool AllStrategyTargetsSatisfied => AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied;
+    public bool AllStrategyTargetsSatisfied =>
+        AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied && AllCardPlayTargetsSatisfied;
 }
 
 /// <summary>
@@ -1733,7 +1873,11 @@ internal static class HotRouteQuality
 
     public static HotRouteKey Capture(in HotSearchNode node, in HotSearchPolicy policy)
     {
-        bool won = node.ActionCount > 0 && node.IsVictory;
+        bool allCardPlayTargetsSatisfied = !policy.HasCardPlayTargets || node.AllCardPlayTargetsSatisfied;
+        bool rawWon = node.ActionCount > 0 && node.IsVictory;
+        // 「至少打出 x 次」未满足前不会在胜利路线列表中提前结束战斗；
+        // 但真正击杀全部敌人的终局仍按实际胜利记录，避免无解次数要求把胜利路线误报为失败。
+        bool won = rawWon;
         bool survives = !node.IsDefeat && node.PlayerHp > 0;
 
         int endPlayerMaxHp = (int)Math.Clamp((long)policy.InitialPlayerMaxHp - node.PlayerMaxHpDelta, 1L, int.MaxValue);
@@ -1807,6 +1951,8 @@ internal static class HotRouteQuality
             RelicDistance = node.RelicDistance,
             AllGrowthTargetsSatisfied = !policy.HasPureGrowthTargets || node.AllGrowthTargetsSatisfied,
             AllRelicTargetsSatisfied = !policy.HasRelicTargets || node.AllRelicTargetsSatisfied,
+            AllCardPlayTargetsSatisfied = allCardPlayTargetsSatisfied,
+            CardPlayTargetSum = node.CardPlayTargetSum,
         };
     }
 
@@ -1827,6 +1973,36 @@ internal static class HotRouteQuality
         ushort relicDistance = (ushort)Math.Clamp(relics.Distance, 0, ushort.MaxValue);
         bool allRelicSatisfied = !policy.HasRelicTargets || policy.AreAllRelicTargetsSatisfied(relicSatisfiedMask);
         bool allGrowthSatisfied = !policy.HasPureGrowthTargets || policy.AreBoundedGrowthTargetsSatisfied(snap.GrowthRewards);
+        int[] cardPlayCounts = snap.RetainCardPlayCounts;
+        if (cardPlayCounts.Length < 3 && policy.HasCardPlayTargets)
+        {
+            int discovered = 0;
+            int abundance = 0;
+            int splash = 0;
+            foreach (PlanAction action in result.BestNode.Actions)
+            {
+                if (action.Kind != PlanActionKind.PlayCard)
+                    continue;
+                switch (action.CardId)
+                {
+                    case RetainCardRandomnessPolicy.DiscoveryCardId:
+                        discovered++;
+                        break;
+                    case RetainCardRandomnessPolicy.AbundanceCardId:
+                        abundance++;
+                        break;
+                    case RetainCardRandomnessPolicy.SplashCardId:
+                        splash++;
+                        break;
+                }
+            }
+            cardPlayCounts = [discovered, abundance, splash];
+        }
+        policy.EvaluateCardPlayTargets(
+            cardPlayCounts.AsSpan(),
+            out _,
+            out int cardPlaySum,
+            out bool allCardPlaySatisfied);
 
         if (result.ComparisonQuality is { } q)
         {
@@ -1879,10 +2055,13 @@ internal static class HotRouteQuality
                 RelicDistance = relicDistance,
                 AllGrowthTargetsSatisfied = allGrowthSatisfied,
                 AllRelicTargetsSatisfied = allRelicSatisfied,
+                AllCardPlayTargetsSatisfied = allCardPlaySatisfied,
+                CardPlayTargetSum = cardPlaySum,
             };
         }
 
-        bool won = snap.AllEnemiesDead && !snap.PlayerDead && !result.OnlyDeathRoutesFound && !isEventDefeat;
+        bool rawWon = snap.AllEnemiesDead && !snap.PlayerDead && !result.OnlyDeathRoutesFound && !isEventDefeat;
+        bool won = rawWon;
         bool survives = !snap.PlayerDead && snap.PlayerHp > 0;
         int postCombatHeal = RankedPostCombatRelicHeal(
             policy.PostCombatRelicHeal,
@@ -1921,7 +2100,7 @@ internal static class HotRouteQuality
             RawPotionStrategicCost: result.PotionHpRequired,
             GrowthHpCredit: pureGrowthHp,
             GrowthRewardCount: pureGrowthCount,
-            CombatEndedTurn: result.CombatEndedTurn ?? int.MaxValue,
+            CombatEndedTurn: won ? result.CombatEndedTurn ?? int.MaxValue : int.MaxValue,
             ProjectedBattleHpLost: result.ProjectedBattleHpLost,
             ProjectedBattlePotionCount: result.BattlePotionsUsedSoFar + result.PotionCount,
             ExplicitPotionCount: result.ExplicitPotionCount,
@@ -1949,6 +2128,8 @@ internal static class HotRouteQuality
             RelicDistance = relicDistance,
             AllGrowthTargetsSatisfied = allGrowthSatisfied,
             AllRelicTargetsSatisfied = allRelicSatisfied,
+            AllCardPlayTargetsSatisfied = allCardPlaySatisfied,
+            CardPlayTargetSum = cardPlaySum,
         };
     }
 
@@ -1965,6 +2146,26 @@ internal static class HotRouteQuality
         in HotSearchPolicy policy,
         bool includeOptionalPotionCost = true)
     {
+        if (policy.HasCardPlayTargets)
+        {
+            // 「至少打出 x 次」：优先满足条件的生还路线；若没有，则满足条件优先于未满足，
+            // 仍未满足时按开启该选项的所有牌打出次数之和从高到低兜底。
+            bool aSatisfiedSurvives = a.AllCardPlayTargetsSatisfied && a.Survives;
+            bool bSatisfiedSurvives = b.AllCardPlayTargetsSatisfied && b.Survives;
+            int targetCmp = bSatisfiedSurvives.CompareTo(aSatisfiedSurvives);
+            if (targetCmp != 0)
+                return targetCmp;
+            if (!aSatisfiedSurvives)
+            {
+                targetCmp = b.AllCardPlayTargetsSatisfied.CompareTo(a.AllCardPlayTargetsSatisfied);
+                if (targetCmp != 0)
+                    return targetCmp;
+                targetCmp = b.CardPlayTargetSum.CompareTo(a.CardPlayTargetSum);
+                if (targetCmp != 0)
+                    return targetCmp;
+            }
+        }
+
         // 1. Victory > Non-victory
         int cmp = b.Won.CompareTo(a.Won);
         if (cmp != 0)
@@ -2479,6 +2680,7 @@ internal static class HotEconomicUpperBounds
             || policy.HasRootCombatGeneratedPotion
             || ((policy.HasAlchemizeInDeck || policy.HasForcedEntropicBrew) && !policy.HasSozu)
             || policy.HasPureGrowthTargets
+            || policy.HasCardPlayTargets
             || policy.HasPotentialGrowthUpside)
         {
             return HotTrackUpperBound.Unbounded;
@@ -2540,6 +2742,7 @@ internal static class HotEconomicUpperBounds
             || policy.PaidUnboundedHealSlotMask != 0
             || (policy.HasPaidHealPotion && policy.HasModifyHealAmountHook)
             || policy.HasPureGrowthTargets
+            || policy.HasCardPlayTargets
             || policy.HasPotentialGrowthUpside)
         {
             return HotTrackUpperBound.Unbounded;
@@ -2598,6 +2801,7 @@ internal static class HotEconomicUpperBounds
             || policy.HasNonPotionNonDeathSaveHealOrUnknown
             || policy.HasForcedOrZeroCostHealOrUnknownPotion
             || policy.HasPureGrowthTargets
+            || policy.HasCardPlayTargets
             || policy.HasPotentialGrowthUpside
             || policy.HasRootCombatGeneratedPotion
             || ((policy.HasAlchemizeInDeck || policy.HasForcedEntropicBrew) && !policy.HasSozu))
@@ -2627,6 +2831,7 @@ internal static class HotEconomicUpperBounds
         if (policy.InitialPlayerMaxHp <= 0
             || policy.HasForcedOrZeroCostHealOrUnknownPotion
             || policy.HasPureGrowthTargets
+            || policy.HasCardPlayTargets
             || (policy.HasForcedEntropicBrew && !policy.HasSozu))
         {
             return false;
