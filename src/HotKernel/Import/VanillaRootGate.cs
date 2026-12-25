@@ -86,7 +86,11 @@ internal static partial class VanillaRootGate
     {
         if (model == null)
             return;
-        Type type = model.GetType();
+        CheckModelType(model.GetType(), scope);
+    }
+
+    internal static void CheckModelType(Type type, string scope)
+    {
         if (type.Assembly == VanillaAssembly)
             return;
 

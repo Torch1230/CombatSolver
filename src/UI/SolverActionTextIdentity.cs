@@ -51,33 +51,8 @@ internal sealed record SolverActionTextIdentity(
 // Accessed only at the main-thread UI projection boundary. Language changes invalidate display caches.
 internal static class SolverUiModelNames
 {
-    private static string? _language;
-    private static readonly Dictionary<string, CardModel> Cards = new(StringComparer.Ordinal);
-    private static readonly Dictionary<(string Id, int Upgrade), string> CardTitles = [];
-
     public static string Card(string id, int upgrade, string original)
-    {
-        if (id.Length == 0) return original;
-        string language = LocManager.Instance.Language;
-        if (_language != language)
-        {
-            Cards.Clear();
-            CardTitles.Clear();
-            foreach (CardModel card in ModelDb.AllCards) Cards.TryAdd(card.Id.Entry, card);
-            _language = language;
-        }
-        if (CardTitles.TryGetValue((id, upgrade), out string? title)) return title;
-        if (!Cards.TryGetValue(id, out CardModel? canonical)) return original;
-        if (canonical is MegaCrit.Sts2.Core.Models.Cards.DingyDagger)
-            return CardTitles[(id, upgrade)] = DingyDaggerDisplayNames.Capture().Format(upgrade);
-        CardModel model = canonical.ToMutable();
-        for (int level = 0; level < upgrade; level++)
-        {
-            model.UpgradeInternal();
-            model.FinalizeUpgradeInternal();
-        }
-        return CardTitles[(id, upgrade)] = model.Title;
-    }
+        => id.Length == 0 ? original : SolverDisplayNames.LocalizedCardTitle(id, upgrade, original);
 
     public static string Potion(string id, string original)
         => LocString.GetIfExists("potions", id + ".title")?.GetFormattedText() ?? original;

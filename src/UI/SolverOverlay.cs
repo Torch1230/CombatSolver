@@ -169,7 +169,12 @@ internal static class SolverOverlay
     private static bool _lastDeploymentEndedTurn;
     private static bool _waitingForNextTurnPlan;
     private static bool _themeRefreshQueued;
+    private const int MaxDeferredLayoutPassesPerFrame = 4;
+    private static Callable _deferredLayout;
     private static int _remainingLayoutPasses;
+    private static ulong _lastDeferredLayoutFrame = ulong.MaxValue;
+    private static int _deferredLayoutPassesInFrame;
+    private static bool _layoutPendingNextFrame;
     private static long _lastResizeLayoutAt;
     private static BossHpRelief _activeBossHpRelief;
     private static Vector2 _dragOffset;
@@ -880,6 +885,11 @@ internal static class SolverOverlay
     {
         if (Entry.IsLiveAutoPilotMode)
             return;
+        if (_layoutPendingNextFrame)
+        {
+            _layoutPendingNextFrame = false;
+            QueueResponsiveLayout();
+        }
         if (!SearchReadoutsActive())
             return;
         // Between progress reports the elapsed clock runs on frame time, but never more than a short
@@ -1815,6 +1825,8 @@ internal static class SolverOverlay
         _resizing = false;
         _layoutQueued = false;
         _remainingLayoutPasses = 0;
+        _deferredLayout = default;
+        _layoutPendingNextFrame = false;
         _renderedExecuteButtonStyle = null;
         _renderedAdoptRouteButtonStyle = null;
         _renderedTheftPolicy = null;
@@ -2096,7 +2108,9 @@ internal static class SolverOverlay
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
             SizeFlagsVertical = Control.SizeFlags.ExpandFill,
             HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
-            VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
+            // Reserve the vertical scrollbar slot even when hidden so crossing the vertical
+            // overflow threshold never changes the route flow width or minimum width.
+            VerticalScrollMode = ScrollContainer.ScrollMode.Reserve,
             MouseFilter = Control.MouseFilterEnum.Pass,
         };
         _routeScroll.AddChild(routes);
@@ -2132,6 +2146,7 @@ internal static class SolverOverlay
         host.AddChild(layer);
         _layer = layer;
         _panel = panel;
+        _deferredLayout = Callable.From(() => ApplyResponsiveLayoutDeferred(panel));
         ApplyOverlayOpacity();
         if (_viewport != null && GodotObject.IsInstanceValid(_viewport))
             _viewport.SizeChanged -= ApplyResponsiveLayout;
@@ -3584,19 +3599,47 @@ internal static class SolverOverlay
 
     private static void QueueResponsiveLayout()
     {
+        if (_panel == null || !GodotObject.IsInstanceValid(_panel))
+            return;
         _remainingLayoutPasses = 2;
-        if (_layoutQueued)
+        if (_layoutQueued || _layoutPendingNextFrame)
             return;
         _layoutQueued = true;
-        Callable.From(ApplyResponsiveLayoutDeferred).CallDeferred();
+        _deferredLayout.CallDeferred();
     }
 
-    private static void ApplyResponsiveLayoutDeferred()
+    private static void ApplyResponsiveLayoutDeferred(PanelContainer panel)
     {
-        ApplyResponsiveLayout();
-        if (--_remainingLayoutPasses > 0 && _panel != null && GodotObject.IsInstanceValid(_panel))
+        if (!ReferenceEquals(panel, _panel))
+            return;
+        if (!GodotObject.IsInstanceValid(panel))
         {
-            Callable.From(ApplyResponsiveLayoutDeferred).CallDeferred();
+            _layoutQueued = false;
+            _remainingLayoutPasses = 0;
+            _layoutPendingNextFrame = false;
+            return;
+        }
+
+        ulong currentFrame = Godot.Engine.GetProcessFrames();
+        if (currentFrame != _lastDeferredLayoutFrame)
+        {
+            _lastDeferredLayoutFrame = currentFrame;
+            _deferredLayoutPassesInFrame = 0;
+        }
+
+        if (_deferredLayoutPassesInFrame >= MaxDeferredLayoutPassesPerFrame)
+        {
+            _layoutQueued = false;
+            _layoutPendingNextFrame = true;
+            return;
+        }
+        _deferredLayoutPassesInFrame++;
+        ApplyResponsiveLayout();
+        if (!ReferenceEquals(panel, _panel))
+            return;
+        if (--_remainingLayoutPasses > 0)
+        {
+            _deferredLayout.CallDeferred();
             return;
         }
         _layoutQueued = false;
