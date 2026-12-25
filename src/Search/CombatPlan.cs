@@ -251,6 +251,7 @@ internal sealed record SolverSnapshot(
     public int StrategyGoalCount => GrowthRewards.Total + RelicCounters.SatisfiedPriority;
     public int GrowthHpCredit { get; init; }
     public GrowthValues GrowthRewards { get; init; }
+    public int[] RetainCardPlayCounts { get; init; } = [];
 }
 
 internal sealed record CachedContinuation(
@@ -347,6 +348,27 @@ internal sealed class SolverResult
         return copy;
     }
 
+    /// <summary>
+    /// 保留卡牌暂停后玩家选择了与计划一致的选项：裁剪掉当前回合已经执行过的动作，
+    /// 保留剩余动作与后续回合的继续执行缓存，直接按原计划继续部署而不重新计算。
+    /// </summary>
+    internal SolverResult CloneForRetainCardResume(int startTurn, IReadOnlyList<PlanAction> remainingActions)
+    {
+        SolverResult copy = (SolverResult)MemberwiseClone();
+        copy.StartTurnNumber = startTurn;
+        copy.BestNode = new SelectedSearchPlan(
+            remainingActions,
+            remainingActions.Count(static action => action.IsExecutable),
+            BestNode.Score);
+        copy.ResultScope = SolverResultScope.SearchCompletion;
+        copy.IsPreliminary = false;
+        copy.WasRestoredFromCache = false;
+        copy.StopReason = SearchStopReason.None;
+        copy.EarlyStopTriggered = false;
+        copy.StagnationEarlyStopTriggered = false;
+        return copy;
+    }
+
     public TimeSpan TotalSearchElapsed { get; internal set; }
     public long TotalWorkerAllocatedBytes { get; internal set; }
     public int TotalGen0Collections { get; internal set; }
@@ -363,10 +385,10 @@ internal sealed class SolverResult
     public int MainThreadFramesOver50Milliseconds { get; internal set; }
     public int MainThreadFramesOver100Milliseconds { get; internal set; }
 
-    public required int StartTurnNumber { get; init; }
+    public required int StartTurnNumber { get; internal set; }
     public required IReadOnlyList<PlanCardChoice> TurnSetupChoices { get; init; }
     public ContinuationStamp? TurnSetupPlayState { get; init; }
-    public required SelectedSearchPlan BestNode { get; init; }
+    public required SelectedSearchPlan BestNode { get; internal set; }
     public IReadOnlyList<PredictedPotionUse> PotionUses { get; init; } = [];
     public required SolverSnapshot Snapshot { get; internal set; }
     public required IntentForecast Forecast { get; init; }

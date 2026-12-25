@@ -101,6 +101,7 @@ internal sealed record SolverSettingsData
     public bool RelicStrategyEnabled { get; init; } = true;
     public RelicCounterRule[] RelicCounterRules { get; init; } = [];
     public GrowthValues GrowthBudgets { get; init; }
+    public RetainCardRandomnessRule[] RetainCardRandomnessRules { get; init; } = [];
     public int? BrightestFlameMaxHpLossLimit { get; init; }
     /// <summary>
     /// 不考虑局外收益。打开后搜索既不为金币、永久升级这类战斗外收益付出任何血量，也不再用它们
@@ -187,6 +188,7 @@ internal sealed record SolverSettingsSnapshot(
     public bool RelicStrategyEnabled { get; init; }
     public RelicCounterRule[] RelicCounterRules { get; init; } = [];
     public GrowthValues GrowthBudgets { get; init; }
+    public RetainCardRandomnessRule[] RetainCardRandomnessRules { get; init; } = [];
     public int? BrightestFlameMaxHpLossLimit { get; init; }
     public bool IgnoreLongTermRewards { get; init; }
     public bool PredictPotionReward { get; init; }
@@ -309,6 +311,7 @@ internal static class SolverSettings
             $"relic_strategy_enabled={migrated.RelicStrategyEnabled.ToString().ToLowerInvariant()} " +
             $"active_relic_counter_rules={activeRelicCounterRules} " +
             $"growth_budgets={FormatGrowthBudgetsSummary(migrated.GrowthBudgets)} " +
+            $"retain_card_randomness={RetainCardRandomnessPolicy.Describe(migrated.RetainCardRandomnessRules)} " +
             $"ignore_long_term_rewards={migrated.IgnoreLongTermRewards.ToString().ToLowerInvariant()} " +
             $"brightest_flame_max_hp_loss_limit={migrated.BrightestFlameMaxHpLossLimit?.ToString() ?? "-"} " +
             $"max_combat_solve_seconds={effective.MaxCombatSolveSeconds} " +
@@ -361,6 +364,7 @@ internal static class SolverSettings
             data.DeploymentInterActionDelaySeconds ?? 0d)
         {
             GrowthBudgets = data.GrowthBudgets,
+            RetainCardRandomnessRules = RetainCardRandomnessPolicy.Normalize(data.RetainCardRandomnessRules),
             RelicStrategyEnabled = data.RelicStrategyEnabled,
             RelicCounterRules = RelicCounterPolicy.ValidateAndCopy(data.RelicCounterRules),
             StopAtAcceptableBattleHpLoss = data.StopAtAcceptableBattleHpLoss,
@@ -747,6 +751,7 @@ internal static class SolverSettings
                 $"{nameof(data.AcceptableBattleHpLoss)} must be between 0 and {MaximumAcceptableBattleHpLoss}.");
         }
         data.GrowthBudgets.ValidateBudgets();
+        _ = RetainCardRandomnessPolicy.ValidateAndCopy(data.RetainCardRandomnessRules);
         if (data.BrightestFlameMaxHpLossLimit is < 0 or > 1000)
             throw new InvalidDataException("BrightestFlame maximum HP loss limit must be in 0..1000.");
         HashSet<(int Slot, string PotionId)> potionDirectiveKeys = [];

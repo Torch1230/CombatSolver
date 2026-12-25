@@ -7,8 +7,15 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Entities.Models;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Replay;
+using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
@@ -355,7 +362,10 @@ internal sealed class NativeChoiceSession : IDisposable
         TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _allPlansConsumed = new(
         TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<int> _pausedAtPlan = new(
+        TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly HashSet<long> _visibleTraceSequences = [];
+    private int _pauseBeforePlanIndex = -1;
     private bool _detachOnLastSelection;
     private NativeChoiceSurfaceLock? _surfaceLock;
     private CancellationTokenSource? _driverCancellation;
@@ -375,6 +385,10 @@ internal sealed class NativeChoiceSession : IDisposable
     public CombatState Combat { get; }
     public Player Player { get; }
     public string Owner { get; }
+    public Task<int> PausedAtPlanTask => _pausedAtPlan.Task;
+    public Task? DriverTask => _driver;
+    public bool PausedAtPlan => _pausedAtPlan.Task.IsCompletedSuccessfully;
+    public NativeChoiceRequest? PausedRequest { get; private set; }
     public bool HasVisibleRequest => _firstVisibleRequest.Task.IsCompletedSuccessfully;
     public long FirstVisibleSequence => HasVisibleRequest ? _firstVisibleRequest.Task.Result.Sequence : 0;
     public long LatestVisibleSequence { get; private set; }
@@ -475,12 +489,14 @@ internal sealed class NativeChoiceSession : IDisposable
         NGame host,
         IReadOnlyList<PlanCardChoice> plans,
         CancellationToken token,
-        bool detachOnLastSelection = false)
+        bool detachOnLastSelection = false,
+        int pauseBeforePlanIndex = -1)
     {
         if (_plans != null)
             throw new InvalidOperationException($"原生选牌会话 {Owner} 已经安装计划。");
         _plans = plans;
         _detachOnLastSelection = detachOnLastSelection;
+        _pauseBeforePlanIndex = pauseBeforePlanIndex;
         if (plans.Count == 0)
             _allPlansConsumed.TrySetResult();
         _driverCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -500,6 +516,26 @@ internal sealed class NativeChoiceSession : IDisposable
             throw new InvalidOperationException($"原生选牌会话 {Owner} 在消费全部计划前结束。");
         }
         await _allPlansConsumed.Task.WaitAsync(token);
+    }
+
+    /// <summary>
+    /// 等待全部计划消费完成，或者在指定计划处交还选牌界面。返回 <c>true</c> 表示已经暂停。
+    /// </summary>
+    public async Task<bool> WaitForAllPlansConsumedOrPauseAsync(CancellationToken token)
+    {
+        Task driver = _driver
+            ?? throw new InvalidOperationException($"原生选牌会话 {Owner} 尚未启动驱动器。");
+        Task winner = await Task.WhenAny(_allPlansConsumed.Task, _pausedAtPlan.Task, driver)
+            .WaitAsync(token);
+        if (PausedAtPlan)
+            return true;
+        if (ReferenceEquals(winner, driver) && !_allPlansConsumed.Task.IsCompleted)
+        {
+            await driver;
+            throw new InvalidOperationException($"原生选牌会话 {Owner} 在消费全部计划前结束。");
+        }
+        await _allPlansConsumed.Task.WaitAsync(token);
+        return false;
     }
 
     public async Task AwaitProducerAndCompleteAsync(Task producerTask)
@@ -689,6 +725,17 @@ internal sealed class NativeChoiceSession : IDisposable
             {
                 throw new NativeChoicePlanNotRequestedException(
                     $"原生选牌会话 {Owner} 收到计划外选择：{request.SourceId}/{request.Surface}。");
+            }
+
+            if (planIndex == _pauseBeforePlanIndex && request.RequiresSurface)
+            {
+                PausedRequest = request;
+                _pausedAtPlan.TrySetResult(planIndex);
+                Entry.Logger.Info(
+                    $"[CombatSolver/Test] NATIVE_CHOICE_PAUSED owner={Owner} sequence={request.Sequence} " +
+                    $"surface={request.Surface} source={request.SourceId} plan_index={planIndex}");
+                NativeChoiceRuntime.RecordTrace(this, request, "PausedForRetainCard");
+                return;
             }
 
             PlanCardChoice plan = plans[planIndex];
@@ -1743,6 +1790,90 @@ internal static class NativeChoiceSurface
             foreach (T descendant in Descendants<T>(child))
                 yield return descendant;
         }
+    }
+}
+
+/// <summary>
+/// 记录「保留卡牌随机数」暂停选牌期间玩家实际点选的选项，用于判断是否与已计算计划一致。
+/// </summary>
+internal sealed class NativeChoiceSelectionCapture : IDisposable
+{
+    private readonly Player _player;
+    private readonly PlayerChoiceSynchronizer _synchronizer;
+    private readonly CardModel[] _optionCards;
+    private readonly uint?[] _optionNativeIds;
+    private readonly string[] _optionModelIds;
+    private bool _disposed;
+
+    private NativeChoiceSelectionCapture(Player player, PlayerChoiceSynchronizer synchronizer, CardModel[] optionCards)
+    {
+        _player = player;
+        _synchronizer = synchronizer;
+        _optionCards = optionCards;
+        _optionNativeIds = optionCards
+            .Select(card => NetCombatCardDb.Instance.TryGetCardId(card, out uint id) ? (uint?)id : null)
+            .ToArray();
+        _optionModelIds = optionCards.Select(static card => card.Id.ToString()).ToArray();
+    }
+
+    public IReadOnlyList<NativeChoiceObservedOption>? SelectedOptions { get; private set; }
+    public bool HasSelection => SelectedOptions != null;
+
+    public static NativeChoiceSelectionCapture Begin(NativeChoiceRequest request)
+    {
+        request.RefreshLiveOptions();
+        CardModel[] optionCards = request.Options.ToArray();
+        PlayerChoiceSynchronizer synchronizer = RunManager.Instance.PlayerChoiceSynchronizer;
+        NativeChoiceSelectionCapture capture = new(request.Player, synchronizer, optionCards);
+        synchronizer.PlayerChoiceReceived += capture.OnChoice;
+        return capture;
+    }
+
+    private void OnChoice(Player player, uint choiceId, NetPlayerChoiceResult result)
+    {
+        if (_disposed || !ReferenceEquals(player, _player))
+            return;
+        try
+        {
+            int[]? picks = result.type switch
+            {
+                PlayerChoiceType.Index => result.indexes?.ToArray(),
+                PlayerChoiceType.CombatCard => result.combatCards?.Select(card =>
+                    Array.FindIndex(_optionNativeIds, nativeId => nativeId == card.CombatCardIndex)).ToArray(),
+                PlayerChoiceType.CanonicalCard => result.canonicalCards?.Select(card =>
+                    Array.FindIndex(_optionModelIds, modelId => string.Equals(modelId, card.Id.ToString(), StringComparison.Ordinal))).ToArray(),
+                _ => null,
+            };
+            if (picks == null || picks.Any(index => (uint)index >= (uint)_optionCards.Length))
+                return;
+            SelectedOptions = picks
+                .Select(index => _optionCards[index])
+                .Select(static card => new NativeChoiceObservedOption(
+                    card.Id.Entry,
+                    card.CurrentUpgradeLevel,
+                    HotImportSupport.FormatLiveChoiceCardKey(card)))
+                .ToArray();
+            Unsubscribe();
+        }
+        catch (Exception exception)
+        {
+            Entry.Logger.Warn(
+                $"[CombatSolver/Test] RETAIN_CARD_CHOICE_CAPTURE_FAILED exception={exception}");
+        }
+    }
+
+    private void Unsubscribe()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _synchronizer.PlayerChoiceReceived -= OnChoice;
+    }
+
+    public void Dispose()
+    {
+        if (!_disposed)
+            Unsubscribe();
     }
 }
 

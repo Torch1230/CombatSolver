@@ -2057,6 +2057,9 @@ internal static partial class HotRootBuilder
         int shivPlaysFinished = 0;
         int firstInSeriesCardPlayStarts = 0;
         int historyCardsExhausted = 0;
+        int retainDiscoveryPlays = 0;
+        int retainAbundancePlays = 0;
+        int retainSplashPlays = 0;
 
         int[] melodyStarted = new int[3];
         int[] melodyFinished = new int[3];
@@ -2081,6 +2084,21 @@ internal static partial class HotRootBuilder
                 case CardPlayStartedEntry started:
                     if (started.CardPlay.Card is BrightestFlame)
                         brightestFlameMaxHp += started.CardPlay.Card.DynamicVars.MaxHp.IntValue;
+                    if (ReferenceEquals(started.CardPlay.Player, player))
+                    {
+                        switch (started.CardPlay.Card.Id.Entry)
+                        {
+                            case "DISCOVERY":
+                                retainDiscoveryPlays++;
+                                break;
+                            case "ABUNDANCE":
+                                retainAbundancePlays++;
+                                break;
+                            case "SPLASH":
+                                retainSplashPlays++;
+                                break;
+                        }
+                    }
                     if (thisTurn && ReferenceEquals(started.CardPlay.Player, player))
                     {
                         cardPlayStarts++;
@@ -2223,6 +2241,9 @@ internal static partial class HotRootBuilder
         hot.HistoryUnblockedHitsReceived = unblockedHits;
         hot.HistoryCardsDrawn = totalCardsDrawn;
         hot.HistoryCardsGenerated = cardsGenerated;
+        hot.RetainCardPlayCounts[0] = (ushort)Math.Clamp(retainDiscoveryPlays, 0, ushort.MaxValue);
+        hot.RetainCardPlayCounts[1] = (ushort)Math.Clamp(retainAbundancePlays, 0, ushort.MaxValue);
+        hot.RetainCardPlayCounts[2] = (ushort)Math.Clamp(retainSplashPlays, 0, ushort.MaxValue);
 
         for (int m = 0; m < 3; m++)
         {

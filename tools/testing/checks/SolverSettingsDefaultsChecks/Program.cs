@@ -268,6 +268,85 @@ CheckThrows<InvalidDataException>(
     () => SolverSettings.ApplyForTesting(liveDefaults with { MaxCombatSolveSeconds = 601 }),
     "MaxCombatSolveSeconds = 601 must be rejected.");
 
+// 4b. Retain-card-randomness rules: default off, pause+never allowed, min-plays mutex, validation and round-trip.
+Check(fresh.RetainCardRandomnessRules.Length == 0,
+    "RetainCardRandomnessRules must default to an empty (all options off) list.");
+Check(RetainCardRandomnessPolicy.SupportedCardIds.Contains("DISCOVERY", StringComparer.Ordinal)
+    && RetainCardRandomnessPolicy.SupportedCardIds.Contains("ABUNDANCE", StringComparer.Ordinal)
+    && RetainCardRandomnessPolicy.SupportedCardIds.Contains("SPLASH", StringComparer.Ordinal)
+    && RetainCardRandomnessPolicy.ResolveHotCardId("SPLASH")
+        == CombatSolver.HotKernel.HotCustomCardId.Splash,
+    "Retain-card-randomness supported cards must include DISCOVERY, ABUNDANCE, and SPLASH.");
+SolverSettingsData retainRules = liveDefaults with
+{
+    RetainCardRandomnessRules =
+    [
+        new RetainCardRandomnessRule("DISCOVERY", PauseOnChoice: true, NeverPlay: true),
+        new RetainCardRandomnessRule("ABUNDANCE", PauseOnChoice: true, NeverPlay: false, RequireMinPlays: true, MinPlays: 3),
+        new RetainCardRandomnessRule("SPLASH", PauseOnChoice: false, NeverPlay: false, RequireMinPlays: false, MinPlays: 2),
+    ],
+};
+SolverSettings.ApplyForTesting(retainRules);
+SolverSettingsSnapshot retainSnapshot = SolverSettings.Capture();
+SolverSettingsData retainRoundTripped = SolverSettings.RoundTripForTesting(retainRules);
+Check(retainSnapshot.RetainCardRandomnessRules.SequenceEqual(retainRules.RetainCardRandomnessRules)
+    && retainRoundTripped.RetainCardRandomnessRules.SequenceEqual(retainRules.RetainCardRandomnessRules)
+    && RetainCardRandomnessPolicy.NeverPlay(retainSnapshot.RetainCardRandomnessRules, "DISCOVERY")
+    && RetainCardRandomnessPolicy.PauseOnChoice(retainSnapshot.RetainCardRandomnessRules, "DISCOVERY")
+    && RetainCardRandomnessPolicy.PauseOnChoice(retainSnapshot.RetainCardRandomnessRules, "ABUNDANCE")
+    && RetainCardRandomnessPolicy.RequireMinPlays(retainSnapshot.RetainCardRandomnessRules, "ABUNDANCE")
+    && RetainCardRandomnessPolicy.MinPlays(retainSnapshot.RetainCardRandomnessRules, "ABUNDANCE") == 3
+    && !RetainCardRandomnessPolicy.RequireMinPlays(retainSnapshot.RetainCardRandomnessRules, "SPLASH")
+    && RetainCardRandomnessPolicy.MinPlays(retainSnapshot.RetainCardRandomnessRules, "SPLASH") == 2,
+    "RetainCardRandomnessRules must survive capture and JSON round-trip (including pause+never and min-plays).");
+Check(RetainCardRandomnessPolicy.PauseOnChoice(
+        RetainCardRandomnessPolicy.Normalize([new RetainCardRandomnessRule("DISCOVERY", true, true)]),
+        "DISCOVERY")
+    && RetainCardRandomnessPolicy.NeverPlay(
+        RetainCardRandomnessPolicy.Normalize([new RetainCardRandomnessRule("DISCOVERY", true, true)]),
+        "DISCOVERY"),
+    "PauseOnChoice and NeverPlay must not be mutually exclusive.");
+CheckThrows<InvalidDataException>(
+    () => SolverSettings.ApplyForTesting(liveDefaults with
+    {
+        RetainCardRandomnessRules =
+        [
+            new RetainCardRandomnessRule("DISCOVERY", PauseOnChoice: false, NeverPlay: true, RequireMinPlays: true, MinPlays: 2),
+        ],
+    }),
+    "NeverPlay and RequireMinPlays must not both be enabled for one card.");
+CheckThrows<InvalidDataException>(
+    () => SolverSettings.ApplyForTesting(liveDefaults with
+    {
+        RetainCardRandomnessRules =
+        [
+            new RetainCardRandomnessRule("DISCOVERY", PauseOnChoice: false, NeverPlay: false, RequireMinPlays: true, MinPlays: 0),
+        ],
+    }),
+    "MinPlays must be a positive integer.");
+RetainCardRandomnessRule legacyRule = JsonSerializer.Deserialize<RetainCardRandomnessRule>(
+    "{\"CardId\":\"DISCOVERY\",\"PauseOnChoice\":true,\"NeverPlay\":true}");
+Check(legacyRule.PauseOnChoice
+    && legacyRule.NeverPlay
+    && !legacyRule.RequireMinPlays
+    && legacyRule.MinPlays == 1,
+    "Legacy retain-card rule JSON without new fields must default to min-plays off and x=1.");
+RetainCardRandomnessRule defaultMinRule = new(
+    "DISCOVERY", PauseOnChoice: false, NeverPlay: false, RequireMinPlays: true);
+Check(defaultMinRule.MinPlays == 1
+    && RetainCardRandomnessPolicy.ValidateAndCopy([defaultMinRule]).Single().MinPlays == 1,
+    "RequireMinPlays without an explicit count must default to x=1.");
+CheckThrows<InvalidDataException>(
+    () => SolverSettings.ApplyForTesting(liveDefaults with
+    {
+        RetainCardRandomnessRules =
+        [
+            new RetainCardRandomnessRule("UNKNOWN_CARD", PauseOnChoice: false, NeverPlay: true),
+        ],
+    }),
+    "Unknown retain-card-randomness cards must be rejected.");
+SolverSettings.ApplyForTesting(liveDefaults);
+
 // 5. UI bilingual copy & SpinBox range wiring stay aligned with 300s default / 1..600s bounds.
 string repoRoot = ResolveRepoRoot();
 string perfPanelText = File.ReadAllText(Path.Combine(repoRoot, "src", "UI", "SolverSettingsPanel.Performance.cs"));
@@ -318,6 +397,32 @@ foreach (string retiredRustUiKey in new[]
     Check(!englishCatalog.ContainsKey(retiredRustUiKey),
         $"src/UI/English.json still contains retired Rust localization key: '{retiredRustUiKey}'.");
 }
+
+// 7. Retain-card-randomness growth-panel copy is present and translated.
+string growthPanelText = File.ReadAllText(Path.Combine(repoRoot, "src", "UI", "SolverGrowthStrategyPanel.cs"));
+foreach (string key in new[]
+{
+    "保留卡牌随机数",
+    "不打出以下所有牌",
+    "选牌时暂停",
+    "不打出该卡牌",
+    "至少打出",
+    "次",
+    "至少打出的次数（正整数，默认 1）。",
+})
+{
+    Check(growthPanelText.Contains(key, StringComparison.Ordinal)
+        && englishCatalog.ContainsKey(key),
+        $"Retain-card-randomness UI key '{key}' must be used by SolverGrowthStrategyPanel.cs and present in English.json.");
+}
+Check(growthPanelText.Contains("OnRetainCardsNeverPlayAllToggled", StringComparison.Ordinal)
+    && growthPanelText.Contains("RetainCardNeverPlayAll", StringComparison.Ordinal)
+    && growthPanelText.Contains("RefreshRetainCardsNeverPlayAllState", StringComparison.Ordinal)
+    && growthPanelText.Contains("RetainCardMinPlays_", StringComparison.Ordinal)
+    && growthPanelText.Contains("RetainCardMinPlaysCount_", StringComparison.Ordinal)
+    && growthPanelText.Contains("MinValue = RetainCardRandomnessPolicy.MinimumMinPlays", StringComparison.Ordinal)
+    && growthPanelText.Contains("MaxValue = RetainCardRandomnessPolicy.MaximumMinPlays", StringComparison.Ordinal),
+    "SolverGrowthStrategyPanel must expose never-play-all, min-plays toggle/count controls and keep them in sync.");
 
 Console.WriteLine($"SOLVER_SETTINGS_DEFAULTS_CHECKS_OK assertions={passed} defaultSeconds={ExpectedDefaultSeconds}");
 

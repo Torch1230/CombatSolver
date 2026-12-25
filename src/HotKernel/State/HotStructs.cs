@@ -52,6 +52,12 @@ internal struct HotUShort3
     private ushort _element0;
 }
 
+[InlineArray(4)]
+internal struct HotUShort4
+{
+    private ushort _element0;
+}
+
 [InlineArray(32)]
 internal struct HotUShort32
 {

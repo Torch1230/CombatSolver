@@ -104,6 +104,9 @@ internal readonly struct HotFastSummary
     public readonly byte FeedCount;
     public readonly bool AllGrowthTargetsSatisfied;
     public readonly bool AllRelicTargetsSatisfied;
+    public readonly bool AllCardPlayTargetsSatisfied;
+    public readonly int CardPlayTargetProgress;
+    public readonly int CardPlayTargetSum;
     public readonly int ActiveRegenStacks;
     public readonly ushort CombatGeneratedPotionMask;
     public readonly HotSubtreeHazardFlags SubtreeHazardFlags;
@@ -141,7 +144,10 @@ internal readonly struct HotFastSummary
         int potionInventoryCreditHp = 0,
         int activeRegenStacks = 0,
         ushort combatGeneratedPotionMask = 0,
-        HotSubtreeHazardFlags subtreeHazardFlags = HotSubtreeHazardFlags.None)
+        HotSubtreeHazardFlags subtreeHazardFlags = HotSubtreeHazardFlags.None,
+        bool allCardPlayTargetsSatisfied = true,
+        int cardPlayTargetProgress = 0,
+        int cardPlayTargetSum = 0)
     {
         PlayerHp = playerHp;
         PlayerMaxHp = playerMaxHp;
@@ -173,6 +179,9 @@ internal readonly struct HotFastSummary
         FeedCount = feedCount;
         AllGrowthTargetsSatisfied = allGrowthTargetsSatisfied;
         AllRelicTargetsSatisfied = allRelicTargetsSatisfied;
+        AllCardPlayTargetsSatisfied = allCardPlayTargetsSatisfied;
+        CardPlayTargetProgress = cardPlayTargetProgress;
+        CardPlayTargetSum = cardPlayTargetSum;
         ActiveRegenStacks = activeRegenStacks;
         CombatGeneratedPotionMask = combatGeneratedPotionMask;
         SubtreeHazardFlags = subtreeHazardFlags;
@@ -184,7 +193,8 @@ internal readonly struct HotFastSummary
     public int StrategyGoalHpCredit => GrowthHpCredit + RelicHpCredit;
     public int StrategicHpCredit => GrowthHpCredit + RelicHpCredit + RelicHealingHpCredit;
     public int StrategyGoalCount => GrowthRewardCount + RelicSatisfiedPriority;
-    public bool AllStrategyTargetsSatisfied => AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied;
+    public bool AllStrategyTargetsSatisfied =>
+        AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied && AllCardPlayTargetsSatisfied;
 }
 
 /// <summary>
@@ -1193,6 +1203,11 @@ internal static class HotEvaluator
 
         bool allGrowthSatisfied = !policy.HasPureGrowthTargets
             || policy.AreBoundedGrowthTargetsSatisfied(in s);
+        bool allCardPlayTargetsSatisfied = policy.EvaluateCardPlayTargets(
+            in s,
+            out int cardPlayTargetProgress,
+            out int cardPlayTargetSum,
+            out bool cardPlayTargetsSatisfied) && cardPlayTargetsSatisfied;
 
         int activeRegenStacks = 0;
         ushort regenDefId = policy.RegenPowerDefId;
@@ -1266,7 +1281,10 @@ internal static class HotEvaluator
             potionInventoryCreditHp: HotPotionPolicy.InventoryCreditHp(in s, emptyPotionSlots, in policy),
             activeRegenStacks: activeRegenStacks,
             combatGeneratedPotionMask: s.CombatGeneratedPotionMask,
-            subtreeHazardFlags: subtreeHazards);
+            subtreeHazardFlags: subtreeHazards,
+            allCardPlayTargetsSatisfied: allCardPlayTargetsSatisfied,
+            cardPlayTargetProgress: cardPlayTargetProgress,
+            cardPlayTargetSum: cardPlayTargetSum);
     }
 
     /// <summary>
@@ -1280,6 +1298,8 @@ internal static class HotEvaluator
         in HotSearchPolicy policy)
     {
         if (!key.Won || !key.Survives || key.DeathSaveUseCount != 0 || !key.HasCentiPrecision)
+            return false;
+        if (policy.HasCardPlayTargets && !key.AllCardPlayTargetsSatisfied)
             return false;
         if (!HotPotionPolicy.SatisfiesHardConstraints(in key, in policy))
             return false;
@@ -1674,6 +1694,25 @@ internal static class HotEvaluator
         // 2. Terminal Victory
         if (summary.IsVictory)
         {
+            if (policy.HasCardPlayTargets && !summary.AllCardPlayTargetsSatisfied)
+            {
+                long prematureVictoryScore = DeathBaseScore
+                    + (long)summary.CardPlayTargetProgress * 40_000_000L
+                    + (long)Math.Clamp(summary.CardPlayTargetSum - summary.CardPlayTargetProgress, 0, 20) * 1_000_000L
+                    - (long)summary.HpLost * 10_000L;
+                features = new HotEvalFeatures(
+                    score: prematureVictoryScore,
+                    setupScore: 0,
+                    boardInvestment: 0,
+                    maxDarkEvoke: 0,
+                    totalPoisonAndDoom: 0,
+                    effectiveDefense: 0,
+                    optionalityScore: 0,
+                    playableHandCount: 0,
+                    hasTheftEscaped: summary.ForfeitsGold || summary.OutstandingStolen > 0);
+                return;
+            }
+
             int postCombatHeal = HotRouteQuality.RankedPostCombatRelicHeal(
                 policy.PostCombatRelicHeal,
                 completeVictory: true,
@@ -3168,6 +3207,18 @@ internal static class HotEvaluator
         runningScore += (long)effectiveSetup * setupScale;
 
         // Long-term resources, relic guidance, anger copies, theft (GrowthHpCredit & Relic credits already in ongoingNetHpDeltaCenti!)
+        if (policy.HasCardPlayTargets)
+        {
+            // Keep the reward monotonic across the satisfaction boundary: a route that just met the
+            // requirement must not lose its accrued bonus (and rank below an almost-satisfied route).
+            // Extra plays beyond the required count only break ties while the requirement is still open.
+            int targetProgress = summary.CardPlayTargetProgress;
+            int extraTargetPlays = summary.AllCardPlayTargetsSatisfied
+                ? 0
+                : Math.Clamp(summary.CardPlayTargetSum - targetProgress, 0, 10);
+            runningScore += (long)targetProgress * 60_000_000L
+                + (long)extraTargetPlays * 1_000_000L;
+        }
         if (!policy.IgnoreLongTermRewards)
         {
             if (policy.HasPureGrowthTargets)

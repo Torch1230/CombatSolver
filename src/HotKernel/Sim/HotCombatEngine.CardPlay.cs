@@ -634,6 +634,16 @@ internal static partial class HotCombatEngine
                 s.Counters[(int)HotCounterSlot.PowerPlayStartsThisTurn]++;
             }
 
+            int retainPlayCountIndex = cardDef.CardId switch
+            {
+                HotCustomCardId.Discovery => 0,
+                HotCustomCardId.Abundance => 1,
+                HotCustomCardId.Splash => 2,
+                _ => -1,
+            };
+            if (retainPlayCountIndex >= 0 && s.RetainCardPlayCounts[retainPlayCountIndex] < ushort.MaxValue)
+                s.RetainCardPlayCounts[retainPlayCountIndex]++;
+
             if (cardDef.CardId == HotCustomCardId.BrightestFlame && curPlayIdx >= 0)
                 s.BrightestFlameMaxHpSpent += GetNamedVarInt(in s.Cards[curPlayIdx], cardDef, "MaxHp", 2);
 

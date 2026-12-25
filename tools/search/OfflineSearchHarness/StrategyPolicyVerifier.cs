@@ -18,13 +18,14 @@ namespace OfflineSearchHarness;
 
 /// <summary>
 /// 端到端策略政策校验器（<c>--verify-strategy-policies</c>）：
-/// 完整执行 4 组确定性离线回归套件（共 25 项校验），逐项记录并汇总 <c>[PASS]</c>/<c>[FAIL]</c> 结果，
+/// 完整执行 7 组确定性离线回归套件（共 40 项校验），逐项记录并汇总 <c>[PASS]</c>/<c>[FAIL]</c> 结果，
 /// 任意断言失败不遮蔽后续校验，全部执行结束后若存在失败则返回非零退出码：
 /// <list type="bullet">
 ///   <item><description>Suite A：HotKernel 全部 11 项局外成长来源单步精算（<c>s.Growth[0..10]</c> 与 <c>s.LongTermResourceValue</c>）。</description></item>
 ///   <item><description>Suite B：HotSearch 局外成长端到端（Stage-1 禁止 0 成长早停、零预算禁止卖血吃 Feed、<c>IgnoreLongTermRewards</c> 含燃烧之血覆盖）。</description></item>
 ///   <item><description>Suite C：HotSearch 卡遗物端到端（攻击计数遗物 Nunchaku/PenNib、回合计数遗物 HappyFlower、肉块阈值净收益 vs 保本/净亏卖血）。</description></item>
 ///   <item><description>Suite D：<c>BrightestFlameMaxHpLossLimit</c> 端到端（对照组放行 vs 上限 0 绝对禁打）。</description></item>
+///   <item><description>Suite G：<c>RetainCardRandomness</c> 端到端（发现/富足候选过滤与搜索禁打）。</description></item>
 /// </list>
 /// </summary>
 internal static class StrategyPolicyVerifier
@@ -36,7 +37,8 @@ internal static class StrategyPolicyVerifier
     private const string SuiteDName = "Suite D: BrightestFlameMaxHpLossLimit End-to-End";
     private const string SuiteEName = "Suite E: Theft Encounter Preservation End-to-End";
     private const string SuiteFName = "Suite F: EntropicBrew & Generated Potion Policy End-to-End";
-    private static readonly string[] AllSuiteNames = [SuiteAName, SuiteBName, SuiteCName, SuiteDName, SuiteEName, SuiteFName];
+    private const string SuiteGName = "Suite G: Retain Card Randomness End-to-End";
+    private static readonly string[] AllSuiteNames = [SuiteAName, SuiteBName, SuiteCName, SuiteDName, SuiteEName, SuiteFName, SuiteGName];
 
     internal sealed record CheckOutcome(string Suite, string Name, bool Passed, long ElapsedMs, string? Error);
 
@@ -127,7 +129,7 @@ internal static class StrategyPolicyVerifier
 
     internal static List<CheckOutcome> VerifyAll(MainLoopContext loop)
     {
-        List<CheckOutcome> outcomes = new(25);
+        List<CheckOutcome> outcomes = new(40);
 
         RunSuite(outcomes, SuiteAName, () => RunSuiteA_HotKernelAll11GrowthSources(loop, outcomes));
         RunSuite(outcomes, SuiteBName, () => RunSuiteB_HotSearchGrowthEndToEnd(loop, outcomes));
@@ -135,6 +137,7 @@ internal static class StrategyPolicyVerifier
         RunSuite(outcomes, SuiteDName, () => RunSuiteD_BrightestFlameLimitEndToEnd(loop, outcomes));
         RunSuite(outcomes, SuiteEName, () => RunSuiteE_TheftEncounterPreservationEndToEnd(loop, outcomes));
         RunSuite(outcomes, SuiteFName, () => RunSuiteF_EntropicAndGeneratedPotionPolicyEndToEnd(loop, outcomes));
+        RunSuite(outcomes, SuiteGName, () => RunSuiteG_RetainCardRandomnessEndToEnd(loop, outcomes));
 
         return outcomes;
     }
@@ -1848,6 +1851,675 @@ internal static class StrategyPolicyVerifier
         }
     }
 
+    // =========================================================================
+    // Suite G: Retain Card Randomness End-to-End
+    // =========================================================================
+
+    private static void RunSuiteG_RetainCardRandomnessEndToEnd(
+        MainLoopContext loop,
+        List<CheckOutcome> outcomes)
+    {
+        static CombatState CreateRetainCombat(
+            MainLoopContext loop,
+            string characterId,
+            string cardId,
+            string seed)
+            => StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = characterId,
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = seed,
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 10,
+                    PlayerHp = 10,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    // 30 incoming on turn 1: without the retained random-generation card the player
+                    // dies at the first end turn, keeping the blocked-route search tiny and deterministic.
+                    InitialPowers = [new PowerInjectionSpec("STRENGTH_POWER", 30, OnPlayer: false, EnemyIndex: 0)],
+                    Cards = [new CardInjectionSpec(cardId)],
+                },
+                enemyHpBySlot: [50]);
+
+        static bool HasPlayCardOfDef(
+            in CombatHotState state,
+            ReadOnlySpan<HotAction> actions,
+            ushort cardDefId)
+        {
+            for (int i = 0; i < actions.Length; i++)
+            {
+                if (actions[i].Kind != HotActionKind.PlayCard
+                    || (uint)actions[i].SlotOrHandIdx >= (uint)state.HandCount)
+                {
+                    continue;
+                }
+                if (state.Cards[actions[i].SlotOrHandIdx].CardDefId == cardDefId)
+                    return true;
+            }
+            return false;
+        }
+
+        RunCheck(outcomes, SuiteGName, "G0/Discovery-KernelCandidateFilter", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG0");
+            HotRootBundle root = HotRootBuilder.BuildFromLive(combat);
+            CombatHotState rootState = root.RootState;
+            ushort discoveryDef = root.Rules.GetCardDefId(HotCustomCardId.Discovery);
+            Check(discoveryDef != 0, "G0: DISCOVERY must resolve to a HotKernel card definition.");
+
+            Span<HotAction> unfiltered = stackalloc HotAction[128];
+            int unfilteredCount = HotCombatEngine.EnumerateLegalActions(
+                in rootState, root.RootCold, root.Rules, unfiltered);
+            Check(HasPlayCardOfDef(in rootState, unfiltered[..unfilteredCount], discoveryDef),
+                "G0: DISCOVERY must be a legal play candidate before the retain-randomness filter.");
+
+            Span<HotAction> filtered = stackalloc HotAction[128];
+            ReadOnlySpan<ushort> blocked = [discoveryDef];
+            int filteredCount = HotCombatEngine.EnumerateLegalActions(
+                in rootState, root.RootCold, root.Rules, filtered, blocked);
+            Check(!HasPlayCardOfDef(in rootState, filtered[..filteredCount], discoveryDef),
+                "G0: DISCOVERY must be removed when its card definition is blocked.");
+            Check(filteredCount == 1 && filtered[0].Kind == HotActionKind.EndTurn,
+                $"G0: the blocked filter should leave only EndTurn in this hand; got {filteredCount} actions.");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G1/Discovery-SearchNeverPlays", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG1");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: true),
+                ]);
+            Check(!result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY"),
+                $"G1: DISCOVERY MUST NEVER be planned when NeverPlay is set; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G2/Abundance-KernelCandidateFilter", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "REGENT", "ABUNDANCE", "STRATG2");
+            HotRootBundle root = HotRootBuilder.BuildFromLive(combat);
+            CombatHotState rootState = root.RootState;
+            ushort abundanceDef = root.Rules.GetCardDefId(HotCustomCardId.Abundance);
+            Check(abundanceDef != 0, "G2: ABUNDANCE must resolve to a HotKernel card definition.");
+
+            Span<HotAction> unfiltered = stackalloc HotAction[128];
+            int unfilteredCount = HotCombatEngine.EnumerateLegalActions(
+                in rootState, root.RootCold, root.Rules, unfiltered);
+            Check(HasPlayCardOfDef(in rootState, unfiltered[..unfilteredCount], abundanceDef),
+                "G2: ABUNDANCE must be a legal play candidate before the retain-randomness filter.");
+
+            Span<HotAction> filtered = stackalloc HotAction[128];
+            ReadOnlySpan<ushort> blocked = [abundanceDef];
+            int filteredCount = HotCombatEngine.EnumerateLegalActions(
+                in rootState, root.RootCold, root.Rules, filtered, blocked);
+            Check(!HasPlayCardOfDef(in rootState, filtered[..filteredCount], abundanceDef),
+                "G2: ABUNDANCE must be removed when its card definition is blocked.");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G3/Abundance-SearchNeverPlays", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "REGENT", "ABUNDANCE", "STRATG3");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.AbundanceCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: true),
+                ]);
+            Check(!result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "ABUNDANCE"),
+                $"G3: ABUNDANCE MUST NEVER be planned when NeverPlay is set; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G4/DecisionsDecisions-AutoPlayChoiceFilter", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "REGENT",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG4",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    ExtraStars = 6,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DECISIONS_DECISIONS"),
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("DEFEND_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [200]);
+
+            HotRootBundle root = HotRootBuilder.BuildFromLive(combat);
+            CombatHotState state = root.RootState;
+            HotColdSidecar? cold = root.RootCold;
+            HotExecScratch scratch = new();
+            ushort decisionsDef = root.Rules.GetCardDefId(HotCustomCardId.DecisionsDecisions);
+            ushort discoveryDef = root.Rules.GetCardDefId(HotCustomCardId.Discovery);
+            int decisionsHand = -1;
+            for (int i = 0; i < state.HandCount; i++)
+            {
+                if (state.Cards[i].CardDefId == decisionsDef)
+                {
+                    decisionsHand = i;
+                    break;
+                }
+            }
+            Check(decisionsHand >= 0, "G4: DECISIONS_DECISIONS must be in the opening hand.");
+
+            HotStepResult step = HotCombatEngine.Step(
+                ref state,
+                ref cold,
+                root.Rules,
+                scratch,
+                HotAction.PlayCard(decisionsHand, -1),
+                default);
+            Check(step.Executed && step.NeedsChoice
+                && scratch.PendingChoiceIntent == HotChoiceIntent.AutoPlay,
+                $"G4: DECISIONS_DECISIONS must stop on an AutoPlay hand-card choice; " +
+                $"executed={step.Executed} needs_choice={step.NeedsChoice} " +
+                $"intent={scratch.PendingChoiceIntent} kind={scratch.PendingChoiceKind} " +
+                $"hand={state.HandCount} energy={state.Energy} cards=" +
+                $"{(state.HandCount > 0 ? string.Join(',', Enumerable.Range(0, state.HandCount).Select(i => root.Rules.Cards[state.Cards[i].CardDefId].Entry)) : "-")}.");
+
+            Span<HotChoiceSelection> options = stackalloc HotChoiceSelection[32];
+            int unfilteredCount = HotCombatEngine.EnumerateChoiceOptions(
+                in state, cold, root.Rules, scratch, options);
+            bool unfilteredHasDiscovery = false;
+            for (int i = 0; i < unfilteredCount; i++)
+            {
+                if (options[i].CardDefId == discoveryDef)
+                    unfilteredHasDiscovery = true;
+            }
+            Check(unfilteredHasDiscovery,
+                "G4: DISCOVERY must be an AutoPlay candidate before the retain-randomness filter.");
+
+            int filteredCount = HotCombatEngine.EnumerateChoiceOptions(
+                in state, cold, root.Rules, scratch, options, [discoveryDef]);
+            bool filteredHasDiscovery = false;
+            for (int i = 0; i < filteredCount; i++)
+            {
+                if (options[i].CardDefId == discoveryDef)
+                    filteredHasDiscovery = true;
+            }
+            Check(!filteredHasDiscovery,
+                "G4: DISCOVERY must be removed from AutoPlay choice candidates when NeverPlay is set.");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G5/RetainChoicePausePlanIndex", () =>
+        {
+            SolverSettingsData previous = SolverSettings.Current;
+            try
+            {
+                SolverSettings.ApplyForTesting(previous with
+                {
+                    RetainCardRandomnessRules =
+                    [
+                        new RetainCardRandomnessRule(
+                            RetainCardRandomnessPolicy.DiscoveryCardId,
+                            PauseOnChoice: true,
+                            NeverPlay: false),
+                        new RetainCardRandomnessRule(
+                            RetainCardRandomnessPolicy.AbundanceCardId,
+                            PauseOnChoice: true,
+                            NeverPlay: false),
+                    ],
+                });
+
+                PlanAction directDiscovery = new(PlanActionKind.PlayCard, Turn: 1, CardId: "DISCOVERY");
+                PlanCardChoice discoveryChoice = new(
+                    PlanChoiceEffect.GenerateToHand,
+                    PileType.None,
+                    [],
+                    SourceId: "DISCOVERY");
+                Check(SolverController.ResolveRetainCardChoicePausePlanIndexForTesting(
+                        directDiscovery,
+                        [discoveryChoice]) == 0,
+                    "G5: a directly played DISCOVERY must pause at its own card-choice plan.");
+
+                PlanAction decisions = new(PlanActionKind.PlayCard, Turn: 1, CardId: "DECISIONS_DECISIONS");
+                PlanCardChoice decisionsChoice = new(
+                    PlanChoiceEffect.AutoPlayRepeated,
+                    PileType.Hand,
+                    [],
+                    SourceId: "DECISIONS_DECISIONS");
+                Check(SolverController.ResolveRetainCardChoicePausePlanIndexForTesting(
+                        decisions,
+                        [decisionsChoice, discoveryChoice]) == 1,
+                    "G5: DECISIONS_DECISIONS must pause at the nested DISCOVERY choice, not at the skill picker.");
+
+                SolverSettings.ApplyForTesting(previous with { RetainCardRandomnessRules = [] });
+                Check(SolverController.ResolveRetainCardChoicePausePlanIndexForTesting(
+                        directDiscovery,
+                        [discoveryChoice]) == -1,
+                    "G5: pause plan detection must be disabled when both retain options are off.");
+            }
+            finally
+            {
+                SolverSettings.ApplyForTesting(previous);
+            }
+        });
+
+        RunCheck(outcomes, SuiteGName, "G6/Splash-SupportedFilterAndNeverPlay", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "SPLASH", "STRATG6");
+            HotRootBundle root = HotRootBuilder.BuildFromLive(combat);
+            CombatHotState rootState = root.RootState;
+            ushort splashDef = root.Rules.GetCardDefId(HotCustomCardId.Splash);
+            Check(splashDef != 0, "G6: SPLASH must resolve to a HotKernel card definition.");
+
+            Span<HotAction> unfiltered = stackalloc HotAction[128];
+            int unfilteredCount = HotCombatEngine.EnumerateLegalActions(
+                in rootState, root.RootCold, root.Rules, unfiltered);
+            Check(HasPlayCardOfDef(in rootState, unfiltered[..unfilteredCount], splashDef),
+                "G6: SPLASH must be a legal play candidate before the retain-randomness filter.");
+
+            Span<HotAction> filtered = stackalloc HotAction[128];
+            ReadOnlySpan<ushort> blocked = [splashDef];
+            int filteredCount = HotCombatEngine.EnumerateLegalActions(
+                in rootState, root.RootCold, root.Rules, filtered, blocked);
+            Check(!HasPlayCardOfDef(in rootState, filtered[..filteredCount], splashDef),
+                "G6: SPLASH must be removed when its card definition is blocked.");
+
+            SolverResult result = SolveWithPolicy(
+                CreateRetainCombat(loop, "IRONCLAD", "SPLASH", "STRATG6B"),
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.SplashCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: true),
+                ]);
+            Check(!result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "SPLASH"),
+                $"G6: SPLASH MUST NEVER be planned when NeverPlay is set; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G7/RouteCacheIdentityTracksNeverPlay", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG7");
+            SolverSettingsData previous = SolverSettings.Current;
+            try
+            {
+                SolverSettings.ApplyForTesting(previous with { RetainCardRandomnessRules = [] });
+                SearchPolicySnapshot offPolicy = SolverController.CaptureSearchPolicy(
+                    SolverSettings.Capture(), combat, includeTurnSetup: false, theftPolicy: null);
+                SolverSettings.ApplyForTesting(previous with
+                {
+                    RetainCardRandomnessRules =
+                    [
+                        new RetainCardRandomnessRule(
+                            RetainCardRandomnessPolicy.DiscoveryCardId,
+                            PauseOnChoice: false,
+                            NeverPlay: true),
+                    ],
+                });
+                SearchPolicySnapshot onPolicy = SolverController.CaptureSearchPolicy(
+                    SolverSettings.Capture(), combat, includeTurnSetup: false, theftPolicy: null);
+
+                Guid solverMvid = typeof(SolvedRouteCache).Module.ModuleVersionId;
+                Guid gameMvid = typeof(CombatState).Module.ModuleVersionId;
+                byte[] offBytes = SolvedRouteCache.SerializeFixedIdentityForTest(solverMvid, gameMvid, offPolicy);
+                byte[] onBytes = SolvedRouteCache.SerializeFixedIdentityForTest(solverMvid, gameMvid, onPolicy);
+                Check(!offBytes.AsSpan().SequenceEqual(onBytes),
+                    "G7: the solved-route cache identity must change when NeverPlay rules change, " +
+                    "otherwise a cached route computed while the card was still playable is replayed.");
+            }
+            finally
+            {
+                SolverSettings.ApplyForTesting(previous);
+            }
+        });
+
+        RunCheck(outcomes, SuiteGName, "G8/MinPlays-TargetBeforeLethal", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG8",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("STRIKE_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [4]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                ]);
+            Check(result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY"),
+                $"G8: the plan must play DISCOVERY before killing the enemy; actions=[{FormatActions(result)}].");
+            Check(result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[0] >= 1,
+                "G8: materialized snapshot must record at least one DISCOVERY play.");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G9/MinPlays-SatisfiedWithoutSurvival", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG9");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                ]);
+            Check(result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY"),
+                $"G9: even without a survival route the plan must prioritize playing DISCOVERY; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G11/MinPlays-AtLeastTwice", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG11",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("DISCOVERY"),
+                    ],
+                },
+                enemyHpBySlot: [50]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 2),
+                ]);
+            int discoveryPlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY");
+            Check(discoveryPlays >= 2
+                && result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[0] >= 2,
+                $"G11: MinPlays=2 must plan at least two DISCOVERY plays; plays={discoveryPlays} actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G12/MinPlays-MultipleTargetsTogether", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG12",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 10,
+                    PlayerHp = 10,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    InitialPowers = [new PowerInjectionSpec("STRENGTH_POWER", 30, OnPlayer: false, EnemyIndex: 0)],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("SPLASH"),
+                    ],
+                },
+                enemyHpBySlot: [50]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.SplashCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 1),
+                ]);
+            Check(result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY")
+                && result.BestNode.Actions.Any(static action =>
+                    action.Kind == PlanActionKind.PlayCard && action.CardId == "SPLASH")
+                && result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[0] >= 1
+                && result.Snapshot.RetainCardPlayCounts[2] >= 1,
+                $"G12: multiple MinPlays targets must all be satisfied even without survival; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G13/MinPlays-FallbackMostPlays", () =>
+        {
+            CombatState combat = CreateRetainCombat(loop, "IRONCLAD", "DISCOVERY", "STRATG13");
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 2),
+                ]);
+            int discoveryPlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY");
+            Check(discoveryPlays >= 1,
+                $"G13: when the required count cannot be reached, fall back to the route with the most plays; actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G14/MinPlays-UnsatisfiableFallsBackToVictory", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG14",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("ABUNDANCE"),
+                        new CardInjectionSpec("STRIKE_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [4]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.AbundanceCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 5),
+                ]);
+            int abundancePlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "ABUNDANCE");
+            Check(abundancePlays == 1
+                && result.Snapshot.AllEnemiesDead
+                && !result.Snapshot.PlayerDead
+                && result.ComparisonQuality?.Won == true
+                && result.Snapshot.RetainCardPlayCounts.Length >= 3
+                && result.Snapshot.RetainCardPlayCounts[1] == 1,
+                $"G14: an unsatisfiable MinPlays target must still fall back to the max-play victory route; " +
+                $"plays={abundancePlays} won={result.ComparisonQuality?.Won} all_dead={result.Snapshot.AllEnemiesDead} " +
+                $"actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G15/MinPlays-HoldLethalUntilSatisfied", () =>
+        {
+            CombatState combat = StartConfiguredCombat(
+                loop,
+                new CombatSetupSpec
+                {
+                    CharacterId = "IRONCLAD",
+                    EncounterId = "FUZZY_WURM_CRAWLER_WEAK",
+                    Seed = "STRATG15",
+                    ClearStarterDeck = true,
+                    ClearStarterRelics = true,
+                    PlayerMaxHp = 70,
+                    PlayerHp = 70,
+                    PotionSlotCount = 1,
+                    Potions = [],
+                    Cards =
+                    [
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("DISCOVERY"),
+                        new CardInjectionSpec("STRIKE_IRONCLAD"),
+                    ],
+                },
+                enemyHpBySlot: [4]);
+            SolverResult result = SolveWithPolicy(
+                combat,
+                stopAtZeroLoss: false,
+                maxDegreeOfParallelism: 4,
+                retainCardRandomnessRules:
+                [
+                    new RetainCardRandomnessRule(
+                        RetainCardRandomnessPolicy.DiscoveryCardId,
+                        PauseOnChoice: false,
+                        NeverPlay: false,
+                        RequireMinPlays: true,
+                        MinPlays: 2),
+                ]);
+            int discoveryPlays = result.BestNode.Actions.Count(static action =>
+                action.Kind == PlanActionKind.PlayCard && action.CardId == "DISCOVERY");
+            Check(discoveryPlays == 2
+                && result.Snapshot.AllEnemiesDead
+                && !result.Snapshot.PlayerDead
+                && result.ComparisonQuality?.Won == true
+                && result.BestNode.Actions[^1].Kind == PlanActionKind.PlayCard
+                && result.BestNode.Actions[^1].CardId == "STRIKE_IRONCLAD",
+                $"G15: lethal must be held until both DISCOVERY plays satisfy MinPlays=2; " +
+                $"plays={discoveryPlays} won={result.ComparisonQuality?.Won} actions=[{FormatActions(result)}].");
+        });
+
+        RunCheck(outcomes, SuiteGName, "G10/PauseNeverCoexistAndChoiceMatch", () =>
+        {
+            SolverSettingsData previous = SolverSettings.Current;
+            try
+            {
+                SolverSettings.ApplyForTesting(previous with
+                {
+                    RetainCardRandomnessRules =
+                    [
+                        new RetainCardRandomnessRule(
+                            RetainCardRandomnessPolicy.DiscoveryCardId,
+                            PauseOnChoice: true,
+                            NeverPlay: true),
+                    ],
+                });
+                RetainCardRandomnessRule[] normalized = RetainCardRandomnessPolicy.Normalize(
+                    SolverSettings.Current.RetainCardRandomnessRules);
+                Check(RetainCardRandomnessPolicy.PauseOnChoice(normalized, "DISCOVERY")
+                    && RetainCardRandomnessPolicy.NeverPlay(normalized, "DISCOVERY"),
+                    "G10: PauseOnChoice and NeverPlay must coexist after normalization.");
+                PlanAction directDiscovery = new(PlanActionKind.PlayCard, Turn: 1, CardId: "DISCOVERY");
+                PlanCardChoice discoveryChoice = new(
+                    PlanChoiceEffect.GenerateToHand,
+                    PileType.None,
+                    [],
+                    SourceId: "DISCOVERY");
+                Check(SolverController.ResolveRetainCardChoicePausePlanIndexForTesting(
+                        directDiscovery,
+                        [discoveryChoice]) == 0,
+                    "G10: pause detection must stay active when NeverPlay is also enabled.");
+
+                PlanCardChoice planned = new(
+                    PlanChoiceEffect.GenerateToHand,
+                    PileType.None,
+                    [new PlanCardToken("STRIKE_IRONCLAD", 0, "key", 0, 0, "Strike")],
+                    SourceId: "DISCOVERY");
+                NativeChoiceObservedOption[] matching = [new("STRIKE_IRONCLAD", 0, "key")];
+                NativeChoiceObservedOption[] different = [new("DEFEND_IRONCLAD", 0, "key2")];
+                Check(SolverController.RetainCardPauseSelectionMatchesPlanForTesting(planned, matching)
+                    && !SolverController.RetainCardPauseSelectionMatchesPlanForTesting(planned, different),
+                    "G10: choice matching must accept the planned option and reject a different option.");
+            }
+            finally
+            {
+                SolverSettings.ApplyForTesting(previous);
+            }
+        });
+    }
+
     private static SolverResult SolveWithPolicy(
         CombatState combat,
         GrowthValues growthBudgets = default,
@@ -1859,7 +2531,8 @@ internal static class StrategyPolicyVerifier
         SolverTheftPolicy? theftPolicyOverride = null,
         int maxDegreeOfParallelism = 1,
         PersistedPotionDirective[]? potionDirectives = null,
-        Dictionary<string, int>? potionThresholdOverrides = null)
+        Dictionary<string, int>? potionThresholdOverrides = null,
+        RetainCardRandomnessRule[]? retainCardRandomnessRules = null)
     {
         SolverSearchProfile profile = SolverSearchProfile.Default;
         SolverSettings.ApplyForTesting(new SolverSettingsData
@@ -1884,6 +2557,7 @@ internal static class StrategyPolicyVerifier
             RelicStrategyEnabled = relicStrategyEnabled,
             RelicCounterRules = relicCounterRules ?? [],
             BrightestFlameMaxHpLossLimit = brightestFlameLimit,
+            RetainCardRandomnessRules = retainCardRandomnessRules ?? [],
             IgnoreLongTermRewards = ignoreLongTermRewards,
         });
 

@@ -102,6 +102,10 @@ internal struct HotSearchNode
     public byte PlayableHandCount;      // 1 B (playable cards in hand for mid-turn combo diversity)
     public byte DeathSaveUseCount;      // 1 B
     public byte FeedCount;              // 1 B (s.Growth[2] clamped for Feed MaxHp de-duplication)
+    public int CardPlayTargetProgress;
+    public int CardPlayTargetSum;
+    public bool AllCardPlayTargetsSatisfied;
+    public bool CardPlayTargetsActive;
     public HotCombatOutcome Outcome;    // 1 B
 
     public readonly bool IsVictory => Outcome == HotCombatOutcome.Victory && PlayerHp > 0;
@@ -116,7 +120,9 @@ internal struct HotSearchNode
     public readonly int StrategyGoalHpCredit => GrowthHpCredit + RelicHpCredit;
     public readonly int StrategicHpCredit => GrowthHpCredit + RelicHpCredit + RelicHealingHpCredit;
     public readonly int StrategyGoalCount => GrowthRewardCount + RelicSatisfiedPriority;
-    public readonly bool AllStrategyTargetsSatisfied => AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied;
+    public readonly bool AllStrategyTargetsSatisfied =>
+        AllGrowthTargetsSatisfied && AllRelicTargetsSatisfied
+        && (!CardPlayTargetsActive || AllCardPlayTargetsSatisfied);
 
     public readonly ushort SearchRank(bool useRollout, bool preserveTheft = false)
     {

@@ -1250,6 +1250,10 @@ internal sealed class HotParallelExpander : IDisposable
                     RelicDistance = staged.Summary.RelicDistance,
                     RelicSatisfiedPriority = staged.Summary.RelicSatisfiedPriority,
                     FeedCount = staged.Summary.FeedCount,
+                    CardPlayTargetProgress = staged.Summary.CardPlayTargetProgress,
+                    CardPlayTargetSum = staged.Summary.CardPlayTargetSum,
+                    AllCardPlayTargetsSatisfied = staged.Summary.AllCardPlayTargetsSatisfied,
+                    CardPlayTargetsActive = policy.HasCardPlayTargets,
                     PotionStrategicCost = nextPotionCost,
                     DeathSaveHpRestored = (short)Math.Clamp(staged.Summary.DeathSaveHpRestored, 0, short.MaxValue),
                     PotionMask = nextPotionMask,
@@ -1279,11 +1283,12 @@ internal sealed class HotParallelExpander : IDisposable
                 if (isOngoing && !disableTranspositionPruning)
                     tt.InsertAdmitted(in probe, committedHandle, staged.Cold, mainStateArena, resolvedTtSlot, childNodeId);
 
-                if (childNode.IsVictory)
+                bool cardTargetsSatisfied = !policy.HasCardPlayTargets || childNode.AllCardPlayTargetsSatisfied;
+                if (childNode.IsVictory && cardTargetsSatisfied)
                 {
                     victoriesOut.Add(childNodeId);
                 }
-                else if (childNode.IsDefeat || childNode.IsEventDefeat)
+                else if (childNode.IsVictory || childNode.IsDefeat || childNode.IsEventDefeat)
                 {
                     HotRouteKey defKey = HotRouteQuality.Capture(in childNode, in policy);
                     if (HotPotionPolicy.SatisfiesHardConstraints(in defKey, in policy)
@@ -1581,6 +1586,10 @@ internal sealed class HotParallelExpander : IDisposable
                 RelicDistance = summary.RelicDistance,
                 RelicSatisfiedPriority = summary.RelicSatisfiedPriority,
                 FeedCount = summary.FeedCount,
+                CardPlayTargetProgress = summary.CardPlayTargetProgress,
+                CardPlayTargetSum = summary.CardPlayTargetSum,
+                AllCardPlayTargetsSatisfied = summary.AllCardPlayTargetsSatisfied,
+                CardPlayTargetsActive = policy.HasCardPlayTargets,
                 PotionStrategicCost = parent.PotionStrategicCost,
                 DeathSaveHpRestored = (short)Math.Clamp(summary.DeathSaveHpRestored, 0, short.MaxValue),
                 PotionMask = parent.PotionMask,
@@ -1608,11 +1617,12 @@ internal sealed class HotParallelExpander : IDisposable
             int childId = nodeArena.AddNode(in childNode);
             if (isOngoing && tt != null && !disableTranspositionPruning)
                 tt.InsertAdmitted(in standPatProbe, committed, cached.Cold, mainStateArena, resolvedStandPatTtSlot, childId);
-            if (childNode.IsVictory)
+            bool cardTargetsSatisfied = !policy.HasCardPlayTargets || childNode.AllCardPlayTargetsSatisfied;
+            if (childNode.IsVictory && cardTargetsSatisfied)
             {
                 victoriesOut.Add(childId);
             }
-            else if (childNode.IsDefeat || childNode.IsEventDefeat)
+            else if (childNode.IsVictory || childNode.IsDefeat || childNode.IsEventDefeat)
             {
                 HotRouteKey key = HotRouteQuality.Capture(in childNode, in policy);
                 if (HotPotionPolicy.SatisfiesHardConstraints(in key, in policy)
@@ -1799,7 +1809,8 @@ internal sealed class HotParallelExpander : IDisposable
             try
             {
                 actionCount = HotCombatEngine.EnumerateLegalActions(
-                    in ws.ParentState, parentCold, rules, ws.ActionBuf, includePotions: allowPotions);
+                    in ws.ParentState, parentCold, rules, ws.ActionBuf,
+                    policy.NeverPlayCardDefIds, includePotions: allowPotions);
             }
             catch (HotCapacityExceededException)
             {
@@ -2770,7 +2781,8 @@ internal sealed class HotParallelExpander : IDisposable
             firstPausedCold,
             rules,
             ws.Scratch,
-            ws.ChoiceOptBuf);
+            ws.ChoiceOptBuf,
+            policy.NeverPlayCardDefIds);
         if (rawFirstCount <= 0)
             return;
         if (rawFirstCount >= ws.ChoiceOptBuf.Length)
@@ -2995,7 +3007,8 @@ internal sealed class HotParallelExpander : IDisposable
                             branchCold,
                             rules,
                             ws.Scratch,
-                            ws.ChoiceSubOptBuf);
+                            ws.ChoiceSubOptBuf,
+                            policy.NeverPlayCardDefIds);
                     }
                     catch (HotCapacityExceededException)
                     {
@@ -3563,7 +3576,8 @@ internal sealed class HotParallelExpander : IDisposable
             else
             {
                 int subCount = HotCombatEngine.EnumerateChoiceOptions(
-                    in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf);
+                    in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf,
+                    policy.NeverPlayCardDefIds);
                 if (subCount <= 0)
                     return long.MinValue / 4;
                 pfx.Selections[pfx.Count++] = ws.ChoiceSubOptBuf[subCount - 1];
@@ -3630,7 +3644,8 @@ internal sealed class HotParallelExpander : IDisposable
                 observedGroupPicks++;
 
             int subCount = HotCombatEngine.EnumerateChoiceOptions(
-                in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf);
+                in ws.WorkingState, branchCold, rules, ws.Scratch, ws.ChoiceSubOptBuf,
+                policy.NeverPlayCardDefIds);
             if (subCount <= 0)
                 return false;
 
@@ -3967,7 +3982,7 @@ internal sealed class HotParallelExpander : IDisposable
             HasLookahead = false,
             TookExtraTurn = tookExtraTurn,
             HandCount = ws.WorkingState.HandCount,
-            LookaheadRank = ChoiceOutcomeRank(in summary, in eval, policy.TheftPolicy == SolverTheftPolicy.PreserveResources),
+            LookaheadRank = ChoiceOutcomeRank(in summary, in eval, in policy),
         };
     }
 
@@ -4162,7 +4177,7 @@ internal sealed class HotParallelExpander : IDisposable
                     ws.ChoiceResolved,
                     resolvedCount,
                     probeBudget,
-                    policy.TheftPolicy == SolverTheftPolicy.PreserveResources,
+                    in policy,
                     preFilterMarks,
                     probeIndices,
                     out probeCount);
@@ -4631,11 +4646,12 @@ internal sealed class HotParallelExpander : IDisposable
         HotResolvedChoice[] resolved,
         int resolvedCount,
         int probeBudget,
-        bool preserveTheft,
+        in HotSearchPolicy policy,
         Span<byte> marks,
         Span<int> probeIndices,
         out int probeCount)
     {
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
         marks.Clear();
         probeCount = 0;
 
@@ -4643,7 +4659,7 @@ internal sealed class HotParallelExpander : IDisposable
         Span<int> orderedSlice = staticOrder[..resolvedCount];
         for (int i = 0; i < resolvedCount; i++)
             orderedSlice[i] = i;
-        SortResolvedIndicesByStatic(orderedSlice, resolved, preserveTheft);
+        SortResolvedIndicesByStatic(orderedSlice, resolved, in policy);
 
         // 1) Guarantee at least 1 best static representative per distinct Depth-0 option while reserving
         //    at least ~35% (min 6) of probeBudget for immediate Eval, Survival, and BoardInvestment+Setup.
@@ -4665,12 +4681,12 @@ internal sealed class HotParallelExpander : IDisposable
             int invQuota = remaining >= 2 ? Math.Max(1, (remaining * 25 + 50) / 100) : 0;
             int evalQuota = Math.Max(0, remaining - survQuota - invQuota);
 
-            SelectResolvedStaticTopK(resolved, resolvedCount, marks, evalQuota, 0, preserveTheft, probeIndices, ref probeCount);
-            SelectResolvedStaticTopK(resolved, resolvedCount, marks, survQuota, 1, preserveTheft, probeIndices, ref probeCount);
-            SelectResolvedStaticTopK(resolved, resolvedCount, marks, invQuota, 2, preserveTheft, probeIndices, ref probeCount);
+            SelectResolvedStaticTopK(resolved, resolvedCount, marks, evalQuota, 0, in policy, probeIndices, ref probeCount);
+            SelectResolvedStaticTopK(resolved, resolvedCount, marks, survQuota, 1, in policy, probeIndices, ref probeCount);
+            SelectResolvedStaticTopK(resolved, resolvedCount, marks, invQuota, 2, in policy, probeIndices, ref probeCount);
 
             if (probeCount < probeBudget)
-                SelectResolvedStaticTopK(resolved, resolvedCount, marks, probeBudget - probeCount, 0, preserveTheft, probeIndices, ref probeCount);
+                SelectResolvedStaticTopK(resolved, resolvedCount, marks, probeBudget - probeCount, 0, in policy, probeIndices, ref probeCount);
         }
     }
 
@@ -4710,7 +4726,7 @@ internal sealed class HotParallelExpander : IDisposable
         Span<byte> marks,
         int take,
         int staticCriterion,
-        bool preserveTheft,
+        in HotSearchPolicy policy,
         Span<int> dst,
         ref int dstCount)
     {
@@ -4721,7 +4737,7 @@ internal sealed class HotParallelExpander : IDisposable
             {
                 if (marks[i] != 0)
                     continue;
-                if (bestIdx < 0 || CompareResolvedStatic(in resolved[i], in resolved[bestIdx], staticCriterion, preserveTheft) < 0)
+                if (bestIdx < 0 || CompareResolvedStatic(in resolved[i], in resolved[bestIdx], staticCriterion, in policy) < 0)
                     bestIdx = i;
             }
             if (bestIdx < 0)
@@ -4731,13 +4747,13 @@ internal sealed class HotParallelExpander : IDisposable
         }
     }
 
-    private static void SortResolvedIndicesByStatic(Span<int> indices, HotResolvedChoice[] resolved, bool preserveTheft)
+    private static void SortResolvedIndicesByStatic(Span<int> indices, HotResolvedChoice[] resolved, in HotSearchPolicy policy)
     {
         for (int i = 1; i < indices.Length; i++)
         {
             int key = indices[i];
             int j = i - 1;
-            while (j >= 0 && CompareResolvedStatic(in resolved[key], in resolved[indices[j]], staticCriterion: 0, preserveTheft) < 0)
+            while (j >= 0 && CompareResolvedStatic(in resolved[key], in resolved[indices[j]], staticCriterion: 0, in policy) < 0)
             {
                 indices[j + 1] = indices[j];
                 j--;
@@ -4747,10 +4763,10 @@ internal sealed class HotParallelExpander : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareResolvedStatic(in HotResolvedChoice a, in HotResolvedChoice b, int staticCriterion, bool preserveTheft)
+    private static int CompareResolvedStatic(in HotResolvedChoice a, in HotResolvedChoice b, int staticCriterion, in HotSearchPolicy policy)
     {
-        int cmp = ChoiceOutcomeRank(in b.Summary, in b.Eval, preserveTheft)
-            .CompareTo(ChoiceOutcomeRank(in a.Summary, in a.Eval, preserveTheft));
+        int cmp = ChoiceOutcomeRank(in b.Summary, in b.Eval, in policy)
+            .CompareTo(ChoiceOutcomeRank(in a.Summary, in a.Eval, in policy));
         if (cmp != 0) return cmp;
 
         switch (staticCriterion)
@@ -4904,9 +4920,14 @@ internal sealed class HotParallelExpander : IDisposable
         => HotOutcomeRank.Get(probe.IsVictory, probe.IsDefeat, probe.IsEventDefeat, probe.DeathSaveUseCount,
             policy.TheftPolicy == SolverTheftPolicy.PreserveResources && probe.HasTheftLoss);
 
-    private static ushort ChoiceOutcomeRank(in HotFastSummary summary, in HotEvalFeatures eval, bool preserveTheft)
-        => HotOutcomeRank.Get(summary.IsVictory, summary.IsDefeat, summary.IsEventDefeat, summary.DeathSaveUseCount,
+    private static ushort ChoiceOutcomeRank(in HotFastSummary summary, in HotEvalFeatures eval, in HotSearchPolicy policy)
+    {
+        bool preserveTheft = policy.TheftPolicy == SolverTheftPolicy.PreserveResources;
+        bool won = summary.IsVictory
+            && (!policy.HasCardPlayTargets || summary.AllCardPlayTargetsSatisfied);
+        return HotOutcomeRank.Get(won, summary.IsDefeat, summary.IsEventDefeat, summary.DeathSaveUseCount,
             preserveTheft && (eval.HasTheftEscaped || summary.ForfeitsGold || (summary.IsVictory && summary.OutstandingStolen > 0)));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryProbeLocalChoiceTt(
@@ -5690,7 +5711,8 @@ internal sealed class HotParallelExpander : IDisposable
                     branchCold,
                     rules,
                     ws.Scratch,
-                    ws.ChoiceSubOptBuf);
+                    ws.ChoiceSubOptBuf,
+                    policy.NeverPlayCardDefIds);
             }
             catch (HotCapacityExceededException)
             {

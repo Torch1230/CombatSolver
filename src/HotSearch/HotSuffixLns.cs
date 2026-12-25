@@ -492,6 +492,12 @@ internal static class HotSuffixLns
             int beforeFilled = CountFilledPotions(in stateBefore);
             HotAction action = trace.Actions[i];
             ReadOnlySpan<HotChoiceSelection> choices = trace.Choices[i];
+            if (action.Kind == HotActionKind.PlayCard
+                && (uint)action.SlotOrHandIdx < (uint)stateBefore.HandCount
+                && hotPolicy.IsNeverPlayCardDef(stateBefore.Cards[action.SlotOrHandIdx].CardDefId))
+            {
+                return false;
+            }
 
             byte explicitDelta = 0;
             byte optionalPaidDelta = 0;
@@ -618,6 +624,12 @@ internal static class HotSuffixLns
             int beforeFilled = CountFilledPotions(in stateBefore);
             HotAction action = joinedTrace.Actions[i];
             ReadOnlySpan<HotChoiceSelection> choices = joinedTrace.Choices[i];
+            if (action.Kind == HotActionKind.PlayCard
+                && (uint)action.SlotOrHandIdx < (uint)stateBefore.HandCount
+                && hotPolicy.IsNeverPlayCardDef(stateBefore.Cards[action.SlotOrHandIdx].CardDefId))
+            {
+                return false;
+            }
 
             byte explicitDelta = 0;
             byte optionalPaidDelta = 0;
@@ -706,6 +718,10 @@ internal static class HotSuffixLns
             RelicDistance = summary.RelicDistance,
             RelicSatisfiedPriority = summary.RelicSatisfiedPriority,
             FeedCount = summary.FeedCount,
+            CardPlayTargetProgress = summary.CardPlayTargetProgress,
+            CardPlayTargetSum = summary.CardPlayTargetSum,
+            AllCardPlayTargetsSatisfied = summary.AllCardPlayTargetsSatisfied,
+            CardPlayTargetsActive = hotPolicy.HasCardPlayTargets,
             PotionStrategicCost = potionStrategicCost,
             DeathSaveHpRestored = (short)Math.Clamp(summary.DeathSaveHpRestored, 0, short.MaxValue),
             PotionMask = potionMask,
@@ -743,7 +759,9 @@ internal static class HotSuffixLns
             && verifiedKey.ExplicitPotionCount == expectedSuffixKey.ExplicitPotionCount
             && verifiedKey.CombatEndedTurn == expectedSuffixKey.CombatEndedTurn
             && verifiedKey.OutstandingStolen == expectedSuffixKey.OutstandingStolen
-            && verifiedKey.ForfeitsGold == expectedSuffixKey.ForfeitsGold;
+            && verifiedKey.ForfeitsGold == expectedSuffixKey.ForfeitsGold
+            && verifiedKey.AllCardPlayTargetsSatisfied == expectedSuffixKey.AllCardPlayTargetsSatisfied
+            && verifiedKey.CardPlayTargetSum == expectedSuffixKey.CardPlayTargetSum;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
